@@ -178,16 +178,30 @@ def test_upgrade_schema_adds_missing_columns(org):
 class FakeWeCom:
     def __init__(self, directory=None, code_map=None):
         self.directory = directory or {}
+        self.tags = {}  # tag_id -> (userids, partyids)
+        self.errors = {}  # userid -> errcode (60111 / 60011 / ...)
         self.code_map = code_map or {}
         self.sent, self.fail = [], False
+        self.list_calls = 0
 
     def department_ids(self, root):
-        return {1, 2}
+        self.list_calls += 1
+        return {root}
 
     def user_ids(self, depts):
+        self.list_calls += 1
         return list(self.directory)
 
+    def tag_users(self, tag_id):
+        self.list_calls += 1
+        return self.tags.get(tag_id, ([], []))
+
     def get_user(self, uid):
+        if uid in self.errors:
+            code = self.errors[uid]
+            raise wecom.WeComError(f"企业微信接口错误 {code}", code)
+        if uid not in self.directory:
+            raise wecom.WeComError("企业微信接口错误 60111：userid not found", 60111)
         return self.directory[uid]
 
     def user_by_code(self, code):
@@ -212,6 +226,8 @@ def wx(monkeypatch):
     monkeypatch.setattr(settings, "wecom_corp_id", "ww-test")
     monkeypatch.setattr(settings, "wecom_agent_id", "1000002")
     monkeypatch.setattr(settings, "wecom_secret", "s")
+    monkeypatch.setattr(settings, "wecom_sync_depts", [])
+    monkeypatch.setattr(settings, "wecom_sync_tags", [])
     monkeypatch.setattr(settings, "public_url", "https://rmlm.example.com")
     fake = FakeWeCom()
     monkeypatch.setattr(wecom, "make_client", lambda: fake)
@@ -223,36 +239,82 @@ def _person(name, status=1, leader=None, position=""):
 
 
 def test_wecom_contact_sync(org, ref, wx):
+    """精准白名单同步：默认只核对已填企微 UserID 的系统账号，零全公司扫描、绝不自动建号。"""
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
+        db.get(User, ref.user("a1")).wecom_userid = "li.a1"
+        db.get(User, ref.user("a2")).wecom_userid = "out.scope"
+        db.get(User, ref.user("b1")).wecom_userid = "b1.quit"
+        db.get(User, ref.user("lead_b")).wecom_userid = "deleted.mgr"
+        db.commit()
+
     wx.directory = {
-        "zhang.lead": _person("组长甲", position="工艺开发工程师"),
+        "zhang.lead": _person("组长甲", leader="outside.boss", position="工艺开发工程师"),
         "li.a1": _person("组员甲一", leader="zhang.lead", position="助理工艺工程师"),
         "new.guy": _person("新同事", leader="zhang.lead"),
         "b1.quit": _person("组员乙一", status=5),
     }
+    wx.errors["out.scope"] = 60011  # 无权读取：仅告警跳过，不误判离职
+    # deleted.mgr 不在 directory：get_user 抛 60111（账号在企微已删除），触发离职停用
+
     st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
-    assert st["bound"] == 3 and st["created"] == 1 and st["deactivated"] == 1
+    assert wx.list_calls == 0  # 默认绝不扫描任何部门 / 标签
+    assert st["checked"] == 5 and st["bound"] == 0 and st["deactivated"] == 2 and st["skipped"] == 1
+    assert any("a2" in x for x in st["out_of_scope"])
     with dbmod.SessionLocal() as db:
         get = lambda wid: db.scalar(select(User).where(User.wecom_userid == wid))  # noqa: E731
-        lead, a1, new = get("zhang.lead"), get("li.a1"), get("new.guy")
+        lead, a1, a2 = get("zhang.lead"), get("li.a1"), get("out.scope")
+        assert get("new.guy") is None  # 绝不自动给未开通人员建号
         assert lead.username == "lead_a" and lead.title == "工艺开发工程师"
+        assert lead.manager_id == ref.user("head")  # outside.boss 不在系统白名单，保留原上级
         assert a1.username == "a1" and a1.manager_id == lead.id
-        assert new.username == "new.guy" and new.manager_id == lead.id and new.roles == "USER"
-        assert get("b1.quit").active is False
+        assert a2.active is True  # 60011 不误停用
+        assert get("b1.quit").active is False  # status=5 离职停用
+        assert get("deleted.mgr").active is False  # 60111 账号删除停用
+        warn = db.scalar(select(Todo).where(Todo.kind == "SYNC_FAIL", Todo.ref_type == "job", Todo.ref_id == 2))
+        assert warn is not None and warn.state == "OPEN"
 
-    # a1 名下有结存时在企微离职：不停用，派待办给直属上级
+    # a2 恢复可见范围后，无权读取的提醒自动关闭；a1 名下有结存时在企微离职：不停用，派待办给直属上级
+    wx.errors.pop("out.scope")
+    wx.directory["out.scope"] = _person("组员甲二", leader="zhang.lead")
     issue(org, ref, who="a1", qty=5)
     wx.directory["li.a1"]["status"] = 5
     st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
-    assert st["blocked"] == 1 and st["deactivated"] == 0
+    assert st["blocked"] == 1 and st["deactivated"] == 0 and st["skipped"] == 0
     with dbmod.SessionLocal() as db:
         t = db.scalar(select(Todo).where(Todo.kind == "OFFBOARD"))
         assert t.user_id == ref.user("lead_a") and "1 行未清零" in t.title
+        warn = db.scalar(select(Todo).where(Todo.kind == "SYNC_FAIL", Todo.ref_type == "job", Todo.ref_id == 2))
+        assert warn.state == "DONE"
     assert org.ok(org.get("admin", "/api/admin/wecom/status"))["last_result"]["blocked"] == 1
+
+
+def test_wecom_whitelist_bind_no_auto_create(org, ref, wx, monkeypatch):
+    """配置白名单部门 / 标签后，仅对已开通但未填 UserID 的账号按唯一姓名自动绑定，仍绝不自动建号。"""
+    monkeypatch.setattr(settings, "wecom_sync_depts", [2])
+    monkeypatch.setattr(settings, "wecom_sync_tags", [10])
+    wx.tags = {10: (["li.a1"], [])}
+    wx.directory = {
+        "zhang.lead": _person("组长甲", position="工艺开发工程师"),
+        "li.a1": _person("组员甲一", leader="zhang.lead"),
+        "dup.1": _person("组员甲二"),
+        "dup.2": _person("组员甲二"),  # 企微里存在同名两人：不误绑
+        "new.guy": _person("新同事", leader="zhang.lead"),
+    }
+    st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
+    assert st["bound"] == 2 and st["checked"] == 2
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, ref.user("lead_a")).wecom_userid == "zhang.lead"
+        assert db.get(User, ref.user("a1")).wecom_userid == "li.a1"
+        assert db.get(User, ref.user("a1")).manager_id == ref.user("lead_a")
+        assert db.get(User, ref.user("a2")).wecom_userid is None  # 重名跳过
+        assert db.scalar(select(User).where(User.wecom_userid == "new.guy")) is None  # 绝不自动建号
 
 
 def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
     """模拟企微通讯录接口。和真实规则一致：user/list_id 只认通讯录同步 Secret，应用 Secret 调用返回 48002。"""
     members = {2: ["zhang", "li"], 3: ["li", "wang"], 9: ["outsider"]}  # li 同时在两个部门；9 不在同步范围
+    tags = {10: (["wang"], [2])}
 
     def handler(request: httpx.Request) -> httpx.Response:
         path, q = request.url.path, dict(request.url.params)
@@ -261,7 +323,11 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
             return httpx.Response(200, json={"errcode": 0, "access_token": "tok-" + q["corpsecret"], "expires_in": 7200})
         secret = q["access_token"].removeprefix("tok-")
         if path.endswith("/department/simplelist"):
-            return httpx.Response(200, json={"errcode": 0, "department_id": [{"id": 1}, {"id": 2}, {"id": 3}]})
+            rid = int(q["id"])
+            return httpx.Response(200, json={"errcode": 0, "department_id": [{"id": rid}]})
+        if path.endswith("/tag/get"):
+            u, p = tags.get(int(q["tagid"]), ([], []))
+            return httpx.Response(200, json={"errcode": 0, "userlist": [{"userid": x} for x in u], "partylist": p})
         if path.endswith("/user/list_id"):
             if list_id_error:
                 return httpx.Response(200, json={"errcode": list_id_error, "errmsg": "not allow to access from your ip"})
@@ -275,7 +341,10 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
             users = members.get(int(q["department_id"]), [])
             return httpx.Response(200, json={"errcode": 0, "userlist": [{"userid": u, "name": u} for u in users]})
         if path.endswith("/user/get"):
-            return httpx.Response(200, json={"errcode": 0, "userid": q["userid"], "name": "企微" + q["userid"], "status": 1})
+            uid = q["userid"]
+            names = {"zhang": "组长甲", "li": "企微li", "wang": "企微wang"}
+            return httpx.Response(200, json={"errcode": 0, "userid": uid, "name": names.get(uid, "企微" + uid),
+                                             "position": "高级工程师", "status": 1})
         raise AssertionError(f"未模拟的接口 {path}")
     return httpx.MockTransport(handler)
 
@@ -284,6 +353,8 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
 def wx_client(monkeypatch):
     monkeypatch.setattr(wecom.WeComClient, "_tokens", {})
     monkeypatch.setattr(settings, "wecom_contact_secret", "")
+    monkeypatch.setattr(settings, "wecom_sync_depts", [])
+    monkeypatch.setattr(settings, "wecom_sync_tags", [])
 
     def make(calls, contact_secret="", **kw):
         return wecom.WeComClient("ww-test", "1000002", "app-s", contact_secret=contact_secret,
@@ -318,17 +389,34 @@ def test_wecom_user_ids_other_errors_not_swallowed(wx_client):
     assert e.value.code == 60020 and "user/simplelist" not in calls
 
 
-def test_wecom_sync_with_app_secret_only(org, wx_client, monkeypatch):
-    """只配应用 Secret 时整条同步能跑通（以前第二步 list_id 返回 48002，同步失败）。"""
-    monkeypatch.setattr(settings, "wecom_root_dept", 1)
+def test_wecom_tag_users(wx_client):
+    calls = []
+    assert wx_client(calls).tag_users(10) == (["wang"], [2])
+    assert "tag/get" in calls
+
+
+def test_wecom_sync_with_app_secret_only(org, ref, wx_client, monkeypatch):
+    """只配应用 Secret：默认不扫描部门只查已绑定账号；配白名单部门后按同名绑定但不新建陌生人。"""
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("a1")).wecom_userid = "li"
+        db.commit()
     calls = []
     with dbmod.SessionLocal() as db:
         st = wecom.run_sync(db, wx_client(calls))
         db.commit()
-        names = set(db.scalars(select(User.name).where(User.wecom_userid.is_not(None))))
-    assert st["seen"] == 3 and st["created"] == 3
-    assert names == {"企微zhang", "企微li", "企微wang"}
-    assert "user/list_id" not in calls
+    assert st["checked"] == 1 and st["bound"] == 0 and st["updated"] == 1
+    assert "department/simplelist" not in calls and "user/simplelist" not in calls and "user/list_id" not in calls
+
+    # 配了白名单部门 2：只自动绑定同名已有账号（组长甲 → zhang），不给部门里的其他人建号
+    monkeypatch.setattr(settings, "wecom_sync_depts", [2])
+    calls.clear()
+    with dbmod.SessionLocal() as db:
+        st = wecom.run_sync(db, wx_client(calls))
+        db.commit()
+        bound_ids = set(db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None))))
+    assert st["bound"] == 1 and st["checked"] == 2
+    assert bound_ids == {"zhang", "li"}
+    assert "user/list_id" not in calls and "user/simplelist" in calls
 
 
 def test_wecom_login(org, ref, wx):

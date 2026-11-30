@@ -16,6 +16,11 @@ def _int(name: str, default: int) -> int:
     return int(v) if v else default
 
 
+def _int_list(name: str) -> list[int]:
+    """解析逗号分隔的整数列表（如 WECOM_SYNC_DEPTS=12,34），自动去重。"""
+    return list(dict.fromkeys(int(p.strip()) for p in _env(name).split(",") if p.strip()))
+
+
 def _database_url() -> str:
     """优先用完整连接串 RMLM_DATABASE_URL（兼容旧配置 / 测试）；否则由 DB_HOST 等分项拼出。"""
     full = _env("RMLM_DATABASE_URL")
@@ -100,8 +105,10 @@ class Settings:
         self.wecom_corp_id: str = _env("WECOM_CORP_ID").strip()
         self.wecom_agent_id: str = _env("WECOM_AGENT_ID").strip()
         self.wecom_secret: str = _env("WECOM_SECRET").strip()  # 应用 Secret：网页授权、发消息
-        self.wecom_contact_secret: str = _env("WECOM_CONTACT_SECRET").strip()  # 通讯录同步 Secret（只读）
-        self.wecom_root_dept: int = _int("WECOM_ROOT_DEPT", 1)  # 同步哪个部门及其下级
+        self.wecom_contact_secret: str = _env("WECOM_CONTACT_SECRET").strip()  # 通讯录同步 Secret（只读，一般留空即可）
+        # 可选白名单部门 / 标签（逗号分隔，默认留空 = 不扫描部门，只按系统已有账号的企微 UserID 定点同步）
+        self.wecom_sync_depts: list[int] = _int_list("WECOM_SYNC_DEPTS")
+        self.wecom_sync_tags: list[int] = _int_list("WECOM_SYNC_TAGS")
         self.wecom_api_base: str = _env("WECOM_API_BASE", "https://qyapi.weixin.qq.com").rstrip("/")
 
         # ---------- 仓储系统（实物条码由仓储赋码；接口见 docs/仓储接口规范.md）。令牌只放 .env。

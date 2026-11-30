@@ -28,7 +28,7 @@
       </el-table>
     </div>
     <div class="muted">批量导入列：序号 | 岗位 | 姓名 | 直属上级（姓名，顶层填 /）| 账号 | 角色（代码逗号分隔，可空）| 企微 UserID（可空）。初始密码 Rmlm@123456，请提醒本人登录后在“修改密码”里自行修改（系统不强制）。</div>
-    <div class="muted">{{ wx.configured ? `企微通讯录每天自动同步人员、岗位、直属上级和离职；角色仍在此勾选。${wx.last_run_at ? '最近同步 ' + wx.last_run_at : '尚未同步'}` : '未配置企业微信：用账号密码登录，消息只在站内待办。' }}</div>
+    <div class="muted">{{ wx.configured ? `已启用企业微信：仅同步本系统已开通账号的姓名、岗位、直属上级与离职状态，不自动新建账号（默认只查已填企微 UserID 的账号；配置白名单部门 / 标签后可自动按同名绑定）。${wx.last_run_at ? '最近同步 ' + wx.last_run_at : '尚未同步'}` : '未配置企业微信：用账号密码登录，消息只在站内待办。' }}</div>
     <el-dialog v-model="dlg" :title="f.id ? '编辑账号' : '新建账号'" width="520px">
       <el-form label-width="90px">
         <el-form-item label="账号" required><el-input v-model="f.username" :disabled="!!f.id" /></el-form-item>
@@ -96,7 +96,12 @@ async function syncContacts() {
   syncing.value = true
   try {
     const r = await api.post('/api/admin/wecom/sync-contacts')
-    ElMessage.success(`同步完成：新建 ${r.created}，绑定 ${r.bound}，更新 ${r.updated}，停用 ${r.deactivated}` + (r.blocked ? `，${r.blocked} 人离职但名下有结存，已通知直属上级` : ''))
+    const extra = [
+      r.blocked ? `${r.blocked} 人离职但名下有结存，已通知直属上级` : '',
+      r.skipped ? `${r.skipped} 人无权读取（请检查企微应用可见范围）` : ''
+    ].filter(Boolean).join('；')
+    const msg = `同步完成（核对 ${r.checked ?? 0} 人）：绑定 ${r.bound ?? 0}，更新 ${r.updated ?? 0}，停用 ${r.deactivated ?? 0}` + (extra ? `；${extra}` : '')
+    ElMessage({ type: r.skipped || r.blocked ? 'warning' : 'success', message: msg, duration: r.skipped || r.blocked ? 6000 : 3000 })
     wx.value = await api.get('/api/admin/wecom/status')
     load()
   } finally { syncing.value = false }

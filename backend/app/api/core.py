@@ -247,7 +247,10 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
     for r in rows:
         mgr = str(r[3] or "").strip()
         if mgr and mgr != "/" and mgr in by_name:
-            by_name[str(r[2]).strip()].manager_id = by_name[mgr].id
+            u = by_name[str(r[2]).strip()]
+            m = by_name[mgr]
+            if m.id != u.id and m.id not in descendants(db, u.id):
+                u.manager_id = m.id
     return {"created": created, "initial_password": "Rmlm@123456"}
 
 

@@ -3,7 +3,7 @@
 按业务蓝图，企微承担四件事：
 1. 身份登录：手机端用网页授权（snsapi_base）免密登录，经手人身份以企微 UserID 为准；
 2. 入口：应用主页设为 {RMLM_PUBLIC_URL}/，挂在企微工作台；点开就是 RMLM 网页（手机 / 电脑企微都可用），前端按屏幕宽度自动选界面；
-3. 通讯录：每天同步人员、职务、直属上级；企微里离职或停用的人在中台停用（名下有结存的先派待办）；
+3. 通讯录：精准白名单同步——仅同步本系统已开通账号的姓名、职务、直属上级与离职状态，绝不自动扩员（离职且名下有结存的先派待办）；
 4. 消息推送：每条站内待办同时推送一条企微应用消息（文本卡片），点开直达对应页面。
 
 推送不影响业务：站内待办是准；推送失败最多重试 3 次，之后放弃并标记 FAIL。
@@ -27,7 +27,7 @@ from ..config import settings
 from ..errors import BizError
 from ..models import JobRun, LedgerLine, Todo, User
 from . import ledger
-from .common import add_todo, users_with_role
+from .common import add_todo, close_todos, users_with_role
 
 log = logging.getLogger("rmlm.wecom")
 
@@ -35,6 +35,8 @@ JOB = "wecom_contacts"
 MAX_TRIES = 3
 TOKEN_ERRORS = {40014, 42001}  # access_token 无效 / 过期
 API_FORBIDDEN = 48002  # 该 Secret 无权调用此接口
+NO_PRIVILEGE = 60011  # 无权读取该成员（通常因不在应用可见范围内）
+USER_NOT_FOUND = 60111  # 成员在企业微信中不存在（已删除）
 STATUS_ACTIVE, STATUS_DISABLED, STATUS_UNACTIVATED, STATUS_QUIT = 1, 2, 4, 5
 
 
@@ -119,13 +121,15 @@ class WeComClient:
         data = self.call("GET", "/cgi-bin/department/simplelist", self.contact_secret, params={"id": root})
         return {int(d["id"]) for d in data.get("department_id", [])} | {root}
 
-    def user_ids(self, departments: set[int] | None = None) -> list[str]:
-        """获取成员 ID 列表；给了部门集合时只要这些部门的人。
+    def user_ids(self, departments: set[int]) -> list[str]:
+        """获取指定部门集合内的成员 ID 列表并去重。
 
         「获取成员ID列表」（user/list_id）只认通讯录同步 Secret，应用 Secret 调用返回 48002。
         所以没配通讯录同步 Secret 时，直接逐个部门「获取部门成员」（user/simplelist，只含应用可见范围内的人）；
         配了但 list_id 仍返回 48002（比如填的其实是某个应用的 Secret）时，也退回逐个部门获取。
         """
+        if not departments:
+            return []
         if self.contact_secret != self.secret:
             try:
                 return self._user_ids_by_cursor(departments)
@@ -133,7 +137,14 @@ class WeComClient:
                 if e.code != API_FORBIDDEN:
                     raise
                 log.warning("user/list_id 返回 48002（WECOM_CONTACT_SECRET 不是通讯录同步 Secret？），改为逐个部门获取成员")
-        return self._user_ids_by_department(departments if departments is not None else self.department_ids(1))
+        return self._user_ids_by_department(departments)
+
+    def tag_users(self, tag_id: int) -> tuple[list[str], list[int]]:
+        """获取指定企微标签下的成员 UserID 列表和部门 ID 列表。"""
+        data = self.call("GET", "/cgi-bin/tag/get", self.contact_secret, params={"tagid": tag_id})
+        uids = [row["userid"] for row in data.get("userlist", []) if row.get("userid")]
+        pids = [int(p) for p in data.get("partylist", []) if str(p).isdigit()]
+        return list(dict.fromkeys(uids)), list(dict.fromkeys(pids))
 
     def _user_ids_by_department(self, departments: set[int]) -> list[str]:
         out = []
@@ -365,80 +376,154 @@ def _descendants(db: Session, uid: int) -> set[int]:
     return descendants(db, uid)
 
 
-def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
-    """从企微通讯录同步人员与直属上级。
-
-    - 按企微 UserID 对齐；中台已有同名、尚未绑定企微的账号（Excel 导入的）自动绑定；
-    - 新人自动开号（只有使用人角色，用企微登录）；
-    - 职务、姓名、直属上级以企微为准（企微没维护直属上级的，保留中台原值）；
-    - 企微里离职 / 停用 / 移出同步范围的人：名下无结存直接停用，有结存派待办给直属上级，处理完下次同步再停用。
-    """
-    own = client is None
-    client = client or make_client()
-    stats = {"seen": 0, "created": 0, "bound": 0, "updated": 0, "manager_set": 0, "deactivated": 0, "blocked": 0}
+def _fetch_user(client: WeComClient, uid: str) -> tuple[str, dict | None]:
+    """定点查询单个企微成员：区分正常返回、账号已删除（60111）和无权查看（60011）。"""
     try:
-        depts = client.department_ids(settings.wecom_root_dept)
-        ids = client.user_ids(depts)
-        infos = {}
-        for uid in ids:
-            info = client.get_user(uid)
-            infos[uid] = info
-    finally:
-        if own:
-            client.close()
-    stats["seen"] = len(infos)
+        return "OK", client.get_user(uid)
+    except WeComError as e:
+        if e.code == USER_NOT_FOUND:
+            return "NOT_FOUND", None
+        if e.code == NO_PRIVILEGE:
+            return "NO_PRIVILEGE", None
+        raise
 
-    users = list(db.scalars(select(User)))
-    by_wx = {u.wecom_userid: u for u in users if u.wecom_userid}
+
+def _collect_whitelist_candidates(client: WeComClient, dept_ids: list[int], tag_ids: list[int],
+                                  exclude: set[str]) -> list[str]:
+    """仅从显式配置的小范围部门 / 标签中读取候选 UserID（用于绑定未填 UserID 的已有白名单账号）。"""
+    depts: set[int] = set()
+    uids: list[str] = []
+    for tid in tag_ids:
+        t_users, t_parties = client.tag_users(tid)
+        uids.extend(t_users)
+        for pid in t_parties:
+            depts |= client.department_ids(pid)
+    for did in dept_ids:
+        depts |= client.department_ids(did)
+    if depts:
+        uids.extend(client.user_ids(depts))
+    return [uid for uid in dict.fromkeys(uids) if uid not in exclude]
+
+
+def _bind_unbound_users(client: WeComClient, users: list[User], infos: dict[str, dict],
+                        used_wx: set[str]) -> int:
+    """按唯一姓名自动绑定系统里已开通但尚未填企微 UserID 的账号；绝不自动新建账号。"""
+    if not (settings.wecom_sync_depts or settings.wecom_sync_tags):
+        return 0
     name_count: dict[str, int] = {}
     for u in users:
         if u.active and not u.wecom_userid:
             name_count[u.name] = name_count.get(u.name, 0) + 1
     by_name = {u.name: u for u in users if u.active and not u.wecom_userid and name_count[u.name] == 1}
-    usernames = {u.username for u in users}
+    if not by_name:
+        return 0
 
-    from ..security import hash_password
+    cand_uids = _collect_whitelist_candidates(client, settings.wecom_sync_depts, settings.wecom_sync_tags, used_wx)
+    if not cand_uids:
+        return 0
 
-    for uid, info in infos.items():
-        status = int(info.get("status") or STATUS_ACTIVE)
+    candidates: list[tuple[str, dict, str]] = []
+    wx_name_count: dict[str, int] = {}
+    for uid in cand_uids:
+        flag, info = _fetch_user(client, uid)
+        if flag != "OK" or info is None:
+            continue
+        if int(info.get("status") or STATUS_ACTIVE) not in (STATUS_ACTIVE, STATUS_UNACTIVATED):
+            continue
         name = (info.get("name") or "").strip()
-        u = by_wx.get(uid)
-        if u is None and name and name in by_name:
-            u = by_name.pop(name)
-            u.wecom_userid = uid
-            by_wx[uid] = u
-            stats["bound"] += 1
-        if u is None:
-            if status not in (STATUS_ACTIVE, STATUS_UNACTIVATED):
-                continue
-            username = uid if uid not in usernames else f"wx_{uid}"
-            u = User(username=username[:64], name=name or uid, title=info.get("position") or None,
-                     roles="USER", wecom_userid=uid, must_change_pw=False,
-                     password_hash=hash_password(secrets.token_urlsafe(16)))
-            db.add(u)
-            db.flush()
-            usernames.add(u.username)
-            by_wx[uid] = u
-            stats["created"] += 1
-            continue
-        changed = False
-        if name and u.name != name:
-            u.name, changed = name, True
-        pos = (info.get("position") or "").strip()
-        if pos and u.title != pos:
-            u.title, changed = pos, True
-        stats["updated"] += int(changed)
+        if name:
+            wx_name_count[name] = wx_name_count.get(name, 0) + 1
+            candidates.append((uid, info, name))
 
-    # 直属上级：取企微 direct_leader 的第一位；会形成循环的跳过
-    changed_mgr: list[User] = []
-    for uid, info in infos.items():
-        u = by_wx.get(uid)
-        leaders = [x for x in (info.get("direct_leader") or []) if x != uid]
-        if not u or not leaders:
+    bound = 0
+    for uid, info, name in candidates:
+        if wx_name_count.get(name) != 1 or name not in by_name:
             continue
-        leader = by_wx.get(leaders[0])
-        if leader and leader.id != u.manager_id and leader.id not in _descendants(db, u.id) | {u.id}:
+        u = by_name.pop(name)
+        u.wecom_userid = uid
+        used_wx.add(uid)
+        infos[uid] = info
+        bound += 1
+    return bound
+
+
+def _is_gone(uid: str, info: dict | None, deleted_uids: set[str]) -> bool:
+    if uid in deleted_uids:
+        return True
+    return info is not None and int(info.get("status") or STATUS_ACTIVE) in (STATUS_DISABLED, STATUS_QUIT)
+
+
+def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
+    """精准白名单同步：仅同步本系统已开通账号的企微信息与离职状态，绝不自动扩员。
+
+    - 默认不扫描全公司部门，只按系统内启用且已填企微 UserID 的账号逐个向企微核对（姓名、岗位、直属上级、在职状态）；
+    - 若额外配置了 WECOM_SYNC_DEPTS / WECOM_SYNC_TAGS 白名单，同步时会对系统里尚未填 UserID 的已有账号按唯一姓名自动绑定；
+    - 直属上级仅在“该上级也已在本系统开通且未离职、且不形成环路”时更新；
+    - 仅当企微明确返回禁用/离职（status 2/5）或账号已删除（60111）时触发离职清零检查；
+      返回无权读取（60011）时只跳过并提醒管理员，不误判为离职停用。
+    """
+    own = client is None
+    client = client or make_client()
+    stats: dict = {"checked": 0, "bound": 0, "updated": 0, "manager_set": 0, "deactivated": 0,
+                   "blocked": 0, "skipped": 0, "out_of_scope": []}
+    users = list(db.scalars(select(User)))
+    used_wx = {u.wecom_userid for u in users if u.wecom_userid}
+    infos: dict[str, dict] = {}
+    deleted_uids: set[str] = set()
+    no_priv: list[User] = []
+
+    try:
+        stats["bound"] = _bind_unbound_users(client, users, infos, used_wx)
+        targets = [u for u in users if u.active and u.wecom_userid]
+        stats["checked"] = len(targets)
+
+        for u in targets:
+            uid = u.wecom_userid
+            if uid in infos:
+                flag, info = "OK", infos[uid]
+            else:
+                flag, info = _fetch_user(client, uid)
+            if flag == "NO_PRIVILEGE":
+                stats["skipped"] += 1
+                no_priv.append(u)
+                continue
+            if flag == "NOT_FOUND":
+                deleted_uids.add(uid)
+                continue
+            assert info is not None
+            infos[uid] = info
+            if _is_gone(uid, info, deleted_uids):
+                continue
+            name = (info.get("name") or "").strip()
+            pos = (info.get("position") or "").strip()
+            changed = False
+            if name and u.name != name:
+                u.name, changed = name, True
+            if pos and u.title != pos:
+                u.title, changed = pos, True
+            stats["updated"] += int(changed)
+    finally:
+        if own:
+            client.close()
+
+    # 直属上级：取企微 direct_leader 第一位，且仅当该上级也已在本系统白名单中启用、未离职、不会形成环路时更新
+    by_wx_active = {u.wecom_userid: u for u in targets if u.wecom_userid}
+    changed_mgr: list[User] = []
+    for u in targets:
+        uid = u.wecom_userid
+        info = infos.get(uid)
+        if not info or _is_gone(uid, info, deleted_uids):
+            continue
+        leaders = [x for x in (info.get("direct_leader") or []) if x != uid]
+        if not leaders:
+            continue
+        leader_uid = leaders[0]
+        leader = by_wx_active.get(leader_uid)
+        if not leader or _is_gone(leader_uid, infos.get(leader_uid), deleted_uids):
+            continue
+        if leader.id != u.manager_id and leader.id not in _descendants(db, u.id) | {u.id}:
             u.manager_id = leader.id
+            db.flush()  # autoflush=False：立即可见，避免同批次双向互指形成环路
             stats["manager_set"] += 1
             changed_mgr.append(u)
     db.flush()
@@ -447,11 +532,10 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
     for u in changed_mgr:  # 直属上级变了：名下行待审的续期 / 改归还日改派给新上级
         reassign_user_requests(db, u)
 
-    # 离职 / 停用 / 不在同步范围
-    for wx, u in by_wx.items():
-        info = infos.get(wx)
-        gone = info is None or int(info.get("status") or STATUS_ACTIVE) in (STATUS_DISABLED, STATUS_QUIT)
-        if not gone or not u.active:
+    # 离职 / 停用（仅 60111 已删除 或 status in (2, 5)；60011 无权查看不误停用）
+    for u in targets:
+        uid = u.wecom_userid
+        if not _is_gone(uid, infos.get(uid), deleted_uids):
             continue
         b = offboard_blockers(db, u.id)
         if not any(b.values()):
@@ -459,10 +543,24 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
             stats["deactivated"] += 1
             continue
         stats["blocked"] += 1
-        target = [u.manager_id] if u.manager_id else [a.id for a in users_with_role(db, "ADMIN")]
-        for t in target:
+        mgr = db.get(User, u.manager_id) if u.manager_id else None
+        todo_targets = [mgr.id] if (mgr and mgr.active) else [a.id for a in users_with_role(db, "ADMIN")]
+        for t in todo_targets:
             add_todo(db, t, "OFFBOARD", f"{u.name} 已在企业微信离职或停用：{blockers_text(b)}"[:250],
                      "user", u.id, dedupe=True)
+
+    if no_priv:
+        stats["out_of_scope"] = [f"{u.name}({u.username})" for u in no_priv[:20]]
+        log.warning("wecom sync skipped %d users without privilege (60011): %s",
+                    len(no_priv), ", ".join(stats["out_of_scope"]))
+        names_txt = "、".join(u.name for u in no_priv[:5]) + ("等" if len(no_priv) > 5 else "")
+        for a in users_with_role(db, "ADMIN"):
+            add_todo(db, a.id, "SYNC_FAIL",
+                     f"企微同步跳过 {len(no_priv)} 个无权读取的账号（请检查应用可见范围）：{names_txt}"[:200],
+                     "job", 2, dedupe=True)
+    else:
+        close_todos(db, "job", 2, ("SYNC_FAIL",))
+
     db.flush()
     return stats
 
@@ -470,6 +568,8 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
 def status(db: Session) -> dict:
     jr = db.get(JobRun, JOB)
     return {"configured": settings.wecom_enabled,
+            "sync_depts": settings.wecom_sync_depts,
+            "sync_tags": settings.wecom_sync_tags,
             "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
             "last_result": json.loads(jr.last_result) if jr and jr.last_result else None}
 
