@@ -77,7 +77,7 @@ def _sign_precheck(db: Session, line: LedgerLine, op: User) -> ErpLine | None:
     if op.id != line.holder_id:
         raise forbid("签收必须由使用人本人操作，不允许代录")
     erp = db.get(ErpLine, line.erp_line_id) if line.erp_line_id else None
-    if not line.urgent and (not erp or not erp.doc.posted):
+    if not erp or not erp.doc.posted:
         raise BizError("ERP 单据尚未过账，不能签收")
     return erp
 
@@ -184,7 +184,7 @@ def batch_sign(db: Session, line_ids: list[int], op: User, photos: list[int], co
         erps[l.id] = _sign_precheck(db, l, op)
     docs = {e.doc.no for e in erps.values() if e is not None}
     if len(docs) != 1 or any(e is None for e in erps.values()):
-        raise BizError("整单签收只能签同一张已过账 ERP 单据上的行；紧急领用请逐行签收")
+        raise BizError("整单签收只能签同一张已过账 ERP 单据上的行")
     doc_no = docs.pop()
     _require_photos(photos, "签收")
     assigned: dict[int, list] = {l.id: [] for l in lines}
@@ -218,8 +218,7 @@ def _twin(db: Session, line: LedgerLine, qty) -> LedgerLine:
         erp_line_id=line.erp_line_id, project_id=line.project_id, material_id=line.material_id, qty=D(qty),
         unit_price=line.unit_price, user_id=line.user_id, holder_id=line.holder_id, location_id=line.location_id,
         due_date=line.due_date, long_cycle=line.long_cycle, long_cycle_max=line.long_cycle_max,
-        urgent=line.urgent, urgent_deadline=line.urgent_deadline, urgent_resolved=line.urgent_resolved,
-        urgent_overdue=line.urgent_overdue, issued_by=line.issued_by, self_issue=line.self_issue,
+        issued_by=line.issued_by, self_issue=line.self_issue,
     )
     db.add(twin)
     db.flush()
@@ -355,7 +354,7 @@ def split(db: Session, line: LedgerLine, op: User, pieces: list, loss_qty, loss_
             material_id=line.material_id, qty=p, unit_price=line.unit_price, user_id=line.user_id,
             holder_id=line.holder_id, location_id=line.location_id, due_date=line.due_date,
             long_cycle=line.long_cycle, long_cycle_max=line.long_cycle_max, signed=True, signed_at=now,
-            urgent=line.urgent, urgent_resolved=True, issued_by=line.issued_by, split_event_id=out.id,
+            issued_by=line.issued_by, split_event_id=out.id,
         )
         db.add(child)
         db.flush()

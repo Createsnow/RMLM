@@ -39,7 +39,7 @@ def dashboard(db: Session, user: User) -> dict:
     calcs = ledger.load(db, lines)
     today = clock.today()
     status_cnt: dict[str, int] = defaultdict(int)
-    active = overdue = urgent = 0
+    active = overdue = 0
     amount = Decimal(0)
     for l in lines:
         c = calcs[l.id]
@@ -50,8 +50,6 @@ def dashboard(db: Session, user: User) -> dict:
             amount += c.balance * D(l.unit_price or 0)
         if st == "S5":
             overdue += 1
-        if l.urgent and not l.urgent_resolved:
-            urgent += 1
     line_ids = [l.id for l in lines]
     reversed_ids = _reversed_ids(db)
     # 代登率：已被冲销的事件不算（误登已更正）
@@ -96,7 +94,7 @@ def dashboard(db: Session, user: User) -> dict:
                                                                              ReconDiff.diff != 0))
     return {
         "today": today.isoformat(),
-        "counts": {"lines": len(lines), "active": active, "overdue": overdue, "urgent_pending": urgent,
+        "counts": {"lines": len(lines), "active": active, "overdue": overdue,
                    "doc_pending": status_cnt.get("S6", 0), "to_sign": status_cnt.get("S0", 0),
                    "scrap_pending": scrap_wait, "recon_open": recon_open, "today_events": today_events,
                    "projects": len(by_project), "balance_amount": str(amount.quantize(Decimal("0.01")))},
@@ -198,15 +196,13 @@ def weekly_hanging(db: Session, user: User) -> dict:
     mats = {m.id: m for m in db.scalars(select(Material))}
     projects = {p.id: p for p in db.scalars(select(Project))}
     now = clock.now()
-    out = {"overdue": [], "urgent": [], "hold_30d": [], "doc_pending": [], "lab_pending": [], "level3": []}
+    out = {"overdue": [], "hold_30d": [], "doc_pending": [], "lab_pending": [], "level3": []}
     for l in lines:
         c = calcs[l.id]
         st = ledger.status_of(l, c)
         b = line_brief(db, l, c, users, mats, projects)
         if st == "S5":
             out["overdue"].append(b)
-        if l.urgent and l.urgent_overdue and not l.urgent_resolved:
-            out["urgent"].append(b)
         if st == "S3":
             # 从进入暂存 / 外出（最近一次暂存登记）算起；中间更新位置、季度确认、回填结论都不重新计时
             since = max((e.created_at for e in ledger.effective(c.events) if e.etype == "HOLD"), default=None)

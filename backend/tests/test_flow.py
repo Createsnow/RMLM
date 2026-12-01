@@ -229,29 +229,12 @@ def test_scrap_residue_and_whole(org, ref):
     assert obs["scrap_doc_rate"] == 100.0
 
 
-# ------------------------------------------------------------------ 紧急领用
-def test_urgent_handover_and_resolution(org, ref):
-    req = make_req(org, ref, urgent=True, urgent_note="组长甲口头同意 11/2 9:00")
-    line = org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    assert "紧急·待补" in line["flags"]
-    out = org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
-    assert out["status"] == "S1"  # 紧急领用无 ERP 单也能签收
-    clock.advance(timedelta(hours=25))
-    org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
-    assert any(t["kind"] == "URGENT_PENDING" for t in org.ok(org.get("a1", "/api/todos")))
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
-    out = org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"],
-                                                      "erp_line_id": doc["lines"][0]["id"]}))
-    assert "紧急·待补" not in out["flags"]
-
-
-def test_urgent_cannot_be_rejected_after_handover(org, ref):
-    """业务确认（2026-11-25）：先交接凭口头同意，未通过审核就不可能领到实物，交接后只能审核通过。"""
-    req = make_req(org, ref, urgent=True, urgent_note="口头同意")
-    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    r = org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": False, "note": "不需要"})
-    assert r.status_code == 400 and "只能审核通过" in r.json()["detail"]
+# ------------------------------------------------------------------ 紧急领用已移除
+def test_urgent_feature_removed(org, ref):
+    req = make_req(org, ref)
+    assert "urgent" not in req and "urgent_note" not in req
+    assert org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}").status_code == 404
+    assert all(r["id"] != req["id"] for r in org.ok(org.get("keeper", "/api/requisitions?scope=issue")))
 
 
 # ------------------------------------------------------------------ 审核时限
@@ -275,7 +258,7 @@ def test_freeze_and_unfreeze(org, ref):
     me = org.ok(org.get("a1", "/api/auth/me"))
     assert me["frozen"]
     r = org.post("a1", "/api/requisitions", {"project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "x",
-                                             "expected_return": "2027-01-30", "urgent": True, "urgent_note": "x",
+                                             "expected_return": "2027-01-30",
                                              "items": [{"material_id": ref.material("M-CABLE"), "qty": 1}]})
     assert "冻结" in r.json()["detail"]
     assert org.post("lead_b", f"/api/users/{ref.user('a1')}/unfreeze").status_code == 403

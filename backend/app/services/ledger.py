@@ -87,7 +87,7 @@ def status_of(line: LedgerLine, c: Calc, today: date | None = None) -> str:
     if not line.signed:
         return "S0"
     if c.balance <= 0:
-        if c.return_pending > 0 or c.scrap_pending > 0 or not line.urgent_resolved:
+        if c.return_pending > 0 or c.scrap_pending > 0:
             return "S6"
         return "S7"
     if is_overdue(line, c, today):

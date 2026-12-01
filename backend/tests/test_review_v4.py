@@ -67,13 +67,11 @@ def test_overdue_todo_stays_while_still_overdue(org, ref):
 
 # ------------------------------------------------------------------ 一、须全额退库：退完即关
 def test_must_return_todo_closes_after_full_return(org, ref):
-    """第五轮起已交接的紧急申请不能驳回，不会再新派"须全额退库"；升级前留下的这类待办，退完后仍要自动关闭。"""
+    """升级前遗留的"须全额退库"待办，退完后仍要自动关闭。"""
     from app import db as dbmod
     from app.services.common import add_todo
 
-    req = make_req(org, ref, qty=10, urgent=True, urgent_note="组长口头同意")
-    line = org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": _photo(org)}))
+    line = issue(org, ref, qty=10)
     with dbmod.SessionLocal() as db:
         add_todo(db, ref.user("a1"), "MUST_RETURN", f"申请被驳回，{line['code']} 须全额退库", "line", line["id"])
         db.commit()
@@ -236,15 +234,10 @@ def test_cancel_partially_issued_requisition_stops_further_binding(org, ref):
     assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["qty"] == "6"  # 已开单的行照常
 
 
-def test_cannot_cancel_fully_issued_or_urgent_unbound(org, ref):
+def test_cannot_cancel_fully_issued(org, ref):
     l1 = issue(org, ref, qty=10)
     r = org.post("a1", f"/api/requisitions/{l1['_req']['id']}/cancel")
     assert r.status_code == 400 and "已全部开单" in r.json()["detail"]
-    req = make_req(org, ref, qty=5, urgent=True, urgent_note="组长口头同意")
-    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    r = org.post("keeper", f"/api/requisitions/{req['id']}/cancel")
-    assert r.status_code == 400 and "紧急" in r.json()["detail"]
 
 
 # ------------------------------------------------------------------ O：最上级不冻结

@@ -54,7 +54,7 @@ def req_out(db: Session, r: Requisition, detail: bool = False) -> dict:
     d = {"id": r.id, "no": r.no, "user_id": r.user_id, "user": users(r.user_id), "created_by": users(r.created_by),
          "project": p.code, "project_name": p.name, "customer_code": r.customer_code, "reason_code": r.reason_code,
          "remark": r.remark, "expected_return": s(r.expected_return), "long_cycle": r.long_cycle,
-         "long_cycle_months": r.long_cycle_months, "urgent": r.urgent, "urgent_note": r.urgent_note,
+         "long_cycle_months": r.long_cycle_months,
          "status": r.status, "approver": users(r.approver_id), "escalated_to": users(r.escalated_to_id),
          "escalation": r.escalation, "decided_by": users(r.decided_by), "decided_as": r.decided_as,
          "decided_at": s(r.decided_at), "decision_note": r.decision_note, "created_at": s(r.created_at)}
@@ -64,8 +64,7 @@ def req_out(db: Session, r: Requisition, detail: bool = False) -> dict:
         lines = list(db.scalars(select(LedgerLine).where(LedgerLine.req_item_id == it.id, LedgerLine.level == 1)))
         d["items"].append({"id": it.id, "material_id": m.id, "material_code": m.code, "material": m.name,
                            "spec": m.spec, "unit": m.unit, "qty": s(it.qty), "unit_price": s(m.unit_price),
-                           "lines": [{"id": l.id, "code": l.code, "erp_bound": l.erp_line_id is not None,
-                                      "urgent": l.urgent} for l in lines]})
+                           "lines": [{"id": l.id, "code": l.code} for l in lines]})
     return d
 
 
@@ -101,8 +100,6 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
     price = D(line.unit_price or 0)
     loc = db.get(Location, line.location_id) if line.location_id else None
     flags = []
-    if line.urgent and not line.urgent_resolved:
-        flags.append("紧急·待补")
     if line.long_cycle:
         flags.append("长周期" + ("（已按标准类）" if line.long_cycle_lapsed else ""))
     if holder.frozen:

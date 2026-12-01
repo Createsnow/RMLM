@@ -16,7 +16,7 @@ from app.main import upgrade_schema
 from app.models import LedgerLine, MaterialCode
 from app.services import wms
 
-from .helpers import erp_doc, issue, make_req
+from .helpers import issue
 
 
 class FakeWms:
@@ -153,21 +153,6 @@ def test_scan_unsigned_barcode_finds_pending_line(org, ref, fake):
     # 不是自己名下待签收的物料
     r = org.get("a2", "/api/lines/by-code/WMS-P")
     assert "不在你名下" in _err(r)
-
-
-def test_urgent_handover_signs_with_codes_then_binds_all_lines(org, ref, fake):
-    req = make_req(org, ref, qty=20, urgent=True, urgent_note="组长口头同意")
-    line = org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    fake.add("U-1", "M-CABLE", 12)
-    fake.add("U-2", "M-CABLE", 8)
-    org.ok(_sign(org, "a1", line["id"], ["U-1", "U-2"]))  # 紧急领用还没开单，不核对出库单号
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 20}], remark=req["no"])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"],
-                                                "erp_line_id": doc["lines"][0]["id"]}))
-    with dbmod.SessionLocal() as db:
-        rows = list(db.scalars(select(LedgerLine).where(LedgerLine.requisition_id == req["id"])))
-        assert len(rows) == 2 and all(l.erp_line_id == doc["lines"][0]["id"] and l.urgent_resolved for l in rows)
 
 
 # ------------------------------------------------------------------ 拆分

@@ -10,7 +10,7 @@ from app.errors import BizError
 from app.models import Event, LedgerLine, User
 from app.services import lineops
 
-from .helpers import erp_doc, issue, make_req
+from .helpers import erp_doc, issue
 
 
 def _diffs(org):
@@ -24,25 +24,6 @@ def _event(org, line_id, etype):
 def _reverse(org, event_id):
     rv = org.ok(org.post("keeper", "/api/reversals", {"event_id": event_id, "reason": "误登"}))
     org.ok(org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True}))
-
-
-def test_urgent_line_diff_clears_after_erp_bound(org, ref):
-    """紧急交接 7 天未补单进差异池；补挂 ERP 单后这条差异必须自动平掉，否则月份永远关不了账。"""
-    req = make_req(org, ref, urgent=True, urgent_note="口头同意")
-    line = org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
-    clock.set_now(datetime(2026, 11, 10, 9, 0))
-    org.ok(org.post("keeper", "/api/recon/run"))
-    assert [(d["kind"], d["state"]) for d in _diffs(org)] == [("LINE_NO_ERP", "OPEN")]
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"],
-                                                "erp_line_id": doc["lines"][0]["id"]}))
-    org.ok(org.post("keeper", "/api/recon/run"))
-    assert all(d["diff"] == "0" and d["state"] == "RESOLVED" for d in _diffs(org))
-    assert not any(t["kind"] == "RECON_CLAIM" for t in org.ok(org.get("keeper", "/api/todos")))
-    clock.set_now(datetime(2026, 12, 2, 9, 0))
-    org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
 
 def test_return_without_erp_diff_clears_after_reversal(org, ref):

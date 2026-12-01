@@ -123,7 +123,7 @@ def _wms(db: Session, viewer: User, bc) -> dict:
         if bc.out_doc_no:
             docs = {l.id: db.scalar(select(ErpDoc.no).join(ErpLine).where(ErpLine.id == l.erp_line_id))
                     for l in lines if l.erp_line_id}
-            lines = [l for l in lines if docs.get(l.id) == bc.out_doc_no or l.erp_line_id is None]
+            lines = [l for l in lines if docs.get(l.id) == bc.out_doc_no]
         calcs = ledger.load(db, lines)
         for l in lines:
             d = _brief(db, viewer, l, calcs[l.id])

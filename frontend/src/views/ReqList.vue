@@ -20,7 +20,6 @@
         <el-table-column prop="remark" label="备注" min-width="160" show-overflow-tooltip />
         <el-table-column label="物料" min-width="160"><template #default="{ row }">{{ row.items.map(i => `${i.material}×${i.qty}`).join('，') }}</template></el-table-column>
         <el-table-column label="标记" width="120"><template #default="{ row }">
-          <el-tag v-if="row.urgent" type="danger" size="small" class="flag">紧急</el-tag>
           <el-tag v-if="row.long_cycle" size="small" class="flag">长周期</el-tag>
         </template></el-table-column>
         <el-table-column prop="approver" label="审核人" width="90" />

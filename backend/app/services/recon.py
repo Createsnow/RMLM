@@ -19,7 +19,6 @@ KIND_NAMES = {
     "TL_MISMATCH": "退料分摊不平",
     "BF_MISMATCH": "报废分摊不平",
     "EVT_NO_ERP": "中台已退/报废、ERP 无单",
-    "LINE_NO_ERP": "紧急交接未补 ERP 单",
     "ERP_UNPOSTED": "ERP 单据已反审核 / 作废",
 }
 
@@ -83,12 +82,6 @@ def _compute(db: Session) -> dict[str, dict]:
             rows[key] = {"period": period_of(e.created_at), "kind": "EVT_NO_ERP", "erp_doc_no": None, "erp_line_no": None,
                          "material_id": line.material_id, "erp_qty": D(0), "detail_qty": rest, "line_id": line.id,
                          "event_id": e.id, "owner_hint": line.issued_by}
-    for line in db.scalars(select(LedgerLine).where(LedgerLine.level == 1, LedgerLine.erp_line_id.is_(None),
-                                                    LedgerLine.voided.is_(False))):
-        if line.created_at < now - timedelta(days=7) or period_of(line.created_at) < cur_period:
-            rows[f"LINE:{line.id}"] = {"period": period_of(line.created_at), "kind": "LINE_NO_ERP", "erp_doc_no": None,
-                                      "erp_line_no": None, "material_id": line.material_id, "erp_qty": D(0),
-                                      "detail_qty": D(line.qty), "line_id": line.id, "owner_hint": line.issued_by}
     return rows
 
 
@@ -122,16 +115,16 @@ def run(db: Session) -> dict:
             close_todos(db, "diff", d.id)
         elif diff != 0 and d.state == "RESOLVED":
             d.state, d.resolved_at = ("CLAIMED" if d.claimed_at else "OPEN"), None
-    # 差异的来源已不存在：紧急交接行补挂了 ERP 单（改由该单据行按"领料数量"对账）、退库 / 报废事件已被冲销。
+    # 差异的来源已不存在：退库 / 报废事件已被冲销。
     # 这类差异不会再被算出来，必须在这里平掉，否则差额永远不为 0、月份永远关不了账。
     # ERP 单据行（ERP: 开头）消失只可能是金蝶反审核，保持原样由人工核对。
     for key, d in existing.items():
-        if key in rows or d.state == "RESOLVED" or not key.startswith(("LINE:", "EVT:")):
+        if key in rows or d.state == "RESOLVED" or not key.startswith("EVT:"):
             continue
         d.detail_qty, d.diff = d.erp_qty, D(0)
         d.state, d.resolved_at = "RESOLVED", clock.now()
         if not d.reason_code:
-            d.note = d.note or ("系统自动平账（已补挂 ERP 单）" if key.startswith("LINE:") else "系统自动平账（事件已冲销）")
+            d.note = d.note or "系统自动平账（事件已冲销）"
         close_todos(db, "diff", d.id)
     db.flush()
     return {"checked": len(rows), "opened": opened}

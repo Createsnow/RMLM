@@ -174,8 +174,9 @@ class Requisition(Base):
     expected_return: Mapped[date] = mapped_column(Date)
     long_cycle: Mapped[bool] = mapped_column(Boolean, default=False)
     long_cycle_months: Mapped[int | None] = mapped_column(Integer)
+    # urgent / urgent_note：原紧急领用（先领后审）用，已移除，保留列兼容已有数据
     urgent: Mapped[bool] = mapped_column(Boolean, default=False)
-    urgent_note: Mapped[str | None] = mapped_column(String(255))  # 口头同意说明
+    urgent_note: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(16), default="PENDING")  # PENDING/APPROVED/REJECTED/CANCELLED
     approver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     escalated_to_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
@@ -261,6 +262,7 @@ class LedgerLine(Base):
     long_cycle_max: Mapped[date | None] = mapped_column(Date)  # 当前许可的最长期限
     signed: Mapped[bool] = mapped_column(Boolean, default=False)
     signed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # urgent_*：原紧急领用（先领后审）用，已移除，保留列兼容已有数据
     urgent: Mapped[bool] = mapped_column(Boolean, default=False)
     urgent_deadline: Mapped[datetime | None] = mapped_column(DateTime)
     urgent_resolved: Mapped[bool] = mapped_column(Boolean, default=True)

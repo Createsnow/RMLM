@@ -149,7 +149,7 @@ import { hasRole } from '../store'
 import { STATUS_TYPE, dictName, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 
-const W = { overdue: '超期未结案', urgent: '紧急领用超 24 小时未补', hold_30d: '暂存超 30 天', doc_pending: '待单据处置', lab_pending: 'D02 实验结论超 30 天未回填', level3: '三级挂账（提交月度经营会）' }
+const W = { overdue: '超期未结案', hold_30d: '暂存超 30 天', doc_pending: '待单据处置', lab_pending: 'D02 实验结论超 30 天未回填', level3: '三级挂账（提交月度经营会）' }
 const route = useRoute()
 const TABS = ['weekly', 'projects', 'loss', 'monthly', 'quarterly', 'parallel', 'metrics']
 const tab = ref(TABS.includes(route.query.tab) ? route.query.tab : 'weekly')

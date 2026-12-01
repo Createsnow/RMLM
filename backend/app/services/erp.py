@@ -105,7 +105,6 @@ def after_doc_change(db: Session, doc: ErpDoc) -> None:
     if doc.doc_type in ("LL", "AB"):
         for ln in doc.lines:
             for line in list(db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1))):
-                reqsvc.refresh_urgent(db, line)
                 if doc.posted and not line.signed:
                     add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
 
@@ -145,17 +144,12 @@ def suggestions(db: Session) -> list[dict]:
             if db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)):
                 continue
             for r in reqs:
+                if r.status != "APPROVED":
+                    continue  # 待审核、已驳回、已撤回的申请不能开单，不作为建议
                 for it in r.items:
                     if it.material_id != ln.material_id:
                         continue
-                    urgent_open = db.scalar(select(LedgerLine.id).where(
-                        LedgerLine.req_item_id == it.id, LedgerLine.urgent.is_(True),
-                        LedgerLine.erp_line_id.is_(None), LedgerLine.level == 1).limit(1))
-                    if urgent_open:
-                        pass  # 紧急交接还没补单的：不论申请状态都要补挂（与绑定规则一致）
-                    elif r.status != "APPROVED":
-                        continue  # 待审核、已驳回、已撤回的申请不能开单，不作为建议
-                    elif issued_qty(db, it) >= D(it.qty) or issued_qty(db, it) + D(ln.qty) > issue_limit(it):
+                    if issued_qty(db, it) >= D(it.qty) or issued_qty(db, it) + D(ln.qty) > issue_limit(it):
                         continue  # 已开够或这张单会超出申请数量：不作为建议
                     out.append({"erp_line_id": ln.id, "erp_doc_no": doc.no, "erp_line_no": ln.line_no,
                                 "req_item_id": it.id, "req_no": r.no, "qty": str(ln.qty)})
@@ -201,19 +195,17 @@ def auto_bind(db: Session) -> int:
             continue
         cands = []
         for r in db.scalars(select(Requisition).where(Requisition.no.in_(nos))):
+            if r.status != "APPROVED":
+                continue
             for it in r.items:
                 if it.material_id != ln.material_id:
                     continue
-                lines = list(db.scalars(select(LedgerLine).where(LedgerLine.req_item_id == it.id,
-                                                                 LedgerLine.level == 1)))
                 issued = issued_qty(db, it)
                 if issued >= D(it.qty):
                     continue  # 已开够申请数量；分批到货没开够的，下一张单仍可自动绑定
-                urgent = next((x for x in lines if x.urgent and x.erp_line_id is None), None)
-                if urgent is None and issued + D(ln.qty) > issue_limit(it):
+                if issued + D(ln.qty) > issue_limit(it):
                     continue  # 这张单超出申请剩余数量：不自动绑定，24 小时后派"ERP 有单无明细"由领料专员核对
-                if r.status == "APPROVED" or urgent is not None:
-                    cands.append(it)
+                cands.append(it)
         if len(cands) == 1:
             _bind(db, None, cands[0], ln)
             n += 1
@@ -232,8 +224,7 @@ def bind(db: Session, op: User, req_item_id: int, erp_line_id: int) -> LedgerLin
 
 
 def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLine:
-    """把审核通过的申请明细绑定到金蝶领料单行（一物一行），生成领用行；紧急行则补挂单据。
-    op 为空表示系统自动绑定。"""
+    """把审核通过的申请明细绑定到金蝶领料单行（一物一行），生成领用行。op 为空表示系统自动绑定。"""
     req = item.req
     if erp.doc.doc_type not in ("LL", "AB"):
         raise BizError("只能绑定领料出库单 / A 转 B 单")
@@ -241,20 +232,6 @@ def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLi
         raise BizError("ERP 单据行的物料与申请不一致")
     if db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp.id)):
         raise BizError("该 ERP 单据行已绑定（一物一行）")
-    # 紧急领用已先交接（签收时可能按条码分成了多条行）：补挂单据
-    urgent_lines = list(db.scalars(select(LedgerLine).where(LedgerLine.req_item_id == item.id,
-                                                             LedgerLine.erp_line_id.is_(None),
-                                                             LedgerLine.urgent.is_(True), LedgerLine.level == 1)
-                                   .order_by(LedgerLine.id)))
-    if urgent_lines:
-        for ul in urgent_lines:
-            ul.erp_line_id = erp.id
-            if erp.unit_price is not None:
-                ul.unit_price = erp.unit_price
-            reqsvc.refresh_urgent(db, ul)
-        close_todos(db, "erpline", erp.id)
-        reqsvc.close_issue_if_done(db, req)
-        return urgent_lines[0]
     if req.status == "CANCELLED":
         raise BizError(f"申请 {req.no} 已撤回，不能再开单")
     if req.status != "APPROVED":

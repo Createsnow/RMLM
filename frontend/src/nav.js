@@ -41,7 +41,7 @@ export const MODULES = [
     key: 'wh', title: '仓库作业', icon: 'Box', desc: '开单、ERP 单据、退库与报废',
     items: [
       { path: '/issue', name: '出库开单', icon: 'Sell', desc: '申请与金蝶领料单绑定', show: roles('KEEPER'),
-        kinds: ['ERP_UNBOUND', 'TRANSFER_ASSIGN', 'URGENT_PENDING'], quick: true },
+        kinds: ['ERP_UNBOUND', 'TRANSFER_ASSIGN'], quick: true },
       { path: '/erp', name: 'ERP 单据', icon: 'Files', desc: '金蝶单据同步与审核', show: roles('KEEPER', 'FINANCE', 'WAREHOUSE', 'ADMIN'),
         kinds: ['ERP_UNPOSTED'], quick: true },
       { path: '/dispose', name: '退库与报废', icon: 'Van', desc: '退料分摊、报废批次核销', show: roles('KEEPER', 'WAREHOUSE', 'ADMIN'),

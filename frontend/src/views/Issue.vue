@@ -24,22 +24,19 @@
       </el-table>
     </div>
     <div class="card">
-      <h3>待开单的申请（已审核，或紧急领用）</h3>
+      <h3>待开单的申请（已审核）</h3>
       <el-table :data="items" size="small">
         <el-table-column label="申请" width="200"><template #default="{ row }">
           <router-link :to="`/req/${row.req.id}`">{{ row.req.no }}</router-link>
-          <el-tag v-if="row.req.urgent" type="danger" size="small" style="margin-left: 4px">紧急</el-tag>
-          <el-tag v-if="row.req.status === 'PENDING'" type="warning" size="small" style="margin-left: 4px">待审</el-tag>
           <div class="muted">{{ row.req.user }} · {{ row.req.project }}</div>
         </template></el-table-column>
         <el-table-column label="物料"><template #default="{ row }">{{ row.it.material_code }} {{ row.it.material }}</template></el-table-column>
         <el-table-column label="申请数量" width="100"><template #default="{ row }">{{ row.it.qty }} {{ row.it.unit }}</template></el-table-column>
         <el-table-column label="已有领用行" width="160"><template #default="{ row }">
-          <span v-for="l in row.it.lines" :key="l.id" class="mono">{{ l.code }}{{ l.erp_bound ? '' : '（待补单）' }} </span>
+          <span v-for="l in row.it.lines" :key="l.id" class="mono">{{ l.code }} </span>
         </template></el-table-column>
-        <el-table-column label="操作" width="260"><template #default="{ row }">
+        <el-table-column label="操作" width="160"><template #default="{ row }">
           <el-button v-if="needsBind(row)" size="small" type="primary" @click="openBind(row)">绑定 ERP 单行</el-button>
-          <el-button v-if="row.req.urgent && !row.it.lines.length" size="small" type="danger" plain @click="handover(row)">紧急先交接</el-button>
         </template></el-table-column>
       </el-table>
     </div>
@@ -59,7 +56,7 @@
 
 <script setup>
 import { computed, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { useRefresh } from '../useRefresh'
@@ -72,8 +69,8 @@ const docs = ref([])
 const dlg = ref(false)
 const cur = ref(null)
 const pick = ref(null)
-const items = computed(() => reqs.value.flatMap(r => r.items.map(it => ({ req: r, it }))).filter(x => needsBind(x) || (x.req.urgent && !x.it.lines.length)))
-const needsBind = x => x.req.status === 'APPROVED' ? !x.it.lines.some(l => l.erp_bound) : x.it.lines.some(l => !l.erp_bound)
+const needsBind = x => !x.it.lines.length
+const items = computed(() => reqs.value.flatMap(r => r.items.map(it => ({ req: r, it }))).filter(needsBind))
 const candidates = computed(() => !cur.value ? [] : docs.value.flatMap(d => d.lines.filter(l => !l.bound_line && l.material_code === cur.value.it.material_code)
   .map(l => ({ ...l, doc_no: d.no, posted: d.posted }))))
 
@@ -93,12 +90,6 @@ function openBind(row) { cur.value = row; pick.value = null; dlg.value = true }
 async function bind(req_item_id, erp_line_id) {
   const l = await api.post('/api/erp/bind', { req_item_id, erp_line_id })
   ElMessage.success(`已生成领用行 ${l.code}，已通知使用人签收`)
-  load()
-}
-async function handover(row) {
-  await ElMessageBox.confirm(`确认已获直属上级口头同意（${row.req.urgent_note}），先交接给 ${row.req.user}？24 小时内须补审核与金蝶单。`, '紧急先交接')
-  const l = await api.post(`/api/requisitions/${row.req.id}/urgent-handover/${row.it.id}`)
-  ElMessage.success(`已交接 ${l.code}，请使用人签收`)
   load()
 }
 useRefresh(load)

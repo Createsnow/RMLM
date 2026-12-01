@@ -3,7 +3,6 @@
     <div class="page-head">
       <h2>{{ r.no }}</h2>
       <el-tag :type="REQ_STATUS[r.status][1]">{{ REQ_STATUS[r.status][0] }}</el-tag>
-      <el-tag v-if="r.urgent" type="danger">紧急</el-tag>
       <el-tag v-if="r.long_cycle">长周期 {{ r.long_cycle_months }} 个月</el-tag>
     </div>
     <div class="card">
@@ -15,7 +14,6 @@
         <el-descriptions-item label="预计归还日">{{ r.expected_return }}</el-descriptions-item>
         <el-descriptions-item label="提交时间">{{ r.created_at }}</el-descriptions-item>
         <el-descriptions-item label="明细备注" :span="3">{{ r.remark }}</el-descriptions-item>
-        <el-descriptions-item v-if="r.urgent" label="口头同意" :span="3">{{ r.urgent_note }}</el-descriptions-item>
         <el-descriptions-item label="审核人">{{ r.approver }}<span v-if="r.escalated_to" class="muted">（已升级至 {{ r.escalated_to }}）</span></el-descriptions-item>
         <el-descriptions-item label="审核结果" :span="2">
           <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
@@ -29,7 +27,7 @@
         <el-table-column label="物料"><template #default="{ row }">{{ row.material_code }} {{ row.material }}<div class="muted">{{ row.spec }}</div></template></el-table-column>
         <el-table-column label="数量" width="110"><template #default="{ row }">{{ row.qty }} {{ row.unit }}</template></el-table-column>
         <el-table-column label="领用行" min-width="160"><template #default="{ row }">
-          <router-link v-for="l in row.lines" :key="l.id" :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono" style="margin-right: 8px">{{ l.code }}{{ l.erp_bound ? '' : '（待补 ERP 单）' }}</router-link>
+          <router-link v-for="l in row.lines" :key="l.id" :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono" style="margin-right: 8px">{{ l.code }}</router-link>
           <span v-if="!row.lines.length" class="muted">未开单</span>
         </template></el-table-column>
       </el-table>

@@ -1,6 +1,6 @@
 """第三轮（2026-11-25 业务答复后）：有待复核冲销不能关账、转交后续期 / 改归还日改派审核人，以及代码小问题：
 损耗不记去向、手工绑定超申请数量、已撤回的转交挡住拆分冲销、过期的改归还日不能批准、重复续期 / 改归还日、
-结存为 0 的季度确认、未过账单据不能确认实物、反审核后恢复"紧急·待补"、代登率与字典使用率排除已冲销事件。"""
+结存为 0 的季度确认、未过账单据不能确认实物、代登率与字典使用率排除已冲销事件。"""
 from datetime import date, datetime, timedelta
 
 from app import clock
@@ -149,26 +149,6 @@ def test_warehouse_cannot_receive_unposted_doc(org, ref):
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], posted=False)
     r = org.post("wh", f"/api/erp/docs/{tl['id']}/receive")
     assert r.status_code == 400 and "过账" in r.json()["detail"]
-
-
-# ------------------------------------------------------------------ 二 16：反审核后恢复"紧急·待补"
-def test_urgent_pending_restored_when_doc_unposted(org, ref):
-    req = make_req(org, ref, urgent=True, urgent_note="组长口头同意")
-    line = org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
-    org.ok(org.post("a1", f"/api/lines/{line['id']}/split", {"pieces": [3], "photos": [org.photo("a1")]}))
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"],
-                                                "erp_line_id": ll["lines"][0]["id"]}))
-    assert "紧急·待补" not in org.ok(org.get("a1", f"/api/lines/{line['id']}"))["flags"]
-    org.ok(org.post("keeper", f"/api/erp/docs/{ll['id']}/posted?posted=false"))
-    out = org.ok(org.get("a1", f"/api/lines/{line['id']}"))
-    assert "紧急·待补" in out["flags"]
-    child = out["children"][0]
-    assert "紧急·待补" not in org.ok(org.get("a1", f"/api/lines/{child['id']}"))["flags"]  # 子行不受影响
-    org.ok(org.post("keeper", f"/api/erp/docs/{ll['id']}/posted?posted=true"))
-    assert "紧急·待补" not in org.ok(org.get("a1", f"/api/lines/{line['id']}"))["flags"]
 
 
 # ------------------------------------------------------------------ 二 17：代登率、字典使用率排除已冲销事件

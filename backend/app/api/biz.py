@@ -34,8 +34,6 @@ class ReqIn(BaseModel):
     expected_return: date
     long_cycle: bool = False
     long_cycle_months: int | None = None
-    urgent: bool = False
-    urgent_note: str | None = None
     user_id: int | None = None
     items: list[ReqItemIn]
 
@@ -59,8 +57,7 @@ def list_reqs(scope: str = "mine", status: str = "", q: str = "", user: User = D
                           Requisition.user_id != user.id)
     elif scope == "issue":
         require_role(user, "KEEPER")
-        stmt = stmt.where(or_(Requisition.status == "APPROVED",
-                              (Requisition.urgent.is_(True)) & (Requisition.status == "PENDING")))
+        stmt = stmt.where(Requisition.status == "APPROVED")
     else:
         ids = visible_user_ids(db, user)
         if ids is not None:
@@ -107,12 +104,6 @@ def decide_req(rid: int, body: DecideIn, user: User = Depends(current_user), db:
 def cancel_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     reqsvc.cancel(db, user, get_or_404(db, Requisition, rid, "申请"))
     return {"ok": True}
-
-
-@router.post("/requisitions/{rid}/urgent-handover/{item_id}")
-def urgent_handover(rid: int, item_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = reqsvc.urgent_handover(db, user, get_or_404(db, Requisition, rid, "申请"), item_id)
-    return line_out(db, line, user)
 
 
 # ================================================================== ERP 单据（只读镜像）
@@ -314,8 +305,7 @@ def _pending_sign_by_barcode(db: Session, user: User, code: str) -> LedgerLine |
     if bc.out_doc_no:
         docs = {l.id: db.scalar(select(ErpDoc.no).join(ErpLine).where(ErpLine.id == l.erp_line_id))
                 for l in cands if l.erp_line_id}
-        matched = [l for l in cands if docs.get(l.id) == bc.out_doc_no]
-        cands = matched or [l for l in cands if l.erp_line_id is None]  # 紧急领用还没挂单的行
+        cands = [l for l in cands if docs.get(l.id) == bc.out_doc_no]
     if not cands:
         raise BizError(f"条码 {code}（物料 {bc.material_code}）不在你名下的待签收物料里")
     return cands[0]

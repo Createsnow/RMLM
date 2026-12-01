@@ -138,15 +138,6 @@ def test_manual_doc_is_not_auto_bound(org, ref):
     assert _line_of(req["items"][0]["id"]) is None
 
 
-def test_urgent_line_gets_pulled_doc_attached(org, ref, reader):
-    req = make_req(org, ref, urgent=True, urgent_note="组长甲口头同意")
-    line = org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    reader.rows = [_ll("QTCK-0005", req["no"], [{"material_code": "M-CABLE", "qty": 10}])]
-    assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 1
-    assert "紧急·待补" not in org.ok(org.get("a1", f"/api/lines/{line['id']}"))["flags"]
-
-
 def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, reader, k3_on):
     def admin_fail_todos():
         with dbmod.SessionLocal() as db:

@@ -1,4 +1,4 @@
-"""第五轮（2026-11-25 业务答复"都按建议"）：登录与权限、紧急领用交接后不能驳回、定时任务单步失败不连坐、超量开单比例。"""
+"""第五轮（2026-11-25 业务答复"都按建议"）：登录与权限、定时任务单步失败不连坐、超量开单比例。"""
 from datetime import datetime, timedelta
 
 import pytest
@@ -91,18 +91,6 @@ def test_weak_jwt_secret_rejected(secret):
 
 def test_strong_jwt_secret_accepted():
     check_jwt_secret("k3Jx9vQ2mZr8LpT4wYb7NcF1")
-
-
-# ------------------------------------------------------------------ 12 已凭口头同意交接的紧急申请只能通过
-def test_cannot_reject_urgent_request_after_handover(org, ref):
-    req = make_req(org, ref, urgent=True, urgent_note="组长口头同意")
-    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/urgent-handover/{req['items'][0]['id']}"))
-    r = org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": False, "note": "不同意"})
-    assert r.status_code == 400 and "只能审核通过" in r.json()["detail"]
-    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    # 还没交接的紧急申请照常可以驳回
-    req2 = make_req(org, ref, urgent=True, urgent_note="组长口头同意")
-    org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": False, "note": "不同意"}))
 
 
 # ------------------------------------------------------------------ 13 定时任务：一步失败不影响其他步骤

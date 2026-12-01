@@ -1,13 +1,12 @@
-"""领料申请、直属上级审核、紧急领用（先领后审）。"""
-from datetime import date, timedelta
+"""领料申请与直属上级审核。"""
+from datetime import date
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import clock
 from ..errors import BizError, forbid
 from ..models import LedgerLine, Material, MaterialCode, Project, ReqItem, Requisition, User
-from ..perms import active_delegates, default_approver, has_role, proxy_check, require_role
+from ..perms import active_delegates, default_approver, has_role, proxy_check
 from . import wms
 from .common import (D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, new_no, notify,
                      users_with_role)
@@ -22,7 +21,7 @@ def create(db: Session, op: User, data: dict) -> Requisition:
             raise BizError("使用人不存在")
         proxy_check(db, op, user)
     if user.frozen:
-        raise BizError(f"{user.name} 因超期未处理已被冻结新领用（含紧急领用），请先联系直属上级解冻")
+        raise BizError(f"{user.name} 因超期未处理已被冻结新领用，请先联系直属上级解冻")
     project = db.get(Project, int(data.get("project_id") or 0))
     if not project:
         raise BizError("请从项目档案中选择项目")
@@ -48,14 +47,11 @@ def create(db: Session, op: User, data: dict) -> Requisition:
     items = data.get("items") or []
     if not items:
         raise BizError("至少填写一项物料")
-    urgent = bool(data.get("urgent"))
-    if urgent and not (data.get("urgent_note") or "").strip():
-        raise BizError("紧急领用请填写口头同意情况（谁、何时同意）")
     approver = default_approver(db, user)
     req = Requisition(
         no=new_no(db, "REQ"), user_id=user.id, created_by=op.id, project_id=project.id,
         customer_code=project.customer_code, reason_code=reason, remark=remark, expected_return=expected,
-        long_cycle=long_cycle, long_cycle_months=months, urgent=urgent, urgent_note=data.get("urgent_note"),
+        long_cycle=long_cycle, long_cycle_months=months,
         approver_id=approver.id,
     )
     for it in items:
@@ -77,7 +73,7 @@ def create(db: Session, op: User, data: dict) -> Requisition:
 
 
 def _push_approval(db: Session, req: Requisition, approver_id: int) -> None:
-    title = f"审核领料申请 {req.no}{'（紧急）' if req.urgent else ''}{'（长周期）' if req.long_cycle else ''}"
+    title = f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}"
     add_todo(db, approver_id, "APPROVE", title, "req", req.id, due_hours=24)
     for agent in active_delegates(db, approver_id):
         if agent != req.user_id:
@@ -106,16 +102,11 @@ def decide(db: Session, op: User, req: Requisition, approve: bool, note: str | N
         raise forbid("您不是该申请的审核人")
     if not approve and not (note or "").strip():
         raise BizError("驳回请填写原因")
-    if not approve and req.urgent and db.scalar(select(LedgerLine.id).where(LedgerLine.requisition_id == req.id).limit(1)):
-        # 业务确认（2026-11-25）：先交接是凭审核人的口头同意，未通过审核就不可能领到实物，所以交接后只能通过
-        raise BizError("该紧急申请已凭口头同意先交接了物料，只能审核通过；如有异议，请先与领料专员、使用人核实处理")
     req.status = "APPROVED" if approve else "REJECTED"
     req.decided_by, req.decided_as, req.decided_at, req.decision_note = op.id, cap, clock.now(), note
     close_todos(db, "req", req.id, ("APPROVE",))
     notify(db, req.user_id, f"领料申请 {req.no} 已{'通过' if approve else '驳回'}", "req", req.id)
-    if approve:  # 已交接的紧急申请只能通过（见上），驳回时不会有领用行
-        for l in db.scalars(select(LedgerLine).where(LedgerLine.requisition_id == req.id)):
-            refresh_urgent(db, l)
+    if approve:
         push_issue(db, req)
     return req
 
@@ -134,8 +125,7 @@ def push_issue(db: Session, req: Requisition) -> None:
     if issue_done(db, req):
         return
     for k in users_with_role(db, "KEEPER"):
-        add_todo(db, k.id, "ISSUE", f"待开单：领料申请 {req.no}{'（紧急，已先交接）' if req.urgent else ''}",
-                 "req", req.id, dedupe=True)
+        add_todo(db, k.id, "ISSUE", f"待开单：领料申请 {req.no}", "req", req.id, dedupe=True)
 
 
 def close_issue_if_done(db: Session, req: Requisition) -> None:
@@ -159,33 +149,9 @@ def cancel(db: Session, op: User, req: Requisition) -> None:
         raise BizError("该申请已全部开单，不能撤回")
     if not can_cancel(db, op, req):
         raise forbid()
-    if db.scalar(select(LedgerLine.id).where(LedgerLine.requisition_id == req.id,
-                                             LedgerLine.erp_line_id.is_(None)).limit(1)):
-        raise BizError("已紧急交接、还没补 ERP 单的申请不能撤回")
-    if req.status == "PENDING" and db.scalar(select(LedgerLine.id).where(LedgerLine.requisition_id == req.id).limit(1)):
-        raise BizError("已交接物料的申请不能撤回")
     # 审核通过、部分已开单的：已生成的领用行照常使用，只是剩余数量不再开单（之后的金蝶单不会再自动绑定）
     req.status = "CANCELLED"
     close_todos(db, "req", req.id)
-
-
-def urgent_handover(db: Session, op: User, req: Requisition, item_id: int) -> LedgerLine:
-    """紧急领用：领料专员凭口头同意先交接，24 小时内补齐审核与 ERP 单。"""
-    require_role(op, "KEEPER")
-    if not req.urgent:
-        raise BizError("非紧急申请，请先审核再开单")
-    if req.status not in ("PENDING", "APPROVED"):
-        raise BizError("申请状态不允许交接")
-    item = db.get(ReqItem, item_id)
-    if not item or item.req_id != req.id:
-        raise BizError("申请明细不存在")
-    if db.scalar(select(LedgerLine.id).where(LedgerLine.req_item_id == item.id).limit(1)):
-        raise BizError("该明细已交接或已开单")
-    line = _new_line(db, op, req, item, qty=item.qty, erp_line=None)
-    line.urgent, line.urgent_resolved = True, False
-    line.urgent_deadline = clock.now() + timedelta(hours=24)
-    add_todo(db, line.holder_id, "SIGN", f"请签收紧急领用物料 {line.code}", "line", line.id)
-    return line
 
 
 def _new_line(db: Session, op: User | None, req: Requisition, item: ReqItem, qty, erp_line) -> LedgerLine:
@@ -207,22 +173,3 @@ def _new_line(db: Session, op: User | None, req: Requisition, item: ReqItem, qty
         db.add(MaterialCode(code=line.code, line_id=line.id, layer=1, qty_init=D(qty), source="RM"))
     db.flush()
     return line
-
-
-def refresh_urgent(db: Session, line: LedgerLine) -> None:
-    """紧急行补齐判定：申请已审核通过 + 已绑定 ERP 单 + ERP 已过账（2026-11-25 业务确认：必须审核通过才算补齐，
-    驳回不算；口头同意后才会先交接，正常不会出现驳回）。"""
-    if not line.urgent or line.level != 1:  # 拆出的子行跟随父行，不单独判定
-        return
-    req = db.get(Requisition, line.requisition_id)
-    from ..models import ErpLine
-
-    erp = db.get(ErpLine, line.erp_line_id) if line.erp_line_id else None
-    ok = req.status == "APPROVED" and erp is not None and erp.doc.posted
-    if ok and not line.urgent_resolved:
-        line.urgent_resolved = True
-        line.urgent_overdue = False
-        close_todos(db, "line", line.id, ("URGENT_PENDING",))
-    elif not ok and line.urgent_resolved:
-        # 补挂的领料单在金蝶被反审核 / 作废：恢复"紧急·待补"；已过 24 小时的，下一次巡检照常进挂账
-        line.urgent_resolved = False

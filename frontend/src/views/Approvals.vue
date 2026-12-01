@@ -6,7 +6,6 @@
       <div v-for="r in reqs" :key="r.id" class="row" @click="$router.push(`${p}/req/${r.id}`)">
         <div class="grow">
           <b>{{ r.user }}</b> · {{ r.project }} · {{ dictName('REASON', r.reason_code) }}
-          <el-tag v-if="r.urgent" type="danger" size="small">紧急</el-tag>
           <el-tag v-if="r.long_cycle" size="small">长周期 {{ r.long_cycle_months }} 月</el-tag>
           <el-tag v-if="r.escalated_to" type="warning" size="small">升级</el-tag>
           <div class="muted">{{ r.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，') }} · {{ r.remark }}</div>

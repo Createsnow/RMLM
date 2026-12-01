@@ -30,7 +30,7 @@ def _manager_or_head(db: Session, user_id: int) -> int | None:
 # （原来任何一步抛错，整次巡检全部回滚，连"今天已跑过"的标记也回滚，某一步持续出错时每日任务永远跑不成）。
 STEPS = {
     "push": "企微推送补发", "doc_sync": "拉取金蝶单据", "auto_bound": "自动生成领用行", "approve": "审核提醒与升级",
-    "urgent": "紧急领用 24 小时检查", "unbound": "ERP 有单无明细", "sweep": "关闭已办完的待办", "escalate_todo": "待办升级", "locked": "结存异常锁行",
+    "unbound": "ERP 有单无明细", "sweep": "关闭已办完的待办", "escalate_todo": "待办升级", "locked": "结存异常锁行",
     "recon": "每日对账", "material_sync": "金蝶物料同步", "contact_sync": "企微通讯录同步", "lab": "D02 实验结论预警",
     "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "weekly": "报废批次", "quarterly": "季度任务",
     "monthly": "关账提醒",
@@ -79,25 +79,6 @@ def _approvals(db: Session) -> dict:
             out["escalate"] += 1
     db.flush()
     return out
-
-
-def _urgent(db: Session) -> int:
-    """紧急领用 24 小时未补齐。"""
-    now, n = clock.now(), 0
-    for line in db.scalars(select(LedgerLine).where(LedgerLine.urgent.is_(True), LedgerLine.urgent_resolved.is_(False),
-                                                    LedgerLine.urgent_overdue.is_(False))):
-        if line.urgent_deadline and line.urgent_deadline < now:
-            line.urgent_overdue = True
-            add_todo(db, line.holder_id, "URGENT_PENDING", f"紧急领用 {line.code} 超 24 小时未补审核 / ERP 单，已进挂账",
-                     "line", line.id)
-            mgr = _manager_or_head(db, line.holder_id)
-            if mgr:
-                notify(db, mgr, f"紧急领用 {line.code} 超 24 小时未补齐", "line", line.id)
-            for k in users_with_role(db, "KEEPER"):
-                add_todo(db, k.id, "URGENT_PENDING", f"紧急领用 {line.code} 待补 ERP 单", "line", line.id, dedupe=True)
-            n += 1
-    db.flush()
-    return n
 
 
 def _unbound(db: Session) -> int:
@@ -165,7 +146,6 @@ def quarter_hour(db: Session) -> dict:
     }
     appr = _step(db, "approve", _approvals)
     stats.update(appr if "error" not in appr else {"remind": appr, "escalate": appr})
-    stats["urgent"] = _step(db, "urgent", _urgent)
     stats["unbound"] = _step(db, "unbound", _unbound)
     # 升级之前先关掉已经办完的处置类待办（行已清零、归还日已延后、事件已冲销、单据已反审核……），免得误升级
     stats["sweep"] = _step(db, "sweep", todo_sweep.sweep)
