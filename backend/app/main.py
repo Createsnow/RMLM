@@ -19,6 +19,7 @@ from .config import check_jwt_secret, settings
 from .dicts import SEED
 from .models import AuditLog, DictItem, User
 from .security import RENEW_HEADER, hash_password
+from .services.wecom import WECOM_TODOS_HEADER, begin_request_todos, end_request_todos, install_push_hook, install_request_todo_hook
 
 log = logging.getLogger("rmlm")
 
@@ -101,9 +102,8 @@ def arm_exit_watchdog(grace: float = EXIT_GRACE_SECONDS) -> None:
 async def lifespan(_app):
     check_jwt_secret(settings.jwt_secret)
     init_db()
+    install_request_todo_hook()
     if settings.wecom_enabled:
-        from .services.wecom import install_push_hook
-
         install_push_hook()
     if settings.enable_scheduler:
         from .scheduler import start
@@ -141,7 +141,13 @@ async def audit(request: Request, call_next):
                 body_text = raw[:4000].decode(errors="replace")
         elif ctype.startswith("multipart/"):
             body_text = "(文件上传)"
-    response = await call_next(request)
+    todo_bucket, todo_tok = begin_request_todos()
+    try:
+        response = await call_next(request)
+    finally:
+        end_request_todos(todo_tok)
+    if todo_bucket and response.status_code < 400:
+        response.headers[WECOM_TODOS_HEADER] = ",".join(str(i) for i in dict.fromkeys(todo_bucket))
     # 登录凭证滑动续期（见 security.current_user）：文件下载等直接返回 Response 的接口也能带上
     new_token = getattr(request.state, "new_token", None)
     if new_token:

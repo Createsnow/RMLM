@@ -12,7 +12,7 @@ from .. import clock
 from ..models import ErpDoc, ErpLine, Freeze, JobRun, LedgerLine, Project, Requisition, Todo, User
 from ..perms import active_delegates, default_approver
 from . import disposal, doc_sync, erp, ledger, master_sync, recon, todo_sweep, wecom
-from .common import add_todo, notify, period_of, quarter_of, users_with_role
+from .common import add_todo, close_todo, notify, period_of, quarter_of, users_with_role
 
 log = logging.getLogger("rmlm.jobs")
 
@@ -226,7 +226,7 @@ def _lapsed(db: Session) -> int:
         line = db.get(LedgerLine, t.ref_id)
         if line and ledger.load_one(db, line).balance <= 0:
             # 待确认期间已用完 / 退库：无需再确认，关掉待办，也不按标准类处理
-            t.state, t.done_at = "DONE", now
+            close_todo(db, t, now)
             continue
         if line and not line.long_cycle_lapsed:
             line.long_cycle_lapsed = True

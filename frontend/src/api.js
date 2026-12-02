@@ -1,5 +1,6 @@
 import { ElMessage } from 'element-plus'
 import { store, adoptToken, latestToken, sessionExpired, setToken, tokenUid } from './store'
+import { promptWeComTodosByIds } from './wecom'
 
 // opts.anon：不带本页签的登录凭证（登录接口用：切换账号时输错密码不能把本页签当前的账号退出）
 async function request(method, url, body, opts = {}) {
@@ -36,6 +37,8 @@ async function request(method, url, body, opts = {}) {
     err.status = resp.status
     throw err
   }
+  const wecomTodos = !opts.skipWeComTodo ? resp.headers.get('X-WeCom-Todos') : null
+  if (wecomTodos) await promptWeComTodosByIds(api, wecomTodos)
   return data
 }
 

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from .. import clock
 from ..models import DictItem, Sequence, Todo, User
-from .hooks import emit_todo_created
+from .hooks import emit_todo_created, emit_todos_closed
 
 
 def D(v) -> Decimal:
@@ -110,10 +110,22 @@ def notify(db: Session, user_id: int, title: str, ref_type: str | None = None, r
 
 
 def close_todos(db: Session, ref_type: str, ref_id: int, kinds: tuple[str, ...] | None = None) -> None:
-    q = update(Todo).where(Todo.ref_type == ref_type, Todo.ref_id == ref_id, Todo.state == "OPEN")
+    cond = [Todo.ref_type == ref_type, Todo.ref_id == ref_id, Todo.state == "OPEN"]
     if kinds:
-        q = q.where(Todo.kind.in_(kinds))
-    db.execute(q.values(state="DONE", done_at=clock.now()))
+        cond.append(Todo.kind.in_(kinds))
+    ids = list(db.scalars(select(Todo.id).where(*cond)))
+    if not ids:
+        return
+    db.execute(update(Todo).where(Todo.id.in_(ids)).values(state="DONE", done_at=clock.now()))
+    emit_todos_closed(db, ids)
+
+
+def close_todo(db: Session, t: Todo, done_at: datetime | None = None) -> None:
+    if t.state != "OPEN":
+        return
+    t.state, t.done_at = "DONE", done_at or clock.now()
+    db.flush()
+    emit_todos_closed(db, [t.id])
 
 
 def users_with_role(db: Session, role: str) -> list[User]:

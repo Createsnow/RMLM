@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@element-plus/icons-vue": "2.3.1",
+    "@wecom/jssdk": "^2.4.4",
     "element-plus": "2.9.7",
     "qrcode": "1.5.4",
     "vue": "3.5.13",

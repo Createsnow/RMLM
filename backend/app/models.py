@@ -408,9 +408,15 @@ class Todo(Base):
     state: Mapped[str] = mapped_column(String(16), default="OPEN")  # OPEN / DONE / CANCELLED
     parent_id: Mapped[int | None] = mapped_column(Integer)
     escalated: Mapped[int] = mapped_column(Integer, default=0)
-    # 企业微信推送：None 不推送（未启用或本人没有企微账号）/ PENDING 待发 / SENT 已发 / FAIL 多次失败放弃
+    # 企业微信消息推送（仅纯通知类 is_notice=True 走企微自建应用消息通道）：
+    # None 不推送（未启用、非通知待办或本人没有企微账号）/ PENDING 待发 / SENT 已发 / FAIL 多次失败放弃
     push_state: Mapped[str | None] = mapped_column(String(8), index=True)
     push_tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # 企业微信原生「待办」（需处理待办 is_notice=False 走企微 JS-SDK createTodo + 服务端 todo/update 销项）：
+    # wecom_todo_state: None 未创建 / OPEN 已创建进行中 / CLOSING 待同步完成 / CLOSED 已同步完成 / CLOSE_FAIL 多次失败放弃
+    wecom_todo_id: Mapped[str | None] = mapped_column(String(128), index=True)
+    wecom_todo_state: Mapped[str | None] = mapped_column(String(16), index=True)
+    wecom_todo_tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     done_at: Mapped[datetime | None] = mapped_column(DateTime)
 

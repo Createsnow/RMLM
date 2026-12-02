@@ -616,7 +616,8 @@ def todos(state: str = "OPEN", user: User = Depends(current_user), db: Session =
         stmt = stmt.where(Todo.state == state)
     return [{"id": t.id, "kind": t.kind, "title": t.title, "ref_type": t.ref_type, "ref_id": t.ref_id, "level": t.level,
              "is_notice": t.is_notice, "due_at": s(t.due_at), "state": t.state, "created_at": s(t.created_at),
-             "overdue": bool(t.due_at and t.due_at < clock.now())} for t in db.scalars(stmt)]
+             "overdue": bool(t.due_at and t.due_at < clock.now()),
+             "wecom_todo_id": t.wecom_todo_id, "wecom_todo_state": t.wecom_todo_state} for t in db.scalars(stmt)]
 
 
 @router.get("/todos/count")
@@ -640,6 +641,117 @@ def read_notice(tid: int, user: User = Depends(current_user), db: Session = Depe
         raise BizError("待办事项需完成对应操作后自动关闭")
     t.state, t.done_at = "DONE", clock.now()
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ 企业微信 JS-SDK 与原生待办
+def _can_sync_wecom_todo(db: Session, user: User, t: Todo) -> bool:
+    """允许将某条站内待办同步到企微原生待办的人员：待办本人、管理员，或该业务单据的发起/经手/可见人。"""
+    if t.user_id == user.id or is_admin(user):
+        return True
+    if t.ref_type == "req" and t.ref_id:
+        r = db.get(Requisition, t.ref_id)
+        return bool(
+            r and (user.id in (r.user_id, r.created_by, r.approver_id, r.decided_by, r.escalated_to_id)
+                   or has_role(user, "KEEPER"))
+        )
+    if t.ref_type == "line" and t.ref_id:
+        ln = db.get(LedgerLine, t.ref_id)
+        return bool(ln and can_view_line(db, user, ln))
+    if t.ref_type == "event" and t.ref_id:
+        ev = db.get(Event, t.ref_id)
+        if not ev:
+            return False
+        if user.id in (ev.operator_id, ev.holder_id, ev.to_user_id):
+            return True
+        ln = db.get(LedgerLine, ev.line_id)
+        return bool(ln and can_view_line(db, user, ln))
+    if t.ref_type == "diff":
+        return has_role(user, "KEEPER", "FINANCE", "DEPT_HEAD", "VP")
+    if t.ref_type in ("erpline", "erpdoc"):
+        return has_role(user, "KEEPER", "FINANCE", "WAREHOUSE")
+    if t.ref_type == "dictchange" and t.ref_id:
+        dc = db.get(DictChange, t.ref_id)
+        return bool(dc and (dc.requested_by == user.id or has_role(user, "VP")))
+    if t.ref_type == "user" and t.ref_id:
+        vis = visible_user_ids(db, user)
+        return vis is None or t.ref_id in vis
+    return False
+
+
+@router.get("/wecom/jssdk/signature")
+def wecom_jssdk_signature(url: str, type: str = "both", user: User = Depends(current_user)):
+    """生成企业微信前端 JS-SDK（ww.register）所需的企业与应用签名。"""
+    try:
+        return wecom.jssdk_signature(url, kind=type)
+    except wecom.WeComError as e:
+        raise BizError(str(e), 502)
+
+
+@router.get("/wecom/todos/drafts")
+def wecom_todo_drafts(
+    ids: str = "",
+    ref_type: str = "",
+    ref_id: int | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """返回可调用企微 JS-SDK ww.createTodo 唤起创建的预填待办草稿（按事项聚合参与人）。"""
+    if not settings.wecom_enabled:
+        return {"enabled": False, "drafts": []}
+    if ids.strip():
+        parsed: list[int] = []
+        for part in ids.split(","):
+            p = part.strip()
+            if p.isdigit():
+                parsed.append(int(p))
+        parsed = list(dict.fromkeys(parsed))[:100]
+        if not parsed:
+            return {"enabled": True, "drafts": []}
+        rows = list(db.scalars(select(Todo).where(Todo.id.in_(parsed)).order_by(Todo.id)))
+    elif ref_type.strip() and ref_id is not None:
+        rows = list(
+            db.scalars(
+                select(Todo).where(
+                    Todo.ref_type == ref_type.strip(),
+                    Todo.ref_id == ref_id,
+                    Todo.state == "OPEN",
+                    Todo.is_notice.is_(False),
+                    Todo.wecom_todo_id.is_(None),
+                ).order_by(Todo.id)
+            )
+        )
+    else:
+        rows = list(
+            db.scalars(
+                select(Todo).where(
+                    Todo.user_id == user.id,
+                    Todo.state == "OPEN",
+                    Todo.is_notice.is_(False),
+                    Todo.wecom_todo_id.is_(None),
+                ).order_by(Todo.id.desc()).limit(50)
+            )
+        )
+    allowed = [t for t in rows if _can_sync_wecom_todo(db, user, t)]
+    return {"enabled": True, "drafts": wecom.build_todo_drafts(db, allowed)}
+
+
+class WeComTodoBindIn(BaseModel):
+    todo_ids: list[int]
+    wecom_todo_id: str
+
+
+@router.post("/wecom/todos/bind")
+def wecom_todo_bind(body: WeComTodoBindIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """前端 ww.createTodo 创建成功后回传 todoId，与站内待办绑定以便办结时自动销项。"""
+    tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:100]
+    if not tids:
+        raise BizError("请指定要绑定的站内待办")
+    rows = list(db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id)))
+    if not rows:
+        raise not_found("待办")
+    if any(not _can_sync_wecom_todo(db, user, t) for t in rows):
+        raise forbid()
+    return wecom.bind_wecom_todo(db, rows, body.wecom_todo_id)
 
 
 # ------------------------------------------------------------------ 照片

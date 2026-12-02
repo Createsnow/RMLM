@@ -177,6 +177,8 @@ def test_upgrade_schema_adds_missing_columns(org):
 # ------------------------------------------------------------------ 企业微信
 class FakeWeCom:
     def __init__(self, directory=None, code_map=None):
+        self.corp_id = "ww-test"
+        self.agent_id = "1000002"
         self.directory = directory or {}
         self.depts = {}  # dept_id -> {"id", "name", "parentid", "order"}
         self.scope = ([], [], [])  # (userids, partyids, tagids)
@@ -184,6 +186,8 @@ class FakeWeCom:
         self.errors = {}  # userid -> errcode (60111 / 60011 / ...)
         self.code_map = code_map or {}
         self.sent, self.fail = [], False
+        self.todo_updates, self.todo_fail = [], False
+        self.tickets = {"corp": "corp-ticket-1", "agent": "agent-ticket-1"}
         self.list_calls = 0
 
     def agent_scope(self):
@@ -248,6 +252,18 @@ class FakeWeCom:
 
     def authorize_url(self, redirect, state):
         return f"https://open.weixin.qq.com/connect/oauth2/authorize?redirect_uri={redirect}&state={state}"
+
+    def jsapi_ticket(self, kind="corp", refresh=False):
+        return self.tickets[kind]
+
+    def get_todo(self, todo_id):
+        return {"errcode": 0, "errmsg": "ok", "todo_id": todo_id, "status": 1}
+
+    def update_todo(self, todo_id, *, status=None, attendees=None):
+        if self.todo_fail:
+            raise wecom.WeComError("企业微信接口错误 99999：todo update failed")
+        self.todo_updates.append((todo_id, status, attendees))
+        return {"errcode": 0, "errmsg": "ok"}
 
     def send_card(self, userids, title, desc, url):
         if self.fail:
@@ -502,6 +518,15 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None,
             return httpx.Response(200, json={"errcode": 0, "userlist": [{"userid": u, "name": u} for u in users]})
         if path.endswith("/user/get"):
             return httpx.Response(200, json={"errcode": 0, **_user_obj(q["userid"])})
+        if path.endswith("/get_jsapi_ticket"):
+            return httpx.Response(200, json={"errcode": 0, "ticket": "corp-tk-" + secret, "expires_in": 7200})
+        if path.endswith("/ticket/get"):
+            return httpx.Response(200, json={"errcode": 0, "ticket": "agent-tk-" + q.get("type", ""), "expires_in": 7200})
+        if path.endswith("/todo/get"):
+            body = json.loads(request.content)
+            return httpx.Response(200, json={"errcode": 0, "errmsg": "ok", "content": "测试待办", "status": 1, "todo_id": body["todo_id"]})
+        if path.endswith("/todo/update"):
+            return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
         raise AssertionError(f"未模拟的接口 {path}")
     return httpx.MockTransport(handler)
 
@@ -509,6 +534,7 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None,
 @pytest.fixture
 def wx_client(monkeypatch):
     monkeypatch.setattr(wecom.WeComClient, "_tokens", {})
+    monkeypatch.setattr(wecom.WeComClient, "_tickets", {})
     monkeypatch.setattr(settings, "wecom_contact_secret", "")
     monkeypatch.setattr(settings, "wecom_sync_depts", [])
     monkeypatch.setattr(settings, "wecom_sync_tags", [])
@@ -612,33 +638,135 @@ def test_wecom_login(org, ref, wx):
 
 
 def test_wecom_push_outbox(org, ref, wx):
+    """渠道分流：需处理待办不再走企微自建应用消息卡片（push_state 为空），仅纯通知类（NOTICE）走应用消息推送。"""
     with dbmod.SessionLocal() as db:
         db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
+        db.get(User, ref.user("a1")).wecom_userid = "li.a1"
         db.commit()
     req = make_req(org, ref, who="a1")
     with dbmod.SessionLocal() as db:
         t = db.scalar(select(Todo).where(Todo.kind == "APPROVE", Todo.ref_id == req["id"]))
-        assert t.push_state == "PENDING"
-        a1_todos = db.scalars(select(Todo).where(Todo.user_id == ref.user("a1"))).all()
-        assert all(x.push_state is None for x in a1_todos)  # 没有企微账号的人不推送
-        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
-        db.commit()
-        assert wx.sent == [(["zhang.lead"], t.title, "https://rmlm.example.com/m/approve")]
-        assert db.get(Todo, t.id).push_state == "SENT"
+        assert t.is_notice is False and t.push_state is None  # 待办不走自建应用消息通道
+        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
+        assert wx.sent == []
 
-    # 失败重试 3 次后放弃，站内待办不受影响
+    # 审核驳回产生纯通知（NOTICE）：继续走企微自建应用文本卡片推送
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": False, "note": "数量过多"}))
     with dbmod.SessionLocal() as db:
-        db.get(User, ref.user("a1")).wecom_userid = "li.a1"
+        notice = db.scalar(select(Todo).where(Todo.kind == "NOTICE", Todo.ref_id == req["id"]))
+        assert notice is not None and notice.is_notice is True and notice.push_state == "PENDING"
+        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
         db.commit()
-    make_req(org, ref, who="a1", qty=3)
+        assert wx.sent == [(["li.a1"], notice.title, f"https://rmlm.example.com/m/req/{req['id']}")]
+        assert db.get(Todo, notice.id).push_state == "SENT"
+
+    # 纯通知发送失败重试 3 次后放弃，站内通知不受影响
+    req2 = make_req(org, ref, who="a1", qty=3)
     wx.fail = True
+    org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": False, "note": "再核对"}))
     with dbmod.SessionLocal() as db:
         for _ in range(3):
             wecom.push_pending(db)
         db.commit()
-        t = db.scalars(select(Todo).where(Todo.kind == "APPROVE").order_by(Todo.id.desc())).first()
-        assert (t.push_state, t.push_tries, t.state) == ("FAIL", 3, "OPEN")
+        n2 = db.scalars(select(Todo).where(Todo.kind == "NOTICE", Todo.ref_id == req2["id"]).order_by(Todo.id.desc())).first()
+        assert (n2.push_state, n2.push_tries, n2.state) == ("FAIL", 3, "OPEN")
+
+
+def test_wecom_native_todo_lifecycle(org, ref, wx):
+    """企微原生「待办」完整闭环：响应头透出待办 ID → 草稿聚合（含代理人） → 绑定 todoId → 审核办结自动调 todo/update 销项。"""
+    import hashlib
+    from app.models import Delegate
+
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
+        db.get(User, ref.user("lead_b")).wecom_userid = "wang.lead"
+        db.get(User, ref.user("keeper")).wecom_userid = "chen.keeper"
+        db.add(Delegate(
+            principal_id=ref.user("lead_a"),
+            agent_id=ref.user("lead_b"),
+            start_at=datetime(2026, 11, 1, 0, 0),
+            end_at=datetime(2026, 11, 10, 0, 0),
+        ))
+        db.commit()
+
+    # 1. 提交领料申请：响应头 X-WeCom-Todos 包含审核人与代理人的待办 ID，不发自建应用消息
+    resp = org.post("a1", "/api/requisitions", {
+        "project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "光学验证",
+        "expected_return": "2026-11-30", "items": [{"material_id": ref.material("M-CABLE"), "qty": 10}],
+    })
+    req = org.ok(resp)
+    hdr = resp.headers.get("X-WeCom-Todos", "")
+    created_ids = [int(x) for x in hdr.split(",") if x.strip()]
+    assert len(created_ids) == 2
+
+    # 2. 申请人拉取草稿：同一审核事项自动合并为 1 条待办草稿，参与人含直属上级与代理人
+    dres = org.ok(org.get("a1", f"/api/wecom/todos/drafts?ids={hdr}"))
+    assert dres["enabled"] is True and len(dres["drafts"]) == 1
+    draft = dres["drafts"][0]
+    assert set(draft["todo_ids"]) == set(created_ids)
+    assert draft["attendees"] == ["zhang.lead", "wang.lead"]
+    assert req["no"] in draft["content"] and "https://rmlm.example.com/m/approve" in draft["content"]
+    assert draft["end_time"] is not None
+
+    # 无关人员不能读取或绑定他人的待办草稿
+    assert org.ok(org.get("b1", f"/api/wecom/todos/drafts?ids={hdr}"))["drafts"] == []
+    assert org.post("b1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-hack"}).status_code == 403
+
+    # 3. 绑定前端 ww.createTodo 返回的 todoId
+    bres = org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-001"}))
+    assert bres == {"ok": True, "bound": 2, "wecom_todo_id": "wx-todo-001"}
+    lead_todos = org.ok(org.get("lead_a", "/api/todos"))
+    assert any(t["wecom_todo_id"] == "wx-todo-001" and t["wecom_todo_state"] == "OPEN" for t in lead_todos)
+
+    # 4. 审核通过：原审核待办进入 CLOSING，且为领料专员生成待开单待办（透出在响应头，不走消息卡片）
+    dec_resp = org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True})
+    org.ok(dec_resp)
+    issue_hdr = dec_resp.headers.get("X-WeCom-Todos", "")
+    assert issue_hdr and len(issue_hdr.split(",")) == 1
+    with dbmod.SessionLocal() as db:
+        appr_todos = list(db.scalars(select(Todo).where(Todo.id.in_(created_ids))))
+        assert all(t.state == "DONE" and t.wecom_todo_state == "CLOSING" for t in appr_todos)
+        assert wecom.close_pending_todos(db) == {"closed": 1, "failed": 0}
+        db.commit()
+        assert wx.todo_updates == [("wx-todo-001", 0, None)]
+        appr_todos2 = list(db.scalars(select(Todo).where(Todo.id.in_(created_ids))))
+        assert all(t.wecom_todo_state == "CLOSED" for t in appr_todos2)
+
+    # 5. 并发兜底：如果绑定时站内待办已关闭，立即排入 CLOSING 并在重试失败 3 次后置 CLOSE_FAIL
+    wx.todo_fail = True
+    org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-late"}))
+    with dbmod.SessionLocal() as db:
+        for _ in range(3):
+            res = wecom.retry_pending(db)
+            assert res["todo_close_failed"] >= 0
+        db.commit()
+        late = list(db.scalars(select(Todo).where(Todo.id.in_(created_ids))))
+        assert all(t.wecom_todo_state == "CLOSE_FAIL" and t.wecom_todo_tries == 3 for t in late)
+
+    # 6. JS-SDK 签名接口校验（去 # 片段 + SHA-1 算法一致）
+    sig = org.ok(org.get("a1", "/api/wecom/jssdk/signature", params={"url": "https://rmlm.example.com/m/apply#top"}))
+    assert sig["corp_id"] == "ww-test" and sig["agent_id"] == 1000002
+    expect_cfg = hashlib.sha1(
+        f"jsapi_ticket=corp-ticket-1&noncestr={sig['config']['nonceStr']}&timestamp={sig['config']['timestamp']}&url=https://rmlm.example.com/m/apply".encode()
+    ).hexdigest()
+    expect_agt = hashlib.sha1(
+        f"jsapi_ticket=agent-ticket-1&noncestr={sig['agent']['nonceStr']}&timestamp={sig['agent']['timestamp']}&url=https://rmlm.example.com/m/apply".encode()
+    ).hexdigest()
+    assert sig["config"]["signature"] == expect_cfg and sig["agent"]["signature"] == expect_agt
+
+
+def test_wecom_jssdk_ticket_cache_and_todo_http(wx_client):
+    """验证 WeComClient 的 jsapi_ticket 缓存与 todo/get、todo/update HTTP 协议。"""
+    calls = []
+    c = wx_client(calls)
+    assert c.jsapi_ticket("corp") == "corp-tk-app-s"
+    assert c.jsapi_ticket("corp") == "corp-tk-app-s"  # 命中缓存，不重复请求
+    assert c.jsapi_ticket("agent") == "agent-tk-agent_config"
+    assert c.jsapi_ticket("agent") == "agent-tk-agent_config"
+    assert calls.count("get_jsapi_ticket") == 1 and calls.count("ticket/get") == 1
+    assert c.get_todo("T1")["todo_id"] == "T1"
+    assert c.update_todo("T1", status=0)["errcode"] == 0
+    assert "todo/get" in calls and "todo/update" in calls
 
 
 def test_batch_delete_users_skips_current_and_referenced(org, ref):

@@ -4,6 +4,14 @@
       <h2>{{ r.no }}</h2>
       <el-tag :type="REQ_STATUS[r.status][1]">{{ REQ_STATUS[r.status][0] }}</el-tag>
       <el-tag v-if="r.long_cycle">长周期 {{ r.long_cycle_months }} 个月</el-tag>
+      <el-button
+        v-if="wxDrafts.length"
+        size="small"
+        type="success"
+        plain
+        :loading="pushingTodo"
+        @click="pushReqTodos"
+      >推送到企微待办</el-button>
     </div>
     <div class="card">
       <el-descriptions :column="mobile ? 1 : 3" border size="small">
@@ -50,12 +58,44 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { REQ_STATUS, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
+import { createWeComTodoDraft, inWeCom, isWeComEnabled } from '../wecom'
 
 const route = useRoute()
 const mobile = computed(() => route.path.startsWith('/m'))
 const r = ref(null)
 const note = ref('')
-async function load() { r.value = await api.get(`/api/requisitions/${route.params.id}`) }
+const wxDrafts = ref([])
+const pushingTodo = ref(false)
+async function load() {
+  r.value = await api.get(`/api/requisitions/${route.params.id}`)
+  wxDrafts.value = []
+  if (inWeCom() && ['PENDING', 'APPROVED'].includes(r.value?.status) && await isWeComEnabled(api)) {
+    try {
+      const res = await api.get(`/api/wecom/todos/drafts?ref_type=req&ref_id=${r.value.id}`, {
+        silent: true,
+        skipWeComTodo: true
+      })
+      wxDrafts.value = res?.drafts || []
+    } catch { /* ignore */ }
+  }
+}
+async function pushReqTodos() {
+  pushingTodo.value = true
+  try {
+    let created = 0
+    for (const draft of wxDrafts.value) {
+      const res = await createWeComTodoDraft(api, draft)
+      if (res.status === 'created') created += 1
+      else if (res.status === 'no_permission') break
+    }
+    if (created > 0) {
+      ElMessage.success(`已同步 ${created} 条待办到企业微信「待办」`)
+      load()
+    }
+  } finally {
+    pushingTodo.value = false
+  }
+}
 async function decide(approve) {
   await api.post(`/api/requisitions/${r.value.id}/decide`, { approve, note: note.value })
   ElMessage.success(approve ? '已同意' : '已驳回')

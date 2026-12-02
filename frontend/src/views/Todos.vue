@@ -28,6 +28,22 @@
           <div class="muted">{{ t.created_at }}<span v-if="t.due_at" :style="{ color: t.overdue ? '#c0392b' : '' }"> · 期限 {{ t.due_at }}</span></div>
         </div>
         <el-button v-if="t.is_notice && t.state === 'OPEN'" size="small" text @click.stop="read(t)">已读</el-button>
+        <el-tag
+          v-else-if="!t.is_notice && t.wecom_todo_id"
+          size="small"
+          type="success"
+          effect="plain"
+          :style="inWx ? 'cursor: pointer' : ''"
+          @click.stop="inWx && openWeComTodo(t)"
+        >企微待办</el-tag>
+        <el-button
+          v-else-if="!t.is_notice && t.state === 'OPEN' && wxTodoReady"
+          size="small"
+          type="primary"
+          plain
+          :loading="pushingId === t.id"
+          @click.stop="pushToWeCom(t)"
+        >推到企微待办</el-button>
       </div>
       <el-empty v-if="!rows.length" description="暂无" />
     </div>
@@ -35,13 +51,14 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { store } from '../store'
 import { TODO_KINDS, todoLink } from '../utils'
 import { useRefresh } from '../useRefresh'
+import { createWeComTodoDraft, inWeCom, isWeComEnabled, viewWeComTodo } from '../wecom'
 
 const route = useRoute()
 const router = useRouter()
@@ -49,6 +66,9 @@ const mobile = computed(() => route.path.startsWith('/m'))
 const state = ref('OPEN')
 const all = ref([])
 const kind = ref(typeof route.query.kind === 'string' ? route.query.kind : '')
+const inWx = inWeCom()
+const wxTodoReady = ref(false)
+const pushingId = ref(null)
 const kinds = computed(() => {
   const m = new Map()
   for (const t of all.value) m.set(t.kind, (m.get(t.kind) || 0) + 1)
@@ -62,6 +82,27 @@ async function load() {
   store.counts = await api.get('/api/todos/count')
 }
 async function read(t) { await api.post(`/api/todos/${t.id}/read`); load() }
+async function pushToWeCom(t) {
+  pushingId.value = t.id
+  try {
+    const res = await api.get(`/api/wecom/todos/drafts?ids=${t.id}`, { skipWeComTodo: true })
+    const draft = res?.drafts?.[0]
+    if (!draft) {
+      ElMessage.warning('当前账号未绑定企业微信，无法推送到企微待办')
+      return
+    }
+    const r = await createWeComTodoDraft(api, draft)
+    if (r.status === 'created') {
+      ElMessage.success('已同步到企业微信「待办」')
+      load()
+    }
+  } finally {
+    pushingId.value = null
+  }
+}
+function openWeComTodo(t) {
+  viewWeComTodo(api, t.wecom_todo_id)
+}
 function go(t) {
   const link = todoLink(t, mobile.value)
   if (t.is_notice && t.state === 'OPEN') api.post(`/api/todos/${t.id}/read`)
@@ -72,6 +113,9 @@ async function decideTransfer(accept) {
   ElMessage.success(accept ? '已接收' : '已拒绝')
   router.replace(`${mobile.value ? '/m' : ''}/line/${line.id}`)
 }
+onMounted(async () => {
+  if (inWx) wxTodoReady.value = await isWeComEnabled(api)
+})
 useRefresh(load)
 </script>
 
