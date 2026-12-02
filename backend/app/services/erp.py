@@ -20,6 +20,7 @@ from ..models import ErpDoc, ErpLine, LedgerLine, Material, Project, ReqItem, Re
 from ..perms import require_role
 from . import requisition as reqsvc
 from .common import D, add_todo, close_todos, dict_codes
+from .queries import issued_qty, period_closed
 
 DOC_TYPES = {"LL", "AB", "TL", "BF", "TZ"}
 
@@ -52,8 +53,6 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
     if dtype not in DOC_TYPES:
         raise BizError("单据类型不正确")
     ddate = date.fromisoformat(str(data.get("doc_date") or clock.today()))
-    from .recon import period_closed
-
     if period_closed(db, ddate):
         raise BizError(f"{ddate:%Y-%m} 已关账，不能再录入该月单据")
     doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate, posted=bool(data.get("posted")),
@@ -91,8 +90,6 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
 
 def set_posted(db: Session, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
     require_role(op, "KEEPER", "ADMIN")
-    from .recon import period_closed
-
     if doc.posted != posted and period_closed(db, doc.doc_date):
         # 关账后该月单据不能再变（同录入、金蝶同步的口径），否则已关账月份冒出新差异
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请财务开调整单")
@@ -157,14 +154,6 @@ def suggestions(db: Session) -> list[dict]:
 
 
 AUTO_SOURCES = ("API", "IMPORT")
-
-
-def issued_qty(db: Session, item: ReqItem) -> Decimal:
-    """申请明细已经开单的数量：绑定到的金蝶领料单行数量合计（一行出了多个码、分成多条领用行的，只算一次）。"""
-    erp_ids = set(db.scalars(select(LedgerLine.erp_line_id).where(LedgerLine.req_item_id == item.id,
-                                                                  LedgerLine.level == 1,
-                                                                  LedgerLine.erp_line_id.is_not(None))))
-    return sum((D(db.get(ErpLine, i).qty) for i in erp_ids), D(0))
 
 
 def issue_limit(item: ReqItem) -> Decimal:

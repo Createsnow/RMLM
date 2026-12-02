@@ -505,6 +505,7 @@ class WeComDept(Base):
     parent_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     synced_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    members_synced_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class WeComMember(Base):

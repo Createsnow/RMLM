@@ -655,3 +655,62 @@ def test_batch_delete_users_skips_current_and_referenced(org, ref):
     with dbmod.SessionLocal() as db:
         assert db.get(User, u1["id"]) is None and db.get(User, u2["id"]) is None
         assert db.get(User, ref.user("a1")) is not None
+
+
+def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
+    """大企业场景：未设同步节点时防误拉拦截→仅拉部门树→网页选节点→增量单节点同步→每日任务安全退回。"""
+    # 构造 1 个根部门 + 6 个子部门（满足 1 in scope_depts 且 > 5 触发大范围防呆）
+    wx.scope = ([], [1], [])
+    wx.depts = {1: {"id": 1, "name": "集团总部", "parentid": 0, "order": 100}}
+    for i in range(10, 16):
+        wx.depts[i] = {"id": i, "name": f"部门{i}", "parentid": 1, "order": 50 - i}
+    wx.depts[101] = {"id": 101, "name": "研发一组", "parentid": 10, "order": 10}
+    wx.directory = {
+        "u_rd1": _person("研发甲", dept=101, emp_no="RD01"),
+        "u_rd0": _person("研发主管", dept=10, emp_no="RD00"),
+        "u_fin": _person("财务乙", dept=11, emp_no="FN01"),
+        "u_hr": _person("人事丙", dept=12, emp_no="HR01"),
+    }
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("a1")).wecom_userid = "u_hr"
+        db.commit()
+
+    # 1. 未选节点直接同步：触发大范围防呆，仅拉部门树不拉任何成员
+    r0 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
+    assert r0["needs_scope_selection"] is True and r0["mode"] == "depts_only"
+    assert r0["depts"] == 8 and r0["members"] == 0
+    with dbmod.SessionLocal() as db:
+        assert len(list(db.scalars(select(WeComDept)))) == 8
+        assert len(list(db.scalars(select(WeComMember)))) == 0
+
+    # 2. 每日定时任务在未选节点的大企业场景下：安全退回仅核对已开通账号（不拉全公司目录）
+    with dbmod.SessionLocal() as db:
+        d_res = wecom.daily_sync(db)
+        db.commit()
+    assert d_res["mode"] == "bound_only" and d_res["checked"] == 1 and d_res["members"] == 0
+
+    # 3. 网页设置同步范围：只选部门 10（含子部门 101）→ 同步后只缓存研发成员，但保留全部 8 个部门树
+    sc = org.ok(org.put("admin", "/api/admin/wecom/sync-scope", {"dept_ids": [10], "include_children": True}))
+    assert sc["effective_source"] == "web" and sc["dept_ids"] == [10]
+    r1 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
+    assert r1["needs_scope_selection"] is False and r1["members"] == 2
+    with dbmod.SessionLocal() as db:
+        assert len(list(db.scalars(select(WeComDept)))) == 8  # 保留完整部门树
+        assert db.get(WeComDept, 10).members_synced_at is not None
+        assert db.get(WeComDept, 11).members_synced_at is None
+        in_scope = {m.userid for m in db.scalars(select(WeComMember).where(WeComMember.in_scope.is_(True)))}
+        assert in_scope == {"u_rd0", "u_rd1"}
+
+    # 4. 临时按单节点增量同步部门 11（财务）：新增财务成员，同时保留已同步的研发成员
+    r2 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts", {"dept_ids": [11], "include_children": False}))
+    assert r2["mode"] == "partial" and r2["members"] == 1
+    with dbmod.SessionLocal() as db:
+        in_scope = {m.userid for m in db.scalars(select(WeComMember).where(WeComMember.in_scope.is_(True)))}
+        assert in_scope == {"u_rd0", "u_rd1", "u_fin"}
+        assert db.get(WeComDept, 11).members_synced_at is not None
+
+    # 5. 仅同步部门树（不拉成员） & 仅核对已开通账号
+    r3 = org.ok(org.post("admin", "/api/admin/wecom/sync-depts"))
+    assert r3["depts"] == 8 and r3["scope_empty"] is False
+    r4 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts", {"only_bound_users": True}))
+    assert r4["mode"] == "bound_only" and r4["checked"] == 1 and r4["members"] == 0

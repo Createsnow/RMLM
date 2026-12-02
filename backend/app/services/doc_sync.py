@@ -28,6 +28,7 @@ from ..errors import BizError
 from ..models import ErpDoc, ErpLine, JobRun, Material, SysSetting
 from . import erp, master_sync
 from .common import D, add_todo, close_todos, users_with_role
+from .queries import period_closed
 from .master_sync import make_reader
 
 log = logging.getLogger("rmlm.sync")
@@ -143,8 +144,6 @@ def _dec(v):
 
 def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
     """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。"""
-    from .recon import period_closed
-
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
     have = {ln.line_no: ln for ln in doc.lines}
     changes: list[tuple] = []

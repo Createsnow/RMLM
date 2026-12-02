@@ -79,7 +79,7 @@ def sweep(db: Session) -> None:
         if bound or not doc.posted or ln.qty <= 0:
             close_todos(db, "erpline", ln.id, ("ERP_UNBOUND",))
     # 4. 离职清零：名下已清零、没有待他确认的转交、没有未开完单的申请（下次通讯录同步时停用账号）
-    from .wecom import offboard_blockers
+    from .clearance import offboard_blockers
 
     for uid in {t.ref_id for t in open_todos if t.kind == "OFFBOARD" and t.ref_type == "user"}:
         if not any(offboard_blockers(db, uid).values()):

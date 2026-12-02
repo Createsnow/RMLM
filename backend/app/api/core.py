@@ -1,7 +1,7 @@
 """登录、账号与组织、代理、主数据、字典、待办、照片、审计、定时任务手动触发。"""
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Request, UploadFile
 from fastapi.responses import FileResponse
 from openpyxl import load_workbook
 from pydantic import BaseModel
@@ -18,10 +18,12 @@ from ..models import (AuditLog, Delegate, DictChange, DictItem, DocAlloc, ErpDoc
 from ..perms import (ROLES, ancestors, can_view_line, descendants, has_role, is_admin, require_role, validate_delegate,
                      visible_user_ids)
 from ..security import current_user, hash_password, make_token, verify_password
+from ..services import clearance as clearancesvc
 from ..services import erp as erpsvc
 from ..services import jobs, ledger, master_sync, wecom
 from ..services.k3cloud import K3Error
 from ..services.common import close_todos, notify
+from ..services.hooks import emit_manager_changed
 from ..services.photos import save_photo
 from .serial import get_or_404, s, user_out
 
@@ -180,10 +182,8 @@ def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: 
     _apply_user(db, u, body)
     if u.manager_id != old_manager:
         # 直属上级变了：名下行待审的续期 / 改归还日改派给新上级（业务确认 2026-11-25）
-        from ..services.lineops import reassign_user_requests
-
         db.flush()
-        reassign_user_requests(db, u)
+        emit_manager_changed(db, u)
     if body.password:
         u.password_hash, u.must_change_pw = hash_password(body.password), False  # 不强制改密码，本人可随时在“修改密码”里改
         u.token_version = (u.token_version or 0) + 1  # 重置密码：此前发出的登录凭证全部失效
@@ -260,11 +260,8 @@ def delete_user(uid: int, user: User = Depends(current_user), db: Session = Depe
     if refs:
         raise BizError(f"该账号已有业务记录（{'、'.join(refs)}），无法删除，请改用「停用」")
     subs = _delete_user_row(db, u)
-    if subs:
-        from ..services.lineops import reassign_user_requests
-
-        for sub in subs:
-            reassign_user_requests(db, sub)
+    for sub in subs:
+        emit_manager_changed(db, sub)
     return {"ok": True}
 
 
@@ -297,23 +294,20 @@ def batch_delete_users(body: UserBatchDeleteIn, user: User = Depends(current_use
             affected_subs[sub.id] = sub
         deleted_ids.add(u.id)
     remaining_subs = [sub for sid, sub in affected_subs.items() if sid not in deleted_ids]
-    if remaining_subs:
-        from ..services.lineops import reassign_user_requests
-
-        for sub in remaining_subs:
-            reassign_user_requests(db, sub)
+    for sub in remaining_subs:
+        emit_manager_changed(db, sub)
     return {"deleted": len(deleted_ids), "skipped": skipped}
 
 
 def _clearance(db: Session, u: User) -> dict:
-    b = wecom.offboard_blockers(db, u.id)
+    b = clearancesvc.offboard_blockers(db, u.id)
     calcs = ledger.load(db, b["lines"])
     return {
         "lines": [{"id": l.id, "code": l.code, "balance": s(calcs[l.id].balance)} for l in b["lines"]],
         "transfers": [{"event_id": e.id, "code": db.get(LedgerLine, e.line_id).code,
                        "from": db.get(User, e.holder_id).name} for e in b["transfers"]],
         "reqs": [{"id": r.id, "no": r.no, "status": r.status} for r in b["reqs"]],
-        "text": wecom.blockers_text(b),
+        "text": clearancesvc.blockers_text(b),
     }
 
 
@@ -690,12 +684,55 @@ def wecom_status(user: User = Depends(current_user), db: Session = Depends(get_d
     return wecom.status(db)
 
 
-@router.post("/admin/wecom/sync-contacts")
-def wecom_sync_contacts(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    """立即从企业微信同步通讯录目录缓存，并核对已开通账号（人员、工号、职务、直属上级、离职）。"""
+@router.get("/admin/wecom/sync-scope")
+def wecom_get_sync_scope(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """获取当前企微通讯录同步范围（网页已选部门节点 / .env 配置 / 应用可见范围）。"""
+    require_role(user, "ADMIN")
+    return wecom.sync_scope(db)
+
+
+class WeComSyncScopeIn(BaseModel):
+    dept_ids: list[int] = []
+    include_children: bool = True
+
+
+@router.put("/admin/wecom/sync-scope")
+def wecom_set_sync_scope(body: WeComSyncScopeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """保存网页选择的企微同步部门节点（存 sys_setting，空列表表示清除网页覆盖）。"""
+    require_role(user, "ADMIN")
+    return wecom.save_sync_scope(db, user.id, body.dept_ids, body.include_children)
+
+
+@router.post("/admin/wecom/sync-depts")
+def wecom_sync_depts(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """仅同步企业微信部门架构树（不拉取成员，秒级完成），供管理员挑选同步节点。"""
     require_role(user, "ADMIN")
     try:
-        return wecom.run_sync(db)
+        return wecom.sync_depts(db)
+    except wecom.WeComError as e:
+        raise BizError(str(e), 502)
+
+
+class WeComSyncIn(BaseModel):
+    dept_ids: list[int] | None = None
+    include_children: bool | None = None
+    only_bound_users: bool = False
+    force: bool = False
+
+
+@router.post("/admin/wecom/sync-contacts")
+def wecom_sync_contacts(body: WeComSyncIn | None = Body(default=None),
+                        user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """从企业微信同步通讯录目录缓存（支持指定部门节点或仅核对已开通账号），绝不自动新建账号。"""
+    require_role(user, "ADMIN")
+    try:
+        return wecom.run_sync(
+            db,
+            dept_ids=body.dept_ids if body else None,
+            include_children=body.include_children if body else None,
+            only_bound_users=body.only_bound_users if body else False,
+            force=body.force if body else False,
+        )
     except wecom.WeComError as e:
         raise BizError(str(e), 502)
 
@@ -726,7 +763,7 @@ def wecom_provision(body: WeComProvisionIn, user: User = Depends(current_user), 
     require_role(user, "ADMIN")
     return wecom.provision_members(db, userids=body.userids, roles=body.roles, password=body.password,
                                    username=body.username, emp_no=body.emp_no, title=body.title,
-                                   manager_id=body.manager_id)
+                                   manager_id=body.manager_id, format_user=user_out)
 
 
 @router.post("/admin/jobs/{name}")

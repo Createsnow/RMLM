@@ -10,6 +10,7 @@ from ..perms import active_delegates, default_approver, has_role, is_admin, prox
 from . import wms
 from .common import (D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, new_no, notify,
                      users_with_role)
+from .queries import req_issue_done
 
 
 def create(db: Session, op: User, data: dict) -> Requisition:
@@ -33,7 +34,13 @@ def create(db: Session, op: User, data: dict) -> Requisition:
     remark = (data.get("remark") or "").strip()
     if not remark:
         raise BizError("明细备注必填（R01 请写明实际做的验证明细）")
-    expected = date.fromisoformat(str(data.get("expected_return")))
+    raw_expected = data.get("expected_return")
+    if not raw_expected:
+        raise BizError("请选择预计归还日")
+    try:
+        expected = raw_expected if type(raw_expected) is date else date.fromisoformat(str(raw_expected).strip())
+    except ValueError:
+        raise BizError("预计归还日格式不正确")
     if expected < clock.today():
         raise BizError("预计归还日不能早于今天")
     long_cycle = bool(data.get("long_cycle"))
@@ -60,7 +67,12 @@ def create(db: Session, op: User, data: dict) -> Requisition:
             raise BizError("物料只能扫码或从基础资料选择")
         if not m.active:
             raise BizError(f"物料 {m.code} 已在金蝶禁用，不能再申请")
-        q = D(it.get("qty"))
+        if it.get("qty") is None:
+            raise BizError("数量必须大于 0")
+        try:
+            q = D(it.get("qty"))
+        except Exception:
+            raise BizError("数量格式不正确")
         if q <= 0:
             raise BizError("数量必须大于 0")
         req.items.append(ReqItem(material_id=m.id, qty=q))
@@ -115,11 +127,7 @@ def decide(db: Session, op: User, req: Requisition, approve: bool, note: str | N
 
 def issue_done(db: Session, req: Requisition) -> bool:
     """开单已完成：申请不再是"审核通过"（已撤回等），或每项物料绑定的金蝶领料单合计已开够申请数量。"""
-    if req.status != "APPROVED":
-        return True
-    from .erp import issued_qty
-
-    return all(issued_qty(db, it) >= D(it.qty) for it in req.items)
+    return req_issue_done(db, req)
 
 
 def push_issue(db: Session, req: Requisition) -> None:

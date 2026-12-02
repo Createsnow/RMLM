@@ -4,28 +4,35 @@
     <el-alert v-if="store.user?.frozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
               title="您因超期未处理已被冻结新领用，请先处理超期物料并联系直属上级解冻。" />
     <div class="card">
-      <el-form label-position="top" :disabled="store.user?.frozen">
+      <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="store.user?.frozen">
         <el-row :gutter="14">
           <el-col :md="12" :xs="24">
-            <el-form-item label="项目（只能从 ERP 项目档案选择）" required>
-              <RemoteSelect v-model="f.project_id" kind="project" @picked="p => (project = p)" />
+            <el-form-item label="项目（只能从 ERP 项目档案选择）" prop="project_id" required>
+              <RemoteSelect v-model="f.project_id" kind="project" @picked="p => (project = p)" @loaded="onProjectLoaded" />
               <div v-if="project" class="muted">客户代码：{{ project.customer_code || '—' }}</div>
+              <div v-else-if="projectEmpty" class="empty-tip">
+                当前项目档案暂无未结项项目，
+                <template v-if="hasRole('KEEPER', 'ADMIN')">
+                  请先前往 <el-link type="primary" :underline="false" @click="router.push('/master')">基础资料 → 项目</el-link> 新增或导入。
+                </template>
+                <template v-else>请联系领料专员或管理员在「基础资料 → 项目」维护。</template>
+              </div>
             </el-form-item>
           </el-col>
           <el-col :md="12" :xs="24">
-            <el-form-item label="领料原因" required>
+            <el-form-item label="领料原因" prop="reason_code" required>
               <el-select v-model="f.reason_code" style="width: 100%">
                 <el-option v-for="d in dictOptions('REASON')" :key="d.code" :value="d.code" :label="`${d.code} ${d.name}`" />
               </el-select>
             </el-form-item>
           </el-col>
         </el-row>
-        <el-form-item label="明细备注（必填）" required>
+        <el-form-item label="明细备注（必填）" prop="remark" required>
           <el-input v-model="f.remark" type="textarea" :rows="2" :placeholder="f.reason_code === 'R01' ? '请写明实际做的验证明细' : '写清用途和明细'" />
         </el-form-item>
         <el-row :gutter="14">
           <el-col :md="12" :xs="24">
-            <el-form-item label="预计归还日" required>
+            <el-form-item label="预计归还日" prop="expected_return" required>
               <el-date-picker v-model="f.expected_return" value-format="YYYY-MM-DD" style="width: 100%" :disabled-date="d => d < Date.now() - 86400000" />
             </el-form-item>
           </el-col>
@@ -39,7 +46,7 @@
         </el-row>
         <el-alert v-if="f.long_cycle" type="info" :closable="false" style="margin-bottom: 12px"
                   title="长周期：直属上级审核时一并确认；不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。" />
-        <el-form-item label="物料（扫码或从基础资料选择）" required>
+        <el-form-item label="物料（扫码或从基础资料选择）" prop="items" required>
           <div v-for="(it, i) in f.items" :key="i" class="item">
             <RemoteSelect v-model="it.material_id" kind="material" style="flex: 2" @picked="m => (it.m = m)" />
             <el-input-number v-model="it.qty" :min="0" :precision="3" style="width: 150px" />
@@ -59,7 +66,7 @@ import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { store } from '../store'
+import { hasRole, store } from '../store'
 import { dictOptions, today } from '../utils'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { closeTab } from '../tabs'
@@ -67,12 +74,50 @@ import { closeTab } from '../tabs'
 const route = useRoute()
 const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
+const formRef = ref(null)
 const project = ref(null)
+const projectEmpty = ref(false)
 const saving = ref(false)
 const f = reactive({ project_id: null, reason_code: 'R01', remark: '', expected_return: today(30), long_cycle: false,
   long_cycle_months: 6, items: [{ material_id: null, qty: 1 }] })
 
+function onProjectLoaded({ query, count }) {
+  if (!query) projectEmpty.value = count === 0
+}
+
+const rules = {
+  project_id: [{ required: true, message: '请从项目档案中选择项目', trigger: 'change' }],
+  reason_code: [{ required: true, message: '请选择领料原因', trigger: 'change' }],
+  remark: [{
+    validator: (_rule, val, cb) => (val || '').trim() ? cb() : cb(new Error('明细备注必填（R01 请写明实际做的验证明细）')),
+    trigger: 'blur'
+  }],
+  expected_return: [{ required: true, message: '请选择预计归还日', trigger: 'change' }],
+  items: [{
+    validator: (_rule, val, cb) => {
+      const picked = (val || []).filter(i => i.material_id)
+      if (!picked.length) return cb(new Error('至少选择一项物料'))
+      if (picked.some(i => !(Number(i.qty) > 0))) return cb(new Error('物料数量必须大于 0'))
+      cb()
+    },
+    trigger: 'change'
+  }]
+}
+
 async function submit() {
+  if (formRef.value) {
+    try {
+      await formRef.value.validate()
+    } catch (fields) {
+      const first = fields && Object.values(fields)[0]?.[0]?.message
+      ElMessage.warning(first || '请先完整填写领料申请')
+      return
+    }
+  }
+  if (f.long_cycle && !(Number(f.long_cycle_months) >= 1 && Number(f.long_cycle_months) <= 12)) {
+    ElMessage.warning('长周期预计周期为 1–12 个月')
+    return
+  }
   saving.value = true
   try {
     const body = { ...f, items: f.items.filter(i => i.material_id).map(i => ({ material_id: i.material_id, qty: i.qty })) }
@@ -87,4 +132,5 @@ async function submit() {
 
 <style scoped>
 .item { display: flex; gap: 8px; align-items: center; width: 100%; margin-bottom: 8px; }
+.empty-tip { font-size: 12px; color: #e6a23c; margin-top: 4px; line-height: 1.5; }
 </style>

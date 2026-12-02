@@ -12,6 +12,7 @@ from ..errors import BizError
 from ..models import DocAlloc, ErpDoc, Event, LedgerLine, PeriodClose, ReconDiff, User
 from ..perms import is_admin, require_role
 from .common import D, add_todo, close_todos, dict_codes, period_of, users_with_role
+from .queries import period_closed
 
 KIND_NAMES = {
     "LL_UNBOUND": "ERP 有单、中台无明细",
@@ -21,11 +22,6 @@ KIND_NAMES = {
     "EVT_NO_ERP": "中台已退/报废、ERP 无单",
     "ERP_UNPOSTED": "ERP 单据已反审核 / 作废",
 }
-
-
-def period_closed(db: Session, d: date | datetime) -> bool:
-    pc = db.get(PeriodClose, period_of(d))
-    return bool(pc and pc.closed)
 
 
 def _adjustments(db: Session) -> dict[tuple[str, int], Decimal]:

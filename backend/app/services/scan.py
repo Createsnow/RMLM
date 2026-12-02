@@ -8,25 +8,31 @@
 - 库位码：列出放在该库位 / 工位 / 报废箱的在制行。
 - 申请号：返回申请 id，由前端打开申请详情（详情接口自带权限校验）。
 """
+from collections.abc import Callable
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..errors import BizError
+from ..errors import BizError, forbid
 from ..models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Requisition, User
 from ..perms import can_view_line, is_admin
 from . import ledger, wms
 from .common import D, qs
 
+LineFormatter = Callable[[Session, LedgerLine, User, object], dict]
 
-def _brief(db: Session, viewer: User, line: LedgerLine, c) -> dict:
-    from ..api.serial import line_out
 
-    d = line_out(db, line, viewer, c)
+def _default_line(db: Session, line: LedgerLine, viewer: User, c) -> dict:
+    return {"id": line.id, "code": line.code, "signed": line.signed, "balance": qs(c.balance)}
+
+
+def _brief(db: Session, viewer: User, line: LedgerLine, c, format_line: LineFormatter | None = None) -> dict:
+    d = (format_line or _default_line)(db, line, viewer, c)
     d["can_sign"] = (not line.signed) and (line.holder_id == viewer.id or is_admin(viewer)) and not line.locked and not line.voided
     return d
 
 
-def resolve(db: Session, viewer: User, raw: str) -> dict:
+def resolve(db: Session, viewer: User, raw: str, format_line: LineFormatter | None = None) -> dict:
     code = (raw or "").strip()
     if not code:
         raise BizError("请扫描或输入物料码 / 单据号")
@@ -38,8 +44,6 @@ def resolve(db: Session, viewer: User, raw: str) -> dict:
         raise BizError(f"物料码 {code} 已拆分替换（B4），不能再扫；请扫新码")
     if line is not None:
         if not can_view_line(db, viewer, line):
-            from ..errors import forbid
-
             raise forbid("无权查看该物料")
         return {"kind": "line", "code": code, "line_id": line.id}
     mc = db.scalar(select(MaterialCode).where(MaterialCode.code == code))
@@ -49,7 +53,7 @@ def resolve(db: Session, viewer: User, raw: str) -> dict:
     # 2. ERP 单据号（选单号）
     doc = db.scalar(select(ErpDoc).where(ErpDoc.no == code))
     if doc is not None:
-        return _doc(db, viewer, doc)
+        return _doc(db, viewer, doc, format_line=format_line)
 
     # 3. 库位码
     loc = db.scalar(select(Location).where(Location.code == code))
@@ -58,7 +62,7 @@ def resolve(db: Session, viewer: User, raw: str) -> dict:
                                                                  LedgerLine.voided.is_(False)))
                  if can_view_line(db, viewer, l)]
         calcs = ledger.load(db, lines)
-        rows = [_brief(db, viewer, l, calcs[l.id]) for l in lines if calcs[l.id].balance > 0]
+        rows = [_brief(db, viewer, l, calcs[l.id], format_line) for l in lines if calcs[l.id].balance > 0]
         return {"kind": "location", "code": code,
                 "location": {"id": loc.id, "code": loc.code, "name": loc.name, "kind": loc.kind}, "lines": rows}
 
@@ -71,12 +75,12 @@ def resolve(db: Session, viewer: User, raw: str) -> dict:
     if wms.enabled():
         bc = wms.lookup(code)
         if bc is not None:
-            return _wms(db, viewer, bc)
+            return _wms(db, viewer, bc, format_line=format_line)
 
     raise BizError(f"未识别的码：{code}（不是物料码、ERP 单据号、库位码或申请号）")
 
 
-def _doc(db: Session, viewer: User, doc: ErpDoc) -> dict:
+def _doc(db: Session, viewer: User, doc: ErpDoc, format_line: LineFormatter | None = None) -> dict:
     mats = {m.id: m for m in db.scalars(select(Material).where(
         Material.id.in_({ln.material_id for ln in doc.lines} or {0})))}
     rows, hidden = [], 0
@@ -99,7 +103,7 @@ def _doc(db: Session, viewer: User, doc: ErpDoc) -> dict:
         visible = []
         for l in lines_by_erp.get(ln.id, []):
             if can_view_line(db, viewer, l):
-                visible.append(_brief(db, viewer, l, calcs[l.id]))
+                visible.append(_brief(db, viewer, l, calcs[l.id], format_line))
             else:
                 hidden += 1
         rows.append({"line_no": ln.line_no, "material_code": m.code if m else None, "material": m.name if m else None,
@@ -111,7 +115,7 @@ def _doc(db: Session, viewer: User, doc: ErpDoc) -> dict:
             "to_sign": sum(1 for r in rows for l in r["lines"] if l["can_sign"])}
 
 
-def _wms(db: Session, viewer: User, bc) -> dict:
+def _wms(db: Session, viewer: User, bc, format_line: LineFormatter | None = None) -> dict:
     """仓储条码还没在中台签收：找本人名下同物料、待签收的行。"""
     m = db.scalar(select(Material).where(Material.code == bc.material_code))
     info = {**bc.as_dict(), "code": bc.barcode, "material": m.name if m else None}
@@ -130,7 +134,7 @@ def _wms(db: Session, viewer: User, bc) -> dict:
             lines = [l for l in lines if docs.get(l.id) == bc.out_doc_no]
         calcs = ledger.load(db, lines)
         for l in lines:
-            d = _brief(db, viewer, l, calcs[l.id])
+            d = _brief(db, viewer, l, calcs[l.id], format_line)
             d["action"] = "sign"
             d["qty_match"] = D(bc.qty) == D(l.qty)
             cands.append(d)

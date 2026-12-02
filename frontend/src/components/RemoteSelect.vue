@@ -1,6 +1,19 @@
 <template>
-  <el-select v-model="model" filterable remote clearable :remote-method="search" :loading="loading"
-             :placeholder="placeholder" style="width: 100%" @change="onChange">
+  <el-select
+    v-model="model"
+    filterable
+    remote
+    remote-show-suffix
+    default-first-option
+    clearable
+    :value-on-clear="clearValue"
+    :remote-method="search"
+    :loading="loading"
+    :placeholder="placeholderText"
+    :no-data-text="emptyText"
+    style="width: 100%"
+    @change="onChange"
+  >
     <el-option v-for="o in options" :key="o.id" :value="o.id" :label="label(o)">
       <span>{{ label(o) }}</span>
       <span class="muted" style="margin-left: 8px">{{ hint(o) }}</span>
@@ -9,33 +22,55 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
 import { api } from '../api'
 
 // kind: project | material | user
 const props = defineProps({
   kind: { type: String, required: true },
-  placeholder: { type: String, default: '输入关键字搜索' },
+  placeholder: { type: String, default: '' },
   exclude: { type: Array, default: () => [] }
 })
 const model = defineModel()
-const emit = defineEmits(['picked'])
+const emit = defineEmits(['picked', 'loaded'])
 const options = ref([])
 const loading = ref(false)
+let seq = 0
+
+const clearValue = () => null
 const urls = { project: '/api/projects', material: '/api/materials', user: '/api/users' }
+const defaultPlaceholders = {
+  project: '请选择或输入项目编码 / 名称搜索',
+  material: '请选择或输入物料编码 / 名称 / 规格搜索',
+  user: '请选择或输入姓名 / 账号 / 工号搜索'
+}
+const emptyTexts = {
+  project: '暂无可选项目',
+  material: '暂无可选物料',
+  user: '暂无可选人员'
+}
+const placeholderText = computed(() => props.placeholder || defaultPlaceholders[props.kind] || '请选择或输入关键字搜索')
+const emptyText = computed(() => emptyTexts[props.kind] || '暂无数据')
 
 const label = o => props.kind === 'user' ? o.name : `${o.code} ${o.name}`
 const hint = o => props.kind === 'project' ? (o.customer_code ? `客户 ${o.customer_code}` : '')
   : props.kind === 'material' ? `${o.spec || ''} / ${o.unit}` : (o.title || o.username)
 
 async function search(q = '') {
+  const id = ++seq
   loading.value = true
   try {
     const rows = await api.get(`${urls[props.kind]}?q=${encodeURIComponent(q)}`)
-    options.value = rows.filter(r => !props.exclude.includes(r.id))
-  } finally { loading.value = false }
+    if (id !== seq) return
+    const filtered = rows.filter(r => !props.exclude.includes(r.id))
+    options.value = filtered
+    emit('loaded', { query: q, count: filtered.length })
+  } finally {
+    if (id === seq) loading.value = false
+  }
 }
-function onChange(v) { emit('picked', options.value.find(o => o.id === v)) }
+function onChange(v) { emit('picked', options.value.find(o => o.id === v) || null) }
 onMounted(() => search(''))
-defineExpose({ options })
+onActivated(() => { if (!model.value) search('') })
+defineExpose({ options, search })
 </script>

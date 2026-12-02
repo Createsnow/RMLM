@@ -74,6 +74,9 @@ class Api:
     def post(self, who, url, json=None, **kw):
         return self.c.post(url, headers=self._h(who), json=json, **kw)
 
+    def put(self, who, url, json=None, **kw):
+        return self.c.put(url, headers=self._h(who), json=json, **kw)
+
     def ok(self, resp):
         assert resp.status_code == 200, resp.text
         return resp.json()

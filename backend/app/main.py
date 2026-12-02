@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import jwt
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import String, UniqueConstraint, inspect, select, text
@@ -162,6 +163,49 @@ async def audit(request: Request, call_next):
         except Exception:  # 审计失败不影响业务
             log.exception("audit log failed")
     return response
+
+
+FIELD_LABELS = {
+    "project_id": "项目",
+    "material_id": "物料",
+    "reason_code": "领料原因",
+    "remark": "明细备注",
+    "expected_return": "预计归还日",
+    "long_cycle_months": "长周期月数",
+    "qty": "数量",
+    "agent_id": "代理人",
+    "start_at": "开始时间",
+    "end_at": "结束时间",
+    "to_user_id": "受让人",
+    "location_id": "库位 / 工位",
+    "new_date": "新归还日",
+    "months": "续期月数",
+    "username": "账号",
+    "name": "名称",
+    "code": "编码",
+}
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    errs = exc.errors()
+    if errs:
+        e = errs[0]
+        loc = [str(x) for x in e.get("loc", ()) if x not in ("body", "query", "path")]
+        field = next((part for part in reversed(loc) if not part.isdigit()), "")
+        label = FIELD_LABELS.get(field, field)
+        etype = e.get("type", "")
+        inp = e.get("input")
+        if etype == "missing" or inp is None or inp == "":
+            msg = f"请填写或选择{label}" if label else "请填写完整的必填项"
+        elif "int" in etype or "float" in etype or "decimal" in etype:
+            msg = f"{label}格式不正确（应为数字）" if label else "数字格式不正确"
+        elif "date" in etype or "time" in etype:
+            msg = f"{label}格式不正确" if label else "日期或时间格式不正确"
+        else:
+            msg = f"{label}格式不正确" if label else "提交的参数格式不正确"
+        return JSONResponse({"detail": msg}, status_code=422)
+    return JSONResponse({"detail": "提交的参数格式不正确"}, status_code=422)
 
 
 @app.exception_handler(Exception)

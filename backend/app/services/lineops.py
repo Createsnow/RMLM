@@ -12,6 +12,8 @@ from ..models import ErpLine, Event, LedgerLine, Location, Material, MaterialCod
 from ..perms import active_delegates, default_approver, has_role, is_admin, proxy_check
 from . import ledger, wms
 from .common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, users_with_role
+from .hooks import register_manager_changed_hook
+from .queries import period_closed
 
 
 def _require_photos(photos: list[int] | None, what: str) -> list[int]:
@@ -721,8 +723,6 @@ def reversal_request(db: Session, target: Event, op: User, reason: str) -> Event
         raise BizError("该事件已有冲销")
     if not (reason or "").strip():
         raise BizError("请填写冲销原因")
-    from .recon import period_closed
-
     if period_closed(db, target.created_at):
         raise BizError("该事件所在月份已关账，不能冲销")
     line = db.get(LedgerLine, target.line_id)
@@ -746,8 +746,6 @@ def reversal_decide(db: Session, rev: Event, op: User, approve: bool, note: str 
     target = db.get(Event, rev.reverses_id)
     line = db.get(LedgerLine, rev.line_id)
     db.refresh(line, with_for_update=True)  # 与该行上的其他动作串行，结存按最新事件算
-    from .recon import period_closed
-
     if approve and period_closed(db, target.created_at):
         # 发起时还没关账、复核前财务关了账：同样不能再改该月的数，只能驳回
         raise BizError(f"该事件所在月份 {target.created_at:%Y-%m} 已关账，冲销不能生效，请驳回；如需更正请在本月补登")
@@ -780,3 +778,6 @@ def reversal_decide(db: Session, rev: Event, op: User, approve: bool, note: str 
             notify(db, line.holder_id, f"{line.code} 已通过冲销修正结存（{rev.reason}），解除锁定", "line", line.id)
     notify(db, rev.operator_id, f"冲销已{'通过' if approve else '驳回'}：{line.code}", "line", line.id)
     return rev
+
+
+register_manager_changed_hook(reassign_user_requests)

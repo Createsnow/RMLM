@@ -23,19 +23,19 @@ router = APIRouter(prefix="/api")
 
 # ================================================================== 申请与审核
 class ReqItemIn(BaseModel):
-    material_id: int
-    qty: float
+    material_id: int | None = None
+    qty: float | None = None
 
 
 class ReqIn(BaseModel):
-    project_id: int
-    reason_code: str
-    remark: str
-    expected_return: date
+    project_id: int | None = None
+    reason_code: str | None = None
+    remark: str | None = None
+    expected_return: date | str | None = None
     long_cycle: bool = False
     long_cycle_months: int | None = None
     user_id: int | None = None
-    items: list[ReqItemIn]
+    items: list[ReqItemIn] = []
 
 
 @router.post("/requisitions")
@@ -521,7 +521,7 @@ def conclusion(eid: int, body: ConclusionIn, user: User = Depends(current_user),
 def scan(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     from ..services import scan as scansvc
 
-    return scansvc.resolve(db, user, code)
+    return scansvc.resolve(db, user, code, format_line=line_out)
 
 
 @router.post("/transfers/{eid}/decide")

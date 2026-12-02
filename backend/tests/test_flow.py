@@ -15,6 +15,20 @@ def test_requisition_requires_remark_and_open_project(org, ref):
     assert "结项" in org.post("a1", "/api/requisitions", body).json()["detail"]
 
 
+def test_requisition_null_fields_and_validation_messages(org, ref):
+    base = {"project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "验证明细",
+            "expected_return": "2026-12-01", "items": [{"material_id": ref.material("M-CABLE"), "qty": 1}]}
+    r = org.post("a1", "/api/requisitions", {**base, "project_id": None})
+    assert r.status_code == 400 and "项目" in r.json()["detail"]
+    r = org.post("a1", "/api/requisitions", {**base, "expected_return": None})
+    assert r.status_code == 400 and "预计归还日" in r.json()["detail"]
+    r = org.post("a1", "/api/requisitions", {**base, "items": [{"material_id": ref.material("M-CABLE"), "qty": None}]})
+    assert r.status_code == 400 and "数量" in r.json()["detail"]
+    # 全局 422 校验错误也应返回中文字符串而非原始 Pydantic JSON 数组
+    r = org.post("lead_a", "/api/delegates", {"agent_id": None, "start_at": None, "end_at": None})
+    assert r.status_code == 422 and isinstance(r.json()["detail"], str) and "代理人" in r.json()["detail"]
+
+
 def test_approval_routing_and_separation(org, ref):
     req = make_req(org, ref, who="a1")
     assert req["approver"] == "组长甲"

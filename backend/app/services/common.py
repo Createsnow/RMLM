@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from .. import clock
 from ..models import DictItem, Sequence, Todo, User
+from .hooks import emit_todo_created
 
 
 def D(v) -> Decimal:
@@ -100,9 +101,7 @@ def add_todo(
     )
     db.add(t)
     db.flush()
-    from .wecom import mark_pending  # 延迟导入，避免循环引用
-
-    mark_pending(db, t)
+    emit_todo_created(db, t)
     return t
 
 
