@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..db import get_db
 from ..errors import BizError, forbid
-from ..models import ErpDoc, ErpLine, Event, LedgerLine, Material, PeriodClose, ReconDiff, Requisition, ScrapBatch, User
+from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Material, PeriodClose, Project, ReconDiff, Requisition,
+                      ScrapBatch, User)
 from ..perms import active_delegates, can_view_line, has_role, is_admin, require_role, visible_user_ids
 from ..security import current_user
 from ..services import disposal, doc_sync, erp as erpsvc, ledger, lineops, recon, reports, todo_sweep
@@ -38,10 +39,14 @@ class ReqIn(BaseModel):
     items: list[ReqItemIn] = []
 
 
+class ReqBatchDeleteIn(BaseModel):
+    ids: list[int]
+
+
 @router.post("/requisitions")
 def create_req(body: ReqIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     r = reqsvc.create(db, user, body.model_dump())
-    return req_out(db, r)
+    return req_out(db, r, viewer=user)
 
 
 @router.get("/requisitions")
@@ -67,9 +72,17 @@ def list_reqs(scope: str = "mine", status: str = "", q: str = "", user: User = D
             stmt = stmt.where(Requisition.user_id.in_(ids))
     if status:
         stmt = stmt.where(Requisition.status == status)
-    if q:
-        stmt = stmt.where(Requisition.no.like(f"%{q}%"))
-    return [req_out(db, r) for r in db.scalars(stmt)]
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        proj_ids = select(Project.id).where(or_(Project.code.like(like), Project.name.like(like)))
+        user_ids = select(User.id).where(or_(User.name.like(like), User.username.like(like)))
+        stmt = stmt.where(or_(
+            Requisition.no.like(like),
+            Requisition.remark.like(like),
+            Requisition.project_id.in_(proj_ids),
+            Requisition.user_id.in_(user_ids),
+        ))
+    return [req_out(db, r, viewer=user) for r in db.scalars(stmt)]
 
 
 def _delegating_principals(db: Session, user: User) -> list[int]:
@@ -80,16 +93,48 @@ def _delegating_principals(db: Session, user: User) -> list[int]:
                                                               Delegate.end_at >= t)))
 
 
+@router.post("/requisitions/batch-delete")
+def batch_delete_reqs(body: ReqBatchDeleteIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """批量删除未开单的领料申请；无权删除或已开单的申请自动跳过。"""
+    rids = list(dict.fromkeys(body.ids))
+    if not rids:
+        raise BizError("请先选择要删除的申请")
+    deleted = 0
+    skipped: list[dict] = []
+    for rid in rids:
+        r = db.get(Requisition, rid)
+        if not r:
+            continue
+        if not reqsvc.can_manage(user, r):
+            skipped.append({"id": r.id, "no": r.no, "reason": "无权删除该申请"})
+            continue
+        if reqsvc.has_lines(db, r):
+            skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
+            continue
+        reqsvc.delete(db, user, r)
+        deleted += 1
+    return {"deleted": deleted, "skipped": skipped}
+
+
 @router.get("/requisitions/{rid}")
 def get_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     r = get_or_404(db, Requisition, rid, "申请")
     ids = visible_user_ids(db, user)
-    if ids is not None and r.user_id not in ids and reqsvc.approver_capacity(db, user, r) is None:
+    if ids is not None and r.user_id not in ids and r.created_by != user.id and reqsvc.approver_capacity(db, user, r) is None:
         raise forbid()
-    d = req_out(db, r, detail=True)
-    d["can_approve"] = r.status == "PENDING" and reqsvc.approver_capacity(db, user, r) is not None
-    d["can_cancel"] = reqsvc.can_cancel(db, user, r)
-    return d
+    return req_out(db, r, viewer=user, detail=True)
+
+
+@router.put("/requisitions/{rid}")
+def update_req(rid: int, body: ReqIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    r = reqsvc.update(db, user, get_or_404(db, Requisition, rid, "申请"), body.model_dump())
+    return req_out(db, r, viewer=user, detail=True)
+
+
+@router.delete("/requisitions/{rid}")
+def delete_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    reqsvc.delete(db, user, get_or_404(db, Requisition, rid, "申请"))
+    return {"ok": True}
 
 
 class DecideIn(BaseModel):
@@ -100,7 +145,7 @@ class DecideIn(BaseModel):
 @router.post("/requisitions/{rid}/decide")
 def decide_req(rid: int, body: DecideIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     r = reqsvc.decide(db, user, get_or_404(db, Requisition, rid, "申请"), body.approve, body.note)
-    return req_out(db, r)
+    return req_out(db, r, viewer=user)
 
 
 @router.post("/requisitions/{rid}/cancel")

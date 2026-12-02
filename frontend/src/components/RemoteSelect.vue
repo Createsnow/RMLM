@@ -14,6 +14,16 @@
     style="width: 100%"
     @change="onChange"
   >
+    <el-option
+      v-if="fallbackOption"
+      v-show="!lastQuery"
+      :key="`init-${fallbackOption.id}`"
+      :value="fallbackOption.id"
+      :label="label(fallbackOption)"
+    >
+      <span>{{ label(fallbackOption) }}</span>
+      <span class="muted" style="margin-left: 8px">{{ hint(fallbackOption) }}</span>
+    </el-option>
     <el-option v-for="o in options" :key="o.id" :value="o.id" :label="label(o)">
       <span>{{ label(o) }}</span>
       <span class="muted" style="margin-left: 8px">{{ hint(o) }}</span>
@@ -29,13 +39,22 @@ import { api } from '../api'
 const props = defineProps({
   kind: { type: String, required: true },
   placeholder: { type: String, default: '' },
-  exclude: { type: Array, default: () => [] }
+  exclude: { type: Array, default: () => [] },
+  initialOption: { type: Object, default: null }
 })
 const model = defineModel()
 const emit = defineEmits(['picked', 'loaded'])
 const options = ref([])
 const loading = ref(false)
+const lastQuery = ref('')
 let seq = 0
+
+const fallbackOption = computed(() => {
+  const init = props.initialOption
+  if (!init || init.id == null || model.value !== init.id) return null
+  if (options.value.some(o => o.id === init.id)) return null
+  return init
+})
 
 const clearValue = () => null
 const urls = { project: '/api/projects', material: '/api/materials', user: '/api/users' }
@@ -58,6 +77,7 @@ const hint = o => props.kind === 'project' ? (o.customer_code ? `客户 ${o.cust
 
 async function search(q = '') {
   const id = ++seq
+  lastQuery.value = q
   loading.value = true
   try {
     const rows = await api.get(`${urls[props.kind]}?q=${encodeURIComponent(q)}`)
@@ -69,7 +89,11 @@ async function search(q = '') {
     if (id === seq) loading.value = false
   }
 }
-function onChange(v) { emit('picked', options.value.find(o => o.id === v) || null) }
+function onChange(v) {
+  const picked = options.value.find(o => o.id === v)
+    || (fallbackOption.value?.id === v ? fallbackOption.value : null)
+  emit('picked', picked)
+}
 onMounted(() => search(''))
 onActivated(() => { if (!model.value) search('') })
 defineExpose({ options, search })

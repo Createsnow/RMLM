@@ -10,7 +10,7 @@ from ..errors import BizError
 from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Photo, Project, ReqItem,
                       Requisition, User)
 from ..perms import ROLES, has_role, is_admin, is_manager, proxy_check
-from ..services import ledger
+from ..services import ledger, requisition as reqsvc
 from ..services.common import D
 from ..services.lineops import etype_name
 
@@ -48,14 +48,17 @@ def check_photos(db: Session, ids, user: User) -> list[int]:
     return ids
 
 
-def req_out(db: Session, r: Requisition, detail: bool = False) -> dict:
+def req_out(db: Session, r: Requisition, viewer: User | None = None, detail: bool = False) -> dict:
     users = lambda i: db.get(User, i).name if i else None
     p = db.get(Project, r.project_id)
-    d = {"id": r.id, "no": r.no, "user_id": r.user_id, "user": users(r.user_id), "created_by": users(r.created_by),
+    has_lines = reqsvc.has_lines(db, r)
+    d = {"id": r.id, "no": r.no, "user_id": r.user_id, "user": users(r.user_id), "created_by_id": r.created_by,
+         "created_by": users(r.created_by), "project_id": r.project_id,
          "project": p.code, "project_name": p.name, "customer_code": r.customer_code, "reason_code": r.reason_code,
          "remark": r.remark, "expected_return": s(r.expected_return), "long_cycle": r.long_cycle,
          "long_cycle_months": r.long_cycle_months,
-         "status": r.status, "approver": users(r.approver_id), "escalated_to": users(r.escalated_to_id),
+         "status": r.status, "has_lines": has_lines, "approver": users(r.approver_id),
+         "escalated_to": users(r.escalated_to_id),
          "escalation": r.escalation, "decided_by": users(r.decided_by), "decided_as": r.decided_as,
          "decided_at": s(r.decided_at), "decision_note": r.decision_note, "created_at": s(r.created_at)}
     d["items"] = []
@@ -65,6 +68,12 @@ def req_out(db: Session, r: Requisition, detail: bool = False) -> dict:
         d["items"].append({"id": it.id, "material_id": m.id, "material_code": m.code, "material": m.name,
                            "spec": m.spec, "unit": m.unit, "qty": s(it.qty), "unit_price": s(m.unit_price),
                            "lines": [{"id": l.id, "code": l.code} for l in lines]})
+    if viewer is not None:
+        can_manage = reqsvc.can_manage(viewer, r)
+        d["can_approve"] = r.status == "PENDING" and reqsvc.approver_capacity(db, viewer, r) is not None
+        d["can_cancel"] = reqsvc.can_cancel(db, viewer, r)
+        d["can_edit"] = can_manage and not has_lines
+        d["can_delete"] = can_manage and not has_lines
     return d
 
 
