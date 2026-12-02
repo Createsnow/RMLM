@@ -184,6 +184,17 @@ def material_filter(use_org: str, since: datetime | None) -> str:
     return " AND ".join(parts)
 
 
+MATERIAL_CODE_BATCH = 200
+
+
+def material_codes_filter(use_org: str, codes: list[str]) -> str:
+    """按物料编码批量精准查询（单据补齐缺失物料用）：不排除禁用与重审状态，保留历史单据引用。"""
+    parts = [f"FNumber IN ({','.join(_quote(c) for c in codes)})"]
+    if use_org:
+        parts.append(f"FUseOrgId.FNumber={_quote(use_org)}")
+    return " AND ".join(parts)
+
+
 def _parse_dt(v) -> datetime | None:
     s = _text(v)
     if not s:
@@ -304,6 +315,34 @@ class K3CloudReader:
         rows = self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_filter(self.use_org, since),
                                  "FNumber ASC")
         return [m for m in (material_row(r) for r in rows) if m["code"]]
+
+    def fetch_materials_by_codes(self, codes: list[str]) -> list[dict]:
+        """按编码批量补查物料（优先当前使用组织；未命中的再不限组织补查一次，兼顾跨组织 / 已禁用历史物料）。"""
+        uniq = sorted({c.strip() for c in codes if c and c.strip()})
+        if not uniq:
+            return []
+        out: list[dict] = []
+        found: set[str] = set()
+        for i in range(0, len(uniq), MATERIAL_CODE_BATCH):
+            batch = uniq[i:i + MATERIAL_CODE_BATCH]
+            rows = self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_codes_filter(self.use_org, batch),
+                                     "FNumber ASC")
+            for r in rows:
+                m = material_row(r)
+                if m["code"]:
+                    out.append(m)
+                    found.add(m["code"])
+        rest = [c for c in uniq if c not in found]
+        if rest and self.use_org:
+            for i in range(0, len(rest), MATERIAL_CODE_BATCH):
+                batch = rest[i:i + MATERIAL_CODE_BATCH]
+                rows = self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_codes_filter("", batch),
+                                         "FNumber ASC")
+                for r in rows:
+                    m = material_row(r)
+                    if m["code"]:
+                        out.append(m)
+        return out
 
     def fetch_projects(self) -> list[dict]:
         raise NotImplementedError("项目档案在金蝶中的表单尚未确认，暂用 Excel 导入")

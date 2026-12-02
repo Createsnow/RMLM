@@ -10,7 +10,7 @@ from .. import clock
 from ..db import get_db
 from ..errors import BizError, forbid
 from ..models import ErpDoc, ErpLine, Event, LedgerLine, Material, PeriodClose, ReconDiff, Requisition, ScrapBatch, User
-from ..perms import active_delegates, can_view_line, has_role, require_role, visible_user_ids
+from ..perms import active_delegates, can_view_line, has_role, is_admin, require_role, visible_user_ids
 from ..security import current_user
 from ..services import disposal, doc_sync, erp as erpsvc, ledger, lineops, recon, reports, todo_sweep
 from ..services import requisition as reqsvc
@@ -51,10 +51,13 @@ def list_reqs(scope: str = "mine", status: str = "", q: str = "", user: User = D
     if scope == "mine":
         stmt = stmt.where(or_(Requisition.user_id == user.id, Requisition.created_by == user.id))
     elif scope == "approve":
-        principals = [user.id] + [d for d in _delegating_principals(db, user)]
-        stmt = stmt.where(Requisition.status == "PENDING",
-                          or_(Requisition.approver_id.in_(principals), Requisition.escalated_to_id == user.id),
-                          Requisition.user_id != user.id)
+        if is_admin(user):
+            stmt = stmt.where(Requisition.status == "PENDING")
+        else:
+            principals = [user.id] + [d for d in _delegating_principals(db, user)]
+            stmt = stmt.where(Requisition.status == "PENDING",
+                              or_(Requisition.approver_id.in_(principals), Requisition.escalated_to_id == user.id),
+                              Requisition.user_id != user.id)
     elif scope == "issue":
         require_role(user, "KEEPER")
         stmt = stmt.where(Requisition.status == "APPROVED")
@@ -299,9 +302,13 @@ def _pending_sign_by_barcode(db: Session, user: User, code: str) -> LedgerLine |
     mat = db.scalar(select(Material).where(Material.code == bc.material_code))
     if mat is None:
         return None
-    cands = list(db.scalars(select(LedgerLine).where(LedgerLine.holder_id == user.id, LedgerLine.signed.is_(False),
-                                                     LedgerLine.voided.is_(False), LedgerLine.material_id == mat.id)
-                            .order_by(LedgerLine.id)))
+    q = select(LedgerLine).where(LedgerLine.signed.is_(False), LedgerLine.voided.is_(False),
+                                 LedgerLine.material_id == mat.id)
+    if is_admin(user):
+        q = q.order_by(LedgerLine.holder_id != user.id, LedgerLine.id)
+    else:
+        q = q.where(LedgerLine.holder_id == user.id).order_by(LedgerLine.id)
+    cands = list(db.scalars(q))
     if bc.out_doc_no:
         docs = {l.id: db.scalar(select(ErpDoc.no).join(ErpLine).where(ErpLine.id == l.erp_line_id))
                 for l in cands if l.erp_line_id}
@@ -571,11 +578,13 @@ def line_requests(user: User = Depends(current_user), db: Session = Depends(get_
     out = []
     for e in db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING")):
         line = db.get(LedgerLine, e.line_id)
-        approver = lineops._line_approver(db, line)
-        if user.id in (approver.id, *active_delegates(db, approver.id)) and user.id != e.operator_id:
-            out.append({"id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,
-                        "extra": e.extra, "operator": db.get(User, e.operator_id).name, "created_at": s(e.created_at),
-                        "due_date": s(line.due_date)})
+        if not is_admin(user):
+            approver = lineops._line_approver(db, line)
+            if not (user.id in (approver.id, *active_delegates(db, approver.id)) and user.id != e.operator_id):
+                continue
+        out.append({"id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,
+                    "extra": e.extra, "operator": db.get(User, e.operator_id).name, "created_at": s(e.created_at),
+                    "due_date": s(line.due_date)})
     return out
 
 

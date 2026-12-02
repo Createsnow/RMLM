@@ -5,10 +5,10 @@
       <el-table :data="rows">
         <el-table-column prop="name" label="姓名" width="100" />
         <el-table-column prop="title" label="岗位" />
-        <el-table-column label="直属上级" width="100"><template #default="{ row }">{{ nameOf(row.manager_id) }}</template></el-table-column>
+        <el-table-column label="直属上级" width="100"><template #default="{ row }">{{ row.manager_name || nameOf(row.manager_id) }}</template></el-table-column>
         <el-table-column label="状态" width="100"><template #default="{ row }"><el-tag v-if="row.frozen" type="danger" size="small">已冻结</el-tag></template></el-table-column>
         <el-table-column label="操作" width="220"><template #default="{ row }">
-          <el-button v-if="row.frozen && row.manager_id === store.user.id" size="small" type="primary" @click="unfreeze(row)">解冻</el-button>
+          <el-button v-if="row.frozen && (row.manager_id === store.user.id || isAdmin())" size="small" type="primary" @click="unfreeze(row)">解冻</el-button>
           <el-button size="small" @click="clearance(row)">名下结存</el-button>
         </template></el-table-column>
       </el-table>
@@ -20,7 +20,7 @@
 import { ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { store } from '../store'
+import { isAdmin, store } from '../store'
 import { useRefresh } from '../useRefresh'
 
 const rows = ref([])

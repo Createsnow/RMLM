@@ -23,8 +23,13 @@ ROLES = {
 ALL_SCOPE_ROLES = {"DEPT_HEAD", "VP", "KEEPER", "FINANCE", "ADMIN", "PROJECT_VIEW", "WAREHOUSE"}
 
 
+def is_admin(user: User) -> bool:
+    return "ADMIN" in user.role_set
+
+
 def has_role(user: User, *roles: str) -> bool:
-    return bool(user.role_set & set(roles))
+    """系统管理员具备所有角色功能权限。"""
+    return is_admin(user) or bool(user.role_set & set(roles))
 
 
 def require_role(user: User, *roles: str) -> None:
@@ -106,6 +111,8 @@ def default_approver(db: Session, applicant: User) -> User:
         for u in db.scalars(select(User).where(User.active.is_(True), User.roles.like(f"%{role}%"))):
             if role in u.role_set and u.id != applicant.id:
                 return u
+    if is_admin(applicant):
+        return applicant
     raise BizError("找不到审核人：请先为该账号设置直属上级")
 
 
@@ -123,6 +130,8 @@ def active_delegates(db: Session, principal_id: int) -> list[int]:
 def validate_delegate(db: Session, principal: User, agent: User) -> None:
     if principal.id == agent.id:
         raise BizError("代理人不能是本人")
+    if is_admin(principal):
+        return
     if same_group(principal, agent):
         return
     if any(a.id == agent.id for a in ancestors(db, principal)):

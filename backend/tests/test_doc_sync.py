@@ -177,3 +177,106 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
     reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["updated"] == 0 and "已关账" in st["errors"][0]
+
+
+def test_last_result_excludes_error_details_and_keeps_watermark_on_all_errors(org, ref, reader):
+    """大批量单据同步报错时，job_run.last_result 只存汇总计数（不写错误列表，防撑爆 TEXT），且全部失败不推进水位。"""
+    reader.rows = [_ll(f"QTCK-ERR-{i:04d}", "", [{"material_code": "NOPE", "qty": 1}]) for i in range(1500)]
+    st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
+    assert st["fetched"] == 1500 and st["created"] == 0 and st["error_count"] == 1500
+    status = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
+    assert "errors" not in status["last_result"] and status["last_result"]["error_count"] == 1500
+    assert status["watermark"] is None  # 全部失败，不推进水位，物料补齐后下次仍能全量补拉
+    keeper_todos = [t for t in org.ok(org.get("keeper", "/api/todos")) if t["kind"] == "SYNC_FAIL"]
+    assert len(keeper_todos) == 1 and "1500 张" in keeper_todos[0]["title"]
+
+
+def test_tick_syncs_materials_before_docs(org, reader, k3_on, monkeypatch):
+    from app.models import Material
+    from app.services import jobs, master_sync
+
+    with dbmod.SessionLocal() as db:
+        db.query(Material).delete()
+        db.commit()
+
+    # 每日首次 tick 先同步物料再同步单据，单据一次即可入库
+    class FakeMatReader:
+        def fetch_materials(self, since=None):
+            return [{"code": "M-NEW", "name": "新物料", "spec": "", "unit": "米", "category": None,
+                     "erp_id": 1, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)}]
+
+    monkeypatch.setattr(master_sync, "make_reader", lambda: FakeMatReader())
+    reader.rows = [_ll("QTCK-FIRST", "", [{"material_code": "M-NEW", "qty": 5}])]
+    with dbmod.SessionLocal() as db:
+        tk = jobs.tick(db)
+        db.commit()
+    assert tk["daily"]["material_sync"]["created"] == 1
+    assert tk["quarter_hour"]["doc_sync"]["created"] == 1 and tk["quarter_hour"]["doc_sync"]["error_count"] == 0
+
+
+def test_doc_sync_auto_backfills_missing_and_forbidden_materials_on_empty_db(org, ref, monkeypatch):
+    """空库或白天新增物料场景：直接同步领料单时自动按缺失编码回查金蝶补齐物料（含已禁用历史物料，建入后置停用）。"""
+    from app.models import Material
+
+    with dbmod.SessionLocal() as db:
+        db.query(Material).delete()
+        db.commit()
+
+    class BackfillReader:
+        def __init__(self):
+            self.code_calls = []
+
+        def fetch_docs(self, since=None):
+            return [
+                _ll("QTCK-AUTO-1", "", [{"material_code": "M-FRESH", "qty": 10}, {"material_code": "M-OLD-DIS", "qty": 2}]),
+                _ll("QTCK-AUTO-2", "", [{"material_code": "M-FRESH", "qty": 5}]),
+            ]
+
+        def fetch_materials_by_codes(self, codes):
+            self.code_calls.append(codes)
+            return [
+                {"code": "M-FRESH", "name": "当日新物料", "spec": "S1", "unit": "米", "category": "光缆",
+                 "erp_id": 101, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)},
+                {"code": "M-OLD-DIS", "name": "已禁用老物料", "spec": "S2", "unit": "个", "category": "旧料",
+                 "erp_id": 102, "forbidden": True, "modified_at": datetime(2026, 11, 1, 8, 0)},
+            ]
+
+    r = BackfillReader()
+    monkeypatch.setattr(doc_sync, "make_reader", lambda: r)
+    st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
+    assert (st["fetched"], st["created"], st["error_count"], st["materials_created"]) == (2, 2, 0, 2)
+    assert r.code_calls == [["M-FRESH", "M-OLD-DIS"]]
+
+    with dbmod.SessionLocal() as db:
+        fresh = db.scalar(select(Material).where(Material.code == "M-FRESH"))
+        dis = db.scalar(select(Material).where(Material.code == "M-OLD-DIS"))
+        assert fresh is not None and fresh.active is True
+        assert dis is not None and dis.active is False  # 已禁用物料保留单据引用，但不能新申请
+
+    # 已禁用物料仍不允许新建申请
+    res = org.post("a1", "/api/requisitions", {
+        "project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "测试禁用料",
+        "expected_return": "2026-11-20", "items": [{"material_id": dis.id, "qty": 1}],
+    })
+    assert res.status_code == 400 and "禁用" in res.json()["detail"]
+
+
+def test_partial_failure_watermark_does_not_skip_failed_doc(org, ref, reader):
+    """同批次部分成功、部分失败时，水位不越过最早的失败单据；问题解决后下一次增量能自动补回。"""
+    reader.rows = [
+        _ll("QTCK-OK-1", "", [{"material_code": "M-CABLE", "qty": 1}], modified=datetime(2026, 11, 2, 9, 0)),
+        _ll("QTCK-BAD", "", [{"material_code": "M-LATER", "qty": 2}], modified=datetime(2026, 11, 2, 9, 10)),
+        _ll("QTCK-OK-2", "", [{"material_code": "M-CABLE", "qty": 3}], modified=datetime(2026, 11, 2, 9, 40)),
+    ]
+    st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
+    assert (st["created"], st["error_count"]) == (2, 1)
+    # 水位停在最早失败单之前（09:00），绝不越过 09:10 跳到 09:40
+    status = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
+    assert status["watermark"] == "2026-11-02T09:00:00"
+
+    # 补齐物料后再次增量同步：since = 08:50，自动覆盖 09:10 的失败单并把水位推进到 09:40
+    org.ok(org.post("admin", "/api/materials", {"code": "M-LATER", "name": "后补物料", "unit": "个"}))
+    st2 = org.ok(org.post("keeper", "/api/erp/docs/sync"))
+    assert (st2["created"], st2["error_count"]) == (1, 0)
+    assert reader.calls[1] == datetime(2026, 11, 2, 8, 50)
+    assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["watermark"] == "2026-11-02T09:40:00"

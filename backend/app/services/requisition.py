@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..errors import BizError, forbid
 from ..models import LedgerLine, Material, MaterialCode, Project, ReqItem, Requisition, User
-from ..perms import active_delegates, default_approver, has_role, proxy_check
+from ..perms import active_delegates, default_approver, has_role, is_admin, proxy_check
 from . import wms
 from .common import (D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, new_no, notify,
                      users_with_role)
@@ -82,20 +82,22 @@ def _push_approval(db: Session, req: Requisition, approver_id: int) -> None:
 
 def approver_capacity(db: Session, op: User, req: Requisition) -> str | None:
     if op.id == req.user_id:
-        return None
+        return "ADMIN" if is_admin(op) else None
     if op.id == req.approver_id:
         return "SELF"
     if op.id in active_delegates(db, req.approver_id):
         return "DELEGATE"
     if req.escalated_to_id and op.id == req.escalated_to_id:
         return "ESCALATED"
+    if is_admin(op):
+        return "ADMIN"
     return None
 
 
 def decide(db: Session, op: User, req: Requisition, approve: bool, note: str | None) -> Requisition:
     if req.status != "PENDING":
         raise BizError("该申请已处理")
-    if op.id == req.user_id:
+    if op.id == req.user_id and not is_admin(op):
         raise forbid("不能审核自己的申请")
     cap = approver_capacity(db, op, req)
     if not cap:
@@ -135,7 +137,7 @@ def close_issue_if_done(db: Session, req: Requisition) -> None:
 
 def can_cancel(db: Session, op: User, req: Requisition) -> bool:
     if req.status == "PENDING":
-        return op.id in (req.user_id, req.created_by)
+        return op.id in (req.user_id, req.created_by) or is_admin(op)
     if req.status == "APPROVED" and not issue_done(db, req):
         # 审核通过、还没开够的申请：本人、代申请人、领料专员、管理员可撤回剩余未开单部分（离职 / 调岗前清理用）
         return op.id in (req.user_id, req.created_by) or has_role(op, "KEEPER", "ADMIN")

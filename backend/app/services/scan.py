@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..errors import BizError
 from ..models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Requisition, User
-from ..perms import can_view_line
+from ..perms import can_view_line, is_admin
 from . import ledger, wms
 from .common import D, qs
 
@@ -22,7 +22,7 @@ def _brief(db: Session, viewer: User, line: LedgerLine, c) -> dict:
     from ..api.serial import line_out
 
     d = line_out(db, line, viewer, c)
-    d["can_sign"] = (not line.signed) and line.holder_id == viewer.id and not line.locked and not line.voided
+    d["can_sign"] = (not line.signed) and (line.holder_id == viewer.id or is_admin(viewer)) and not line.locked and not line.voided
     return d
 
 
@@ -117,9 +117,13 @@ def _wms(db: Session, viewer: User, bc) -> dict:
     info = {**bc.as_dict(), "code": bc.barcode, "material": m.name if m else None}
     cands = []
     if m is not None and bc.status == wms.OUTBOUND:
-        lines = list(db.scalars(select(LedgerLine).where(LedgerLine.material_id == m.id, LedgerLine.voided.is_(False),
-                                                         LedgerLine.holder_id == viewer.id,
-                                                         LedgerLine.signed.is_(False)).order_by(LedgerLine.id)))
+        q = select(LedgerLine).where(LedgerLine.material_id == m.id, LedgerLine.voided.is_(False),
+                                     LedgerLine.signed.is_(False))
+        if is_admin(viewer):
+            q = q.order_by(LedgerLine.holder_id != viewer.id, LedgerLine.id)
+        else:
+            q = q.where(LedgerLine.holder_id == viewer.id).order_by(LedgerLine.id)
+        lines = list(db.scalars(q))
         if bc.out_doc_no:
             docs = {l.id: db.scalar(select(ErpDoc.no).join(ErpLine).where(ErpLine.id == l.erp_line_id))
                     for l in lines if l.erp_line_id}

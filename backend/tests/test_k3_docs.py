@@ -187,3 +187,65 @@ def test_pulled_customer_supplied_ll_creates_line(org, ref):
     org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
     org.ok(org.post("keeper", "/api/recon/run"))
     assert not [d for d in org.ok(org.get("fin", "/api/recon/diffs")) if d["diff"] != "0"]
+
+
+def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_backfill(org):
+    """K3CloudReader 按编码补查物料：优先查当前组织，未命中的不限组织补查，并能在空物料库下一次性拉通领料单与按单取单。"""
+    from app import db as dbmod
+    from app.models import Material
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "LoginByAppSecret" in request.url.path:
+            return httpx.Response(200, json={"LoginResultType": 1, "KDSVCSessionId": "sid-1"})
+        q = json.loads(body["parameters"][0])
+        seen.append(q)
+        if q["FormId"] == "STK_MisDelivery":
+            return httpx.Response(200, json=[
+                _out("QTCK-BK-001", 1, "MAT-ORG100", 5.0, note="", modified="2026-11-02T09:00:00"),
+                _out("QTCK-BK-001", 2, "MAT-SHARED", 2.0, note="", modified="2026-11-02T09:00:00"),
+            ])
+        if q["FormId"] == "STK_MISCELLANEOUS":
+            return httpx.Response(200, json=[_in("QTRK-BK-001", 1, "MAT-RET-DIS", 3.0)])
+        if q["FormId"] == "BD_MATERIAL":
+            f = q["FilterString"]
+            if "FUseOrgId.FNumber='100'" in f:
+                rows = []
+                if "'MAT-ORG100'" in f:
+                    rows.append([1001, "MAT-ORG100", "本组织物料", "S1", "米", "光缆", "C", "A", "2026-11-01T10:00:00"])
+                if "'MAT-RET-DIS'" in f:
+                    rows.append([1003, "MAT-RET-DIS", "退料禁用料", "S3", "个", "散件", "C", "B", "2026-11-01T10:00:00"])
+                return httpx.Response(200, json=rows)
+            if "'MAT-SHARED'" in f:
+                return httpx.Response(200, json=[
+                    [1002, "MAT-SHARED", "跨组织物料", "S2", "套", "共享", "C", "A", "2026-11-01T10:00:00"]
+                ])
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json=[])
+
+    with dbmod.SessionLocal() as db:
+        db.query(Material).delete()
+        db.commit()
+
+    seen = []
+    client = k3cloud.K3Client("http://k3.test/k3cloud/", "acct", "user", "app", "secret",
+                              transport=httpx.MockTransport(handler))
+    reader = k3cloud.K3CloudReader(client, use_org="100")
+
+    with dbmod.SessionLocal() as db:
+        stats = doc_sync.sync_docs(db, reader=reader)
+        ret_doc = doc_sync.fetch_one(db, "QTRK-BK-001", "TL", reader=reader)
+        db.commit()
+
+    assert (stats["created"], stats["error_count"], stats["materials_created"]) == (1, 0, 2)
+    assert ret_doc.no == "QTRK-BK-001" and len(ret_doc.lines) == 1
+    mat_queries = [q["FilterString"] for q in seen if q["FormId"] == "BD_MATERIAL"]
+    assert any("FUseOrgId.FNumber='100'" in f and "'MAT-ORG100'" in f and "'MAT-SHARED'" in f for f in mat_queries)
+    assert any("FUseOrgId" not in f and "'MAT-SHARED'" in f for f in mat_queries)  # 跨组织回查兜底
+    with dbmod.SessionLocal() as db:
+        from sqlalchemy import select
+
+        mats = {m.code: m for m in db.scalars(select(Material))}
+        assert mats["MAT-ORG100"].active is True
+        assert mats["MAT-SHARED"].active is True
+        assert mats["MAT-RET-DIS"].active is False

@@ -16,7 +16,7 @@
         <el-descriptions-item label="明细备注" :span="3">{{ r.remark }}</el-descriptions-item>
         <el-descriptions-item label="审核人">{{ r.approver }}<span v-if="r.escalated_to" class="muted">（已升级至 {{ r.escalated_to }}）</span></el-descriptions-item>
         <el-descriptions-item label="审核结果" :span="2">
-          <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
+          <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ADMIN: '（管理员）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
           <span v-else class="muted">待审核</span>
         </el-descriptions-item>
       </el-descriptions>

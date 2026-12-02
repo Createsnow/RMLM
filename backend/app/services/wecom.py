@@ -1,9 +1,9 @@
-"""企业微信对接：身份登录、通讯录同步、消息推送。
+"""企业微信对接：身份登录、通讯录目录同步与点选开通、消息推送。
 
-按业务蓝图，企微承担四件事：
+按业务方案，企微承担四件事：
 1. 身份登录：手机端用网页授权（snsapi_base）免密登录，经手人身份以企微 UserID 为准；
 2. 入口：应用主页设为 {RMLM_PUBLIC_URL}/，挂在企微工作台；点开就是 RMLM 网页（手机 / 电脑企微都可用），前端按屏幕宽度自动选界面；
-3. 通讯录：精准白名单同步——仅同步本系统已开通账号的姓名、职务、直属上级与离职状态，绝不自动扩员（离职且名下有结存的先派待办）；
+3. 通讯录：同步可见范围的部门树与成员目录到缓存表（wecom_dept / wecom_member），由管理员在「从企微开通」中按部门或搜索点选开通系统账号，绝不自动扩员；同步时同时核对已开通账号的姓名、工号、职务、直属上级与离职状态（离职且名下有结存的先派待办）；
 4. 消息推送：每条站内待办同时推送一条企微应用消息（文本卡片），点开直达对应页面。
 
 推送不影响业务：站内待办是准；推送失败最多重试 3 次，之后放弃并标记 FAIL。
@@ -25,7 +25,9 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..config import settings
 from ..errors import BizError
-from ..models import JobRun, LedgerLine, Todo, User
+from ..models import JobRun, LedgerLine, Todo, User, WeComDept, WeComMember
+from ..perms import ROLES
+from ..security import hash_password
 from . import ledger
 from .common import add_todo, close_todos, users_with_role
 
@@ -35,9 +37,16 @@ JOB = "wecom_contacts"
 MAX_TRIES = 3
 TOKEN_ERRORS = {40014, 42001}  # access_token 无效 / 过期
 API_FORBIDDEN = 48002  # 该 Secret 无权调用此接口
-NO_PRIVILEGE = 60011  # 无权读取该成员（通常因不在应用可见范围内）
+DEPT_NOT_FOUND = 60003  # 部门不存在
+NO_PRIVILEGE = 60011  # 无权读取该成员或部门（通常因不在应用可见范围内）
+IP_NOT_ALLOWED = 60020  # 调用出口 IP 不在企微自建应用的企业可信 IP 白名单内
 USER_NOT_FOUND = 60111  # 成员在企业微信中不存在（已删除）
 STATUS_ACTIVE, STATUS_DISABLED, STATUS_UNACTIVATED, STATUS_QUIT = 1, 2, 4, 5
+ACTIVE_STATUSES = (STATUS_ACTIVE, STATUS_UNACTIVATED)
+DEFAULT_EMP_NO_ATTRS = (
+    "工号", "员工工号", "员工编号", "人员编号", "编号",
+    "emp_no", "employee_no", "employeeid", "job_number",
+)
 
 
 class WeComError(RuntimeError):
@@ -59,7 +68,8 @@ class WeComClient:
         self.secret = secret or settings.wecom_secret
         self.contact_secret = contact_secret or settings.wecom_contact_secret or self.secret
         self.base = (base or settings.wecom_api_base).rstrip("/")
-        self.http = httpx.Client(timeout=15, transport=transport)
+        # trust_env=False：直连企微接口，不走本机系统代理 / HTTP_PROXY（避免代理节点出口 IP 触发 60020）
+        self.http = httpx.Client(timeout=15, trust_env=False, transport=transport)
 
     def close(self) -> None:
         self.http.close()
@@ -87,7 +97,13 @@ class WeComClient:
             raise WeComError("企业微信返回的不是 JSON") from e
         code = data.get("errcode", 0)
         if code:
-            raise WeComError(f"企业微信接口错误 {code}：{data.get('errmsg')}", code)
+            errmsg = data.get("errmsg") or ""
+            if code == IP_NOT_ALLOWED:
+                raise WeComError(
+                    f"企业微信接口错误 {code}：{errmsg}（请在企微管理后台将该出口 IP 加入自建应用「企业可信 IP」，并确认运行环境未开启全局代理/VPN）",
+                    code,
+                )
+            raise WeComError(f"企业微信接口错误 {code}：{errmsg}", code)
         return data
 
     def call(self, method: str, path: str, secret: str, params: dict | None = None, body: dict | None = None) -> dict:
@@ -116,7 +132,105 @@ class WeComClient:
             raise WeComError("不是本企业成员，无法登录")
         return uid
 
-    # -- 通讯录（只读；有通讯录同步 Secret 用它，没有用应用 Secret）--
+    # -- 通讯录（只读；应用可见范围 / 部门树 / 成员详情优先用应用 Secret，兼容通讯录同步 Secret）--
+    def agent_scope(self) -> tuple[list[str], list[int], list[int]]:
+        """获取自建应用的可见范围：(单独授权的 userid 列表, 部门 ID 列表, 标签 ID 列表)。"""
+        data = self.call("GET", "/cgi-bin/agent/get", self.secret, params={"agentid": self.agent_id})
+        users = [row["userid"] for row in (data.get("allow_userinfos") or {}).get("user", []) if row.get("userid")]
+        parties = [int(p) for p in (data.get("allow_partys") or {}).get("partyid", []) if str(p).isdigit()]
+        tags = [int(t) for t in (data.get("allow_tags") or {}).get("tagid", []) if str(t).isdigit()]
+        return list(dict.fromkeys(users)), list(dict.fromkeys(parties)), list(dict.fromkeys(tags))
+
+    @staticmethod
+    def _norm_dept(d: dict) -> dict:
+        did = int(d["id"])
+        return {
+            "id": did,
+            "name": (d.get("name") or "").strip() or f"部门 {did}",
+            "parentid": int(d.get("parentid") or 0),
+            "order": int(d.get("order") or 0),
+        }
+
+    def get_department(self, dept_id: int) -> dict | None:
+        """获取单个部门详情；无权读取或不存在时返回 None。"""
+        secrets_to_try = [self.secret] if self.contact_secret == self.secret else [self.secret, self.contact_secret]
+        for idx, sec in enumerate(secrets_to_try):
+            try:
+                data = self.call("GET", "/cgi-bin/department/get", sec, params={"id": dept_id})
+            except WeComError as e:
+                if e.code == DEPT_NOT_FOUND:
+                    return None
+                if e.code in (NO_PRIVILEGE, API_FORBIDDEN):
+                    if idx + 1 < len(secrets_to_try):
+                        continue
+                    return None
+                raise
+            d = data.get("department")
+            return self._norm_dept(d) if isinstance(d, dict) and d.get("id") is not None else None
+        return None
+
+    def list_departments(self, root: int | None = None) -> list[dict]:
+        """获取指定部门（含子部门）详情列表；department/list 受限时自动退回 simplelist + department/get。"""
+        params = {"id": root} if root is not None else {}
+        try:
+            data = self.call("GET", "/cgi-bin/department/list", self.secret, params=params)
+            rows = [self._norm_dept(d) for d in data.get("department", []) if d.get("id") is not None]
+            if rows:
+                return rows
+        except WeComError as e:
+            if e.code not in (API_FORBIDDEN, NO_PRIVILEGE):
+                raise
+        try:
+            sdata = self.call("GET", "/cgi-bin/department/simplelist", self.contact_secret, params=params)
+        except WeComError as e:
+            if e.code in (API_FORBIDDEN, NO_PRIVILEGE):
+                return []
+            raise
+        out: list[dict] = []
+        for row in sdata.get("department_id", []):
+            if row.get("id") is None:
+                continue
+            did = int(row["id"])
+            detail = self.get_department(did)
+            if detail:
+                out.append(detail)
+            else:
+                out.append({
+                    "id": did,
+                    "name": f"部门 {did}",
+                    "parentid": int(row.get("parentid") or 0),
+                    "order": int(row.get("order") or 0),
+                })
+        return out
+
+    def department_users(self, dept_id: int) -> list[dict]:
+        """获取单个部门的成员详情列表（不递归子部门）；user/list 受限时退回 simplelist + user/get。"""
+        try:
+            data = self.call("GET", "/cgi-bin/user/list", self.secret,
+                             params={"department_id": dept_id, "fetch_child": 0})
+            return [row for row in data.get("userlist", []) if row.get("userid")]
+        except WeComError as e:
+            if e.code == NO_PRIVILEGE:
+                return []
+            if e.code != API_FORBIDDEN:
+                raise
+        try:
+            sdata = self.call("GET", "/cgi-bin/user/simplelist", self.contact_secret,
+                              params={"department_id": dept_id})
+        except WeComError as e:
+            if e.code == NO_PRIVILEGE:
+                return []
+            raise
+        out: list[dict] = []
+        for row in sdata.get("userlist", []):
+            uid = row.get("userid")
+            if not uid:
+                continue
+            flag, info = _fetch_user(self, uid)
+            if flag == "OK" and info is not None:
+                out.append(info)
+        return out
+
     def department_ids(self, root: int) -> set[int]:
         data = self.call("GET", "/cgi-bin/department/simplelist", self.contact_secret, params={"id": root})
         return {int(d["id"]) for d in data.get("department_id", [])} | {root}
@@ -198,7 +312,11 @@ def login_url(next_path: str, request_base: str = "") -> dict:
         next_path = "/"
     state = secrets.token_urlsafe(12)
     redirect = f"{public_base(request_base)}/login?next={quote(next_path, safe='/')}"
-    return {"url": make_client().authorize_url(redirect, state), "state": state}
+    client = make_client()
+    try:
+        return {"url": client.authorize_url(redirect, state), "state": state}
+    finally:
+        client.close()
 
 
 def login_by_code(db: Session, code: str) -> User:
@@ -207,6 +325,8 @@ def login_by_code(db: Session, code: str) -> User:
         userid = client.user_by_code(code)
     except WeComError as e:
         raise BizError(f"企业微信登录失败：{e}", 401)
+    finally:
+        client.close()
     u = db.scalar(select(User).where(User.wecom_userid == userid))
     if not u or not u.active:
         raise BizError(f"企业微信账号 {userid} 尚未开通研发物料管家，请联系管理员", 401)
@@ -388,27 +508,192 @@ def _fetch_user(client: WeComClient, uid: str) -> tuple[str, dict | None]:
         raise
 
 
-def _collect_whitelist_candidates(client: WeComClient, dept_ids: list[int], tag_ids: list[int],
-                                  exclude: set[str]) -> list[str]:
-    """仅从显式配置的小范围部门 / 标签中读取候选 UserID（用于绑定未填 UserID 的已有白名单账号）。"""
-    depts: set[int] = set()
-    uids: list[str] = []
-    for tid in tag_ids:
-        t_users, t_parties = client.tag_users(tid)
-        uids.extend(t_users)
-        for pid in t_parties:
-            depts |= client.department_ids(pid)
-    for did in dept_ids:
-        depts |= client.department_ids(did)
-    if depts:
-        uids.extend(client.user_ids(depts))
-    return [uid for uid in dict.fromkeys(uids) if uid not in exclude]
+def extract_emp_no(info: dict) -> str | None:
+    """从企微成员详情中提取工号：优先匹配 extattr.attrs（其次 external_profile.external_attr）里的自定义字段。"""
+    raw_attrs: list = []
+    ext = info.get("extattr")
+    if isinstance(ext, dict) and isinstance(ext.get("attrs"), list):
+        raw_attrs.extend(ext["attrs"])
+    eprof = info.get("external_profile")
+    if isinstance(eprof, dict) and isinstance(eprof.get("external_attr"), list):
+        raw_attrs.extend(eprof["external_attr"])
+    if not raw_attrs:
+        return None
+
+    custom = [x.strip().lower() for x in settings.wecom_emp_no_attr.split(",") if x.strip()]
+    wanted = custom + [x.lower() for x in DEFAULT_EMP_NO_ATTRS]
+
+    def _val(attr: dict) -> str:
+        if attr.get("type") not in (None, 0):
+            return ""
+        text_obj = attr.get("text")
+        v = text_obj.get("value") if isinstance(text_obj, dict) else None
+        if not v:
+            v = attr.get("value")
+        return str(v).strip() if v is not None else ""
+
+    by_name: dict[str, str] = {}
+    for attr in raw_attrs:
+        if not isinstance(attr, dict):
+            continue
+        k = str(attr.get("name") or "").strip().lower()
+        v = _val(attr)
+        if k and v and k not in by_name:
+            by_name[k] = v
+    for w in wanted:
+        if w in by_name:
+            return by_name[w][:32]
+    for k, v in by_name.items():
+        if "工号" in k:
+            return v[:32]
+    return None
 
 
-def _bind_unbound_users(client: WeComClient, users: list[User], infos: dict[str, dict],
-                        used_wx: set[str]) -> int:
+def _collect_directory(client: WeComClient) -> tuple[dict[int, dict], dict[str, dict], bool]:
+    """拉取企微可见范围内的部门树与成员详情。
+
+    - 若 .env 显式配置了 WECOM_SYNC_DEPTS / WECOM_SYNC_TAGS，则按该白名单范围拉取；
+    - 否则自动调用 agent/get 读取自建应用后台配置的「可见范围」（部门 / 标签 / 成员）。
+    返回 (dept_map, member_map, scope_empty)。
+    """
+    if settings.wecom_sync_depts or settings.wecom_sync_tags:
+        scope_users: list[str] = []
+        scope_depts: list[int] = list(settings.wecom_sync_depts)
+        scope_tags: list[int] = list(settings.wecom_sync_tags)
+    else:
+        scope_users, scope_depts, scope_tags = client.agent_scope()
+
+    for tid in scope_tags:
+        try:
+            t_users, t_parties = client.tag_users(tid)
+        except WeComError as e:
+            if e.code == NO_PRIVILEGE:
+                log.warning("wecom tag/get %s skipped (60011)", tid)
+                continue
+            raise
+        scope_users.extend(t_users)
+        scope_depts.extend(t_parties)
+
+    scope_users = list(dict.fromkeys(scope_users))
+    scope_depts = list(dict.fromkeys(scope_depts))
+    if not scope_depts and not scope_users:
+        return {}, {}, True
+
+    dept_map: dict[int, dict] = {}
+    for did in scope_depts:
+        try:
+            rows = client.list_departments(did)
+        except WeComError as e:
+            if e.code == NO_PRIVILEGE:
+                log.warning("wecom list_departments %s skipped (60011)", did)
+                continue
+            raise
+        for d in rows:
+            cur = dept_map.get(d["id"])
+            if cur is None or (cur["name"].startswith("部门 ") and not d["name"].startswith("部门 ")):
+                dept_map[d["id"]] = d
+        if did not in dept_map:
+            single = client.get_department(did)
+            if single:
+                dept_map[did] = single
+
+    member_map: dict[str, dict] = {}
+    for did in sorted(set(dept_map) | set(scope_depts)):
+        rows = client.department_users(did)
+        if rows and did not in dept_map:
+            dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
+        for raw in rows:
+            uid = (raw.get("userid") or "").strip()
+            if not uid:
+                continue
+            if uid not in member_map:
+                info = dict(raw)
+                if not info.get("department"):
+                    info["department"] = [did]
+                member_map[uid] = info
+            else:
+                depts = [int(x) for x in (member_map[uid].get("department") or []) if str(x).isdigit()]
+                if did not in depts:
+                    depts.append(did)
+                    member_map[uid]["department"] = depts
+
+    for uid in scope_users:
+        if uid in member_map:
+            continue
+        flag, info = _fetch_user(client, uid)
+        if flag != "OK" or info is None:
+            continue
+        member_map[uid] = info
+        for d in info.get("department") or []:
+            if str(d).isdigit() and int(d) not in dept_map:
+                detail = client.get_department(int(d))
+                if detail:
+                    dept_map[detail["id"]] = detail
+
+    return dept_map, member_map, False
+
+
+def _save_directory_cache(db: Session, dept_map: dict[int, dict], member_map: dict[str, dict],
+                          replace_scope: bool) -> None:
+    """将企微可见范围的部门树与成员目录写入缓存表（绝不自动新建系统账号）。"""
+    now = clock.now()
+    existing_depts = {d.id: d for d in db.scalars(select(WeComDept))}
+    for did, d in dept_map.items():
+        row = existing_depts.get(did)
+        if row is None:
+            db.add(WeComDept(id=did, name=d["name"][:128], parent_id=d["parentid"],
+                             sort_order=d["order"], synced_at=now))
+        else:
+            row.name = d["name"][:128]
+            row.parent_id = d["parentid"]
+            row.sort_order = d["order"]
+            row.synced_at = now
+    if replace_scope:
+        for did, row in existing_depts.items():
+            if did not in dept_map:
+                db.delete(row)
+
+    existing_members = {m.userid: m for m in db.scalars(select(WeComMember))}
+    for uid, info in member_map.items():
+        name = (info.get("name") or "").strip() or uid
+        emp_no = extract_emp_no(info)
+        pos = (info.get("position") or "").strip()[:64] or None
+        email = (info.get("biz_mail") or info.get("email") or "").strip()[:128] or None
+        dept_ids = list(dict.fromkeys(int(x) for x in (info.get("department") or []) if str(x).isdigit()))
+        raw_main = info.get("main_department")
+        main_dept = int(raw_main) if str(raw_main or "").isdigit() and int(raw_main) > 0 else (
+            dept_ids[0] if dept_ids else None)
+        leaders = [x for x in (info.get("direct_leader") or []) if x and x != uid]
+        leader = leaders[0][:64] if leaders else None
+        st = int(info.get("status") or STATUS_ACTIVE)
+        row = existing_members.get(uid)
+        if row is None:
+            db.add(WeComMember(userid=uid[:64], name=name[:64], emp_no=emp_no, position=pos, email=email,
+                               main_dept_id=main_dept, dept_ids=dept_ids, direct_leader=leader,
+                               status=st, in_scope=True, synced_at=now))
+        else:
+            row.name = name[:64]
+            if emp_no is not None:
+                row.emp_no = emp_no
+            row.position = pos
+            if email is not None:
+                row.email = email
+            row.main_dept_id = main_dept
+            row.dept_ids = dept_ids
+            row.direct_leader = leader
+            row.status = st
+            row.in_scope = True
+            row.synced_at = now
+    if replace_scope:
+        for uid, row in existing_members.items():
+            if uid not in member_map:
+                row.in_scope = False
+    db.flush()
+
+
+def _bind_unbound_from_infos(users: list[User], dir_infos: dict[str, dict], used_wx: set[str]) -> int:
     """按唯一姓名自动绑定系统里已开通但尚未填企微 UserID 的账号；绝不自动新建账号。"""
-    if not (settings.wecom_sync_depts or settings.wecom_sync_tags):
+    if not dir_infos:
         return 0
     name_count: dict[str, int] = {}
     for u in users:
@@ -418,17 +703,12 @@ def _bind_unbound_users(client: WeComClient, users: list[User], infos: dict[str,
     if not by_name:
         return 0
 
-    cand_uids = _collect_whitelist_candidates(client, settings.wecom_sync_depts, settings.wecom_sync_tags, used_wx)
-    if not cand_uids:
-        return 0
-
     candidates: list[tuple[str, dict, str]] = []
     wx_name_count: dict[str, int] = {}
-    for uid in cand_uids:
-        flag, info = _fetch_user(client, uid)
-        if flag != "OK" or info is None:
+    for uid, info in dir_infos.items():
+        if uid in used_wx:
             continue
-        if int(info.get("status") or STATUS_ACTIVE) not in (STATUS_ACTIVE, STATUS_UNACTIVATED):
+        if int(info.get("status") or STATUS_ACTIVE) not in ACTIVE_STATUSES:
             continue
         name = (info.get("name") or "").strip()
         if name:
@@ -442,7 +722,6 @@ def _bind_unbound_users(client: WeComClient, users: list[User], infos: dict[str,
         u = by_name.pop(name)
         u.wecom_userid = uid
         used_wx.add(uid)
-        infos[uid] = info
         bound += 1
     return bound
 
@@ -454,17 +733,19 @@ def _is_gone(uid: str, info: dict | None, deleted_uids: set[str]) -> bool:
 
 
 def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
-    """精准白名单同步：仅同步本系统已开通账号的企微信息与离职状态，绝不自动扩员。
+    """同步企微通讯录目录缓存 + 核对已开通账号（绝不自动新建系统账号）。
 
-    - 默认不扫描全公司部门，只按系统内启用且已填企微 UserID 的账号逐个向企微核对（姓名、岗位、直属上级、在职状态）；
-    - 若额外配置了 WECOM_SYNC_DEPTS / WECOM_SYNC_TAGS 白名单，同步时会对系统里尚未填 UserID 的已有账号按唯一姓名自动绑定；
-    - 直属上级仅在“该上级也已在本系统开通且未离职、且不形成环路”时更新；
-    - 仅当企微明确返回禁用/离职（status 2/5）或账号已删除（60111）时触发离职清零检查；
-      返回无权读取（60011）时只跳过并提醒管理员，不误判为离职停用。
+    1. 自动按企微自建应用的「可见范围」（或 .env 显式配置的 WECOM_SYNC_DEPTS / WECOM_SYNC_TAGS）
+       拉取部门架构与成员目录（含姓名、工号、岗位、直属上级）写入缓存表，供管理员按部门/搜索点选开通；
+    2. 系统里已开通但未填企微 UserID 的账号，按唯一姓名自动绑定；
+    3. 所有已开通且已绑定企微 UserID 的账号，核对更新姓名、岗位、工号、直属上级与离职状态；
+    4. 仅当企微明确返回禁用/离职（status 2/5）或账号已删除（60111）时触发离职清零检查；
+       返回无权读取（60011）时只跳过并提醒管理员，不误判为离职停用。
     """
     own = client is None
     client = client or make_client()
-    stats: dict = {"checked": 0, "bound": 0, "updated": 0, "manager_set": 0, "deactivated": 0,
+    stats: dict = {"depts": 0, "members": 0, "scope_empty": False,
+                   "checked": 0, "bound": 0, "updated": 0, "manager_set": 0, "deactivated": 0,
                    "blocked": 0, "skipped": 0, "out_of_scope": []}
     users = list(db.scalars(select(User)))
     used_wx = {u.wecom_userid for u in users if u.wecom_userid}
@@ -473,7 +754,15 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
     no_priv: list[User] = []
 
     try:
-        stats["bound"] = _bind_unbound_users(client, users, infos, used_wx)
+        dept_map, dir_infos, scope_empty = _collect_directory(client)
+        stats["depts"] = len(dept_map)
+        stats["members"] = len(dir_infos)
+        stats["scope_empty"] = scope_empty
+        if not scope_empty:
+            _save_directory_cache(db, dept_map, dir_infos, replace_scope=True)
+        infos.update(dir_infos)
+
+        stats["bound"] = _bind_unbound_from_infos(users, dir_infos, used_wx)
         targets = [u for u in users if u.active and u.wecom_userid]
         stats["checked"] = len(targets)
 
@@ -489,6 +778,9 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
                 continue
             if flag == "NOT_FOUND":
                 deleted_uids.add(uid)
+                cached = db.get(WeComMember, uid)
+                if cached:
+                    cached.status, cached.in_scope = STATUS_QUIT, False
                 continue
             assert info is not None
             infos[uid] = info
@@ -496,11 +788,14 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
                 continue
             name = (info.get("name") or "").strip()
             pos = (info.get("position") or "").strip()
+            emp_no = extract_emp_no(info)
             changed = False
             if name and u.name != name:
                 u.name, changed = name, True
             if pos and u.title != pos:
                 u.title, changed = pos, True
+            if emp_no and u.emp_no != emp_no:
+                u.emp_no, changed = emp_no, True
             stats["updated"] += int(changed)
     finally:
         if own:
@@ -565,11 +860,280 @@ def sync_contacts(db: Session, client: WeComClient | None = None) -> dict:
     return stats
 
 
+# ------------------------------------------------------------------ 通讯录目录查询与开通账号
+def suggest_username(emp_no: str | None, userid: str, taken: set[str]) -> str:
+    """为企微成员生成默认系统登录账号：优先工号，其次企微 UserID；冲突时自动加序号。"""
+    candidates = [x.strip() for x in (emp_no or "", userid or "") if x and x.strip()]
+    base = candidates[0] if candidates else "user"
+    for cand in candidates:
+        if cand not in taken:
+            return cand[:64]
+    i = 2
+    while True:
+        cand = f"{base[:58]}_{i}"
+        if cand not in taken:
+            return cand
+        i += 1
+
+
+def link_subordinates(db: Session, leader: User) -> int:
+    """当某位上级新开通（或新绑定企微账号）时，自动回连此前已开通但尚未设置直属上级的企微下属。"""
+    if not leader.active or not leader.wecom_userid:
+        return 0
+    sub_wx = list(db.scalars(select(WeComMember.userid).where(WeComMember.direct_leader == leader.wecom_userid)))
+    if not sub_wx:
+        return 0
+    subs = list(db.scalars(select(User).where(
+        User.active.is_(True), User.manager_id.is_(None), User.wecom_userid.in_(sub_wx), User.id != leader.id)))
+    if not subs:
+        return 0
+    from .lineops import reassign_user_requests
+
+    linked = 0
+    for sub in subs:
+        if leader.id in _descendants(db, sub.id) | {sub.id}:
+            continue
+        sub.manager_id = leader.id
+        db.flush()
+        reassign_user_requests(db, sub)
+        linked += 1
+    return linked
+
+
+def _dept_descendants(depts: list[WeComDept]) -> dict[int, set[int]]:
+    children: dict[int, list[int]] = {}
+    for d in depts:
+        children.setdefault(d.parent_id, []).append(d.id)
+    memo: dict[int, set[int]] = {}
+
+    def walk(did: int, visiting: set[int]) -> set[int]:
+        if did in memo:
+            return memo[did]
+        res = {did}
+        visiting.add(did)
+        for cid in children.get(did, []):
+            if cid not in visiting:
+                res |= walk(cid, visiting)
+        visiting.discard(did)
+        memo[did] = res
+        return res
+
+    for d in depts:
+        walk(d.id, set())
+    return memo
+
+
+def directory(db: Session, dept_id: int | None = None, include_children: bool = True,
+              q: str = "", status_filter: str = "all", include_inactive: bool = False) -> dict:
+    """读取缓存的企微部门树与成员列表，并标注每个成员在 RMLM 的开通状态与直属上级匹配结果。"""
+    depts = list(db.scalars(select(WeComDept).order_by(WeComDept.sort_order.desc(), WeComDept.id.asc())))
+    dept_by_id = {d.id: d for d in depts}
+    sub_depts = _dept_descendants(depts)
+
+    all_cached = list(db.scalars(select(WeComMember).order_by(WeComMember.name.asc(), WeComMember.userid.asc())))
+    member_by_uid = {m.userid: m for m in all_cached}
+    in_scope_members = [m for m in all_cached if m.in_scope]
+
+    users = list(db.scalars(select(User)))
+    user_by_wx = {u.wecom_userid: u for u in users if u.wecom_userid}
+    taken_usernames = {u.username for u in users}
+
+    active_scope = [m for m in in_scope_members if m.status in ACTIVE_STATUSES]
+
+    def _m_depts(m: WeComMember) -> list[int]:
+        ds = [int(x) for x in (m.dept_ids or []) if str(x).isdigit()]
+        if not ds and m.main_dept_id:
+            ds = [m.main_dept_id]
+        return ds
+
+    dept_out = []
+    for d in depts:
+        scope_ids = sub_depts.get(d.id, {d.id})
+        hits = [m for m in active_scope if any(x in scope_ids for x in _m_depts(m))]
+        unbound = sum(1 for m in hits if m.userid not in user_by_wx)
+        dept_out.append({
+            "id": d.id,
+            "name": d.name,
+            "parent_id": d.parent_id,
+            "sort_order": d.sort_order,
+            "member_count": len(hits),
+            "unbound_count": unbound,
+        })
+
+    kw = (q or "").strip().lower()
+    allowed_depts = None
+    if dept_id is not None:
+        allowed_depts = sub_depts.get(dept_id, {dept_id}) if include_children else {dept_id}
+
+    members_out = []
+    for m in in_scope_members:
+        if not include_inactive and m.status not in ACTIVE_STATUSES:
+            continue
+        m_depts = _m_depts(m)
+        if allowed_depts is not None and not any(x in allowed_depts for x in m_depts):
+            continue
+        u = user_by_wx.get(m.userid)
+        provisioned = u is not None
+        if status_filter == "unbound" and provisioned:
+            continue
+        if status_filter == "bound" and not provisioned:
+            continue
+        if kw:
+            hay = " ".join(filter(None, [m.name, m.emp_no, m.userid, m.position, m.email,
+                                         u.username if u else None])).lower()
+            if kw not in hay:
+                continue
+
+        leader_uid = m.direct_leader
+        leader_user = user_by_wx.get(leader_uid) if leader_uid else None
+        leader_cached = member_by_uid.get(leader_uid) if leader_uid else None
+        leader_name = (leader_user.name if leader_user else None) or (
+            leader_cached.name if leader_cached else None) or leader_uid
+
+        members_out.append({
+            "userid": m.userid,
+            "name": m.name,
+            "emp_no": m.emp_no,
+            "position": m.position,
+            "email": m.email,
+            "main_dept_id": m.main_dept_id,
+            "dept_ids": m_depts,
+            "dept_names": [dept_by_id[x].name for x in m_depts if x in dept_by_id],
+            "direct_leader": leader_uid,
+            "direct_leader_name": leader_name,
+            "direct_leader_user_id": leader_user.id if (leader_user and leader_user.active) else None,
+            "status": m.status,
+            "provisioned": provisioned,
+            "user_id": u.id if u else None,
+            "username": u.username if u else None,
+            "user_active": u.active if u else None,
+            "suggested_username": u.username if u else suggest_username(m.emp_no, m.userid, taken_usernames),
+        })
+
+    jr = db.get(JobRun, JOB)
+    return {
+        "depts": dept_out,
+        "members": members_out,
+        "total_members": len(active_scope),
+        "unbound_total": sum(1 for m in active_scope if m.userid not in user_by_wx),
+        "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
+    }
+
+
+def provision_members(db: Session, userids: list[str], roles: list[str] | None = None,
+                      password: str | None = None, username: str | None = None,
+                      emp_no: str | None = None, title: str | None = None,
+                      manager_id: int | None = None) -> dict:
+    """从已缓存的企微通讯录中单人或批量开通系统账号，自动带入工号/岗位/UserID 并关联直属上级。"""
+    uids = list(dict.fromkeys(x.strip() for x in userids if x and x.strip()))
+    if not uids:
+        raise BizError("请先选择要开通的企微成员")
+    role_list = list(roles or ["USER"])
+    bad = [r for r in role_list if r not in ROLES]
+    if bad:
+        raise BizError(f"角色不存在：{bad}")
+    role_str = ",".join(sorted(set(role_list) | {"USER"}))
+    single = len(uids) == 1
+
+    members = {m.userid: m for m in db.scalars(select(WeComMember).where(WeComMember.userid.in_(uids)))}
+    if single and uids[0] not in members:
+        raise BizError("企微通讯录中未找到该成员，请先同步企微通讯录")
+
+    existing_users = list(db.scalars(select(User)))
+    by_wx = {u.wecom_userid: u for u in existing_users if u.wecom_userid}
+    taken_usernames = {u.username for u in existing_users}
+
+    if single and manager_id is not None:
+        mgr = db.get(User, manager_id)
+        if not mgr:
+            raise BizError("直属上级不存在")
+
+    raw_pw = (password or "").strip() or "Rmlm@123456"
+    pw_hash = hash_password(raw_pw)
+
+    created_pairs: list[tuple[User, WeComMember]] = []
+    skipped = 0
+    for uid in uids:
+        m = members.get(uid)
+        if m is None:
+            skipped += 1
+            continue
+        if uid in by_wx:
+            if single:
+                raise BizError(f"{m.name} 已开通系统账号（{by_wx[uid].username}）")
+            skipped += 1
+            continue
+        if m.status not in ACTIVE_STATUSES:
+            if single:
+                raise BizError(f"{m.name} 已在企业微信停用或离职，无法开通")
+            skipped += 1
+            continue
+
+        use_emp_no = (emp_no.strip() if single and emp_no is not None else (m.emp_no or "")).strip() or None
+        use_title = (title.strip() if single and title is not None else (m.position or "")).strip() or None
+        if single and username and username.strip():
+            use_username = username.strip()
+            if use_username in taken_usernames:
+                raise BizError("账号已存在")
+        else:
+            use_username = suggest_username(use_emp_no, m.userid, taken_usernames)
+        taken_usernames.add(use_username)
+
+        u = User(username=use_username, name=m.name, emp_no=use_emp_no, title=use_title,
+                 roles=role_str, password_hash=pw_hash, must_change_pw=False,
+                 wecom_userid=m.userid, active=True)
+        db.add(u)
+        by_wx[m.userid] = u
+        created_pairs.append((u, m))
+
+    if not created_pairs:
+        raise BizError("所选人员均已开通或不可开通")
+
+    db.flush()
+
+    # 关联直属上级（支持同批次上下级同时开通）
+    for u, m in created_pairs:
+        if single and manager_id is not None:
+            if manager_id == u.id or manager_id in _descendants(db, u.id):
+                raise BizError("直属上级不能是本人或其下属")
+            u.manager_id = manager_id
+            db.flush()
+            continue
+        if m.direct_leader:
+            leader = by_wx.get(m.direct_leader)
+            if leader and leader.active and leader.id != u.id and leader.id not in _descendants(db, u.id):
+                u.manager_id = leader.id
+                db.flush()
+
+    # 自动回连此前已开通但尚未设置直属上级的企微下属
+    linked_total = 0
+    for u, _ in created_pairs:
+        linked_total += link_subordinates(db, u)
+
+    from ..api.serial import user_out
+
+    return {
+        "created": len(created_pairs),
+        "skipped": skipped,
+        "linked_subordinates": linked_total,
+        "initial_password": raw_pw,
+        "users": [user_out(u, db) for u, _ in created_pairs],
+    }
+
+
 def status(db: Session) -> dict:
     jr = db.get(JobRun, JOB)
+    dept_count = len(list(db.scalars(select(WeComDept.id))))
+    in_scope_active = list(db.scalars(select(WeComMember.userid).where(
+        WeComMember.in_scope.is_(True), WeComMember.status.in_(ACTIVE_STATUSES))))
+    bound_wx = {x for x in db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None)))}
+    unbound_count = sum(1 for uid in in_scope_active if uid not in bound_wx)
     return {"configured": settings.wecom_enabled,
             "sync_depts": settings.wecom_sync_depts,
             "sync_tags": settings.wecom_sync_tags,
+            "dept_count": dept_count,
+            "member_count": len(in_scope_active),
+            "unbound_count": unbound_count,
             "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
             "last_result": json.loads(jr.last_result) if jr and jr.last_result else None}
 

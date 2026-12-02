@@ -33,7 +33,7 @@
       <el-alert v-if="l.lab_pending.length" type="warning" :closable="false" style="margin-top: 10px"
                 :title="`有 ${l.lab_pending.length} 次可靠性实验（D02）还没回填结论，送实验室 30 天内须回填`" />
       <div class="actions-bar">
-        <el-button v-if="l.actions.sign" type="primary" @click="op('sign')">本人签收</el-button>
+        <el-button v-if="l.actions.sign" type="primary" @click="op('sign')">{{ l.holder_id === store.user?.id ? '本人签收' : '代签收' }}</el-button>
         <el-button v-if="l.actions.confirm_transfer" type="primary" @click="decideTransfer(true)">确认接收转交</el-button>
         <el-button v-if="l.actions.confirm_transfer" @click="decideTransfer(false)">拒绝转交</el-button>
         <el-button v-if="l.actions.consume" type="primary" @click="op('consume')">使用 / 损耗</el-button>
@@ -129,6 +129,7 @@ import { computed, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { store } from '../store'
 import { STATUS_TYPE, dictName, fmtMoney } from '../utils'
 import LineOps from '../components/LineOps.vue'
 import PhotoThumbs from '../components/PhotoThumbs.vue'
@@ -168,7 +169,7 @@ function onDone(res, kind) {
 }
 async function decideTransfer(accept) {
   l.value = await api.post(`/api/transfers/${l.value.pending_transfer.id}/decide?accept=${accept}`)
-  ElMessage.success(accept ? '已接收，您现在是持有人' : '已拒绝')
+  ElMessage.success(accept ? (l.value.holder_id === store.user?.id ? '已接收，您现在是持有人' : `已确认接收，持有人变更为 ${l.value.holder}`) : '已拒绝')
 }
 async function assignTransfer() {
   l.value = await api.post(`/api/transfers/${l.value.pending_transfer.id}/assign?to_user_id=${assignTo.value}`)

@@ -9,7 +9,7 @@ from .. import clock
 from ..dicts import HOLD_DESTS, OUT_DESTS, USE_DESTS
 from ..errors import BizError, forbid
 from ..models import ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, User
-from ..perms import active_delegates, default_approver, has_role, proxy_check
+from ..perms import active_delegates, default_approver, has_role, is_admin, proxy_check
 from . import ledger, wms
 from .common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, users_with_role
 
@@ -74,7 +74,7 @@ def _sign_precheck(db: Session, line: LedgerLine, op: User) -> ErpLine | None:
     _guard(db, line, need_signed=False)
     if line.signed:
         raise BizError(f"{line.code} 已签收")
-    if op.id != line.holder_id:
+    if op.id != line.holder_id and not is_admin(op):
         raise forbid("签收必须由使用人本人操作，不允许代录")
     erp = db.get(ErpLine, line.erp_line_id) if line.erp_line_id else None
     if not erp or not erp.doc.posted:
@@ -114,7 +114,8 @@ def sign(db: Session, line: LedgerLine, op: User, photos: list[int], codes: list
             extra["barcodes"] = [b.barcode for b in scanned]
         if batch:
             extra["batch_doc"] = batch
-        _event(db, ln, "SIGN", op, qty=ln.qty, photos=photos, note=(note or "").strip() or None, extra=extra or None)
+        _event(db, ln, "SIGN", op, is_proxy=(op.id != ln.holder_id), qty=ln.qty, photos=photos,
+               note=(note or "").strip() or None, extra=extra or None)
     close_todos(db, "line", line.id, ("SIGN",))
     return lines
 
@@ -516,7 +517,7 @@ def transfer_cancel(db: Session, req: Event, op: User) -> Event:
     if req.etype != "TRANSFER_REQ" or req.status != "PENDING":
         raise BizError("该转交已处理")
     line = db.get(LedgerLine, req.line_id)
-    if op.id not in (req.operator_id, line.holder_id):
+    if op.id not in (req.operator_id, line.holder_id) and not is_admin(op):
         raise forbid("只有发起人或持有人可以撤回转交")
     req.status, req.reviewed_by, req.reviewed_at = "CANCELLED", op.id, clock.now()
     close_todos(db, "event", req.id)
@@ -528,27 +529,38 @@ def transfer_cancel(db: Session, req: Event, op: User) -> Event:
 def transfer_decide(db: Session, req: Event, op: User, accept: bool) -> Event:
     if req.etype != "TRANSFER_REQ" or req.status != "PENDING":
         raise BizError("该转交已处理")
-    if op.id != req.to_user_id:
+    if op.id != req.to_user_id and not is_admin(op):
         raise forbid("只有受让人本人可以确认")
+    if not req.to_user_id:
+        raise BizError("该外部转交尚未指派受让人，请先指派后再确认")
     line = db.get(LedgerLine, req.line_id)
     if accept:
         # 只有"接收"才改持有人、需要校验行状态；拒绝不动台账，锁定 / 作废的行也要能拒绝，免得待办一直挂着
         _guard(db, line)
         if ledger.load_one(db, line, lock=True).balance <= 0:
             raise BizError("该物料结存已为 0（发起转交后已用完或退库 / 报废），不能接收，请点「拒绝」")
+    target_id = req.to_user_id
+    proxy = op.id != target_id
     req.status = "EFFECTIVE" if accept else "REJECTED"
     req.reviewed_by, req.reviewed_at = op.id, clock.now()
     close_todos(db, "event", req.id)
+    target = db.get(User, target_id)
+    who = f"{op.name}（代 {target.name}）" if proxy else op.name
     if not accept:
-        notify(db, req.holder_id, f"{op.name} 拒绝接收转交：{line.code}", "line", line.id)
+        notify(db, req.holder_id, f"{who} 拒绝接收转交：{line.code}", "line", line.id)
+        if proxy:
+            notify(db, target_id, f"{op.name} 代您拒绝了转交：{line.code}", "line", line.id)
         return req
     old_holder = line.holder_id
-    line.holder_id = op.id  # 超期责任与升级对象随新持有人
-    e = Event(line_id=line.id, code=line.code, etype="TRANSFER_OK", operator_id=op.id, holder_id=op.id,
-              to_user_id=op.id, reason=req.reason, dest="D07", extra={"from": old_holder, "req": req.id})
+    line.holder_id = target_id  # 超期责任与升级对象随新持有人
+    e = Event(line_id=line.id, code=line.code, etype="TRANSFER_OK", operator_id=op.id, holder_id=target_id,
+              to_user_id=target_id, is_proxy=proxy, reason=req.reason, dest="D07",
+              extra={"from": old_holder, "req": req.id})
     db.add(e)
     db.flush()
-    notify(db, old_holder, f"{op.name} 已确认接收：{line.code}", "line", line.id)
+    notify(db, old_holder, f"{who} 已确认接收：{line.code}", "line", line.id)
+    if proxy:
+        notify(db, target_id, f"{op.name} 代您确认接收转交：{line.code}", "line", line.id)
     _reassign_line_requests(db, line)
     return e
 
@@ -674,11 +686,12 @@ def line_request_decide(db: Session, req: Event, op: User, approve: bool, note: 
     if req.etype not in ("RENEW", "DUE_CHANGE") or req.status != "PENDING":
         raise BizError("该申请已处理")
     line = db.get(LedgerLine, req.line_id)
-    approver = _line_approver(db, line)
-    if op.id == req.operator_id or op.id == line.holder_id:
-        raise forbid("不能审核自己的申请")
-    if op.id != approver.id and op.id not in active_delegates(db, approver.id):
-        raise forbid("只有持有人的直属上级（或其代理人）可以审核")
+    if not is_admin(op):
+        approver = _line_approver(db, line)
+        if op.id == req.operator_id or op.id == line.holder_id:
+            raise forbid("不能审核自己的申请")
+        if op.id != approver.id and op.id not in active_delegates(db, approver.id):
+            raise forbid("只有持有人的直属上级（或其代理人）可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
     req.status = "EFFECTIVE" if approve else "REJECTED"
@@ -718,7 +731,7 @@ def reversal_request(db: Session, target: Event, op: User, reason: str) -> Event
     db.add(e)
     db.flush()
     for a in users_with_role(db, "ADMIN"):
-        if a.id != op.id:
+        if a.id != op.id or is_admin(op):
             add_todo(db, a.id, "REVERSAL_REVIEW", f"冲销复核：{line.code} 事件 #{target.id}", "event", e.id, due_hours=24)
     return e
 
@@ -728,7 +741,7 @@ def reversal_decide(db: Session, rev: Event, op: User, approve: bool, note: str 
         raise forbid("冲销由 IT（系统管理员）复核")
     if rev.etype != "REVERSAL" or rev.status != "PENDING":
         raise BizError("该冲销已处理")
-    if rev.operator_id == op.id:
+    if rev.operator_id == op.id and not is_admin(op):
         raise forbid("发起人和复核人不能是同一人")
     target = db.get(Event, rev.reverses_id)
     line = db.get(LedgerLine, rev.line_id)

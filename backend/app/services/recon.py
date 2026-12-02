@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..errors import BizError
 from ..models import DocAlloc, ErpDoc, Event, LedgerLine, PeriodClose, ReconDiff, User
-from ..perms import require_role
+from ..perms import is_admin, require_role
 from .common import D, add_todo, close_todos, dict_codes, period_of, users_with_role
 
 KIND_NAMES = {
@@ -138,7 +138,9 @@ def claim(db: Session, op: User, d: ReconDiff) -> ReconDiff:
     close_todos(db, "diff", d.id, ("RECON_CLAIM",))
     # 蓝图表 3-7：领料专员认领、处理；关闭差异由财务 + IT 完成（认领人与关闭人不同）
     title = f"对账差异待关闭：{KIND_NAMES.get(d.kind, d.kind)} {d.erp_doc_no or d.key}（认领人 {op.name}）"
-    closers = {u.id for role in ("FINANCE", "ADMIN") for u in users_with_role(db, role)} - {op.id}
+    closers = {u.id for role in ("FINANCE", "ADMIN") for u in users_with_role(db, role)}
+    if not is_admin(op):
+        closers.discard(op.id)
     for uid in sorted(closers):
         add_todo(db, uid, "RECON_RESOLVE", title, "diff", d.id, dedupe=True)
     return d
@@ -149,7 +151,7 @@ def resolve(db: Session, op: User, d: ReconDiff, reason_code: str, method: str, 
     require_role(op, "FINANCE", "ADMIN")
     if not d.claimed_at:
         raise BizError("该差异还没有领料专员认领，请先认领处理后再关闭")
-    if d.owner_id == op.id:
+    if d.owner_id == op.id and not is_admin(op):
         raise BizError("认领人不能关闭自己认领的差异，请由其他财务或 IT 关闭")
     if reason_code not in dict_codes(db, "RECON_REASON"):
         raise BizError("请选择差异原因码（不允许「其他」）")

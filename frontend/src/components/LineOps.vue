@@ -198,7 +198,7 @@ const USE_DESTS = ['D01', 'D02', 'D03', 'D10']
 const titles = { sign: '签收', consume: '使用登记', split: '拆分换码', hold: 'WIP 暂存', out: '外出（委外加工 / 展会 / 出差）', move: '更新位置', transfer: '转交他人',
   return: '退库', scrap: '报废', qconfirm: '季度在用确认', renew: '长周期续期', due_change: '申请改归还日' }
 const needPhoto = computed(() => ['sign', 'consume', 'split', 'hold', 'out', 'scrap'].includes(kind.value))
-const isProxy = computed(() => store.user && props.line.holder_id !== store.user.id && kind.value !== 'sign')
+const isProxy = computed(() => store.user && props.line.holder_id !== store.user.id)
 const sumPieces = computed(() => +(f.pieces || []).reduce((a, b) => a + (+b || 0), 0).toFixed(3))
 const remainder = computed(() => +(+props.line.balance - sumPieces.value - (+f.loss_qty || 0)).toFixed(3))
 const needCodes = computed(() => !!props.line.actions?.sign_needs_codes)

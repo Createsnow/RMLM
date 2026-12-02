@@ -236,10 +236,14 @@ def _lapsed(db: Session) -> int:
     return n
 
 
-def daily(db: Session) -> dict:
+_UNSET = object()
+
+
+def daily(db: Session, *, material_sync_res=_UNSET) -> dict:
     stats: dict = {
         "recon": _step(db, "recon", recon.run),
-        "material_sync": _step(db, "material_sync", master_sync.daily_sync),
+        "material_sync": (_step(db, "material_sync", master_sync.daily_sync)
+                          if material_sync_res is _UNSET else material_sync_res),
         "contact_sync": _step(db, "contact_sync", wecom.daily_sync),
         "lab": _step(db, "lab", _lab),
     }
@@ -301,10 +305,13 @@ def _due(db: Session, name: str, key: str) -> bool:
 
 
 def tick(db: Session) -> dict:
-    out = {"quarter_hour": quarter_hour(db)}
     today = clock.today()
-    if _due(db, "daily", today.isoformat()):
-        out["daily"] = daily(db)
+    run_daily = _due(db, "daily", today.isoformat())
+    # 每天首次巡检先同步金蝶物料档案再拉单据，避免新库或当日新增物料在单据同步时全报“物料编码不存在”
+    mat_res = _step(db, "material_sync", master_sync.daily_sync) if run_daily else _UNSET
+    out = {"quarter_hour": quarter_hour(db)}
+    if run_daily:
+        out["daily"] = daily(db, material_sync_res=mat_res)
     y, w, _ = today.isocalendar()
     if _due(db, "weekly", f"{y}-W{w:02d}"):
         out["weekly"] = _step(db, "weekly", weekly)

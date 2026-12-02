@@ -307,5 +307,6 @@ try {
   if (document.visibilityState === 'visible' && document.hasFocus()) markActive()
 } catch { /* 非浏览器环境 */ }
 
-export const hasRole = (...roles) => !!store.user && roles.some(r => store.user.roles.includes(r))
+export const isAdmin = () => !!store.user?.roles?.includes('ADMIN')
+export const hasRole = (...roles) => !!store.user && (isAdmin() || roles.some(r => store.user.roles.includes(r)))
 export const isManager = () => !!store.user?.is_manager

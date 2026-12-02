@@ -7,10 +7,10 @@
  *   三级 = 页面内的页签（如 退库与报废 → 退库分摊 / 报废批次）
  * 某个模块里没有可见功能时，整个模块不显示。菜单名称与可见角色见 docs/术语表.md。
  */
-import { hasRole, store } from './store'
+import { hasRole, isAdmin, store } from './store'
 
-const approver = () => !!(store.user?.is_manager || (store.user?.delegated_by || []).length)
-const manager = () => !!store.user?.is_manager
+const approver = () => !!(isAdmin() || store.user?.is_manager || (store.user?.delegated_by || []).length)
+const manager = () => !!(isAdmin() || store.user?.is_manager)
 const roles = (...r) => () => hasRole(...r)
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
 export const isOps = () => hasRole('KEEPER', 'WAREHOUSE', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP', 'PROJECT_VIEW')

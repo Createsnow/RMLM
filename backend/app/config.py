@@ -106,9 +106,11 @@ class Settings:
         self.wecom_agent_id: str = _env("WECOM_AGENT_ID").strip()
         self.wecom_secret: str = _env("WECOM_SECRET").strip()  # 应用 Secret：网页授权、发消息
         self.wecom_contact_secret: str = _env("WECOM_CONTACT_SECRET").strip()  # 通讯录同步 Secret（只读，一般留空即可）
-        # 可选白名单部门 / 标签（逗号分隔，默认留空 = 不扫描部门，只按系统已有账号的企微 UserID 定点同步）
+        # 可选白名单部门 / 标签（逗号分隔；留空时自动读取企微自建应用的“可见范围”同步通讯录目录，仍不自动建系统账号）
         self.wecom_sync_depts: list[int] = _int_list("WECOM_SYNC_DEPTS")
         self.wecom_sync_tags: list[int] = _int_list("WECOM_SYNC_TAGS")
+        # 可选：企微成员扩展属性（extattr）中存放工号的字段名（逗号分隔；留空自动匹配“工号 / 员工工号 / 员工编号 / 编号”）
+        self.wecom_emp_no_attr: str = _env("WECOM_EMP_NO_ATTR").strip()
         self.wecom_api_base: str = _env("WECOM_API_BASE", "https://qyapi.weixin.qq.com").rstrip("/")
 
         # ---------- 仓储系统（实物条码由仓储赋码；接口见 docs/仓储接口规范.md）。令牌只放 .env。

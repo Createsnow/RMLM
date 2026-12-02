@@ -12,7 +12,7 @@ from sqlalchemy import inspect, select, text
 from app import db as dbmod
 from app.config import settings
 from app.main import upgrade_schema
-from app.models import Material, Todo, User
+from app.models import Material, Todo, User, WeComDept, WeComMember
 from app.services import k3cloud, master_sync, wecom
 
 from .helpers import issue, make_req
@@ -178,15 +178,52 @@ def test_upgrade_schema_adds_missing_columns(org):
 class FakeWeCom:
     def __init__(self, directory=None, code_map=None):
         self.directory = directory or {}
+        self.depts = {}  # dept_id -> {"id", "name", "parentid", "order"}
+        self.scope = ([], [], [])  # (userids, partyids, tagids)
         self.tags = {}  # tag_id -> (userids, partyids)
         self.errors = {}  # userid -> errcode (60111 / 60011 / ...)
         self.code_map = code_map or {}
         self.sent, self.fail = [], False
         self.list_calls = 0
 
+    def agent_scope(self):
+        return self.scope
+
+    def get_department(self, dept_id):
+        return self.depts.get(dept_id)
+
+    def list_departments(self, root=None):
+        self.list_calls += 1
+        if not self.depts:
+            return [{"id": root, "name": f"部门 {root}", "parentid": 0, "order": 0}] if root is not None else []
+        if root is None:
+            return list(self.depts.values())
+        # 返回 root 及所有子部门
+        children = {}
+        for d in self.depts.values():
+            children.setdefault(d["parentid"], []).append(d["id"])
+        seen, stack = [], [root]
+        while stack:
+            cur = stack.pop(0)
+            if cur in self.depts and cur not in seen:
+                seen.append(cur)
+                stack.extend(children.get(cur, []))
+        return [self.depts[i] for i in seen]
+
+    def department_users(self, dept_id):
+        self.list_calls += 1
+        out = []
+        for uid, info in self.directory.items():
+            if uid in self.errors:
+                continue
+            depts = info.get("department") or []
+            if not depts or dept_id in depts:
+                out.append({"userid": uid, **info})
+        return out
+
     def department_ids(self, root):
         self.list_calls += 1
-        return {root}
+        return {d["id"] for d in self.list_departments(root)}
 
     def user_ids(self, depts):
         self.list_calls += 1
@@ -202,7 +239,7 @@ class FakeWeCom:
             raise wecom.WeComError(f"企业微信接口错误 {code}", code)
         if uid not in self.directory:
             raise wecom.WeComError("企业微信接口错误 60111：userid not found", 60111)
-        return self.directory[uid]
+        return {"userid": uid, **self.directory[uid]}
 
     def user_by_code(self, code):
         if code not in self.code_map:
@@ -228,18 +265,27 @@ def wx(monkeypatch):
     monkeypatch.setattr(settings, "wecom_secret", "s")
     monkeypatch.setattr(settings, "wecom_sync_depts", [])
     monkeypatch.setattr(settings, "wecom_sync_tags", [])
+    monkeypatch.setattr(settings, "wecom_emp_no_attr", "")
     monkeypatch.setattr(settings, "public_url", "https://rmlm.example.com")
     fake = FakeWeCom()
     monkeypatch.setattr(wecom, "make_client", lambda: fake)
     return fake
 
 
-def _person(name, status=1, leader=None, position=""):
-    return {"name": name, "status": status, "position": position, "direct_leader": [leader] if leader else []}
+def _person(name, status=1, leader=None, position="", dept=None, emp_no=None, email=None):
+    d = {"name": name, "status": status, "position": position, "direct_leader": [leader] if leader else []}
+    if dept is not None:
+        d["department"] = dept if isinstance(dept, list) else [dept]
+        d["main_department"] = d["department"][0]
+    if emp_no is not None:
+        d["extattr"] = {"attrs": [{"type": 0, "name": "工号", "text": {"value": emp_no}}]}
+    if email is not None:
+        d["biz_mail"] = email
+    return d
 
 
 def test_wecom_contact_sync(org, ref, wx):
-    """精准白名单同步：默认只核对已填企微 UserID 的系统账号，零全公司扫描、绝不自动建号。"""
+    """可见范围为空时仅核对已填企微 UserID 的系统账号，更新姓名/岗位/工号/上级与离职状态，绝不自动建号。"""
     with dbmod.SessionLocal() as db:
         db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
         db.get(User, ref.user("a1")).wecom_userid = "li.a1"
@@ -249,8 +295,8 @@ def test_wecom_contact_sync(org, ref, wx):
         db.commit()
 
     wx.directory = {
-        "zhang.lead": _person("组长甲", leader="outside.boss", position="工艺开发工程师"),
-        "li.a1": _person("组员甲一", leader="zhang.lead", position="助理工艺工程师"),
+        "zhang.lead": _person("组长甲", leader="outside.boss", position="工艺开发工程师", emp_no="ADT001"),
+        "li.a1": _person("组员甲一", leader="zhang.lead", position="助理工艺工程师", emp_no="ADT002"),
         "new.guy": _person("新同事", leader="zhang.lead"),
         "b1.quit": _person("组员乙一", status=5),
     }
@@ -258,16 +304,16 @@ def test_wecom_contact_sync(org, ref, wx):
     # deleted.mgr 不在 directory：get_user 抛 60111（账号在企微已删除），触发离职停用
 
     st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
-    assert wx.list_calls == 0  # 默认绝不扫描任何部门 / 标签
+    assert wx.list_calls == 0 and st["scope_empty"] is True
     assert st["checked"] == 5 and st["bound"] == 0 and st["deactivated"] == 2 and st["skipped"] == 1
     assert any("a2" in x for x in st["out_of_scope"])
     with dbmod.SessionLocal() as db:
         get = lambda wid: db.scalar(select(User).where(User.wecom_userid == wid))  # noqa: E731
         lead, a1, a2 = get("zhang.lead"), get("li.a1"), get("out.scope")
         assert get("new.guy") is None  # 绝不自动给未开通人员建号
-        assert lead.username == "lead_a" and lead.title == "工艺开发工程师"
+        assert lead.username == "lead_a" and lead.title == "工艺开发工程师" and lead.emp_no == "ADT001"
         assert lead.manager_id == ref.user("head")  # outside.boss 不在系统白名单，保留原上级
-        assert a1.username == "a1" and a1.manager_id == lead.id
+        assert a1.username == "a1" and a1.manager_id == lead.id and a1.emp_no == "ADT002"
         assert a2.active is True  # 60011 不误停用
         assert get("b1.quit").active is False  # status=5 离职停用
         assert get("deleted.mgr").active is False  # 60111 账号删除停用
@@ -290,31 +336,120 @@ def test_wecom_contact_sync(org, ref, wx):
 
 
 def test_wecom_whitelist_bind_no_auto_create(org, ref, wx, monkeypatch):
-    """配置白名单部门 / 标签后，仅对已开通但未填 UserID 的账号按唯一姓名自动绑定，仍绝不自动建号。"""
+    """配置白名单部门 / 标签后，同步目录缓存并对未填 UserID 的已有账号按唯一姓名自动绑定，仍绝不自动建号。"""
     monkeypatch.setattr(settings, "wecom_sync_depts", [2])
     monkeypatch.setattr(settings, "wecom_sync_tags", [10])
     wx.tags = {10: (["li.a1"], [])}
     wx.directory = {
-        "zhang.lead": _person("组长甲", position="工艺开发工程师"),
-        "li.a1": _person("组员甲一", leader="zhang.lead"),
-        "dup.1": _person("组员甲二"),
-        "dup.2": _person("组员甲二"),  # 企微里存在同名两人：不误绑
-        "new.guy": _person("新同事", leader="zhang.lead"),
+        "zhang.lead": _person("组长甲", position="工艺开发工程师", dept=2),
+        "li.a1": _person("组员甲一", leader="zhang.lead", dept=2),
+        "dup.1": _person("组员甲二", dept=2),
+        "dup.2": _person("组员甲二", dept=2),  # 企微里存在同名两人：不误绑
+        "new.guy": _person("新同事", leader="zhang.lead", dept=2),
     }
     st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
-    assert st["bound"] == 2 and st["checked"] == 2
+    assert st["bound"] == 2 and st["checked"] == 2 and st["members"] == 5
     with dbmod.SessionLocal() as db:
         assert db.get(User, ref.user("lead_a")).wecom_userid == "zhang.lead"
         assert db.get(User, ref.user("a1")).wecom_userid == "li.a1"
         assert db.get(User, ref.user("a1")).manager_id == ref.user("lead_a")
         assert db.get(User, ref.user("a2")).wecom_userid is None  # 重名跳过
         assert db.scalar(select(User).where(User.wecom_userid == "new.guy")) is None  # 绝不自动建号
+        assert db.get(WeComMember, "new.guy") is not None  # 已入目录缓存，供管理员点选开通
 
 
-def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
+def test_wecom_directory_sync_and_provision(org, ref, wx):
+    """融合方案完整流程：自动读应用可见范围→缓存部门树与工号→目录查询→先下属后上级自动回连→批量同批开通自动关联上级。"""
+    wx.scope = ([], [10], [])
+    wx.depts = {
+        10: {"id": 10, "name": "研发中心", "parentid": 1, "order": 100},
+        11: {"id": 11, "name": "工艺组", "parentid": 10, "order": 50},
+        12: {"id": 12, "name": "测试组", "parentid": 10, "order": 40},
+    }
+    wx.directory = {
+        "WX001": _person("余振龙", position="工程高级经理", dept=10, emp_no="E001", email="yzl@adt.com"),
+        "WX002": _person("卢敏", position="助理工艺工程师", leader="WX001", dept=11, emp_no="E002"),
+        "WX003": _person("唐基青", position="样品主管", leader="WX001", dept=12, emp_no="E003"),
+        "WX004": _person("韩微", position="测试工程师", leader="WX003", dept=12, emp_no="E004"),
+        "WX005": _person("已离职员工", status=5, dept=12, emp_no="E005"),
+    }
+
+    st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
+    assert st["depts"] == 3 and st["members"] == 5 and st["scope_empty"] is False
+    with dbmod.SessionLocal() as db:
+        assert db.scalar(select(User).where(User.wecom_userid == "WX001")) is None  # 绝不自动建系统账号
+        assert db.get(WeComDept, 11).name == "工艺组"
+        assert db.get(WeComMember, "WX002").emp_no == "E002"
+
+    ws = org.ok(org.get("admin", "/api/admin/wecom/status"))
+    assert ws["dept_count"] == 3 and ws["member_count"] == 4 and ws["unbound_count"] == 4
+
+    # 1. 目录查询：部门树统计、子部门筛选、工号/姓名搜索、默认账号推荐
+    d = org.ok(org.get("admin", "/api/admin/wecom/directory"))
+    assert d["total_members"] == 4 and d["unbound_total"] == 4
+    dept_map = {x["id"]: x for x in d["depts"]}
+    assert dept_map[10]["member_count"] == 4 and dept_map[11]["member_count"] == 1 and dept_map[12]["member_count"] == 2
+    assert len(org.ok(org.get("admin", "/api/admin/wecom/directory?dept_id=12"))["members"]) == 2
+    hit = org.ok(org.get("admin", "/api/admin/wecom/directory?q=E002"))["members"]
+    assert len(hit) == 1 and hit[0]["userid"] == "WX002" and hit[0]["suggested_username"] == "E002"
+    assert hit[0]["direct_leader_name"] == "余振龙" and hit[0]["direct_leader_user_id"] is None
+
+    # 2. 先开通下属（WX002），再开通直属上级（WX001）→ 自动回连直属上级
+    u2 = org.ok(org.post("admin", "/api/users", {
+        "username": "E002", "name": "卢敏", "emp_no": "E002", "title": "助理工艺工程师",
+        "wecom_userid": "WX002", "roles": ["USER"],
+    }))
+    assert u2["manager_id"] is None
+    u1 = org.ok(org.post("admin", "/api/users", {
+        "username": "E001", "name": "余振龙", "emp_no": "E001", "title": "工程高级经理",
+        "wecom_userid": "WX001", "roles": ["USER", "DEPT_HEAD"],
+    }))
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, u2["id"]).manager_id == u1["id"]
+
+    # 3. 批量同批开通 WX003（上级是 WX001）与 WX004（上级是同批的 WX003）→ 一次性全部连好上下级
+    batch = org.ok(org.post("admin", "/api/admin/wecom/provision", {
+        "userids": ["WX003", "WX004", "WX002", "WX005"],  # WX002 已开通、WX005 已离职均自动跳过
+        "roles": ["USER", "KEEPER"],
+    }))
+    assert batch["created"] == 2 and batch["skipped"] == 2
+    by_u = {u["username"]: u for u in batch["users"]}
+    assert by_u["E003"]["manager_id"] == u1["id"]
+    assert by_u["E004"]["manager_id"] == by_u["E003"]["id"]
+    assert "KEEPER" in by_u["E003"]["roles"]
+
+    ws2 = org.ok(org.get("admin", "/api/admin/wecom/status"))
+    assert ws2["unbound_count"] == 0
+
+
+def test_wecom_extract_emp_no(monkeypatch):
+    monkeypatch.setattr(settings, "wecom_emp_no_attr", "")
+    assert wecom.extract_emp_no({"extattr": {"attrs": [
+        {"type": 1, "name": "主页", "web": {"url": "https://a.test", "title": "t"}},
+        {"type": 0, "name": "工号", "text": {"value": " ADT-098 "}},
+    ]}}) == "ADT-098"
+    assert wecom.extract_emp_no({"extattr": {"attrs": [
+        {"type": 0, "name": "员工工号", "value": "10086"},
+    ]}}) == "10086"
+    monkeypatch.setattr(settings, "wecom_emp_no_attr", "厂牌号")
+    assert wecom.extract_emp_no({"extattr": {"attrs": [
+        {"type": 0, "name": "厂牌号", "text": {"value": "C777"}},
+    ]}}) == "C777"
+    assert wecom.extract_emp_no({}) is None
+
+
+def _wx_api(calls, contact_secret="contact-s", list_id_error=None,
+            agent_scope=None, dept_list_48002=False, user_list_48002=False):
     """模拟企微通讯录接口。和真实规则一致：user/list_id 只认通讯录同步 Secret，应用 Secret 调用返回 48002。"""
     members = {2: ["zhang", "li"], 3: ["li", "wang"], 9: ["outsider"]}  # li 同时在两个部门；9 不在同步范围
+    dept_names = {2: "工艺组", 3: "测试组", 9: "其他部"}
     tags = {10: (["wang"], [2])}
+    names = {"zhang": "组长甲", "li": "企微li", "wang": "企微wang"}
+
+    def _user_obj(uid, dept=None):
+        return {"userid": uid, "name": names.get(uid, "企微" + uid), "position": "高级工程师",
+                "status": 1, "department": [dept] if dept else [2],
+                "extattr": {"attrs": [{"type": 0, "name": "工号", "text": {"value": "NO-" + uid}}]}}
 
     def handler(request: httpx.Request) -> httpx.Response:
         path, q = request.url.path, dict(request.url.params)
@@ -322,9 +457,29 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
         if path.endswith("/gettoken"):
             return httpx.Response(200, json={"errcode": 0, "access_token": "tok-" + q["corpsecret"], "expires_in": 7200})
         secret = q["access_token"].removeprefix("tok-")
+        if path.endswith("/agent/get"):
+            u, p, t = agent_scope or ([], [], [])
+            return httpx.Response(200, json={
+                "errcode": 0,
+                "allow_userinfos": {"user": [{"userid": x} for x in u]},
+                "allow_partys": {"partyid": p},
+                "allow_tags": {"tagid": t},
+            })
+        if path.endswith("/department/list"):
+            if dept_list_48002:
+                return httpx.Response(200, json={"errcode": 48002, "errmsg": "api forbidden"})
+            rid = int(q["id"]) if "id" in q else 2
+            return httpx.Response(200, json={"errcode": 0, "department": [
+                {"id": rid, "name": dept_names.get(rid, f"部门{rid}"), "parentid": 1, "order": 10}
+            ]})
+        if path.endswith("/department/get"):
+            rid = int(q["id"])
+            return httpx.Response(200, json={"errcode": 0, "department": {
+                "id": rid, "name": dept_names.get(rid, f"部门{rid}"), "parentid": 1, "order": 10
+            }})
         if path.endswith("/department/simplelist"):
             rid = int(q["id"])
-            return httpx.Response(200, json={"errcode": 0, "department_id": [{"id": rid}]})
+            return httpx.Response(200, json={"errcode": 0, "department_id": [{"id": rid, "parentid": 1, "order": 10}]})
         if path.endswith("/tag/get"):
             u, p = tags.get(int(q["tagid"]), ([], []))
             return httpx.Response(200, json={"errcode": 0, "userlist": [{"userid": x} for x in u], "partylist": p})
@@ -337,14 +492,16 @@ def _wx_api(calls, contact_secret="contact-s", list_id_error=None):
             if not json.loads(request.content).get("cursor"):
                 return httpx.Response(200, json={"errcode": 0, "dept_user": rows[:3], "next_cursor": "page2"})
             return httpx.Response(200, json={"errcode": 0, "dept_user": rows[3:]})
+        if path.endswith("/user/list"):
+            if user_list_48002:
+                return httpx.Response(200, json={"errcode": 48002, "errmsg": "api forbidden"})
+            did = int(q["department_id"])
+            return httpx.Response(200, json={"errcode": 0, "userlist": [_user_obj(u, did) for u in members.get(did, [])]})
         if path.endswith("/user/simplelist"):
             users = members.get(int(q["department_id"]), [])
             return httpx.Response(200, json={"errcode": 0, "userlist": [{"userid": u, "name": u} for u in users]})
         if path.endswith("/user/get"):
-            uid = q["userid"]
-            names = {"zhang": "组长甲", "li": "企微li", "wang": "企微wang"}
-            return httpx.Response(200, json={"errcode": 0, "userid": uid, "name": names.get(uid, "企微" + uid),
-                                             "position": "高级工程师", "status": 1})
+            return httpx.Response(200, json={"errcode": 0, **_user_obj(q["userid"])})
         raise AssertionError(f"未模拟的接口 {path}")
     return httpx.MockTransport(handler)
 
@@ -355,6 +512,7 @@ def wx_client(monkeypatch):
     monkeypatch.setattr(settings, "wecom_contact_secret", "")
     monkeypatch.setattr(settings, "wecom_sync_depts", [])
     monkeypatch.setattr(settings, "wecom_sync_tags", [])
+    monkeypatch.setattr(settings, "wecom_emp_no_attr", "")
 
     def make(calls, contact_secret="", **kw):
         return wecom.WeComClient("ww-test", "1000002", "app-s", contact_secret=contact_secret,
@@ -386,7 +544,19 @@ def test_wecom_user_ids_other_errors_not_swallowed(wx_client):
     calls = []
     with pytest.raises(wecom.WeComError) as e:
         wx_client(calls, contact_secret="contact-s", list_id_error=60020).user_ids({2, 3})
-    assert e.value.code == 60020 and "user/simplelist" not in calls
+    assert e.value.code == 60020 and "企业可信 IP" in str(e.value) and "user/simplelist" not in calls
+
+
+def test_wecom_client_ignores_env_proxy(monkeypatch):
+    """企微客户端不读取系统/环境变量 HTTP_PROXY，避免请求经代理节点出口触发 60020。"""
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    c = wecom.WeComClient("ww-test", "1000002", "app-s")
+    try:
+        assert c.http._trust_env is False
+        assert c.http._mounts == {}
+    finally:
+        c.close()
 
 
 def test_wecom_tag_users(wx_client):
@@ -395,28 +565,35 @@ def test_wecom_tag_users(wx_client):
     assert "tag/get" in calls
 
 
+def test_wecom_list_fallbacks_on_48002(wx_client):
+    """department/list 或 user/list 返回 48002 时，自动退回 simplelist + 详情接口。"""
+    calls = []
+    c = wx_client(calls, dept_list_48002=True, user_list_48002=True)
+    depts = c.list_departments(2)
+    assert depts == [{"id": 2, "name": "工艺组", "parentid": 1, "order": 10}]
+    assert "department/simplelist" in calls and "department/get" in calls
+    users = c.department_users(2)
+    assert [u["userid"] for u in users] == ["zhang", "li"]
+    assert "user/simplelist" in calls and "user/get" in calls
+
+
 def test_wecom_sync_with_app_secret_only(org, ref, wx_client, monkeypatch):
-    """只配应用 Secret：默认不扫描部门只查已绑定账号；配白名单部门后按同名绑定但不新建陌生人。"""
+    """只配应用 Secret：自动按应用可见范围同步目录缓存并按同名绑定，绝不给部门里的陌生人建号。"""
     with dbmod.SessionLocal() as db:
         db.get(User, ref.user("a1")).wecom_userid = "li"
         db.commit()
     calls = []
     with dbmod.SessionLocal() as db:
-        st = wecom.run_sync(db, wx_client(calls))
-        db.commit()
-    assert st["checked"] == 1 and st["bound"] == 0 and st["updated"] == 1
-    assert "department/simplelist" not in calls and "user/simplelist" not in calls and "user/list_id" not in calls
-
-    # 配了白名单部门 2：只自动绑定同名已有账号（组长甲 → zhang），不给部门里的其他人建号
-    monkeypatch.setattr(settings, "wecom_sync_depts", [2])
-    calls.clear()
-    with dbmod.SessionLocal() as db:
-        st = wecom.run_sync(db, wx_client(calls))
+        st = wecom.run_sync(db, wx_client(calls, agent_scope=([], [2], [])))
         db.commit()
         bound_ids = set(db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None))))
-    assert st["bound"] == 1 and st["checked"] == 2
+        cached_depts = list(db.scalars(select(WeComDept)))
+        cached_members = {m.userid: m for m in db.scalars(select(WeComMember))}
+    assert st["depts"] == 1 and st["members"] == 2 and st["bound"] == 1 and st["checked"] == 2
     assert bound_ids == {"zhang", "li"}
-    assert "user/list_id" not in calls and "user/simplelist" in calls
+    assert len(cached_depts) == 1 and cached_depts[0].name == "工艺组"
+    assert cached_members["zhang"].emp_no == "NO-zhang"
+    assert "agent/get" in calls and "department/list" in calls and "user/list" in calls and "user/list_id" not in calls
 
 
 def test_wecom_login(org, ref, wx):
@@ -462,3 +639,19 @@ def test_wecom_push_outbox(org, ref, wx):
         db.commit()
         t = db.scalars(select(Todo).where(Todo.kind == "APPROVE").order_by(Todo.id.desc())).first()
         assert (t.push_state, t.push_tries, t.state) == ("FAIL", 3, "OPEN")
+
+
+def test_batch_delete_users_skips_current_and_referenced(org, ref):
+    """批量删除：清理无业务记录账号，自动跳过当前管理员和已有业务记录的账号。"""
+    u1 = org.ok(org.post("admin", "/api/users", {"username": "tmp_del_1", "name": "临时误建1", "roles": ["USER"]}))
+    u2 = org.ok(org.post("admin", "/api/users", {"username": "tmp_del_2", "name": "临时误建2", "roles": ["USER"]}))
+    make_req(org, ref, who="a1")  # a1 有业务记录，不能删除
+    res = org.ok(org.post("admin", "/api/users/batch-delete", {
+        "ids": [ref.user("admin"), ref.user("a1"), u1["id"], u2["id"]],
+    }))
+    assert res["deleted"] == 2
+    skipped_ids = {x["id"] for x in res["skipped"]}
+    assert skipped_ids == {ref.user("admin"), ref.user("a1")}
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, u1["id"]) is None and db.get(User, u2["id"]) is None
+        assert db.get(User, ref.user("a1")) is not None

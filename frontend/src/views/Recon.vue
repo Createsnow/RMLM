@@ -38,7 +38,7 @@
             <el-table-column label="操作" width="150"><template #default="{ row }">
               <template v-if="row.state !== 'RESOLVED'">
                 <el-button v-if="!row.claimed_at && hasRole('KEEPER')" size="small" @click="claim(row)">认领</el-button>
-                <el-button v-if="row.claimed_at && hasRole('FINANCE','ADMIN') && row.owner_id !== store.user?.id" size="small" type="primary" @click="openResolve(row)">关闭差异</el-button>
+                <el-button v-if="row.claimed_at && hasRole('FINANCE','ADMIN') && (row.owner_id !== store.user?.id || isAdmin())" size="small" type="primary" @click="openResolve(row)">关闭差异</el-button>
                 <span v-else-if="row.claimed_at" class="muted">待财务 / IT 关闭</span>
                 <span v-else-if="!hasRole('KEEPER')" class="muted">待领料专员认领</span>
               </template>
@@ -90,7 +90,7 @@ import { reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { hasRole, store } from '../store'
+import { hasRole, isAdmin, store } from '../store'
 import { dictName, dictOptions } from '../utils'
 import { useRefresh } from '../useRefresh'
 import Reversals from './Reversals.vue'

@@ -56,7 +56,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../../api'
-import { store } from '../../store'
+import { isAdmin, store } from '../../store'
 import { STATUS_TYPE, TODO_KINDS, todoLink } from '../../utils'
 import { isOps } from '../../nav'
 
@@ -65,7 +65,7 @@ const todos = ref([])
 const loaded = ref(false)
 const d = ref(null)
 const ops = computed(() => isOps())
-const approver = computed(() => store.user?.is_manager || (store.user?.delegated_by || []).length)
+const approver = computed(() => isAdmin() || store.user?.is_manager || (store.user?.delegated_by || []).length)
 const byKind = k => (store.counts.by_kind || {})[k] || 0
 /** 常用功能：人人都有的四项，审核人多一项「待我审核」 */
 const cells = computed(() => [

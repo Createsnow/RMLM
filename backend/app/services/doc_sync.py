@@ -26,7 +26,7 @@ from .. import clock
 from ..config import settings
 from ..errors import BizError
 from ..models import ErpDoc, ErpLine, JobRun, Material, SysSetting
-from . import erp
+from . import erp, master_sync
 from .common import D, add_todo, close_todos, users_with_role
 from .master_sync import make_reader
 
@@ -199,9 +199,34 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
     return True
 
 
-def apply_docs(db: Session, rows: list[dict]) -> dict:
-    """把金蝶单据写进单据镜像，返回统计；单张失败不影响其他单据。"""
+def _ensure_materials(db: Session, rows: list[dict], reader) -> dict:
+    """单据入库前自动按编码补齐本地缺失的物料（含历史单据引用的已禁用物料，建入后置为停用）。"""
+    codes = sorted({str(ln.get("material_code") or "").strip()
+                    for row in rows for ln in (row.get("lines") or [])} - {""})
+    if not codes:
+        return {"missing": 0, "created": 0}
+    existing: set[str] = set()
+    for i in range(0, len(codes), 500):
+        existing.update(db.scalars(select(Material.code).where(Material.code.in_(codes[i:i + 500]))))
+    missing = [c for c in codes if c not in existing]
+    if not missing:
+        return {"missing": 0, "created": 0}
+    fetch_by_codes = getattr(reader, "fetch_materials_by_codes", None)
+    if not callable(fetch_by_codes):
+        return {"missing": len(missing), "created": 0}
+    mat_rows = fetch_by_codes(missing)
+    if not mat_rows:
+        return {"missing": len(missing), "created": 0}
+    st = master_sync.apply_materials(db, mat_rows, include_forbidden=True)
+    log.info("doc sync auto-backfilled %d/%d missing material(s)", st["created"], len(missing))
+    return {"missing": len(missing), "created": st["created"]}
+
+
+def _apply_docs(db: Session, rows: list[dict]) -> tuple[dict, list[datetime], list[datetime]]:
+    """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。"""
     stats: dict = {"fetched": len(rows), "created": 0, "updated": 0, "unchanged": 0, "errors": []}
+    ok_marks: list[datetime] = []
+    fail_marks: list[datetime] = []
     for row in rows:
         no = (row.get("no") or "").strip()
         data = {**row, "no": no}
@@ -218,16 +243,52 @@ def apply_docs(db: Session, rows: list[dict]) -> dict:
                     stats["updated"] += 1
                 else:
                     stats["unchanged"] += 1
+            if row.get("modified_at"):
+                ok_marks.append(row["modified_at"])
         except BizError as e:
             stats["errors"].append(f"{no or '（无单号）'}：{e}")
-    for msg in stats["errors"]:
-        for u in users_with_role(db, "KEEPER") + users_with_role(db, "ADMIN"):
-            add_todo(db, u.id, "SYNC_FAIL", f"金蝶单据同步跳过 {msg}"[:200], "erpsync", 0, dedupe=True)
-    return stats
+            if row.get("modified_at"):
+                fail_marks.append(row["modified_at"])
+    if stats["errors"]:
+        n = len(stats["errors"])
+        first = stats["errors"][0]
+        log.warning("doc sync skipped %d doc(s); first %d: %s", n, min(n, 20), " | ".join(stats["errors"][:20]))
+        title = (f"金蝶单据同步跳过 {first}" if n == 1 else f"金蝶单据同步跳过 {n} 张（如 {first}）")[:200]
+        for uid in dict.fromkeys(u.id for u in users_with_role(db, "KEEPER") + users_with_role(db, "ADMIN")):
+            add_todo(db, uid, "SYNC_FAIL", title, "erpsync", 0, dedupe=True)
+    return stats, ok_marks, fail_marks
+
+
+def apply_docs(db: Session, rows: list[dict]) -> dict:
+    """把金蝶单据写进单据镜像，返回统计；单张失败不影响其他单据。"""
+    return _apply_docs(db, rows)[0]
+
+
+def _advance_watermark(jr: JobRun, ok_marks: list[datetime], fail_marks: list[datetime], has_errors: bool) -> None:
+    """安全推进增量水位：无错误时推到最大修改时间；部分失败时绝不越过最早的失败单据，避免失败单被增量永久跳过。"""
+    old_mark: datetime | None = None
+    if jr.last_key:
+        try:
+            old_mark = datetime.fromisoformat(jr.last_key)
+        except ValueError:
+            old_mark = None
+    candidate: datetime | None = None
+    if not has_errors:
+        if ok_marks:
+            candidate = max(ok_marks)
+        elif old_mark is None:
+            candidate = clock.now()
+    elif ok_marks and fail_marks:
+        earliest_fail = min(fail_marks)
+        safe_ok = [m for m in ok_marks if m <= earliest_fail]
+        if safe_ok:
+            candidate = max(safe_ok)
+    if candidate is not None and (old_mark is None or candidate > old_mark):
+        jr.last_key = candidate.isoformat(timespec="seconds")
 
 
 def sync_docs(db: Session, full: bool = False, reader=None) -> dict:
-    """拉取金蝶单据、写入镜像、自动生成领用行。full=True 时忽略水位全量拉取。"""
+    """拉取金蝶单据、自动补齐缺失物料、写入镜像、自动生成领用行。full=True 时忽略水位全量拉取。"""
     jr = _job(db)
     since = None
     if not full and jr.last_key:
@@ -242,27 +303,28 @@ def sync_docs(db: Session, full: bool = False, reader=None) -> dict:
     reader = reader or make_reader()
     try:
         rows = reader.fetch_docs(since)
+        mat_backfill = _ensure_materials(db, rows, reader)
     finally:
         if own and hasattr(reader, "close"):
             reader.close()
-    stats = apply_docs(db, rows)
+    stats, ok_marks, fail_marks = _apply_docs(db, rows)
     stats["auto_bound"] = erp.auto_bind(db)
-    marks = [r["modified_at"] for r in rows if r.get("modified_at")]
-    if marks:
-        jr.last_key = max(marks).isoformat(timespec="seconds")
-    elif not jr.last_key:
-        jr.last_key = clock.now().isoformat(timespec="seconds")
+    stats["materials_created"] = mat_backfill["created"]
+    _advance_watermark(jr, ok_marks, fail_marks, bool(stats["errors"]))
     stats["mode"] = "incremental" if incremental else "full"
     stats["since"] = since.isoformat(sep=" ", timespec="seconds")
+    stats["error_count"] = len(stats["errors"])
     jr.last_run_at = clock.now()
-    jr.last_result = json.dumps(stats, ensure_ascii=False)
+    # 落库只存汇总计数，不存错误明细列表（避免大批量报错撑爆 TEXT 字段；错误明细已记入日志）
+    summary = {k: v for k, v in stats.items() if k != "errors"}
+    jr.last_result = json.dumps(summary, ensure_ascii=False)
     db.flush()
     return stats
 
 
 def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
     """按单号从金蝶取一张退料 / 报废单写进单据镜像（领料专员分摊时用，不用先录入或导入）。
-    中台已有这张单就按金蝶最新内容更新。"""
+    中台已有这张单就按金蝶最新内容更新；若引用了本地缺失的物料会自动补齐。"""
     if doc_type not in ("TL", "BF"):
         raise BizError("按单号取单只用于退料单 / 报废单")
     no = (bill_no or "").strip()
@@ -275,6 +337,8 @@ def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
     reader = reader or make_reader()
     try:
         row = reader.fetch_doc(no, doc_type)
+        if row is not None and row.get("lines"):
+            _ensure_materials(db, [row], reader)
     finally:
         if own and hasattr(reader, "close"):
             reader.close()
@@ -294,7 +358,7 @@ def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
 
 def quarter_sync(db: Session) -> dict | None:
     """每 15 分钟的巡检调用：没配置金蝶就跳过；网页上关闭了自动同步、或距上次同步不满设定间隔时跳过；
-    单据表单还没接入时跳过且不报警；其他失败通知管理员，不影响其他任务。"""
+    单据表单还没接入时跳过且不报警；缺失物料自动按编码补齐；其他失败通知管理员，不影响其他任务。"""
     if not settings.k3_enabled:
         return None
     if not auto_due(db):

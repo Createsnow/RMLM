@@ -5,16 +5,17 @@ from fastapi import APIRouter, Depends, File, Request, UploadFile
 from fastapi.responses import FileResponse
 from openpyxl import load_workbook
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from .. import clock
 from ..config import settings
 from ..db import get_db
 from ..errors import BizError, forbid, not_found
-from ..models import (AuditLog, Delegate, DictChange, DictItem, Freeze, LedgerLine, Location, Material, Photo, Project,
-                      Todo, User)
-from ..perms import (ROLES, ancestors, can_view_line, descendants, has_role, require_role, validate_delegate,
+from ..models import (AuditLog, Delegate, DictChange, DictItem, DocAlloc, ErpDoc, Event, Freeze, HistoryLine,
+                      LedgerLine, Location, Material, ParallelCheck, PeriodClose, Photo, Project, ReconDiff,
+                      Requisition, Todo, User)
+from ..perms import (ROLES, ancestors, can_view_line, descendants, has_role, is_admin, require_role, validate_delegate,
                      visible_user_ids)
 from ..security import current_user, hash_password, make_token, verify_password
 from ..services import erp as erpsvc
@@ -108,7 +109,7 @@ def list_users(q: str = "", include_inactive: bool = False, user: User = Depends
     if not include_inactive:
         stmt = stmt.where(User.active.is_(True))
     if q:
-        stmt = stmt.where(or_(User.name.like(f"%{q}%"), User.username.like(f"%{q}%")))
+        stmt = stmt.where(or_(User.name.like(f"%{q}%"), User.username.like(f"%{q}%"), User.emp_no.like(f"%{q}%")))
     return [user_out(u, db) for u in db.scalars(stmt)]
 
 
@@ -125,6 +126,14 @@ class UserIn(BaseModel):
 
 
 def _apply_user(db: Session, u: User, body: UserIn) -> None:
+    username = body.username.strip()
+    if not username:
+        raise BizError("账号不能为空")
+    if db.scalar(select(User.id).where(User.username == username, User.id != (u.id or 0))):
+        raise BizError("账号已存在")
+    name = body.name.strip()
+    if not name:
+        raise BizError("姓名不能为空")
     bad = [r for r in body.roles if r not in ROLES]
     if bad:
         raise BizError(f"角色不存在：{bad}")
@@ -138,7 +147,8 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
     wx = (body.wecom_userid or "").strip() or None
     if wx and db.scalar(select(User.id).where(User.wecom_userid == wx, User.id != (u.id or 0))):
         raise BizError(f"企业微信账号 {wx} 已绑定到其他账号")
-    u.name, u.title, u.emp_no, u.manager_id = body.name.strip(), body.title, body.emp_no, body.manager_id
+    u.username = username
+    u.name, u.title, u.emp_no, u.manager_id = name, body.title, body.emp_no, body.manager_id
     u.wecom_userid = wx
     u.roles = ",".join(sorted(roles))
 
@@ -146,13 +156,13 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
 @router.post("/users")
 def create_user(body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_role(user, "ADMIN")
-    if db.scalar(select(User.id).where(User.username == body.username.strip())):
-        raise BizError("账号已存在")
     u = User(username=body.username.strip(), password_hash=hash_password(body.password or "Rmlm@123456"),
              must_change_pw=False)
     _apply_user(db, u, body)
     db.add(u)
     db.flush()
+    if u.wecom_userid and u.active:
+        wecom.link_subordinates(db, u)
     return user_out(u, db)
 
 
@@ -160,7 +170,13 @@ def create_user(body: UserIn, user: User = Depends(current_user), db: Session = 
 def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_role(user, "ADMIN")
     u = get_or_404(db, User, uid, "账号")
+    if u.id == user.id:
+        if not body.active:
+            raise BizError("不能停用当前登录账号")
+        if "ADMIN" not in body.roles:
+            raise BizError("不能取消当前登录账号的系统管理员角色")
     old_manager = u.manager_id
+    old_wx = u.wecom_userid
     _apply_user(db, u, body)
     if u.manager_id != old_manager:
         # 直属上级变了：名下行待审的续期 / 改归还日改派给新上级（业务确认 2026-11-25）
@@ -174,7 +190,119 @@ def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: 
     if not body.active and u.active:
         _check_clearance(db, u)
     u.active = body.active
+    if u.active and u.wecom_userid and u.wecom_userid != old_wx:
+        db.flush()
+        wecom.link_subordinates(db, u)
     return user_out(u, db)
+
+
+class UserActiveIn(BaseModel):
+    active: bool
+
+
+@router.post("/users/{uid}/active")
+def set_user_active(uid: int, body: UserActiveIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_role(user, "ADMIN")
+    u = get_or_404(db, User, uid, "账号")
+    if u.id == user.id and not body.active:
+        raise BizError("不能停用当前登录账号")
+    if not body.active and u.active:
+        _check_clearance(db, u)
+    u.active = body.active
+    return user_out(u, db)
+
+
+def _user_biz_refs(db: Session, uid: int) -> list[str]:
+    """检查账号是否已关联不可删除的历史业务记录。"""
+    checks = [
+        ("领料申请", select(Requisition.id).where(or_(
+            Requisition.user_id == uid, Requisition.created_by == uid, Requisition.approver_id == uid,
+            Requisition.escalated_to_id == uid, Requisition.decided_by == uid))),
+        ("领用台账", select(LedgerLine.id).where(or_(
+            LedgerLine.user_id == uid, LedgerLine.holder_id == uid, LedgerLine.issued_by == uid))),
+        ("流转记录", select(Event.id).where(or_(
+            Event.to_user_id == uid, Event.operator_id == uid, Event.holder_id == uid, Event.reviewed_by == uid))),
+        ("退料/报废分摊", select(DocAlloc.id).where(DocAlloc.created_by == uid)),
+        ("ERP 单据", select(ErpDoc.id).where(or_(
+            ErpDoc.created_by == uid, ErpDoc.finance_by == uid, ErpDoc.received_by == uid))),
+        ("照片", select(Photo.id).where(Photo.uploader_id == uid)),
+        ("字典变更", select(DictChange.id).where(or_(
+            DictChange.requested_by == uid, DictChange.decided_by == uid))),
+        ("对账差异", select(ReconDiff.id).where(ReconDiff.owner_id == uid)),
+        ("月度关账", select(PeriodClose.period).where(PeriodClose.closed_by == uid)),
+        ("历史台账", select(HistoryLine.id).where(HistoryLine.imported_by == uid)),
+        ("双轨抽查", select(ParallelCheck.id).where(ParallelCheck.checked_by == uid)),
+        ("冻结记录", select(Freeze.id).where(or_(Freeze.user_id == uid, Freeze.released_by == uid))),
+    ]
+    return [label for label, stmt in checks if db.scalar(stmt.limit(1)) is not None]
+
+
+def _delete_user_row(db: Session, u: User) -> list[User]:
+    """删除尚未产生业务记录的单个账号，解除其下属的直属上级关联并返回受影响的下属列表。"""
+    subs = list(db.scalars(select(User).where(User.manager_id == u.id)))
+    for sub in subs:
+        sub.manager_id = None
+    db.flush()
+    db.execute(delete(Todo).where(or_(Todo.user_id == u.id, and_(Todo.ref_type == "user", Todo.ref_id == u.id))))
+    db.execute(delete(Delegate).where(or_(Delegate.principal_id == u.id, Delegate.agent_id == u.id)))
+    db.delete(u)
+    db.flush()
+    return subs
+
+
+@router.delete("/users/{uid}")
+def delete_user(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_role(user, "ADMIN")
+    u = get_or_404(db, User, uid, "账号")
+    if u.id == user.id:
+        raise BizError("不能删除当前登录账号")
+    refs = _user_biz_refs(db, u.id)
+    if refs:
+        raise BizError(f"该账号已有业务记录（{'、'.join(refs)}），无法删除，请改用「停用」")
+    subs = _delete_user_row(db, u)
+    if subs:
+        from ..services.lineops import reassign_user_requests
+
+        for sub in subs:
+            reassign_user_requests(db, sub)
+    return {"ok": True}
+
+
+class UserBatchDeleteIn(BaseModel):
+    ids: list[int]
+
+
+@router.post("/users/batch-delete")
+def batch_delete_users(body: UserBatchDeleteIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """批量删除尚未产生业务记录的账号（便于清理历史误同步账号）；当前账号与已有业务记录的账号自动跳过。"""
+    require_role(user, "ADMIN")
+    uids = list(dict.fromkeys(body.ids))
+    if not uids:
+        raise BizError("请先选择要删除的账号")
+    deleted_ids: set[int] = set()
+    skipped: list[dict] = []
+    affected_subs: dict[int, User] = {}
+    for uid in uids:
+        u = db.get(User, uid)
+        if not u:
+            continue
+        if u.id == user.id:
+            skipped.append({"id": u.id, "name": u.name, "reason": "不能删除当前登录账号"})
+            continue
+        refs = _user_biz_refs(db, u.id)
+        if refs:
+            skipped.append({"id": u.id, "name": u.name, "reason": f"已有业务记录（{'、'.join(refs)}）"})
+            continue
+        for sub in _delete_user_row(db, u):
+            affected_subs[sub.id] = sub
+        deleted_ids.add(u.id)
+    remaining_subs = [sub for sid, sub in affected_subs.items() if sid not in deleted_ids]
+    if remaining_subs:
+        from ..services.lineops import reassign_user_requests
+
+        for sub in remaining_subs:
+            reassign_user_requests(db, sub)
+    return {"deleted": len(deleted_ids), "skipped": skipped}
 
 
 def _clearance(db: Session, u: User) -> dict:
@@ -208,7 +336,7 @@ def clearance(uid: int, user: User = Depends(current_user), db: Session = Depend
 @router.post("/users/{uid}/unfreeze")
 def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     u = get_or_404(db, User, uid, "账号")
-    if u.manager_id != user.id:
+    if u.manager_id != user.id and not is_admin(user):
         raise forbid("冻结后由直属上级确认解冻")
     if not u.frozen:
         raise BizError("该账号未冻结")
@@ -256,8 +384,13 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
 
 @router.get("/org/team")
 def my_team(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if is_admin(user):
+        subs = list(db.scalars(select(User).where(
+            User.active.is_(True), or_(User.id != user.id, User.frozen.is_(True))).order_by(User.id)))
+        return {"subordinates": [user_out(u, db) for u in subs],
+                "chain": [user_out(a) for a in ancestors(db, user)]}
     sub = descendants(db, user.id)
-    return {"subordinates": [user_out(db.get(User, i)) for i in sorted(sub)],
+    return {"subordinates": [user_out(db.get(User, i), db) for i in sorted(sub)],
             "chain": [user_out(a) for a in ancestors(db, user)]}
 
 
@@ -270,8 +403,10 @@ class DelegateIn(BaseModel):
 
 @router.get("/delegates")
 def list_delegates(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = db.scalars(select(Delegate).where(or_(Delegate.principal_id == user.id, Delegate.agent_id == user.id))
-                      .order_by(Delegate.id.desc()))
+    stmt = select(Delegate).order_by(Delegate.id.desc())
+    if not is_admin(user):
+        stmt = stmt.where(or_(Delegate.principal_id == user.id, Delegate.agent_id == user.id))
+    rows = db.scalars(stmt)
     return [{"id": d.id, "principal": db.get(User, d.principal_id).name, "agent": db.get(User, d.agent_id).name,
              "start_at": s(d.start_at), "end_at": s(d.end_at),
              "active": d.start_at <= clock.now() <= d.end_at} for d in rows]
@@ -293,7 +428,7 @@ def add_delegate(body: DelegateIn, user: User = Depends(current_user), db: Sessi
 @router.delete("/delegates/{did}")
 def end_delegate(did: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     d = get_or_404(db, Delegate, did)
-    if d.principal_id != user.id:
+    if d.principal_id != user.id and not is_admin(user):
         raise forbid()
     d.end_at = min(d.end_at, clock.now())
     return {"ok": True}
@@ -557,12 +692,41 @@ def wecom_status(user: User = Depends(current_user), db: Session = Depends(get_d
 
 @router.post("/admin/wecom/sync-contacts")
 def wecom_sync_contacts(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    """立即从企业微信同步通讯录（人员、职务、直属上级、离职）。"""
+    """立即从企业微信同步通讯录目录缓存，并核对已开通账号（人员、工号、职务、直属上级、离职）。"""
     require_role(user, "ADMIN")
     try:
         return wecom.run_sync(db)
     except wecom.WeComError as e:
         raise BizError(str(e), 502)
+
+
+@router.get("/admin/wecom/directory")
+def wecom_directory(dept_id: int | None = None, include_children: bool = True, q: str = "",
+                    status: str = "all", include_inactive: bool = False,
+                    user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """查看已同步的企微部门架构与成员目录（含开通状态、工号、直属上级匹配结果）。"""
+    require_role(user, "ADMIN")
+    return wecom.directory(db, dept_id=dept_id, include_children=include_children, q=q,
+                           status_filter=status, include_inactive=include_inactive)
+
+
+class WeComProvisionIn(BaseModel):
+    userids: list[str]
+    roles: list[str] = ["USER"]
+    password: str | None = None
+    username: str | None = None
+    emp_no: str | None = None
+    title: str | None = None
+    manager_id: int | None = None
+
+
+@router.post("/admin/wecom/provision")
+def wecom_provision(body: WeComProvisionIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """从企微通讯录缓存中单人或批量开通系统账号，自动带入工号、岗位、UserID 并关联直属上级。"""
+    require_role(user, "ADMIN")
+    return wecom.provision_members(db, userids=body.userids, roles=body.roles, password=body.password,
+                                   username=body.username, emp_no=body.emp_no, title=body.title,
+                                   manager_id=body.manager_id)
 
 
 @router.post("/admin/jobs/{name}")

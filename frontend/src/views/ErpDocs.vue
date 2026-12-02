@@ -139,7 +139,7 @@ async function syncK3(full) {
   syncing.value = true
   try {
     const r = await api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)
-    ElMessage[r.errors?.length ? 'warning' : 'success'](`金蝶领料单：取回 ${r.fetched}，新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`)
+    ElMessage[r.errors?.length ? 'warning' : 'success'](`金蝶领料单：取回 ${r.fetched}，新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`)
     load()
     loadSync()
   } finally { syncing.value = false }

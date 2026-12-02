@@ -9,7 +9,7 @@ from ..config import settings
 from ..errors import BizError
 from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Photo, Project, ReqItem,
                       Requisition, User)
-from ..perms import ROLES, has_role, is_manager, proxy_check
+from ..perms import ROLES, has_role, is_admin, is_manager, proxy_check
 from ..services import ledger
 from ..services.common import D
 from ..services.lineops import etype_name
@@ -185,15 +185,16 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
     d["lab_pending"] = [e.id for e in ledger.effective(c.events)
                         if e.etype == "CONSUME" and e.dest == "D02" and not e.is_loss and e.id not in concluded]
     d["actions"] = {
-        "sign": (not line.signed) and viewer.id == line.holder_id and not line.locked,
+        "sign": (not line.signed) and (viewer.id == line.holder_id or is_admin(viewer)) and not line.locked and not line.voided,
         "sign_needs_codes": (not line.signed) and settings.wms_enabled,
         "consume": can and active, "split": can and active, "return": can and active, "scrap": can and active,
         "hold": can and active and st not in ("S3", "S5"), "move": can and st == "S3",
         "go_out": can and active and st != "S5",  # 外出（委外加工 / 展会·出差），暂存中也可以带出去
         "transfer": can and active and pending_transfer is None,
         "confirm_transfer": bool(pending_transfer and pending_transfer.to_user_id
-                                 and pending_transfer.to_user_id == viewer.id),
-        "cancel_transfer": bool(pending_transfer and viewer.id in (pending_transfer.operator_id, line.holder_id)),
+                                 and (pending_transfer.to_user_id == viewer.id or is_admin(viewer))),
+        "cancel_transfer": bool(pending_transfer and (viewer.id in (pending_transfer.operator_id, line.holder_id)
+                                                      or is_admin(viewer))),
         "assign_transfer": bool(pending_transfer and not pending_transfer.to_user_id and has_role(viewer, "KEEPER")),
         "conclusion": can or viewer.id == line.holder_id,
         "qconfirm": can and active and line.long_cycle,

@@ -315,7 +315,7 @@ def test_deactivate_requires_clearance(org, ref):
 def test_dict_change_needs_vp(org):
     c = org.ok(org.post("admin", "/api/dict-changes", {"dict_type": "LOSS_REASON", "action": "ADD", "code": "L6",
                                                        "name": "运输损坏", "reason": "季度复盘新增"}))
-    assert org.post("admin", f"/api/dict-changes/{c['id']}/decide?approve=true").status_code == 403
+    assert org.post("keeper", f"/api/dict-changes/{c['id']}/decide?approve=true").status_code == 403
     org.ok(org.post("vp", f"/api/dict-changes/{c['id']}/decide?approve=true"))
     assert any(d["code"] == "L6" for d in org.ok(org.get("a1", "/api/dicts"))["LOSS_REASON"])
 

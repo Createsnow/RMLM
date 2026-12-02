@@ -18,7 +18,7 @@
         <el-table-column prop="end_at" label="结束" />
         <el-table-column label="状态" width="160"><template #default="{ row }">
           <el-tag v-if="row.active" type="success" size="small">生效中</el-tag>
-          <el-button v-if="row.active && row.principal === store.user.name" size="small" text type="danger" @click="end(row)">提前结束</el-button>
+          <el-button v-if="row.active && (row.principal === store.user.name || isAdmin())" size="small" text type="danger" @click="end(row)">提前结束</el-button>
         </template></el-table-column>
       </el-table>
     </div>
@@ -29,7 +29,7 @@
 import { reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { store } from '../store'
+import { isAdmin, store } from '../store'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { useRefresh } from '../useRefresh'
 

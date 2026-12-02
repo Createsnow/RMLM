@@ -494,3 +494,30 @@ class ParallelCheck(Base):
     checked_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     checked_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+# ---------------------------------------------------------------- 企业微信通讯录缓存（目录池，不自动建系统账号）
+class WeComDept(Base):
+    """企业微信可见范围内的部门架构缓存，供管理员按部门挑选人员开通账号。"""
+    __tablename__ = "wecom_dept"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    name: Mapped[str] = mapped_column(String(128))
+    parent_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    synced_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class WeComMember(Base):
+    """企业微信可见范围内的成员目录缓存（姓名、工号、岗位、直属上级等），开通账号时自动带入。"""
+    __tablename__ = "wecom_member"
+    userid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    emp_no: Mapped[str | None] = mapped_column(String(32), index=True)
+    position: Mapped[str | None] = mapped_column(String(64))
+    email: Mapped[str | None] = mapped_column(String(128))
+    main_dept_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    dept_ids: Mapped[list | None] = mapped_column(JSON)
+    direct_leader: Mapped[str | None] = mapped_column(String(64), index=True)
+    status: Mapped[int] = mapped_column(Integer, default=1)  # 1 已激活 / 2 已禁用 / 4 未激活 / 5 退出企业
+    in_scope: Mapped[bool] = mapped_column(Boolean, default=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime, default=_now)

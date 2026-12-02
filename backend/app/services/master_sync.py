@@ -58,8 +58,11 @@ def status(db: Session) -> dict:
     }
 
 
-def apply_materials(db: Session, rows: list[dict]) -> dict:
-    """把金蝶物料行写进中台物料表，返回统计。"""
+def apply_materials(db: Session, rows: list[dict], *, include_forbidden: bool = False) -> dict:
+    """把金蝶物料行写进中台物料表，返回统计。
+
+    include_forbidden=True 用于单据同步按编码自动补齐：历史单据引用到的已禁用物料也一并建入并置停用，
+    既不阻塞历史单据入库与对账，又阻止新建申请继续选用。"""
     stats = {"fetched": len(rows), "created": 0, "updated": 0, "disabled": 0, "enabled": 0}
     now = clock.now()
     by_code: dict[str, dict] = {}
@@ -73,8 +76,8 @@ def apply_materials(db: Session, rows: list[dict]) -> dict:
     for code, r in by_code.items():
         m = existing.get(code)
         if m is None:
-            if r.get("forbidden"):
-                continue  # 中台从没用过的禁用物料不用建
+            if r.get("forbidden") and not include_forbidden:
+                continue  # 常规同步时，中台从没用过的禁用物料不用建
             m = Material(code=code)
             db.add(m)
             stats["created"] += 1
