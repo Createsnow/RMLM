@@ -655,7 +655,7 @@ def test_wecom_push_outbox(org, ref, wx):
         assert t.is_notice is False and t.push_state == "PENDING"
         assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
         db.commit()
-        assert wx.sent == [(["zhang.lead"], t.title, "https://rmlm.example.com/m/approve")]
+        assert wx.sent == [(["zhang.lead"], t.title, f"https://rmlm.example.com/m/req/{req['id']}")]
         assert db.get(Todo, t.id).push_state == "SENT"
 
     # 审核驳回产生纯通知（NOTICE）：继续走企微自建应用文本卡片推送
@@ -711,13 +711,13 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
     with dbmod.SessionLocal() as db:
         assert all(db.get(Todo, tid).push_state is None for tid in created_ids)
 
-    # 2. 申请人拉取草稿：同一审核事项自动合并为 1 条待办草稿，参与人含直属上级与代理人
+    # 2. 申请人拉取草稿：同一审核事项自动合并为 1 条待办草稿，参与人含直属上级与代理人；文案不放点不开的裸 URL
     dres = org.ok(org.get("a1", f"/api/wecom/todos/drafts?ids={hdr}"))
     assert dres["enabled"] is True and len(dres["drafts"]) == 1
     draft = dres["drafts"][0]
     assert set(draft["todo_ids"]) == set(created_ids)
     assert draft["attendees"] == ["zhang.lead", "wang.lead"]
-    assert req["no"] in draft["content"] and "https://rmlm.example.com/m/approve" in draft["content"]
+    assert req["no"] in draft["content"] and "研发物料管家" in draft["content"] and "http" not in draft["content"]
     assert draft["end_time"] is not None
 
     # 无关人员不能读取、绑定或兜底触发他人的待办
@@ -725,10 +725,23 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
     assert org.post("b1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-hack"}).status_code == 403
     assert org.post("b1", "/api/wecom/todos/fallback", {"todo_ids": created_ids}).status_code == 403
 
-    # 3. 绑定前端 ww.createTodo 返回的 todoId（已绑定的再调 fallback 不会重复发消息卡片）
+    # 3. 绑定前端 ww.createTodo 返回的 todoId：同时给处理人排队补发可点击直达的应用消息卡片（重复绑定 / fallback 均不重发）
     bres = org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-001"}))
-    assert bres == {"ok": True, "bound": 2, "wecom_todo_id": "wx-todo-001"}
+    assert bres == {"ok": True, "bound": 2, "wecom_todo_id": "wx-todo-001", "pushed": 2}
     assert org.ok(org.post("a1", "/api/wecom/todos/fallback", {"todo_ids": created_ids})) == {"ok": True, "queued": 0}
+    with dbmod.SessionLocal() as db:
+        assert wecom.push_pending(db, created_ids) == {"sent": 2, "failed": 0}
+        db.commit()
+        sent_to = {u[0]: url for u, _, url in wx.sent}
+        assert sent_to == {
+            "zhang.lead": f"https://rmlm.example.com/m/req/{req['id']}",
+            "wang.lead": f"https://rmlm.example.com/m/req/{req['id']}",
+        }
+        assert all(db.get(Todo, tid).push_state == "SENT" for tid in created_ids)
+    # 再次绑定已发过卡片的待办：不重复补发
+    bres_dup = org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-001"}))
+    assert bres_dup["pushed"] == 0
+    wx.sent.clear()
     lead_todos = org.ok(org.get("lead_a", "/api/todos"))
     assert any(t["wecom_todo_id"] == "wx-todo-001" and t["wecom_todo_state"] == "OPEN" for t in lead_todos)
 
@@ -755,9 +768,10 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
         db.commit()
         assert any(u == ["chen.keeper"] for u, _, _ in wx.sent)
 
-    # 5. 并发兜底：如果绑定时站内待办已关闭，立即排入 CLOSING 并在重试失败 3 次后置 CLOSE_FAIL
+    # 5. 并发兜底：如果绑定时站内待办已关闭，立即排入 CLOSING、不补发卡片，并在重试失败 3 次后置 CLOSE_FAIL
     wx.todo_fail = True
-    org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-late"}))
+    late_res = org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-late"}))
+    assert late_res["pushed"] == 0
     with dbmod.SessionLocal() as db:
         for _ in range(3):
             res = wecom.retry_pending(db)

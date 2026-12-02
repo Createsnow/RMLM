@@ -113,12 +113,12 @@ export async function createWeComTodoDraft(api, draft) {
   const todoId = res?.todoId
   if (!todoId) return { status: 'failed', error: res?.errMsg || '未返回 todoId' }
 
-  await api.post(
+  const bindRes = await api.post(
     '/api/wecom/todos/bind',
     { todo_ids: draft.todo_ids, wecom_todo_id: todoId },
     { silent: true, skipWeComTodo: true }
   )
-  return { status: 'created', todoId }
+  return { status: 'created', todoId, pushed: Number(bindRes?.pushed || 0) }
 }
 
 /** 拉起企业微信原生待办详情页（仅支持本应用创建的待办）。 */
@@ -164,12 +164,14 @@ export async function promptWeComTodosByIds(api, headerVal) {
     const drafts = data?.drafts || []
     if (!drafts.length) return
     let created = 0
+    let pushed = 0
     const fallbackIds = []
     for (let i = 0; i < drafts.length; i += 1) {
       const draft = drafts[i]
       const r = await createWeComTodoDraft(api, draft)
       if (r.status === 'created') {
         created += 1
+        pushed += Number(r.pushed || 0)
       } else {
         fallbackIds.push(...(draft.todo_ids || []))
         if (r.status === 'no_permission') {
@@ -182,7 +184,11 @@ export async function promptWeComTodosByIds(api, headerVal) {
     }
     const queued = fallbackIds.length ? await fallbackWeComTodos(api, fallbackIds) : 0
     if (created > 0 && queued === 0) {
-      ElMessage.success(`已同步 ${created} 条待办到企业微信「待办」`)
+      ElMessage.success(
+        pushed > 0
+          ? `已同步 ${created} 条待办到企业微信「待办」，并已发送直达处理卡片`
+          : `已同步 ${created} 条待办到企业微信「待办」`
+      )
     } else if (queued > 0) {
       ElMessage.info('已改用企微消息卡片提醒处理人（也可在单据详情或「我的待办」补推至企微待办）')
     }

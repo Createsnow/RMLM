@@ -1,14 +1,15 @@
-"""企业微信推送与原生「待办」混合兜底同步（单向注册到 services.hooks，不反向侵入 common.py）。
+"""企业微信推送与原生「待办」双通道协同同步（单向注册到 services.hooks，不反向侵入 common.py）。
 
-通道划分（混合兜底）：
+通道划分（双通道协同 + 兜底）：
 - 纯通知类（is_notice=True，如审核结果、4 小时催审、三级挂账、代提交提醒）：
   走企业微信自建应用消息通道（POST /cgi-bin/message/send 文本卡片）。
 - 需处理待办（is_notice=False，全部业务待办如审核、待开单、待签收、转交确认、超期等）：
-  1) 在企业微信客户端内（User-Agent 含 wxwork）提交时：不直接发应用消息卡片，通过响应头
-     X-WeCom-Todos 通知前端自动唤起 JS-SDK ww.createTodo 写入企微原生「待办」并绑定 todoId；
-     若用户取消或客户端不支持/无权限，前端调用 /api/wecom/todos/fallback 自动兜底发提醒卡片；
+  1) 在企业微信客户端内（User-Agent 含 wxwork）提交时：通过响应头 X-WeCom-Todos 通知前端自动唤起
+     JS-SDK ww.createTodo 写入企微原生「待办」并回传 todoId 绑定；因企微原生待办本身不支持超链接跳转，
+     绑定成功后后端自动给处理人补发一条可点击直达系统页面的应用消息卡片（已发过的不重复发）；
+     若用户取消或客户端不支持/无权限，前端调用 /api/wecom/todos/fallback 同样兜底发提醒卡片；
   2) 在普通电脑浏览器提交，或由后台定时任务 / 外部同步产生时：因无法调起前端 JS-SDK，
-     服务端自动兜底推送企微自建应用提醒卡片，避免漏单；处理人在企微内也可在「我的待办」补录原生待办；
+     服务端自动推送企微自建应用提醒卡片，避免漏单；处理人在企微内也可在「我的待办」补录原生待办；
   3) 站内待办关闭时，后端自动调 POST /cgi-bin/todo/update 将绑定的企微原生待办置为已完成（失败定时补发）。
 """
 from __future__ import annotations
@@ -91,7 +92,9 @@ def is_wecom_request() -> bool:
 
 def link_of(t: Todo) -> str:
     base = settings.public_url
-    if t.kind in ("APPROVE", "LINE_APPROVE"):
+    if t.kind == "APPROVE" and t.ref_type == "req" and t.ref_id:
+        path = f"/m/req/{t.ref_id}"
+    elif t.kind in ("APPROVE", "LINE_APPROVE"):
         path = "/m/approve"
     elif t.kind == "TRANSFER_CONFIRM" and t.ref_type == "event" and t.ref_id:
         path = f"/m/todos?transfer={t.ref_id}"
@@ -111,17 +114,17 @@ def card_of(t: Todo) -> tuple[str, str]:
         lines.append(f"请在 {t.due_at:%m-%d %H:%M} 前处理")
     if t.level >= 2:
         lines.append("已升级")
+    if not t.is_notice:
+        lines.append("已同步企微待办，点击直接进入系统处理" if t.wecom_todo_id else "点击直接进入系统处理")
     return t.title, "\n".join(lines)
 
 
 def todo_content_of(t: Todo, *, title_override: str | None = None) -> str:
-    """生成企业微信原生待办文案：首行简明标题，若已配置对外地址则次行附处理入口。"""
+    """生成企业微信原生待办文案：简明标题 + 应用入口提示（企微原生待办不支持超链接，跳转由配套应用消息卡片承载）。"""
     title = (title_override or t.title or "").strip()
     prefix = "【研发物料】"
     head = title if title.startswith(prefix) else f"{prefix}{title}"
-    if settings.public_url:
-        return f"{head}\n{link_of(t)}"
-    return head
+    return f"{head}（请在「研发物料管家」处理）"
 
 
 def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
@@ -179,7 +182,10 @@ def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
 
 
 def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
-    """将前端 ww.createTodo 返回的 todoId 绑定到站内待办；若绑定时站内已关闭则立刻排入销项。"""
+    """将前端 ww.createTodo 返回的 todoId 绑定到站内待办；
+    - 仍为 OPEN 时：同时补发可点击直达系统页面的应用消息卡片（已发过的不重复发）；
+    - 若绑定时站内已关闭：立刻排入销项，不补发卡片。
+    """
     wid = (wecom_todo_id or "").strip()
     if not wid:
         raise BizError("缺少企业微信待办 ID")
@@ -187,6 +193,8 @@ def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
         raise BizError("企业微信待办 ID 长度超出限制")
 
     bound = 0
+    pushed = 0
+    push_queue = db.info.setdefault("wecom_push", [])
     for t in todos:
         if t.is_notice:
             continue
@@ -194,12 +202,18 @@ def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
         t.wecom_todo_tries = 0
         if t.state == "OPEN":
             t.wecom_todo_state = "OPEN"
+            if settings.wecom_enabled and t.push_state is None:
+                u = db.get(User, t.user_id)
+                if u and u.active and u.wecom_userid:
+                    t.push_state = "PENDING"
+                    push_queue.append(t.id)
+                    pushed += 1
         else:
             t.wecom_todo_state = "CLOSING"
             db.info.setdefault("wecom_todo_close", []).append(t.id)
         bound += 1
     db.flush()
-    return {"ok": True, "bound": bound, "wecom_todo_id": wid}
+    return {"ok": True, "bound": bound, "wecom_todo_id": wid, "pushed": pushed}
 
 
 def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
@@ -269,10 +283,10 @@ def push_pending(
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
-    """发送待推送的企微消息卡片（纯通知类，以及普通浏览器/后台任务/唤起失败的兜底待办）。"""
+    """发送待推送的企微消息卡片（纯通知类、原生待办配套直达卡片、以及普通浏览器/后台任务/唤起失败的兜底卡片）。"""
     stmt = (
         select(Todo)
-        .where(Todo.push_state == "PENDING", Todo.wecom_todo_id.is_(None))
+        .where(Todo.push_state == "PENDING")
         .order_by(Todo.id)
         .limit(500)
     )
@@ -286,6 +300,9 @@ def push_pending(
     client = client or client_factory()
     try:
         for t in todos:
+            if not t.is_notice and t.state != "OPEN":
+                t.push_state = None
+                continue
             u = db.get(User, t.user_id)
             if not u or not u.wecom_userid:
                 t.push_state = None
