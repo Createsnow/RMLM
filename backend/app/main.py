@@ -141,7 +141,9 @@ async def audit(request: Request, call_next):
                 body_text = raw[:4000].decode(errors="replace")
         elif ctype.startswith("multipart/"):
             body_text = "(文件上传)"
-    todo_bucket, todo_tok = begin_request_todos()
+    ua = (request.headers.get("user-agent") or "").lower()
+    in_wecom = "wxwork" in ua or request.headers.get("x-wecom-client") == "1"
+    todo_bucket, todo_tok = begin_request_todos(in_wecom=in_wecom)
     try:
         response = await call_next(request)
     finally:

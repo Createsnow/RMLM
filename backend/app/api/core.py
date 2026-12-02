@@ -754,6 +754,24 @@ def wecom_todo_bind(body: WeComTodoBindIn, user: User = Depends(current_user), d
     return wecom.bind_wecom_todo(db, rows, body.wecom_todo_id)
 
 
+class WeComTodoFallbackIn(BaseModel):
+    todo_ids: list[int]
+
+
+@router.post("/wecom/todos/fallback")
+def wecom_todo_fallback(body: WeComTodoFallbackIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """企微内唤起原生待办取消或失败时，兜底改发企微自建应用提醒卡片，避免处理人漏单。"""
+    tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:100]
+    if not tids:
+        return {"ok": True, "queued": 0}
+    rows = list(db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id)))
+    if not rows:
+        return {"ok": True, "queued": 0}
+    if any(not _can_sync_wecom_todo(db, user, t) for t in rows):
+        raise forbid()
+    return wecom.fallback_push_todos(db, rows)
+
+
 # ------------------------------------------------------------------ 照片
 @router.post("/photos")
 async def upload_photo(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):

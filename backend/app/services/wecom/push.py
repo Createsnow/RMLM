@@ -1,13 +1,14 @@
-"""企业微信推送与原生「待办」同步（单向注册到 services.hooks，不反向侵入 common.py）。
+"""企业微信推送与原生「待办」混合兜底同步（单向注册到 services.hooks，不反向侵入 common.py）。
 
-通道划分：
+通道划分（混合兜底）：
 - 纯通知类（is_notice=True，如审核结果、4 小时催审、三级挂账、代提交提醒）：
-  继续走企业微信自建应用消息通道（POST /cgi-bin/message/send 文本卡片）。
+  走企业微信自建应用消息通道（POST /cgi-bin/message/send 文本卡片）。
 - 需处理待办（is_notice=False，全部业务待办如审核、待开单、待签收、转交确认、超期等）：
-  不再推送到企微自建应用消息通道，改走企业微信原生「待办」通道：
-  1) 企微 H5 前端提交后由响应头 X-WeCom-Todos 自动唤起 JS-SDK ww.createTodo 创建面板，
-     创建成功后回传 todoId 绑定到站内 Todo；
-  2) 后台定时任务生成的待办或普通浏览器提交的待办，可在企微内「我的待办」一键补推；
+  1) 在企业微信客户端内（User-Agent 含 wxwork）提交时：不直接发应用消息卡片，通过响应头
+     X-WeCom-Todos 通知前端自动唤起 JS-SDK ww.createTodo 写入企微原生「待办」并绑定 todoId；
+     若用户取消或客户端不支持/无权限，前端调用 /api/wecom/todos/fallback 自动兜底发提醒卡片；
+  2) 在普通电脑浏览器提交，或由后台定时任务 / 外部同步产生时：因无法调起前端 JS-SDK，
+     服务端自动兜底推送企微自建应用提醒卡片，避免漏单；处理人在企微内也可在「我的待办」补录原生待办；
   3) 站内待办关闭时，后端自动调 POST /cgi-bin/todo/update 将绑定的企微原生待办置为已完成（失败定时补发）。
 """
 from __future__ import annotations
@@ -59,21 +60,33 @@ KIND_NAMES = {
     "NOTICE": "通知",
 }
 
-# 单次 HTTP 请求内已提交的新增企微原生待办 ID 桶（由中间件注入，用于写回 X-WeCom-Todos 响应头）
+# 单次 HTTP 请求上下文：
+# - _req_todo_bucket：收集本次企微客户端请求中已提交的非通知待办 ID（写回 X-WeCom-Todos 响应头）
+# - _req_in_wecom：标识本次请求是否来自企业微信客户端（UA 含 wxwork）；非企微客户端或后台定时任务自动走消息卡片兜底
 _req_todo_bucket: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
     "rmlm_wecom_req_todos",
     default=None,
 )
+_req_in_wecom: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "rmlm_wecom_in_client",
+    default=False,
+)
 
 
-def begin_request_todos() -> tuple[list[int], contextvars.Token]:
-    """中间件进入请求时调用：准备可变列表收集本次请求已提交的非通知待办 ID。"""
+def begin_request_todos(in_wecom: bool = False) -> tuple[list[int], tuple[contextvars.Token, contextvars.Token]]:
+    """中间件进入请求时调用：记录是否企微客户端，并准备可变列表收集本次请求已提交的待办 ID。"""
     bucket: list[int] = []
-    return bucket, _req_todo_bucket.set(bucket)
+    return bucket, (_req_todo_bucket.set(bucket), _req_in_wecom.set(bool(in_wecom)))
 
 
-def end_request_todos(token: contextvars.Token) -> None:
-    _req_todo_bucket.reset(token)
+def end_request_todos(tokens: tuple[contextvars.Token, contextvars.Token]) -> None:
+    bucket_tok, wx_tok = tokens
+    _req_todo_bucket.reset(bucket_tok)
+    _req_in_wecom.reset(wx_tok)
+
+
+def is_wecom_request() -> bool:
+    return bool(_req_in_wecom.get())
 
 
 def link_of(t: Todo) -> str:
@@ -189,17 +202,38 @@ def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
     return {"ok": True, "bound": bound, "wecom_todo_id": wid}
 
 
+def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
+    """企微内唤起 ww.createTodo 取消或失败时，兜底改发企微自建应用提醒卡片（已绑定或已发过的不重复发）。"""
+    queued = 0
+    if not settings.wecom_enabled:
+        return {"ok": True, "queued": 0}
+    queue = db.info.setdefault("wecom_push", [])
+    for t in todos:
+        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id or t.push_state is not None:
+            continue
+        u = db.get(User, t.user_id)
+        if not u or not u.active or not u.wecom_userid:
+            continue
+        t.push_state = "PENDING"
+        queue.append(t.id)
+        queued += 1
+    db.flush()
+    return {"ok": True, "queued": queued}
+
+
 def mark_pending(db: Session, t: Todo) -> None:
-    """待办创建钩子：
+    """待办创建钩子（混合兜底）：
     - 纯通知类（is_notice=True）：排入企微自建应用消息推送队列（textcard）；
-    - 需处理待办（is_notice=False）：不再发企微自建应用消息，记入本次请求待唤起企微原生待办列表。
+    - 需处理待办（is_notice=False）：
+      * 来自企微客户端（UA 含 wxwork）：记入 X-WeCom-Todos，交由前端调 ww.createTodo 创建原生待办；
+      * 来自普通浏览器或后台定时任务：自动兜底排入企微消息卡片队列，避免漏单。
     """
     if not settings.wecom_enabled:
         return
     u = db.get(User, t.user_id)
     if u is None or not u.wecom_userid or not u.active:
         return
-    if t.is_notice:
+    if t.is_notice or not is_wecom_request():
         t.push_state = "PENDING"
         db.info.setdefault("wecom_push", []).append(t.id)
     else:
@@ -235,10 +269,10 @@ def push_pending(
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
-    """发送待推送的纯通知类消息（企微自建应用 textcard）。ids 为空时处理全部 PENDING。"""
+    """发送待推送的企微消息卡片（纯通知类，以及普通浏览器/后台任务/唤起失败的兜底待办）。"""
     stmt = (
         select(Todo)
-        .where(Todo.push_state == "PENDING", Todo.is_notice.is_(True))
+        .where(Todo.push_state == "PENDING", Todo.wecom_todo_id.is_(None))
         .order_by(Todo.id)
         .limit(500)
     )

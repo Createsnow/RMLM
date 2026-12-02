@@ -133,7 +133,22 @@ export async function viewWeComTodo(api, todoId) {
   }
 }
 
-/** 拦截接口响应头 X-WeCom-Todos：在企微客户端内自动按草稿唤起原生待办创建面板。 */
+/** 企微内唤起原生待办取消或失败时，兜底改发企微自建应用提醒卡片。 */
+async function fallbackWeComTodos(api, todoIds) {
+  const ids = [...new Set((todoIds || []).map(Number).filter(n => Number.isInteger(n) && n > 0))]
+  if (!ids.length) return 0
+  try {
+    const res = await api.post('/api/wecom/todos/fallback', { todo_ids: ids }, {
+      silent: true,
+      skipWeComTodo: true
+    })
+    return Number(res?.queued || 0)
+  } catch {
+    return 0
+  }
+}
+
+/** 拦截接口响应头 X-WeCom-Todos：在企微客户端内自动按草稿唤起原生待办创建面板；取消/失败自动兜底发企微消息卡片。 */
 export async function promptWeComTodosByIds(api, headerVal) {
   if (!headerVal || !inWeCom()) return
   const ids = String(headerVal)
@@ -149,17 +164,35 @@ export async function promptWeComTodosByIds(api, headerVal) {
     const drafts = data?.drafts || []
     if (!drafts.length) return
     let created = 0
-    let cancelled = 0
-    for (const draft of drafts) {
+    const fallbackIds = []
+    for (let i = 0; i < drafts.length; i += 1) {
+      const draft = drafts[i]
       const r = await createWeComTodoDraft(api, draft)
-      if (r.status === 'created') created += 1
-      else if (r.status === 'cancelled') cancelled += 1
-      else if (r.status === 'no_permission') break
+      if (r.status === 'created') {
+        created += 1
+      } else {
+        fallbackIds.push(...(draft.todo_ids || []))
+        if (r.status === 'no_permission') {
+          for (let j = i + 1; j < drafts.length; j += 1) {
+            fallbackIds.push(...(drafts[j].todo_ids || []))
+          }
+          break
+        }
+      }
     }
-    if (created > 0) ElMessage.success(`已同步 ${created} 条待办到企业微信「待办」`)
-    else if (cancelled > 0) ElMessage.info('已取消创建企微待办，可在单据详情或「我的待办」随时补推')
+    const queued = fallbackIds.length ? await fallbackWeComTodos(api, fallbackIds) : 0
+    if (created > 0 && queued === 0) {
+      ElMessage.success(`已同步 ${created} 条待办到企业微信「待办」`)
+    } else if (queued > 0) {
+      ElMessage.info('已改用企微消息卡片提醒处理人（也可在单据详情或「我的待办」补推至企微待办）')
+    }
   } catch (err) {
+    const queued = await fallbackWeComTodos(api, ids)
     const msg = errMsgOf(err)
-    if (msg) ElMessage.warning(`站内待办已生成，调起企微待办失败：${msg}`)
+    if (queued > 0) {
+      ElMessage.warning('未能调起企微原生待办，已自动兜底发送企微消息卡片提醒处理人')
+    } else if (msg) {
+      ElMessage.warning(`站内待办已生成，调起企微待办失败：${msg}`)
+    }
   }
 }

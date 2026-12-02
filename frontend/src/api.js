@@ -1,10 +1,11 @@
 import { ElMessage } from 'element-plus'
 import { store, adoptToken, latestToken, sessionExpired, setToken, tokenUid } from './store'
-import { promptWeComTodosByIds } from './wecom'
+import { inWeCom, promptWeComTodosByIds } from './wecom'
 
 // opts.anon：不带本页签的登录凭证（登录接口用：切换账号时输错密码不能把本页签当前的账号退出）
 async function request(method, url, body, opts = {}) {
   const headers = {}
+  if (inWeCom()) headers['X-WeCom-Client'] = '1'
   const sent = opts.anon ? '' : store.token
   if (sent) headers.Authorization = `Bearer ${sent}`
   let payload

@@ -638,19 +638,28 @@ def test_wecom_login(org, ref, wx):
 
 
 def test_wecom_push_outbox(org, ref, wx):
-    """渠道分流：需处理待办不再走企微自建应用消息卡片（push_state 为空），仅纯通知类（NOTICE）走应用消息推送。"""
+    """混合兜底：普通浏览器（非企微 UA）提交待办自动兜底推送企微消息卡片；纯通知类（NOTICE）同样走消息卡片；失败重试 3 次后放弃。"""
     with dbmod.SessionLocal() as db:
         db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
         db.get(User, ref.user("a1")).wecom_userid = "li.a1"
         db.commit()
-    req = make_req(org, ref, who="a1")
+    # 普通浏览器提交：无 X-WeCom-Todos 响应头，自动兜底排入企微消息卡片推送
+    resp = org.post("a1", "/api/requisitions", {
+        "project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "光学验证",
+        "expected_return": "2026-11-30", "items": [{"material_id": ref.material("M-CABLE"), "qty": 10}],
+    })
+    req = org.ok(resp)
+    assert not resp.headers.get("X-WeCom-Todos")
     with dbmod.SessionLocal() as db:
         t = db.scalar(select(Todo).where(Todo.kind == "APPROVE", Todo.ref_id == req["id"]))
-        assert t.is_notice is False and t.push_state is None  # 待办不走自建应用消息通道
-        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
-        assert wx.sent == []
+        assert t.is_notice is False and t.push_state == "PENDING"
+        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
+        db.commit()
+        assert wx.sent == [(["zhang.lead"], t.title, "https://rmlm.example.com/m/approve")]
+        assert db.get(Todo, t.id).push_state == "SENT"
 
     # 审核驳回产生纯通知（NOTICE）：继续走企微自建应用文本卡片推送
+    wx.sent.clear()
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": False, "note": "数量过多"}))
     with dbmod.SessionLocal() as db:
         notice = db.scalar(select(Todo).where(Todo.kind == "NOTICE", Todo.ref_id == req["id"]))
@@ -660,20 +669,19 @@ def test_wecom_push_outbox(org, ref, wx):
         assert wx.sent == [(["li.a1"], notice.title, f"https://rmlm.example.com/m/req/{req['id']}")]
         assert db.get(Todo, notice.id).push_state == "SENT"
 
-    # 纯通知发送失败重试 3 次后放弃，站内通知不受影响
+    # 发送失败重试 3 次后放弃，站内待办不受影响
     req2 = make_req(org, ref, who="a1", qty=3)
     wx.fail = True
-    org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": False, "note": "再核对"}))
     with dbmod.SessionLocal() as db:
         for _ in range(3):
             wecom.push_pending(db)
         db.commit()
-        n2 = db.scalars(select(Todo).where(Todo.kind == "NOTICE", Todo.ref_id == req2["id"]).order_by(Todo.id.desc())).first()
-        assert (n2.push_state, n2.push_tries, n2.state) == ("FAIL", 3, "OPEN")
+        t2 = db.scalars(select(Todo).where(Todo.kind == "APPROVE", Todo.ref_id == req2["id"]).order_by(Todo.id.desc())).first()
+        assert (t2.push_state, t2.push_tries, t2.state) == ("FAIL", 3, "OPEN")
 
 
 def test_wecom_native_todo_lifecycle(org, ref, wx):
-    """企微原生「待办」完整闭环：响应头透出待办 ID → 草稿聚合（含代理人） → 绑定 todoId → 审核办结自动调 todo/update 销项。"""
+    """企微客户端内完整闭环：UA 含 wxwork → 不发消息卡片、响应头透出待办 ID → 草稿聚合（含代理人） → 绑定 todoId → 审核办结自动调 todo/update 销项；取消/失败走 fallback 兜底发卡片。"""
     import hashlib
     from app.models import Delegate
 
@@ -689,8 +697,10 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
         ))
         db.commit()
 
-    # 1. 提交领料申请：响应头 X-WeCom-Todos 包含审核人与代理人的待办 ID，不发自建应用消息
-    resp = org.post("a1", "/api/requisitions", {
+    wx_headers = lambda who: {**org._h(who), "User-Agent": "Mozilla/5.0 wxwork/5.0.9"}  # noqa: E731
+
+    # 1. 企微客户端内提交领料申请：不发自建应用消息，响应头 X-WeCom-Todos 包含审核人与代理人的待办 ID
+    resp = org.c.post("/api/requisitions", headers=wx_headers("a1"), json={
         "project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "光学验证",
         "expected_return": "2026-11-30", "items": [{"material_id": ref.material("M-CABLE"), "qty": 10}],
     })
@@ -698,6 +708,8 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
     hdr = resp.headers.get("X-WeCom-Todos", "")
     created_ids = [int(x) for x in hdr.split(",") if x.strip()]
     assert len(created_ids) == 2
+    with dbmod.SessionLocal() as db:
+        assert all(db.get(Todo, tid).push_state is None for tid in created_ids)
 
     # 2. 申请人拉取草稿：同一审核事项自动合并为 1 条待办草稿，参与人含直属上级与代理人
     dres = org.ok(org.get("a1", f"/api/wecom/todos/drafts?ids={hdr}"))
@@ -708,21 +720,24 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
     assert req["no"] in draft["content"] and "https://rmlm.example.com/m/approve" in draft["content"]
     assert draft["end_time"] is not None
 
-    # 无关人员不能读取或绑定他人的待办草稿
+    # 无关人员不能读取、绑定或兜底触发他人的待办
     assert org.ok(org.get("b1", f"/api/wecom/todos/drafts?ids={hdr}"))["drafts"] == []
     assert org.post("b1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-hack"}).status_code == 403
+    assert org.post("b1", "/api/wecom/todos/fallback", {"todo_ids": created_ids}).status_code == 403
 
-    # 3. 绑定前端 ww.createTodo 返回的 todoId
+    # 3. 绑定前端 ww.createTodo 返回的 todoId（已绑定的再调 fallback 不会重复发消息卡片）
     bres = org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-001"}))
     assert bres == {"ok": True, "bound": 2, "wecom_todo_id": "wx-todo-001"}
+    assert org.ok(org.post("a1", "/api/wecom/todos/fallback", {"todo_ids": created_ids})) == {"ok": True, "queued": 0}
     lead_todos = org.ok(org.get("lead_a", "/api/todos"))
     assert any(t["wecom_todo_id"] == "wx-todo-001" and t["wecom_todo_state"] == "OPEN" for t in lead_todos)
 
-    # 4. 审核通过：原审核待办进入 CLOSING，且为领料专员生成待开单待办（透出在响应头，不走消息卡片）
-    dec_resp = org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True})
+    # 4. 企微客户端内审核通过：原审核待办进入 CLOSING，且为领料专员生成待开单待办（透出在响应头，不直接发消息卡片）
+    dec_resp = org.c.post(f"/api/requisitions/{req['id']}/decide", headers=wx_headers("lead_a"), json={"approve": True})
     org.ok(dec_resp)
     issue_hdr = dec_resp.headers.get("X-WeCom-Todos", "")
     assert issue_hdr and len(issue_hdr.split(",")) == 1
+    issue_id = int(issue_hdr)
     with dbmod.SessionLocal() as db:
         appr_todos = list(db.scalars(select(Todo).where(Todo.id.in_(created_ids))))
         assert all(t.state == "DONE" and t.wecom_todo_state == "CLOSING" for t in appr_todos)
@@ -731,6 +746,14 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
         assert wx.todo_updates == [("wx-todo-001", 0, None)]
         appr_todos2 = list(db.scalars(select(Todo).where(Todo.id.in_(created_ids))))
         assert all(t.wecom_todo_state == "CLOSED" for t in appr_todos2)
+
+    # 4b. 模拟企微内取消/唤起失败：前端调用 /api/wecom/todos/fallback 兜底发消息卡片给领料专员
+    assert org.ok(org.post("lead_a", "/api/wecom/todos/fallback", {"todo_ids": [issue_id]})) == {"ok": True, "queued": 1}
+    assert org.ok(org.post("lead_a", "/api/wecom/todos/fallback", {"todo_ids": [issue_id]})) == {"ok": True, "queued": 0}
+    with dbmod.SessionLocal() as db:
+        assert wecom.push_pending(db, [issue_id]) == {"sent": 1, "failed": 0}
+        db.commit()
+        assert any(u == ["chen.keeper"] for u, _, _ in wx.sent)
 
     # 5. 并发兜底：如果绑定时站内待办已关闭，立即排入 CLOSING 并在重试失败 3 次后置 CLOSE_FAIL
     wx.todo_fail = True
