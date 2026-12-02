@@ -1,0 +1,252 @@
+"""领料申请修改、删除、批量删除及列表检索规则测试。"""
+from datetime import timedelta
+
+from sqlalchemy import select
+
+from app import clock
+from app import db as dbmod
+from app.config import settings
+from app.models import ReqItem, Requisition, Todo, User
+
+from .helpers import erp_doc, make_req
+
+
+def _edit_body(ref, **overrides):
+    body = {
+        "project_id": ref.project("PDJ001"),
+        "reason_code": "R02",
+        "remark": "修改后的验证明细",
+        "expected_return": (clock.today() + timedelta(days=20)).isoformat(),
+        "long_cycle": False,
+        "long_cycle_months": None,
+        "items": [{"material_id": ref.material("M-MPO"), "qty": 4}],
+    }
+    body.update(overrides)
+    return body
+
+
+def test_edit_pending_requisition_and_permissions(org, ref):
+    req = make_req(org, ref, who="a1")
+    rid = req["id"]
+    assert req["project_id"] == ref.project("PDJ001")
+    assert req["has_lines"] is False
+    assert req["can_edit"] is True and req["can_delete"] is True
+
+    # 列表中也带有权限标记
+    mine = org.ok(org.get("a1", "/api/requisitions?scope=mine"))
+    row = next(r for r in mine if r["id"] == rid)
+    assert row["can_edit"] is True and row["can_delete"] is True and row["has_lines"] is False
+
+    # 非本人/代申请人/管理员不可修改或删除
+    for who in ("a2", "lead_a", "keeper", "b1"):
+        assert org.put(who, f"/api/requisitions/{rid}", _edit_body(ref)).status_code == 403
+        assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h(who)).status_code == 403
+    visible_a2 = org.ok(org.get("a2", f"/api/requisitions/{rid}"))
+    assert visible_a2["can_edit"] is False and visible_a2["can_delete"] is False
+
+    # 本人修改待审核申请：切换为长周期并新增物料项，保留待审核状态与原提交时间，更新待办标题
+    old_created_at = req["created_at"]
+    clock.advance(timedelta(hours=2))
+    updated = org.ok(org.put("a1", f"/api/requisitions/{rid}", _edit_body(
+        ref,
+        long_cycle=True,
+        long_cycle_months=6,
+        items=[
+            {"material_id": ref.material("M-CABLE"), "qty": 15},
+            {"material_id": ref.material("M-MPO"), "qty": 3},
+        ],
+    )))
+    assert updated["status"] == "PENDING"
+    assert updated["reason_code"] == "R02"
+    assert updated["remark"] == "修改后的验证明细"
+    assert updated["long_cycle"] is True and updated["long_cycle_months"] == 6
+    assert updated["created_at"] == old_created_at
+    assert [(it["material_code"], it["qty"]) for it in updated["items"]] == [("M-CABLE", "15"), ("M-MPO", "3")]
+
+    with dbmod.SessionLocal() as db:
+        todos = list(db.scalars(select(Todo).where(
+            Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "APPROVE", Todo.state == "OPEN"
+        )))
+        assert len(todos) == 1 and "长周期" in todos[0].title
+
+    # 参数校验与创建一致
+    assert org.put("a1", f"/api/requisitions/{rid}", _edit_body(ref, remark="  ")).status_code == 400
+    assert org.put("a1", f"/api/requisitions/{rid}", _edit_body(ref, project_id=ref.project("PDJ999"))).status_code == 400
+    assert org.put("a1", f"/api/requisitions/{rid}", _edit_body(
+        ref, expected_return=(clock.today() - timedelta(days=1)).isoformat()
+    )).status_code == 400
+    assert org.put("a1", f"/api/requisitions/{rid}", _edit_body(ref, items=[])).status_code == 400
+
+    # 系统管理员可修改他人待审核申请并通知使用人
+    org.ok(org.put("admin", f"/api/requisitions/{rid}", _edit_body(ref, remark="管理员协助修正")))
+    a1_notices = [t["title"] for t in org.ok(org.get("a1", "/api/todos")) if t["is_notice"]]
+    assert any("修改了领料申请" in title and req["no"] in title for title in a1_notices)
+
+    # 代申请人（同组 a2 代 a1 申请）可查看、修改与删除
+    proxy_req = make_req(org, ref, who="a2", user_id=ref.user("a1"))
+    p_detail = org.ok(org.get("a2", f"/api/requisitions/{proxy_req['id']}"))
+    assert p_detail["can_edit"] is True and p_detail["can_delete"] is True
+    org.ok(org.put("a2", f"/api/requisitions/{proxy_req['id']}", _edit_body(ref, remark="代申请人更新")))
+    org.ok(org.c.delete(f"/api/requisitions/{proxy_req['id']}", headers=org._h("a2")))
+    assert org.get("a1", f"/api/requisitions/{proxy_req['id']}").status_code == 404
+
+
+def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, ref):
+    # 1. 已驳回修改后重新进入待审核，清空审核结果并重新计时
+    r_rej = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_rej['id']}/decide", {"approve": False, "note": "数量偏多"}))
+    clock.advance(timedelta(days=2))
+    resub = org.ok(org.put("a1", f"/api/requisitions/{r_rej['id']}", _edit_body(ref, remark="已调减数量")))
+    assert resub["status"] == "PENDING"
+    assert resub["decided_by"] is None and resub["decided_at"] is None and resub["decision_note"] is None
+    assert resub["created_at"] != r_rej["created_at"]
+    assert any(r["id"] == r_rej["id"] for r in org.ok(org.get("lead_a", "/api/requisitions?scope=approve")))
+
+    # 2. 已撤回（未开单）修改后重新进入待审核
+    r_can = make_req(org, ref, who="a1")
+    org.ok(org.post("a1", f"/api/requisitions/{r_can['id']}/cancel"))
+    resub_can = org.ok(org.put("a1", f"/api/requisitions/{r_can['id']}", _edit_body(ref, remark="撤回后重提")))
+    assert resub_can["status"] == "PENDING"
+
+    # 3. 已通过（未开单）修改后重置为待审核：关闭领料专员待开单待办，重新给上级派审核待办，且未重审前不能绑定 ERP 单
+    r_app = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_app['id']}/decide", {"approve": True}))
+    with dbmod.SessionLocal() as db:
+        issue_todos = list(db.scalars(select(Todo).where(
+            Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "ISSUE", Todo.state == "OPEN"
+        )))
+        assert len(issue_todos) == 1
+
+    resub_app = org.ok(org.put("a1", f"/api/requisitions/{r_app['id']}", _edit_body(
+        ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 20}]
+    )))
+    assert resub_app["status"] == "PENDING" and resub_app["decided_by"] is None
+    with dbmod.SessionLocal() as db:
+        assert db.scalar(select(Todo.id).where(
+            Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "ISSUE", Todo.state == "OPEN"
+        )) is None
+        assert db.scalar(select(Todo.id).where(
+            Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "APPROVE", Todo.state == "OPEN"
+        )) is not None
+
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 20}], remark=r_app["no"])
+    r_bind = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": resub_app["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+    })
+    assert r_bind.status_code == 400 and "审核" in r_bind.json()["detail"]
+
+    # 冻结账号不可修改/重提
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("a1")).frozen = True
+        db.commit()
+    r_frz = org.put("a1", f"/api/requisitions/{r_app['id']}", _edit_body(ref))
+    assert r_frz.status_code == 400 and "冻结" in r_frz.json()["detail"]
+
+
+def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypatch):
+    # 1. 删除待审核、已驳回、已撤回、已通过（未开单）的申请，同时清理明细和站内待办
+    r_pen = make_req(org, ref, who="a1")
+    r_app = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_app['id']}/decide", {"approve": True}))
+    r_rej = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_rej['id']}/decide", {"approve": False, "note": "作废"}))
+    r_can = make_req(org, ref, who="a1")
+    org.ok(org.post("a1", f"/api/requisitions/{r_can['id']}/cancel"))
+
+    for req in (r_pen, r_app, r_rej, r_can):
+        assert org.ok(org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1"))) == {"ok": True}
+        assert org.get("a1", f"/api/requisitions/{req['id']}").status_code == 404
+        with dbmod.SessionLocal() as db:
+            assert db.get(Requisition, req["id"]) is None
+            assert db.scalar(select(ReqItem.id).where(ReqItem.req_id == req["id"])) is None
+            assert db.scalar(select(Todo.id).where(Todo.ref_type == "req", Todo.ref_id == req["id"])) is None
+
+    # 2. 已绑定企微原生待办的记录在删除申请时转为 CLOSING 并解除 ref_id，保证后台能向企微销项
+    monkeypatch.setattr(settings, "wecom_corp_id", "ww_test")
+    monkeypatch.setattr(settings, "wecom_agent_id", 1000001)
+    monkeypatch.setattr(settings, "wecom_secret", "sec_test")
+    r_wx = make_req(org, ref, who="a1")
+    with dbmod.SessionLocal() as db:
+        t = db.scalar(select(Todo).where(
+            Todo.ref_type == "req", Todo.ref_id == r_wx["id"], Todo.kind == "APPROVE", Todo.state == "OPEN"
+        ))
+        assert t is not None
+        tid = t.id
+        t.wecom_todo_id = "wx_todo_req_del_1"
+        t.wecom_todo_state = "OPEN"
+        db.commit()
+
+    assert org.ok(org.c.delete(f"/api/requisitions/{r_wx['id']}", headers=org._h("a1"))) == {"ok": True}
+    with dbmod.SessionLocal() as db:
+        assert db.get(Requisition, r_wx["id"]) is None
+        t = db.get(Todo, tid)
+        assert t is not None
+        assert t.state == "DONE"
+        assert t.wecom_todo_state == "CLOSING"
+        assert t.ref_type is None and t.ref_id is None
+
+
+def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
+    req = make_req(org, ref, who="a1", items=[
+        {"material_id": ref.material("M-CABLE"), "qty": 10},
+        {"material_id": ref.material("M-MPO"), "qty": 2},
+    ])
+    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    # 仅部分开单（第一项物料绑定 ERP 单）
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+    }))
+
+    for who in ("a1", "admin"):
+        detail = org.ok(org.get(who, f"/api/requisitions/{req['id']}"))
+        assert detail["has_lines"] is True
+        assert detail["can_edit"] is False and detail["can_delete"] is False
+        assert detail["can_cancel"] is True  # 仍可撤回未开单部分
+        r_put = org.put(who, f"/api/requisitions/{req['id']}", _edit_body(ref))
+        assert r_put.status_code == 400 and "已开单" in r_put.json()["detail"]
+        r_del = org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h(who))
+        assert r_del.status_code == 400 and "已开单" in r_del.json()["detail"]
+
+    # 撤回未开单部分后，因已存在领用行，依然不可修改或删除
+    org.ok(org.post("a1", f"/api/requisitions/{req['id']}/cancel"))
+    assert org.put("a1", f"/api/requisitions/{req['id']}", _edit_body(ref)).status_code == 400
+    assert org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1")).status_code == 400
+    # 无权人员仍返回 403
+    assert org.put("a2", f"/api/requisitions/{req['id']}", _edit_body(ref)).status_code == 403
+    assert org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a2")).status_code == 403
+
+
+def test_batch_delete_and_list_search(org, ref):
+    r1 = make_req(org, ref, who="a1", remark="特殊备注ALPHA")
+    r2 = make_req(org, ref, who="a1", remark="已开单不可删")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r2['id']}/decide", {"approve": True}))
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=r2["no"])
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": r2["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+    }))
+    r3 = make_req(org, ref, who="b1", remark="乙组申请")
+
+    # 列表检索：支持按备注、项目名、使用人姓名、申请号搜索，以及按状态过滤
+    assert [r["id"] for r in org.ok(org.get("admin", "/api/requisitions?scope=all&q=ALPHA"))] == [r1["id"]]
+    assert [r["id"] for r in org.ok(org.get("admin", "/api/requisitions?scope=all&q=组员乙一"))] == [r3["id"]]
+    assert len(org.ok(org.get("admin", "/api/requisitions?scope=all&q=测试项目一"))) == 3
+    assert [r["id"] for r in org.ok(org.get("admin", "/api/requisitions?scope=all&status=APPROVED"))] == [r2["id"]]
+
+    # 空列表校验
+    assert org.post("a1", "/api/requisitions/batch-delete", {"ids": []}).status_code == 400
+
+    # 普通用户批量删除：可删自己的未开单申请，自动跳过已开单与他人的申请
+    res = org.ok(org.post("a1", "/api/requisitions/batch-delete", {"ids": [r1["id"], r2["id"], r3["id"]]}))
+    assert res["deleted"] == 1
+    skip_map = {s["id"]: s["reason"] for s in res["skipped"]}
+    assert "已开单" in skip_map[r2["id"]]
+    assert "无权" in skip_map[r3["id"]]
+    assert org.get("a1", f"/api/requisitions/{r1['id']}").status_code == 404
+
+    # 管理员批量删除：可删他人的未开单申请，跳过已开单申请
+    res_admin = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [r2["id"], r3["id"]]}))
+    assert res_admin["deleted"] == 1
+    assert len(res_admin["skipped"]) == 1 and res_admin["skipped"][0]["id"] == r2["id"]
+    assert org.get("admin", f"/api/requisitions/{r3['id']}").status_code == 404
+    assert org.get("admin", f"/api/requisitions/{r2['id']}").status_code == 200

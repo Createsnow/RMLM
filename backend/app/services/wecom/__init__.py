@@ -1,0 +1,202 @@
+"""企业微信适配层统一门面（各子功能已拆分为独立文件，零循环依赖）。
+
+子模块：
+- constants.py : 常量与 WeComError
+- client.py    : 纯 HTTP 协议客户端 WeComClient
+- auth.py      : 企微 OAuth 网页授权登录
+- jssdk.py     : 企微 JS-SDK 企业/应用签名（供前端 ww.register + ww.createTodo 使用）
+- push.py      : 纯通知企微消息卡片推送 + 需处理待办企微原生「待办」草稿/绑定/销项同步
+- scope.py     : 同步范围（部门节点）读写
+- cache.py     : 部门/成员拉取与缓存表写入
+- sync.py      : 部门树/节点增量同步与已开通账号核对
+- directory.py : 目录查询、状态与点选开通账号
+"""
+from __future__ import annotations
+
+from sqlalchemy.orm import Session
+
+from ..clearance import blockers_text, offboard_blockers, open_lines
+from . import auth as _auth
+from . import jssdk as _jssdk
+from . import push as _push
+from . import sync as _sync
+from .cache import extract_emp_no
+from .client import WeComClient, make_client
+from .constants import (
+    ACTIVE_STATUSES,
+    API_FORBIDDEN,
+    DEFAULT_EMP_NO_ATTRS,
+    DEPT_NOT_FOUND,
+    IP_NOT_ALLOWED,
+    JOB,
+    LARGE_SCOPE_DEPT_LIMIT,
+    MAX_TODO_ATTENDEES,
+    MAX_TRIES,
+    NO_PRIVILEGE,
+    SCOPE_CHILDREN_KEY,
+    SCOPE_DEPTS_KEY,
+    STATUS_ACTIVE,
+    STATUS_DISABLED,
+    STATUS_QUIT,
+    STATUS_UNACTIVATED,
+    TOKEN_ERRORS,
+    USER_NOT_FOUND,
+    WECOM_TODOS_HEADER,
+    WeComError,
+)
+from .directory import directory, link_subordinates, provision_members, status, suggest_username
+from .jssdk import sign_ticket
+from .push import (
+    KIND_NAMES,
+    begin_request_todos,
+    bind_wecom_todo,
+    build_todo_drafts,
+    card_of,
+    end_request_todos,
+    install_push_hook,
+    install_request_todo_hook,
+    link_of,
+    mark_pending,
+    mark_todo_closing,
+    todo_content_of,
+)
+from .scope import save_sync_scope, sync_scope
+
+public_base = _auth.public_base
+
+
+def login_url(next_path: str, request_base: str = "") -> dict:
+    return _auth.login_url(next_path, request_base, client_factory=make_client)
+
+
+def login_by_code(db: Session, code: str):
+    return _auth.login_by_code(db, code, client_factory=make_client)
+
+
+def jssdk_signature(url: str, *, kind: str = "both") -> dict:
+    return _jssdk.jssdk_signature(url, kind=kind, client_factory=make_client)
+
+
+def push_pending(db: Session, ids: list[int] | None = None, client: WeComClient | None = None) -> dict:
+    return _push.push_pending(db, ids=ids, client=client, client_factory=make_client)
+
+
+def close_pending_todos(db: Session, ids: list[int] | None = None, client: WeComClient | None = None) -> dict:
+    return _push.close_pending_todos(db, ids=ids, client=client, client_factory=make_client)
+
+
+def retry_pending(db: Session) -> dict | None:
+    return _push.retry_pending(db, client_factory=make_client)
+
+
+def sync_depts(db: Session, client: WeComClient | None = None) -> dict:
+    return _sync.sync_depts(db, client=client, client_factory=make_client)
+
+
+def sync_contacts(
+    db: Session,
+    client: WeComClient | None = None,
+    *,
+    dept_ids: list[int] | None = None,
+    include_children: bool | None = None,
+    only_bound_users: bool = False,
+    force: bool = False,
+    is_daily: bool = False,
+) -> dict:
+    return _sync.sync_contacts(
+        db,
+        client=client,
+        dept_ids=dept_ids,
+        include_children=include_children,
+        only_bound_users=only_bound_users,
+        force=force,
+        is_daily=is_daily,
+        client_factory=make_client,
+    )
+
+
+def run_sync(
+    db: Session,
+    client: WeComClient | None = None,
+    *,
+    dept_ids: list[int] | None = None,
+    include_children: bool | None = None,
+    only_bound_users: bool = False,
+    force: bool = False,
+    is_daily: bool = False,
+) -> dict:
+    return _sync.run_sync(
+        db,
+        client=client,
+        dept_ids=dept_ids,
+        include_children=include_children,
+        only_bound_users=only_bound_users,
+        force=force,
+        is_daily=is_daily,
+        client_factory=make_client,
+    )
+
+
+def daily_sync(db: Session) -> dict | None:
+    return _sync.daily_sync(db, client_factory=make_client)
+
+
+__all__ = [
+    "ACTIVE_STATUSES",
+    "API_FORBIDDEN",
+    "DEFAULT_EMP_NO_ATTRS",
+    "DEPT_NOT_FOUND",
+    "IP_NOT_ALLOWED",
+    "JOB",
+    "KIND_NAMES",
+    "LARGE_SCOPE_DEPT_LIMIT",
+    "MAX_TODO_ATTENDEES",
+    "MAX_TRIES",
+    "NO_PRIVILEGE",
+    "SCOPE_CHILDREN_KEY",
+    "SCOPE_DEPTS_KEY",
+    "STATUS_ACTIVE",
+    "STATUS_DISABLED",
+    "STATUS_QUIT",
+    "STATUS_UNACTIVATED",
+    "TOKEN_ERRORS",
+    "USER_NOT_FOUND",
+    "WECOM_TODOS_HEADER",
+    "WeComClient",
+    "WeComError",
+    "begin_request_todos",
+    "bind_wecom_todo",
+    "blockers_text",
+    "build_todo_drafts",
+    "card_of",
+    "close_pending_todos",
+    "daily_sync",
+    "directory",
+    "end_request_todos",
+    "extract_emp_no",
+    "install_push_hook",
+    "install_request_todo_hook",
+    "jssdk_signature",
+    "link_of",
+    "link_subordinates",
+    "login_by_code",
+    "login_url",
+    "make_client",
+    "mark_pending",
+    "mark_todo_closing",
+    "offboard_blockers",
+    "open_lines",
+    "provision_members",
+    "public_base",
+    "push_pending",
+    "retry_pending",
+    "run_sync",
+    "save_sync_scope",
+    "sign_ticket",
+    "status",
+    "suggest_username",
+    "sync_contacts",
+    "sync_depts",
+    "sync_scope",
+    "todo_content_of",
+]

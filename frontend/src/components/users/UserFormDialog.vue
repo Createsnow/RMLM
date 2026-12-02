@@ -1,0 +1,200 @@
+<template>
+  <el-dialog
+    :model-value="modelValue"
+    :title="f.id ? '编辑账号' : (f._fromWeCom ? '从企微开通账号' : '新建账号')"
+    width="540px"
+    @update:model-value="$emit('update:modelValue', $event)"
+  >
+    <el-form label-width="92px">
+      <el-form-item v-if="wxConfigured && (!f.id || !f.wecom_userid)" label="从企微带入">
+        <el-select
+          v-model="pickWxUid"
+          filterable
+          clearable
+          :filter-method="onPickFilter"
+          style="width: 100%"
+          :placeholder="dirMembers.length ? '输入姓名 / 工号 / 企微账号搜索，自动带出工号、上级和 UserID（手工建号可不选）' : '尚未同步企微目录，可先点「同步企微通讯录」或直接手工填写'"
+          @visible-change="onPickVisible"
+          @change="applyWeComPick"
+        >
+          <el-option
+            v-for="m in filteredPickMembers"
+            :key="m.userid"
+            :value="m.userid"
+            :label="`${m.name}${m.emp_no ? ' · ' + m.emp_no : ''}${m.position ? ' · ' + m.position : ''}（${m.userid}）`"
+          />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="账号" required>
+        <el-input v-model="f.username" placeholder="系统登录账号（优先填工号或拼音）" />
+      </el-form-item>
+      <el-form-item label="姓名" required><el-input v-model="f.name" /></el-form-item>
+      <el-form-item label="岗位"><el-input v-model="f.title" /></el-form-item>
+      <el-form-item label="工号"><el-input v-model="f.emp_no" /></el-form-item>
+      <el-form-item label="企微账号"><el-input v-model="f.wecom_userid" placeholder="企业微信 UserID，用于免密登录和消息推送" /></el-form-item>
+      <el-form-item label="直属上级">
+        <el-select v-model="f.manager_id" filterable clearable style="width: 100%">
+          <el-option v-for="u in allUsers.filter(x => x.id !== f.id)" :key="u.id" :value="u.id" :label="`${u.name}（${u.username}）`" />
+        </el-select>
+        <div v-if="pickedLeaderHint && !f.manager_id" class="wx-hint">
+          企微直属上级为「{{ pickedLeaderHint }}」（尚未在本系统开通），待其开通后将自动关联；也可先在此手动指定。
+        </div>
+        <div class="muted">审核人按"直属上级"确定；部门负责人的直属上级请设为研发副总。</div>
+      </el-form-item>
+      <el-form-item label="角色">
+        <el-checkbox-group v-model="f.roles">
+          <el-checkbox v-for="r in roles" :key="r.code" :value="r.code" :disabled="r.code === 'USER' || (f.id === currentUserId && r.code === 'ADMIN')">{{ r.name }}</el-checkbox>
+        </el-checkbox-group>
+      </el-form-item>
+      <el-form-item :label="f.id ? '重置密码' : '初始密码'">
+        <el-input v-model="f.password" :placeholder="f.id ? '留空不改' : '留空则为 Rmlm@123456（企微内打开免密登录）'" />
+      </el-form-item>
+      <el-form-item v-if="f.id" label="启用">
+        <el-switch v-model="f.active" :disabled="f.id === currentUserId" />
+        <span class="muted" style="margin-left: 8px">{{ f.id === currentUserId ? '不能停用当前登录账号' : '停用前名下结存必须清零（离职 / 调岗卡点）' }}</span>
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button v-if="f.id && f.id !== currentUserId" type="danger" plain @click="$emit('delete', { ...f })">删除</el-button>
+      <el-button v-if="f.id" @click="clearance">离职检查</el-button>
+      <el-button type="primary" :loading="saving" @click="save">{{ f.id ? '保存' : '创建账号' }}</el-button>
+    </template>
+  </el-dialog>
+</template>
+
+<script setup>
+import { computed, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { createUser, getMe, getUserClearance, updateUser } from '../../apis/users'
+import { setUser } from '../../store'
+import { isWxActive } from './wecomTree'
+
+const props = defineProps({
+  modelValue: { type: Boolean, default: false },
+  initial: { type: Object, default: () => ({}) },
+  pickMember: { type: Object, default: null },
+  allUsers: { type: Array, default: () => [] },
+  roles: { type: Array, default: () => [] },
+  wxConfigured: { type: Boolean, default: false },
+  dirMembers: { type: Array, default: () => [] },
+  dirLoaded: { type: Boolean, default: false },
+  currentUserId: { type: Number, default: null }
+})
+
+const emit = defineEmits(['update:modelValue', 'saved', 'delete', 'request-dir'])
+
+const f = reactive({})
+const saving = ref(false)
+const pickWxUid = ref('')
+const pickFilter = ref('')
+const pickedLeaderHint = ref('')
+
+const filteredPickMembers = computed(() => {
+  const kw = pickFilter.value.trim().toLowerCase()
+  return props.dirMembers.filter(m => {
+    if (m.provisioned || !isWxActive(m)) return false
+    if (!kw) return true
+    const hay = [m.name, m.emp_no, m.userid, m.position].filter(Boolean).join(' ').toLowerCase()
+    return hay.includes(kw)
+  }).slice(0, 80)
+})
+
+function resetForm(init) {
+  Object.keys(f).forEach(k => delete f[k])
+  Object.assign(f, init)
+  pickWxUid.value = ''
+  pickFilter.value = ''
+  pickedLeaderHint.value = ''
+}
+
+function applyMemberToForm(m) {
+  if (!m) {
+    pickedLeaderHint.value = ''
+    return
+  }
+  if (!f.id) {
+    f.username = m.suggested_username || m.emp_no || m.userid
+    f.name = m.name || ''
+  } else if (!f.name) {
+    f.name = m.name || ''
+  }
+  if (m.position) f.title = m.position
+  if (m.emp_no) f.emp_no = m.emp_no
+  f.wecom_userid = m.userid
+  if (m.direct_leader_user_id && m.direct_leader_user_id !== f.id) {
+    f.manager_id = m.direct_leader_user_id
+    pickedLeaderHint.value = ''
+  } else {
+    if (!f.id) f.manager_id = null
+    pickedLeaderHint.value = m.direct_leader_name || ''
+  }
+}
+
+watch(() => props.modelValue, open => {
+  if (!open) return
+  resetForm({ ...(props.initial || {}), roles: [...(props.initial?.roles || ['USER'])] })
+  if (props.pickMember) {
+    pickWxUid.value = props.pickMember.userid
+    applyMemberToForm(props.pickMember)
+  }
+})
+
+function onPickFilter(val) {
+  pickFilter.value = val || ''
+}
+
+function onPickVisible(visible) {
+  if (visible && props.wxConfigured && !props.dirLoaded) {
+    emit('request-dir')
+  }
+}
+
+function applyWeComPick(uid) {
+  if (!uid) {
+    pickedLeaderHint.value = ''
+    return
+  }
+  const m = props.dirMembers.find(x => x.userid === uid)
+  applyMemberToForm(m)
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const body = {
+      username: f.username,
+      name: f.name,
+      title: f.title,
+      emp_no: f.emp_no,
+      manager_id: f.manager_id || null,
+      roles: f.roles,
+      password: f.password || null,
+      active: f.active,
+      wecom_userid: f.wecom_userid || null
+    }
+    if (f.id) await updateUser(f.id, body)
+    else await createUser(body)
+    if (f.id && f.id === props.currentUserId) setUser(await getMe())
+    ElMessage.success(f.id ? '已保存' : '账号已创建')
+    emit('update:modelValue', false)
+    emit('saved')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function clearance() {
+  const r = await getUserClearance(f.id)
+  const detail = [r.text, r.lines.length ? '未清零的行：' + r.lines.map(l => l.code + '（' + l.balance + '）').join('、') : ''].filter(Boolean).join('。')
+  ElMessageBox.alert(r.clear ? '名下无结存、无待确认转交、无未开完单的申请，可以办理离职 / 调岗。' : detail, '离职检查')
+}
+</script>
+
+<style scoped>
+.wx-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #b46a00;
+  line-height: 1.5;
+}
+</style>
