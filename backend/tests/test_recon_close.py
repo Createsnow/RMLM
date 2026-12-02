@@ -54,8 +54,8 @@ def test_keeper_claims_finance_or_it_closes(org):
 
 
 def test_claimer_cannot_close_own_diff(org):
-    with dbmod.SessionLocal() as db:  # 同时兼任领料专员和财务
-        db.scalar(select(User).where(User.username == "keeper")).roles = "USER,KEEPER,FINANCE"
+    with dbmod.SessionLocal() as db:  # 同时兼任领料专员、对账专员和财务
+        db.scalar(select(User).where(User.username == "keeper")).roles = "USER,KEEPER,RECON,FINANCE"
         db.commit()
     ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}])
     d = _diff(org, ll["no"])

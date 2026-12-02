@@ -1,19 +1,16 @@
 /**
  * 电脑版导航的唯一来源（顶栏模块、左侧功能栏、工作台常用功能与业务流程都从这里取）。
  *
- * 分三级：
- *   一级 = 模块（顶栏）：工作台 → 领用管理 → 仓库作业 → 对账与报表 → 基础数据 → 系统管理（业务 → 财务 → 基础数据 → 系统管理）
- *   二级 = 功能（左侧栏）：只列当前模块的功能，每项带一句话说明
- *   三级 = 页面内的页签（如 退库与报废 → 退库分摊 / 报废批次）
- * 某个模块里没有可见功能时，整个模块不显示。菜单名称与可见角色见 docs/术语表.md。
+ * 按岗定责：菜单可见性与工作台环节统一依据后端下发的原子权限点（user.perms），
+ * 仅在动态汇报关系（直属上级、代理审核人）处补充组织关系判定。
  */
-import { hasRole, isAdmin, store } from './store'
+import { hasPerm, hasRole, store } from './store'
 
-const approver = () => !!(isAdmin() || store.user?.is_manager || (store.user?.delegated_by || []).length)
-const manager = () => !!(isAdmin() || store.user?.is_manager)
-const roles = (...r) => () => hasRole(...r)
+const approver = () => !!(hasPerm('req:approve') || store.user?.is_manager || (store.user?.delegated_by || []).length)
+const manager = () => !!(hasPerm('team:unfreeze') || store.user?.is_manager)
+const perms = (...p) => () => hasPerm(...p)
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
-export const isOps = () => hasRole('KEEPER', 'WAREHOUSE', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP', 'PROJECT_VIEW')
+export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'WAREHOUSE', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP', 'PROJECT_VIEW')
 
 /**
  * 功能项：path 菜单地址；desc 一句话说明（侧栏第二行、工作台卡片）；show 是否可见（默认全部）；
@@ -31,27 +28,27 @@ export const MODULES = [
   {
     key: 'use', title: '领用管理', icon: 'Document', desc: '申请、审核与领用台账',
     items: [
-      { path: '/reqs', name: '领料申请', icon: 'EditPen', desc: '提交申请、查看审核进度', quick: true },
-      { path: '/approve', name: '待我审核', icon: 'Stamp', desc: '审核申请与续期', show: approver, kinds: ['APPROVE', 'LINE_APPROVE'], quick: true },
+      { path: '/reqs', name: '领料申请', icon: 'EditPen', desc: '提交申请、修改重提、查看进度', quick: true },
+      { path: '/approve', name: '待我审核', icon: 'Stamp', desc: '审核申请与延期', show: approver, kinds: ['APPROVE', 'LINE_APPROVE'], quick: true },
       { path: '/ledger', name: '领用台账', icon: 'Tickets', desc: '每份物料的结存与流水', quick: true },
-      { path: '/team', name: '我的团队', icon: 'User', desc: '下属结存、冻结与解冻', show: manager, kinds: ['UNFREEZE'], quick: true }
+      { path: '/team', name: '我的团队', icon: 'User', desc: '团队结存、冻结与解冻', show: manager, kinds: ['UNFREEZE'], quick: true }
     ]
   },
   {
     key: 'wh', title: '仓库作业', icon: 'Box', desc: '开单、ERP 单据、退库与报废',
     items: [
-      { path: '/issue', name: '出库开单', icon: 'Sell', desc: '申请与金蝶领料单绑定', show: roles('KEEPER'),
-        kinds: ['ERP_UNBOUND', 'TRANSFER_ASSIGN'], quick: true },
-      { path: '/erp', name: 'ERP 单据', icon: 'Files', desc: '金蝶单据同步与审核', show: roles('KEEPER', 'FINANCE', 'WAREHOUSE', 'ADMIN'),
+      { path: '/issue', name: '出库开单', icon: 'Sell', desc: '接单绑定、退单打回与错绑撤绑', show: perms('issue:view'),
+        kinds: ['ISSUE', 'ERP_UNBOUND', 'TRANSFER_ASSIGN'], quick: true },
+      { path: '/erp', name: 'ERP 单据', icon: 'Files', desc: '金蝶单据同步、审核与实物确认', show: perms('erp:view'),
         kinds: ['ERP_UNPOSTED'], quick: true },
-      { path: '/dispose', name: '退库与报废', icon: 'Van', desc: '退料分摊、报废批次核销', show: roles('KEEPER', 'WAREHOUSE', 'ADMIN'),
+      { path: '/dispose', name: '退库与报废', icon: 'Van', desc: '退料分摊、报废批次核销', show: perms('disposal:view'),
         kinds: ['RETURN_DOC'], quick: true }
     ]
   },
   {
     key: 'fin', title: '对账与报表', icon: 'Money', desc: '对账、冲销、关账与报表',
     items: [
-      { path: '/recon', name: '对账与关账', icon: 'Finished', desc: '对账差异、冲销、关账', show: roles('KEEPER', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP'),
+      { path: '/recon', name: '对账与关账', icon: 'Finished', desc: '对账差异、冲销、月末关账', show: perms('recon:view'),
         kinds: ['RECON_CLAIM', 'RECON_RESOLVE', 'REVERSAL_REVIEW', 'CLOSE_REMIND'], quick: true },
       { path: '/reports', name: '统计报表', icon: 'DataAnalysis', desc: '挂账、项目、损耗、验收', quick: isOps }
     ]
@@ -59,16 +56,16 @@ export const MODULES = [
   {
     key: 'base', title: '基础数据', icon: 'Coin', desc: '资料、字典与历史台账',
     items: [
-      { path: '/master', name: '基础资料', icon: 'Collection', desc: '项目、物料、库位与箱', show: roles('KEEPER', 'ADMIN', 'WAREHOUSE') },
+      { path: '/master', name: '基础资料', icon: 'Collection', desc: '项目、物料、库位与箱', show: perms('master:view') },
       { path: '/dicts', name: '数据字典', icon: 'Notebook', desc: '原因、去向等可选项', kinds: ['DICT_APPROVE'] },
-      { path: '/history', name: '历史台账', icon: 'Clock', desc: '旧台账导入与总量核对', show: roles('KEEPER', 'ADMIN', 'FINANCE', 'DEPT_HEAD', 'VP', 'WAREHOUSE') }
+      { path: '/history', name: '历史台账', icon: 'Clock', desc: '旧台账导入与总量核对', show: perms('history:view') }
     ]
   },
   {
-    key: 'sys', title: '系统管理', icon: 'Setting', desc: '账号、角色与操作留痕',
+    key: 'sys', title: '系统管理', icon: 'Setting', desc: '账号、岗位与操作留痕',
     items: [
-      { path: '/users', name: '用户管理', icon: 'UserFilled', desc: '账号、角色与直属上级', show: roles('ADMIN'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
-      { path: '/audit', name: '审计日志', icon: 'List', desc: '所有写操作留痕', show: roles('ADMIN') }
+      { path: '/users', name: '用户管理', icon: 'UserFilled', desc: '账号、岗位分配与直属上级', show: perms('sys:users'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
+      { path: '/audit', name: '审计日志', icon: 'List', desc: '所有写操作留痕', show: perms('sys:audit') }
     ]
   }
 ]
@@ -122,13 +119,13 @@ export function quickEntries(mods = visibleModules()) {
  * mine = 当前用户在该环节要动手；paths 按顺序取第一个能打开的地址作为链接。
  */
 export const FLOW = [
-  { name: '提交申请', who: '使用人', hint: '选项目、物料和数量', paths: ['/apply'], mine: () => true },
-  { name: '上级审核', who: '直属上级', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: approver },
-  { name: '出库开单', who: '领料专员', hint: '金蝶开单，备注写申请号', paths: ['/issue'], mine: roles('KEEPER') },
+  { name: '提交申请', who: '申请岗', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
+  { name: '审核把关', who: '直属上级 / 审核岗', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: approver },
+  { name: '出库开单', who: '领料专员', hint: '接单开单、绑定或退单打回', paths: ['/issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
-  { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单', paths: ['/dispose', '/ledger'], mine: () => true },
-  { name: '对账关账', who: '领料专员 · 财务', hint: '差额为 0 才能关账', paths: ['/recon'], mine: roles('KEEPER', 'FINANCE', 'ADMIN') }
+  { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单核销', paths: ['/dispose', '/ledger'], mine: () => true },
+  { name: '对账关账', who: '对账专员 · 财务', hint: '差异认领、复核关闭、差额为 0 关账', paths: ['/recon'], mine: perms('recon:claim', 'recon:resolve', 'recon:close') }
 ]
 
 export function flowSteps(mods = visibleModules()) {

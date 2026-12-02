@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..errors import BizError
 from ..models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, ScrapBatch, User
-from ..perms import require_role
+from ..perms import require_perm
 from .common import D, close_todos, next_seq, qs
 
 
@@ -56,7 +56,7 @@ def _root_doc(db: Session, line_id: int) -> str | None:
 
 def allocate(db: Session, op: User, doc: ErpDoc, event_ids: list[int], kind: str) -> dict:
     """按物料把 ERP 单据行分摊到所选事件：同一行先领先退（按事件时间先进先出），可跨多张领料单、多张退料单。"""
-    require_role(op, "KEEPER")
+    require_perm(op, "disposal:allocate")
     expected = {"RET": ("TL", "RETURN"), "SCRAP": ("BF", "SCRAP")}[kind]
     if doc.doc_type != expected[0]:
         raise BizError("单据类型与分摊类型不一致")

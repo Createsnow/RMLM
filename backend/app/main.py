@@ -17,7 +17,7 @@ from . import db as dbmod
 from .api import biz, core
 from .config import check_jwt_secret, settings
 from .dicts import SEED
-from .models import AuditLog, DictItem, User
+from .models import AuditLog, DictItem, SysSetting, User
 from .security import RENEW_HEADER, hash_password
 from .services.wecom import WECOM_TODOS_HEADER, begin_request_todos, end_request_todos, install_push_hook, install_request_todo_hook
 
@@ -74,6 +74,11 @@ def init_db() -> None:
         if not db.scalar(select(User.id).limit(1)):
             db.add(User(username=settings.admin_username, name="系统管理员", roles="ADMIN,USER",
                         password_hash=hash_password(settings.admin_password), must_change_pw=False))
+        if not db.get(SysSetting, "migrated_role_split_recon_v1"):
+            for u in db.scalars(select(User).where(User.roles.like("%KEEPER%"))):
+                if "KEEPER" in u.role_set and "RECON" not in u.role_set:
+                    u.roles = ",".join(sorted(u.role_set | {"RECON"}))
+            db.add(SysSetting(key="migrated_role_split_recon_v1", value="1"))
         db.commit()
 
 

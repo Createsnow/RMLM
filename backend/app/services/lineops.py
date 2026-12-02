@@ -9,7 +9,7 @@ from .. import clock
 from ..dicts import HOLD_DESTS, OUT_DESTS, USE_DESTS
 from ..errors import BizError, forbid
 from ..models import ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, User
-from ..perms import active_delegates, default_approver, has_role, is_admin, proxy_check
+from ..perms import active_delegates, admin_bypasses_sod, default_approver, has_perm, is_admin, proxy_check, require_perm
 from . import ledger, wms
 from .common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, users_with_role
 from .hooks import register_manager_changed_hook
@@ -490,8 +490,7 @@ def transfer_request(db: Session, line: LedgerLine, op: User, to_user_id: int | 
 
 def transfer_assign(db: Session, req: Event, op: User, to_user_id: int) -> Event:
     """领料专员把"外部 · 待认领"的转交指派给系统账号，之后走受让人确认。"""
-    if not has_role(op, "KEEPER"):
-        raise forbid("外部受让由领料专员认领指派")
+    require_perm(op, "transfer:assign", msg="外部受让由领料专员认领指派")
     if req.etype != "TRANSFER_REQ" or req.status != "PENDING" or not (req.extra or {}).get("external"):
         raise BizError("只有待认领的外部转交可以指派")
     line = db.get(LedgerLine, req.line_id)
@@ -651,6 +650,21 @@ def _no_pending(db: Session, line: LedgerLine, etype: str, what: str) -> None:
         raise BizError(f"该行已有待审核的{what}申请，请等上级处理后再提")
 
 
+def _push_line_approval(db: Session, line: LedgerLine, ev: Event, title: str) -> None:
+    pushed: set[int] = set()
+    approver = _line_approver(db, line)
+    add_todo(db, approver.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
+    pushed.add(approver.id)
+    for agent in active_delegates(db, approver.id):
+        if agent not in (ev.operator_id, line.holder_id) and agent not in pushed:
+            add_todo(db, agent, "LINE_APPROVE", title + "【代理】", "event", ev.id, due_hours=24, dedupe=True)
+            pushed.add(agent)
+    for ap in users_with_role(db, "APPROVER"):
+        if ap.id not in (ev.operator_id, line.holder_id) and ap.id not in pushed:
+            add_todo(db, ap.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
+            pushed.add(ap.id)
+
+
 def renew_request(db: Session, line: LedgerLine, op: User, months: int, reason: str) -> Event:
     _guard(db, line)
     proxy = _operator(db, line, op)
@@ -662,8 +676,7 @@ def renew_request(db: Session, line: LedgerLine, op: User, months: int, reason: 
         raise BizError("请填写续期原因")
     _no_pending(db, line, "RENEW", "续期")
     e = _event(db, line, "RENEW", op, proxy, reason=reason, status="PENDING", extra={"months": int(months)})
-    add_todo(db, _line_approver(db, line).id, "LINE_APPROVE", f"续期审核：{line.code} 续 {months} 个月", "event", e.id,
-             due_hours=24)
+    _push_line_approval(db, line, e, f"续期审核：{line.code} 续 {months} 个月")
     return e
 
 
@@ -679,8 +692,7 @@ def due_change_request(db: Session, line: LedgerLine, op: User, new_date: date, 
     _no_pending(db, line, "DUE_CHANGE", "改归还日")
     e = _event(db, line, "DUE_CHANGE", op, proxy, reason=reason, status="PENDING",
                extra={"new_date": new_date.isoformat()})
-    add_todo(db, _line_approver(db, line).id, "LINE_APPROVE", f"改归还日审核：{line.code} → {new_date}", "event",
-             e.id, due_hours=24)
+    _push_line_approval(db, line, e, f"改归还日审核：{line.code} → {new_date}")
     return e
 
 
@@ -688,12 +700,16 @@ def line_request_decide(db: Session, req: Event, op: User, approve: bool, note: 
     if req.etype not in ("RENEW", "DUE_CHANGE") or req.status != "PENDING":
         raise BizError("该申请已处理")
     line = db.get(LedgerLine, req.line_id)
-    if not is_admin(op):
-        approver = _line_approver(db, line)
+    if not admin_bypasses_sod(op):
         if op.id == req.operator_id or op.id == line.holder_id:
             raise forbid("不能审核自己的申请")
-        if op.id != approver.id and op.id not in active_delegates(db, approver.id):
-            raise forbid("只有持有人的直属上级（或其代理人）可以审核")
+        approver = _line_approver(db, line)
+        if not (
+            op.id == approver.id
+            or op.id in active_delegates(db, approver.id)
+            or has_perm(op, "req:approve")
+        ):
+            raise forbid("只有持有人的直属上级（或其代理人）或审核专员可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
     req.status = "EFFECTIVE" if approve else "REJECTED"
@@ -715,8 +731,7 @@ def line_request_decide(db: Session, req: Event, op: User, approve: bool, note: 
 
 # ------------------------------------------------------------------ 冲销（中台侧差错）
 def reversal_request(db: Session, target: Event, op: User, reason: str) -> Event:
-    if not has_role(op, "KEEPER"):
-        raise forbid("冲销由领料专员发起")
+    require_perm(op, "reversal:request", msg="冲销由对账专员发起")
     if target.etype not in ("CONSUME", "RETURN", "SCRAP", "SPLIT_OUT") or target.status != "EFFECTIVE":
         raise BizError("只能冲销有效的耗用 / 退库 / 报废 / 拆分事件")
     if db.scalar(select(Event.id).where(Event.reverses_id == target.id, Event.status.in_(("PENDING", "EFFECTIVE")))):
@@ -731,17 +746,16 @@ def reversal_request(db: Session, target: Event, op: User, reason: str) -> Event
     db.add(e)
     db.flush()
     for a in users_with_role(db, "ADMIN"):
-        if a.id != op.id or is_admin(op):
+        if a.id != op.id or admin_bypasses_sod(op):
             add_todo(db, a.id, "REVERSAL_REVIEW", f"冲销复核：{line.code} 事件 #{target.id}", "event", e.id, due_hours=24)
     return e
 
 
 def reversal_decide(db: Session, rev: Event, op: User, approve: bool, note: str | None) -> Event:
-    if not has_role(op, "ADMIN"):
-        raise forbid("冲销由 IT（系统管理员）复核")
+    require_perm(op, "reversal:review", msg="冲销由 IT（系统管理员）复核")
     if rev.etype != "REVERSAL" or rev.status != "PENDING":
         raise BizError("该冲销已处理")
-    if rev.operator_id == op.id and not is_admin(op):
+    if rev.operator_id == op.id and not admin_bypasses_sod(op):
         raise forbid("发起人和复核人不能是同一人")
     target = db.get(Event, rev.reverses_id)
     line = db.get(LedgerLine, rev.line_id)

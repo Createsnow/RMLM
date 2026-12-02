@@ -309,4 +309,11 @@ try {
 
 export const isAdmin = () => !!store.user?.roles?.includes('ADMIN')
 export const hasRole = (...roles) => !!store.user && (isAdmin() || roles.some(r => store.user.roles.includes(r)))
+export const hasPerm = (...perms) => !!store.user && (
+  store.user.perms?.length
+    ? perms.some(p => store.user.perms.includes(p))
+    : isAdmin()
+)
+export const isStrictSod = () => !!store.user?.strict_sod
+export const adminBypassesSod = () => isAdmin() && !isStrictSod()
 export const isManager = () => !!store.user?.is_manager

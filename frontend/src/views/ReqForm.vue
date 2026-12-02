@@ -1,18 +1,20 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">提交后推送给直属上级审核；审核通过后领料专员才能在金蝶开单</span></div>
+    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">提交后推送给直属上级 / 审核岗审核；审核通过后领料专员才能在金蝶开单</span></div>
     <el-alert v-if="store.user?.frozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
               title="您因超期未处理已被冻结新领用，请先处理超期物料并联系直属上级解冻。" />
+    <el-alert v-if="copiedFrom" type="info" :closable="false" show-icon style="margin-bottom: 12px"
+              :title="`已从申请 ${copiedFrom} 复制内容，请核对物料数量、项目与预计归还日后提交。`" />
     <div class="card">
       <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="store.user?.frozen">
         <el-row :gutter="14">
           <el-col :md="12" :xs="24">
             <el-form-item label="项目（只能从 ERP 项目档案选择）" prop="project_id" required>
-              <RemoteSelect v-model="f.project_id" kind="project" @picked="p => (project = p)" @loaded="onProjectLoaded" />
+              <RemoteSelect v-model="f.project_id" kind="project" :initial-option="project" @picked="p => (project = p)" @loaded="onProjectLoaded" />
               <div v-if="project" class="muted">客户代码：{{ project.customer_code || '—' }}</div>
               <div v-else-if="projectEmpty" class="empty-tip">
                 当前项目档案暂无未结项项目，
-                <template v-if="hasRole('KEEPER', 'ADMIN')">
+                <template v-if="hasPerm('master:edit')">
                   请先前往 <el-link type="primary" :underline="false" @click="router.push('/master')">基础资料 → 项目</el-link> 新增或导入。
                 </template>
                 <template v-else>请联系领料专员或管理员在「基础资料 → 项目」维护。</template>
@@ -45,15 +47,15 @@
           </el-col>
         </el-row>
         <el-alert v-if="f.long_cycle" type="info" :closable="false" style="margin-bottom: 12px"
-                  title="长周期：直属上级审核时一并确认；不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。" />
+                  title="长周期：审核时一并确认；不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。" />
         <el-form-item label="物料（扫码或从基础资料选择）" prop="items" required>
-          <div v-for="(it, i) in f.items" :key="i" class="item">
-            <RemoteSelect v-model="it.material_id" kind="material" style="flex: 2" @picked="m => (it.m = m)" />
+          <div v-for="(it, i) in f.items" :key="it._key" class="item">
+            <RemoteSelect v-model="it.material_id" kind="material" :initial-option="it.m" style="flex: 2" @picked="m => (it.m = m)" />
             <el-input-number v-model="it.qty" :min="0" :precision="3" style="width: 150px" />
             <span class="muted" style="width: 30px">{{ it.m?.unit }}</span>
             <el-button v-if="f.items.length > 1" circle :icon="'Close'" @click="f.items.splice(i, 1)" />
           </div>
-          <el-button size="small" @click="f.items.push({ material_id: null, qty: 1 })"><el-icon><Plus /></el-icon>添加物料</el-button>
+          <el-button size="small" @click="addItem"><el-icon><Plus /></el-icon>添加物料</el-button>
         </el-form-item>
         <el-button type="primary" size="large" :loading="saving" @click="submit">提交申请</el-button>
       </el-form>
@@ -62,11 +64,12 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { hasRole, store } from '../store'
+import { getRequisition } from '../apis/requisitions'
+import { hasPerm, store } from '../store'
 import { dictOptions, today } from '../utils'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { closeTab } from '../tabs'
@@ -77,13 +80,57 @@ const mobile = computed(() => route.path.startsWith('/m'))
 const formRef = ref(null)
 const project = ref(null)
 const projectEmpty = ref(false)
+const copiedFrom = ref('')
 const saving = ref(false)
-const f = reactive({ project_id: null, reason_code: 'R01', remark: '', expected_return: today(30), long_cycle: false,
-  long_cycle_months: 6, items: [{ material_id: null, qty: 1 }] })
+let seq = 1
+const nextKey = () => ++seq
+
+const f = reactive({
+  project_id: null,
+  reason_code: 'R01',
+  remark: '',
+  expected_return: today(30),
+  long_cycle: false,
+  long_cycle_months: 6,
+  items: [{ _key: 1, material_id: null, qty: 1, m: null }]
+})
+
+function addItem() {
+  f.items.push({ _key: nextKey(), material_id: null, qty: 1, m: null })
+}
 
 function onProjectLoaded({ query, count }) {
   if (!query) projectEmpty.value = count === 0
 }
+
+async function loadCopy(copyId) {
+  if (!copyId) return
+  try {
+    const src = await getRequisition(copyId)
+    copiedFrom.value = src.no
+    f.project_id = src.project_id ?? null
+    project.value = src.project_id
+      ? { id: src.project_id, code: src.project, name: src.project_name, customer_code: src.customer_code }
+      : null
+    f.reason_code = src.reason_code || 'R01'
+    f.remark = src.remark || ''
+    f.expected_return = src.expected_return && src.expected_return >= today() ? src.expected_return : today(30)
+    f.long_cycle = !!src.long_cycle
+    f.long_cycle_months = src.long_cycle_months || 6
+    f.items = (src.items || []).length
+      ? src.items.map(it => ({
+          _key: nextKey(),
+          material_id: it.material_id,
+          qty: Number(it.qty),
+          m: { id: it.material_id, code: it.material_code, name: it.material, spec: it.spec, unit: it.unit }
+        }))
+      : [{ _key: nextKey(), material_id: null, qty: 1, m: null }]
+  } catch { /* ignore */ }
+}
+
+watch(() => route.query.copy, val => {
+  if (val) loadCopy(val)
+}, { immediate: true })
 
 const rules = {
   project_id: [{ required: true, message: '请从项目档案中选择项目', trigger: 'change' }],

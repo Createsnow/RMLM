@@ -58,6 +58,9 @@ class Settings:
         # ---------- 安全与登录
         self.jwt_secret: str = _env("RMLM_JWT_SECRET")  # 启动时由 check_jwt_secret 校验
         self.jwt_hours: int = _int("RMLM_JWT_HOURS", 12)
+        # 严格职责分离（SoD）内控开关：0 = 开发/测试兼容（管理员可单账号自审/自复核冲销/自关差异）；
+        # 1 = 生产严格内控（系统管理员同样受单据级职责分离约束：不可自审、不可自发自复冲销、不可自认自关差异）
+        self.strict_sod: bool = _env("RMLM_STRICT_SOD", "0") == "1"
         # 开单数量允许超出申请数量的比例（%）：0 = 不允许超出（默认）；如光缆裁长常略多于申请，可设 5 / 10
         self.over_issue_pct: int = _int("RMLM_OVER_ISSUE_PCT", 0)
 

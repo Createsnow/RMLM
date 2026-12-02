@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..errors import BizError
 from ..models import DocAlloc, ErpDoc, Event, LedgerLine, PeriodClose, ReconDiff, User
-from ..perms import is_admin, require_role
+from ..perms import admin_bypasses_sod, has_perm, require_perm
 from .common import D, add_todo, close_todos, dict_codes, period_of, users_with_role
 from .queries import period_closed
 
@@ -84,7 +84,8 @@ def _compute(db: Session) -> dict[str, dict]:
 def run(db: Session) -> dict:
     rows = _compute(db)
     existing = {d.key: d for d in db.scalars(select(ReconDiff))}
-    keepers = users_with_role(db, "KEEPER")
+    # 按岗派单：优先派给「对账专员」岗任务池，若未配置则兜底「领料专员」岗（绝不写死单个具体人）
+    recon_pool = users_with_role(db, "RECON") or users_with_role(db, "KEEPER")
     opened = 0
     for key, r in rows.items():
         diff = D(r["erp_qty"]) - D(r["detail_qty"])
@@ -92,15 +93,20 @@ def run(db: Session) -> dict:
         if d is None:
             if diff == 0:
                 continue
-            owner = r.get("owner_hint") or (keepers[0].id if keepers else None)
+            hint_id = r.get("owner_hint")
+            hint_user = db.get(User, hint_id) if hint_id else None
+            owner = hint_user.id if (hint_user and hint_user.active and has_perm(hint_user, "recon:claim")) else None
             d = ReconDiff(key=key, period=r["period"], kind=r["kind"], erp_doc_no=r["erp_doc_no"],
                           erp_line_no=r["erp_line_no"], line_id=r.get("line_id"), event_id=r.get("event_id"),
                           material_id=r["material_id"], owner_id=owner)
             db.add(d)
             db.flush()
+            targets = {u.id for u in recon_pool}
             if owner:
-                add_todo(db, owner, "RECON_CLAIM", f"对账差异待认领：{KIND_NAMES[r['kind']]} {r['erp_doc_no'] or key}",
-                         "diff", d.id, due_hours=48)
+                targets.add(owner)
+            for uid in sorted(targets):
+                add_todo(db, uid, "RECON_CLAIM", f"对账差异待认领：{KIND_NAMES[r['kind']]} {r['erp_doc_no'] or key}",
+                         "diff", d.id, due_hours=48, dedupe=True)
             opened += 1
         d.kind, d.erp_qty, d.detail_qty, d.diff = r["kind"], r["erp_qty"], r["detail_qty"], diff
         d.line_id = r.get("line_id")
@@ -127,15 +133,15 @@ def run(db: Session) -> dict:
 
 
 def claim(db: Session, op: User, d: ReconDiff) -> ReconDiff:
-    require_role(op, "KEEPER")
+    require_perm(op, "recon:claim")
     if d.state == "RESOLVED":
         raise BizError("该差异已平")
     d.owner_id, d.claimed_at, d.state = op.id, clock.now(), "CLAIMED"
     close_todos(db, "diff", d.id, ("RECON_CLAIM",))
-    # 蓝图表 3-7：领料专员认领、处理；关闭差异由财务 + IT 完成（认领人与关闭人不同）
+    # 蓝图表 3-7：对账专员认领、处理；关闭差异由财务 + IT 完成（认领人与关闭人不同）
     title = f"对账差异待关闭：{KIND_NAMES.get(d.kind, d.kind)} {d.erp_doc_no or d.key}（认领人 {op.name}）"
     closers = {u.id for role in ("FINANCE", "ADMIN") for u in users_with_role(db, role)}
-    if not is_admin(op):
+    if not admin_bypasses_sod(op):
         closers.discard(op.id)
     for uid in sorted(closers):
         add_todo(db, uid, "RECON_RESOLVE", title, "diff", d.id, dedupe=True)
@@ -143,11 +149,11 @@ def claim(db: Session, op: User, d: ReconDiff) -> ReconDiff:
 
 
 def resolve(db: Session, op: User, d: ReconDiff, reason_code: str, method: str, ref: str | None, note: str | None) -> ReconDiff:
-    # 蓝图表 3-7 第⑤步：关闭差异由财务 + IT 完成；领料专员只负责第④步认领
-    require_role(op, "FINANCE", "ADMIN")
+    # 蓝图表 3-7 第⑤步：关闭差异由财务 + IT 完成；对账专员只负责第④步认领
+    require_perm(op, "recon:resolve")
     if not d.claimed_at:
-        raise BizError("该差异还没有领料专员认领，请先认领处理后再关闭")
-    if d.owner_id == op.id and not is_admin(op):
+        raise BizError("该差异还没有对账专员认领，请先认领处理后再关闭")
+    if d.owner_id == op.id and not admin_bypasses_sod(op):
         raise BizError("认领人不能关闭自己认领的差异，请由其他财务或 IT 关闭")
     if reason_code not in dict_codes(db, "RECON_REASON"):
         raise BizError("请选择差异原因码（不允许「其他」）")
@@ -172,7 +178,7 @@ def resolve(db: Session, op: User, d: ReconDiff, reason_code: str, method: str, 
 
 
 def close_period(db: Session, op: User, period: str) -> PeriodClose:
-    require_role(op, "FINANCE")
+    require_perm(op, "recon:close")
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period or ""):
         raise BizError("关账月份格式应为 YYYY-MM，如 2026-11")
     if period >= period_of(clock.today()):

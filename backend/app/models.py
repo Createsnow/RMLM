@@ -177,14 +177,20 @@ class Requisition(Base):
     # urgent / urgent_note：原紧急领用（先领后审）用，已移除，保留列兼容已有数据
     urgent: Mapped[bool] = mapped_column(Boolean, default=False)
     urgent_note: Mapped[str | None] = mapped_column(String(255))
-    status: Mapped[str] = mapped_column(String(16), default="PENDING")  # PENDING/APPROVED/REJECTED/CANCELLED
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")  # PENDING/APPROVED/REJECTED/RETURNED/CANCELLED
     approver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     escalated_to_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     escalation: Mapped[int] = mapped_column(Integer, default=0)  # 0 无 / 1 已提醒 / 2 已升级
     decided_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    decided_as: Mapped[str | None] = mapped_column(String(16))  # SELF / DELEGATE / ESCALATED
+    decided_as: Mapped[str | None] = mapped_column(String(16))  # SELF / DELEGATE / ESCALATED / ROLE / ADMIN
     decided_at: Mapped[datetime | None] = mapped_column(DateTime)
     decision_note: Mapped[str | None] = mapped_column(String(255))
+    # 领料执行岗：接单锁定（防多专员撞单）与退单打回
+    issue_claimed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    issue_claimed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    returned_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    returned_at: Mapped[datetime | None] = mapped_column(DateTime)
+    return_note: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     items: Mapped[list["ReqItem"]] = relationship(back_populates="req", cascade="all, delete-orphan")
@@ -197,6 +203,18 @@ class ReqItem(Base):
     material_id: Mapped[int] = mapped_column(ForeignKey("material.id"))
     qty: Mapped[Decimal] = mapped_column(Qty)
     req: Mapped[Requisition] = relationship(back_populates="items")
+
+
+class RequisitionLog(Base):
+    """领料申请流转与审批历史：提交、修改、重提、审核通过/驳回、专员接单/释放、退单、撤回、开单绑定/撤绑。"""
+    __tablename__ = "requisition_log"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    req_id: Mapped[int] = mapped_column(ForeignKey("requisition.id"), index=True)
+    action: Mapped[str] = mapped_column(String(24))
+    operator_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    note: Mapped[str | None] = mapped_column(String(500))
+    snapshot: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
 # ---------------------------------------------------------------- 金蝶单据镜像（只读）

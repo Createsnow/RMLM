@@ -1,7 +1,7 @@
 """业务接口：申请审核、ERP 单据、领用台账与动作、退库报废、对账关账、报表。"""
 from datetime import date
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Body, Depends, File, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -11,7 +11,8 @@ from ..db import get_db
 from ..errors import BizError, forbid
 from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Material, PeriodClose, Project, ReconDiff, Requisition,
                       ScrapBatch, User)
-from ..perms import active_delegates, can_view_line, has_role, is_admin, require_role, visible_user_ids
+from ..perms import (active_delegates, admin_bypasses_sod, can_view_line, has_perm, is_admin, require_perm,
+                     visible_user_ids)
 from ..security import current_user
 from ..services import disposal, doc_sync, erp as erpsvc, ledger, lineops, recon, reports, todo_sweep
 from ..services import requisition as reqsvc
@@ -56,15 +57,17 @@ def list_reqs(scope: str = "mine", status: str = "", q: str = "", user: User = D
     if scope == "mine":
         stmt = stmt.where(or_(Requisition.user_id == user.id, Requisition.created_by == user.id))
     elif scope == "approve":
-        if is_admin(user):
+        if admin_bypasses_sod(user):
             stmt = stmt.where(Requisition.status == "PENDING")
+        elif has_perm(user, "req:approve"):
+            stmt = stmt.where(Requisition.status == "PENDING", Requisition.user_id != user.id)
         else:
             principals = [user.id] + [d for d in _delegating_principals(db, user)]
             stmt = stmt.where(Requisition.status == "PENDING",
                               or_(Requisition.approver_id.in_(principals), Requisition.escalated_to_id == user.id),
                               Requisition.user_id != user.id)
     elif scope == "issue":
-        require_role(user, "KEEPER")
+        require_perm(user, "issue:view")
         stmt = stmt.where(Requisition.status == "APPROVED")
     else:
         ids = visible_user_ids(db, user)
@@ -111,6 +114,9 @@ def batch_delete_reqs(body: ReqBatchDeleteIn, user: User = Depends(current_user)
         if reqsvc.has_lines(db, r):
             skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
             continue
+        if r.issue_claimed_by:
+            skipped.append({"id": r.id, "no": r.no, "reason": "领料专员已接单开单中"})
+            continue
         reqsvc.delete(db, user, r)
         deleted += 1
     return {"deleted": deleted, "skipped": skipped}
@@ -154,6 +160,31 @@ def cancel_req(rid: int, user: User = Depends(current_user), db: Session = Depen
     return {"ok": True}
 
 
+@router.post("/requisitions/{rid}/issue-claim")
+def claim_issue_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """领料执行岗接单锁定待开单申请，防止多专员重复开单。"""
+    r = reqsvc.claim_issue(db, user, get_or_404(db, Requisition, rid, "申请"))
+    return req_out(db, r, viewer=user, detail=True)
+
+
+@router.post("/requisitions/{rid}/issue-release")
+def release_issue_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """释放待开单申请的接单锁定。"""
+    r = reqsvc.release_issue(db, user, get_or_404(db, Requisition, rid, "申请"))
+    return req_out(db, r, viewer=user, detail=True)
+
+
+class ReturnReqIn(BaseModel):
+    reason: str
+
+
+@router.post("/requisitions/{rid}/return")
+def return_req(rid: int, body: ReturnReqIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """领料执行岗退单：将已审核通过但无法开单的申请打回申请人修改重提。"""
+    r = reqsvc.return_to_applicant(db, user, get_or_404(db, Requisition, rid, "申请"), body.reason)
+    return req_out(db, r, viewer=user, detail=True)
+
+
 # ================================================================== ERP 单据（只读镜像）
 class ErpLineIn(BaseModel):
     line_no: int | None = None
@@ -176,7 +207,7 @@ class ErpDocIn(BaseModel):
 
 @router.get("/erp/docs")
 def list_docs(doc_type: str = "", q: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "FINANCE", "WAREHOUSE", "ADMIN")
+    require_perm(user, "erp:view")
     stmt = select(ErpDoc).order_by(ErpDoc.id.desc()).limit(300)
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
@@ -232,7 +263,7 @@ class DocAutoSyncIn(BaseModel):
 @router.put("/erp/docs/sync/settings")
 def erp_doc_sync_settings(body: DocAutoSyncIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """修改金蝶领料单自动同步的开关与间隔（管理员）。只影响定时巡检，不影响手动同步。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:sync_settings")
     doc_sync.save_auto_settings(db, user.id, body.enabled, body.interval)
     return doc_sync.status(db)
 
@@ -240,7 +271,7 @@ def erp_doc_sync_settings(body: DocAutoSyncIn, user: User = Depends(current_user
 @router.post("/erp/docs/sync")
 def erp_doc_sync(full: bool = False, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """立即从金蝶拉取单据并自动生成领用行（定时任务按网页设置的间隔也会做）。默认增量，full=true 全量。"""
-    require_role(user, "KEEPER", "ADMIN")
+    require_perm(user, "erp:manage")
     try:
         out = doc_sync.sync_docs(db, full=full)
     except NotImplementedError as e:
@@ -259,7 +290,7 @@ class FetchDocIn(BaseModel):
 @router.post("/erp/docs/fetch")
 def erp_doc_fetch(body: FetchDocIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """按金蝶单号取一张退料 / 报废单（分摊、批次核销前用，不用先录入）。"""
-    require_role(user, "KEEPER", "ADMIN")
+    require_perm(user, "erp:manage")
     from ..config import settings
 
     if not settings.k3_enabled:
@@ -274,7 +305,7 @@ def erp_doc_fetch(body: FetchDocIn, user: User = Depends(current_user), db: Sess
 
 @router.get("/erp/suggestions")
 def suggestions(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER")
+    require_perm(user, "issue:view")
     return erpsvc.suggestions(db)
 
 
@@ -288,6 +319,19 @@ def bind(body: BindIn, user: User = Depends(current_user), db: Session = Depends
     line = erpsvc.bind(db, user, body.req_item_id, body.erp_line_id)
     recon.run(db)
     return line_out(db, line, user)
+
+
+class UnbindIn(BaseModel):
+    reason: str = ""
+
+
+@router.post("/erp/unbind/{lid}")
+def unbind(lid: int, body: UnbindIn | None = Body(default=None), user: User = Depends(current_user),
+           db: Session = Depends(get_db)):
+    """撤销尚未签收的一级领用行绑定（错绑重配用）。"""
+    res = erpsvc.unbind(db, user, lid, body.reason if body else "")
+    recon.run(db)
+    return res
 
 
 # ================================================================== 领用台账
@@ -538,7 +582,7 @@ def transfer_cancel(eid: int, user: User = Depends(current_user), db: Session = 
 @router.get("/transfers/external")
 def external_transfers(user: User = Depends(current_user), db: Session = Depends(get_db)):
     """待认领的外部转交（领料专员处理）。"""
-    require_role(user, "KEEPER", "ADMIN")
+    require_perm(user, "transfer:assign")
     out = []
     for e in db.scalars(select(Event).where(Event.etype == "TRANSFER_REQ", Event.status == "PENDING",
                                             Event.to_user_id.is_(None)).order_by(Event.id)):
@@ -623,10 +667,13 @@ def line_requests(user: User = Depends(current_user), db: Session = Depends(get_
     out = []
     for e in db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING")):
         line = db.get(LedgerLine, e.line_id)
-        if not is_admin(user):
-            approver = lineops._line_approver(db, line)
-            if not (user.id in (approver.id, *active_delegates(db, approver.id)) and user.id != e.operator_id):
+        if not admin_bypasses_sod(user):
+            if user.id in (e.operator_id, line.holder_id):
                 continue
+            if not has_perm(user, "req:approve"):
+                approver = lineops._line_approver(db, line)
+                if user.id not in (approver.id, *active_delegates(db, approver.id)):
+                    continue
         out.append({"id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,
                     "extra": e.extra, "operator": db.get(User, e.operator_id).name, "created_at": s(e.created_at),
                     "due_date": s(line.due_date)})
@@ -654,7 +701,7 @@ def reversal_request(body: ReversalIn, user: User = Depends(current_user), db: S
 
 @router.get("/reversals")
 def reversals(status: str = "PENDING", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN", "KEEPER", "FINANCE")
+    require_perm(user, "reversal:view")
     rows = db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == status).order_by(Event.id.desc()))
     out = []
     for e in rows:
@@ -691,7 +738,7 @@ def _pending_out(db: Session, items: list[dict]) -> list[dict]:
 
 @router.get("/returns/pending")
 def pending_returns(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "WAREHOUSE", "ADMIN")
+    require_perm(user, "disposal:view")
     return _pending_out(db, disposal.pending_events(db, "RETURN"))
 
 
@@ -708,13 +755,13 @@ def allocate(body: AllocIn, user: User = Depends(current_user), db: Session = De
 
 @router.get("/scrap/pending")
 def pending_scrap(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "WAREHOUSE", "ADMIN")
+    require_perm(user, "disposal:view")
     return _pending_out(db, disposal.pending_events(db, "SCRAP"))
 
 
 @router.get("/scrap/batches")
 def batches(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "WAREHOUSE", "ADMIN", "FINANCE")
+    require_perm(user, "disposal:view", "erp:view")
     out = []
     for b in db.scalars(select(ScrapBatch).order_by(ScrapBatch.id.desc())):
         evs = [db.get(Event, i) for i in b.event_ids]
@@ -729,7 +776,7 @@ def batches(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 @router.post("/scrap/batches/build")
 def build_batches(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER")
+    require_perm(user, "scrap:build")
     return {"created": [b.no for b in disposal.build_batches(db)]}
 
 
@@ -742,13 +789,13 @@ def bind_batch(bid: int, erp_doc_id: int, user: User = Depends(current_user), db
 # ================================================================== 对账与关账
 @router.post("/recon/run")
 def run_recon(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "FINANCE", "ADMIN")
+    require_perm(user, "recon:run")
     return recon.run(db)
 
 
 @router.get("/recon/diffs")
 def diffs(period: str = "", state: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "FINANCE", "ADMIN", "DEPT_HEAD", "VP")
+    require_perm(user, "recon:view")
     stmt = select(ReconDiff).order_by(ReconDiff.id.desc())
     if period:
         stmt = stmt.where(ReconDiff.period == period)
@@ -786,7 +833,7 @@ def resolve(did: int, body: ResolveIn, user: User = Depends(current_user), db: S
 
 @router.get("/recon/summary")
 def recon_summary(period: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "FINANCE", "ADMIN", "DEPT_HEAD", "VP")
+    require_perm(user, "recon:view")
     return recon.summary(db, period)
 
 
@@ -839,7 +886,7 @@ def loss(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 @router.get("/reports/monthly")
 def monthly(period: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "FINANCE", "ADMIN", "DEPT_HEAD", "VP")
+    require_perm(user, "report:monthly")
     return reports.monthly_lists(db, period)
 
 
@@ -854,7 +901,7 @@ def history_list(q: str = "", project: str = "", dest: str = "", batch: str = ""
                  user: User = Depends(current_user), db: Session = Depends(get_db)):
     from ..services import history
 
-    require_role(user, "KEEPER", "ADMIN", "FINANCE", "DEPT_HEAD", "VP", "WAREHOUSE")
+    require_perm(user, "history:view")
     return history.query(db, q, project, dest, batch)
 
 
@@ -876,7 +923,7 @@ def history_import(file: UploadFile = File(...), user: User = Depends(current_us
 def history_check(batch: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
     from ..services import history
 
-    require_role(user, "KEEPER", "ADMIN", "FINANCE", "DEPT_HEAD", "VP", "WAREHOUSE")
+    require_perm(user, "history:view")
     return history.check(db, batch)
 
 
@@ -886,7 +933,7 @@ def parallel_list(week: str = "", user: User = Depends(current_user), db: Sessio
     from ..models import ParallelCheck
     from ..services import parallel
 
-    require_role(user, "KEEPER", "ADMIN", "FINANCE", "DEPT_HEAD", "VP")
+    require_perm(user, "parallel:view")
     week = week or parallel.week_of(clock.today())
     rows = list(db.scalars(select(ParallelCheck).where(ParallelCheck.week == week).order_by(ParallelCheck.id)))
     return {"week": week, "rows": parallel.rows_out(db, rows), "summary": parallel.summary(db)}

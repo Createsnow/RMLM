@@ -41,10 +41,23 @@
         </div>
         <div class="muted">审核人按"直属上级"确定；部门负责人的直属上级请设为研发副总。</div>
       </el-form-item>
-      <el-form-item label="角色">
+      <el-form-item label="岗位角色">
         <el-checkbox-group v-model="f.roles">
-          <el-checkbox v-for="r in roles" :key="r.code" :value="r.code" :disabled="r.code === 'USER' || (f.id === currentUserId && r.code === 'ADMIN')">{{ r.name }}</el-checkbox>
+          <el-tooltip
+            v-for="r in roles"
+            :key="r.code"
+            :content="r.desc || r.name"
+            placement="top"
+            :disabled="!r.desc"
+          >
+            <el-checkbox :value="r.code" :disabled="r.code === 'USER' || (f.id === currentUserId && r.code === 'ADMIN')">
+              {{ r.name }}
+            </el-checkbox>
+          </el-tooltip>
         </el-checkbox-group>
+        <div class="muted" style="line-height: 1.5; margin-top: 4px">
+          按岗定责、支持一人多岗；鼠标悬停角色名可查看岗位职责说明（直属上级自动具备下属审核权限，无需重复勾选「审核专员」）。
+        </div>
       </el-form-item>
       <el-form-item :label="f.id ? '重置密码' : '初始密码'">
         <el-input v-model="f.password" :placeholder="f.id ? '留空不改' : '留空则为 Rmlm@123456（企微内打开免密登录）'" />

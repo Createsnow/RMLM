@@ -47,6 +47,7 @@
         <el-button v-if="l.actions.qconfirm" @click="op('qconfirm')">季度在用确认</el-button>
         <el-button v-if="l.actions.renew" @click="op('renew')">续期</el-button>
         <el-button v-if="l.actions.due_change && !l.long_cycle_max" @click="op('due_change')">改归还日</el-button>
+        <el-button v-if="l.actions.unbind" type="danger" plain @click="unbindLine">撤销绑定</el-button>
         <el-button v-if="l.signed || !l.actions.sign_needs_codes" @click="$router.push(`/labels?ids=${l.id}`)"><el-icon><Printer /></el-icon>标签</el-button>
       </div>
     </div>
@@ -126,9 +127,10 @@
 
 <script setup>
 import { computed, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { unbindErpLine } from '../apis/requisitions'
 import { store } from '../store'
 import { STATUS_TYPE, dictName, fmtMoney } from '../utils'
 import LineOps from '../components/LineOps.vue'
@@ -139,6 +141,7 @@ import BalanceBar from '../components/BalanceBar.vue'
 import { useRefresh } from '../useRefresh'
 
 const route = useRoute()
+const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
 const p = computed(() => mobile.value ? '/m' : '')
 const l = ref(null)
@@ -193,6 +196,20 @@ async function reverse(e) {
   await api.post('/api/reversals', { event_id: e.id, reason: value })
   ElMessage.success('已提交冲销，等待 IT 复核')
   load()
+}
+async function unbindLine() {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `确认撤销未签收领用行 ${l.value.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
+      '撤销绑定',
+      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
+    )
+    reason = res.value || ''
+  } catch { return }
+  const out = await unbindErpLine(l.value.id, reason)
+  ElMessage.success(`已撤销 ${l.value.code} 的开单绑定`)
+  router.replace(out.req_id ? `${p.value}/req/${out.req_id}` : `${p.value}/ledger`)
 }
 useRefresh(load, firstLoad)
 </script>

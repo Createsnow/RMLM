@@ -14,9 +14,17 @@
       系统将自动带入工号、岗位、企微 UserID；直属上级若已开通或在本次同批开通，将自动关联上下级关系（也可稍后在用户列表调整）。
     </div>
     <el-form label-width="96px">
-      <el-form-item label="统一角色">
+      <el-form-item label="统一岗位角色">
         <el-checkbox-group v-model="form.roles">
-          <el-checkbox v-for="r in roles" :key="r.code" :value="r.code" :disabled="r.code === 'USER'">{{ r.name }}</el-checkbox>
+          <el-tooltip
+            v-for="r in roles"
+            :key="r.code"
+            :content="r.desc || r.name"
+            placement="top"
+            :disabled="!r.desc"
+          >
+            <el-checkbox :value="r.code" :disabled="r.code === 'USER'">{{ r.name }}</el-checkbox>
+          </el-tooltip>
         </el-checkbox-group>
       </el-form-item>
       <el-form-item label="统一初始密码">

@@ -21,12 +21,18 @@ export const STATUS_TYPE = {
   S0: 'warning', S1: 'primary', S2: 'primary', S3: 'info', S4: '', S5: 'danger', S6: 'warning', S7: 'success', VOID: 'info'
 }
 
-export const REQ_STATUS = { PENDING: ['待审核', 'warning'], APPROVED: ['已通过', 'success'], REJECTED: ['已驳回', 'danger'], CANCELLED: ['已撤回', 'info'] }
+export const REQ_STATUS = {
+  PENDING: ['待审核', 'warning'],
+  APPROVED: ['已通过', 'success'],
+  REJECTED: ['已驳回', 'danger'],
+  RETURNED: ['已退单', 'danger'],
+  CANCELLED: ['已撤回', 'info']
+}
 
 export const DOC_TYPES = { LL: '领料出库单', AB: 'A 转 B 单', TL: '退料入库单', BF: '报废出库单', TZ: '调整单' }
 
 export const TODO_KINDS = {
-  APPROVE: '审核申请', SIGN: '签收', TRANSFER_CONFIRM: '确认转交', QCONFIRM: '季度在用确认', LINE_APPROVE: '续期/改期审核',
+  APPROVE: '审核申请', ISSUE: '待开单', SIGN: '签收', TRANSFER_CONFIRM: '确认转交', QCONFIRM: '季度在用确认', LINE_APPROVE: '续期/改期审核',
   RETURN_DOC: '退料开单', MUST_RETURN: '须全额退库', OVERDUE: '超期处理', UNFREEZE: '解冻',
   RECON_CLAIM: '认领差异', RECON_RESOLVE: '关闭差异', ERP_UNBOUND: '补登', REVERSAL_REVIEW: '冲销复核', LOCKED_LINE: '锁行修正', RENEW_REMIND: '续期提醒',
   PROJECT_CLOSED: '结项清零', CLOSE_REMIND: '关账', DICT_APPROVE: '字典变更', NOTICE: '通知',

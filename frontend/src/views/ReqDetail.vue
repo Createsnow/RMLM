@@ -2,8 +2,11 @@
   <div v-if="r">
     <div class="page-head">
       <h2>{{ r.no }}</h2>
-      <el-tag :type="REQ_STATUS[r.status][1]">{{ REQ_STATUS[r.status][0] }}</el-tag>
+      <el-tag :type="REQ_STATUS[r.status]?.[1] || 'info'">{{ REQ_STATUS[r.status]?.[0] || r.status }}</el-tag>
       <el-tag v-if="r.long_cycle">长周期 {{ r.long_cycle_months }} 个月</el-tag>
+      <el-tag v-if="r.issue_claimed_by && r.status === 'APPROVED'" type="warning" effect="plain">
+        开单处理中：{{ r.issue_claimed_by }}
+      </el-tag>
       <el-button
         v-if="wxDrafts.length"
         size="small"
@@ -13,6 +16,24 @@
         @click="pushReqTodos"
       >推送到企微待办</el-button>
     </div>
+
+    <el-alert
+      v-if="r.status === 'RETURNED'"
+      type="error"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 12px"
+      :title="`该申请已被领料专员（${r.returned_by || '专员'}）退单${r.returned_at ? ' · ' + r.returned_at : ''}：${r.return_note || '请核对申请内容'}`"
+    />
+    <el-alert
+      v-else-if="r.issue_claimed_by && r.status === 'APPROVED' && !r.has_lines"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 12px"
+      :title="`领料专员 ${r.issue_claimed_by} 已接单开单中（${r.issue_claimed_at || ''}），当前已锁定修改与删除；如需改单请联系专员释放接单或退单。`"
+    />
+
     <div class="card">
       <el-descriptions :column="mobile ? 1 : 3" border size="small">
         <el-descriptions-item label="使用人">{{ r.user }}<span v-if="r.created_by !== r.user" class="muted">（{{ r.created_by }} 代申请）</span></el-descriptions-item>
@@ -24,22 +45,34 @@
         <el-descriptions-item label="明细备注" :span="3">{{ r.remark }}</el-descriptions-item>
         <el-descriptions-item label="审核人">{{ r.approver }}<span v-if="r.escalated_to" class="muted">（已升级至 {{ r.escalated_to }}）</span></el-descriptions-item>
         <el-descriptions-item label="审核结果" :span="2">
-          <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ADMIN: '（管理员）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
+          <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
           <span v-else class="muted">待审核</span>
+        </el-descriptions-item>
+        <el-descriptions-item v-if="r.issue_claimed_by" label="开单接单人" :span="3">
+          {{ r.issue_claimed_by }}<span v-if="r.issue_claimed_at" class="muted"> · {{ r.issue_claimed_at }}</span>
+        </el-descriptions-item>
+        <el-descriptions-item v-if="r.returned_by" label="退单信息" :span="3">
+          {{ r.returned_by }} · {{ r.returned_at }} · {{ r.return_note }}
         </el-descriptions-item>
       </el-descriptions>
     </div>
+
     <div class="card">
       <h3>物料明细</h3>
       <el-table :data="r.items" size="small">
         <el-table-column label="物料"><template #default="{ row }">{{ row.material_code }} {{ row.material }}<div class="muted">{{ row.spec }}</div></template></el-table-column>
         <el-table-column label="数量" width="110"><template #default="{ row }">{{ row.qty }} {{ row.unit }}</template></el-table-column>
-        <el-table-column label="领用行" min-width="160"><template #default="{ row }">
-          <router-link v-for="l in row.lines" :key="l.id" :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono" style="margin-right: 8px">{{ l.code }}</router-link>
+        <el-table-column label="领用行" min-width="200"><template #default="{ row }">
+          <span v-for="l in row.lines" :key="l.id" style="display: inline-flex; align-items: center; gap: 4px; margin-right: 10px">
+            <router-link :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono">{{ l.code }}</router-link>
+            <el-tag v-if="l.signed" size="small" type="success" effect="plain">已签收</el-tag>
+            <el-button v-if="l.can_unbind" size="small" link type="danger" @click="doUnbind(l)">撤销绑定</el-button>
+          </span>
           <span v-if="!row.lines.length" class="muted">未开单</span>
         </template></el-table-column>
       </el-table>
     </div>
+
     <div v-if="r.can_approve" class="card">
       <h3>审核</h3>
       <div class="muted" style="margin-bottom: 8px">只能同意或驳回；要改数量请驳回后由申请人修改重提。<template v-if="r.long_cycle">同意即确认为长周期物料。</template></div>
@@ -47,16 +80,41 @@
       <el-button type="primary" @click="decide(true)">同意</el-button>
       <el-button type="danger" plain @click="decide(false)">驳回</el-button>
     </div>
-    <div v-if="r.can_edit || r.can_cancel || r.can_delete" class="actions-bar">
+
+    <div class="actions-bar">
       <el-button v-if="r.can_edit" type="primary" plain @click="editOpen = true">
         {{ r.status === 'PENDING' ? '修改申请' : '修改并重提' }}
       </el-button>
+      <el-button @click="copyReq">复制再来一单</el-button>
+      <el-button v-if="r.can_claim_issue" type="primary" @click="doClaimIssue">接单开单</el-button>
+      <el-button v-if="r.can_release_issue" type="warning" plain @click="doReleaseIssue">释放接单</el-button>
+      <el-button v-if="r.can_return_req" type="danger" plain @click="doReturnReq">退单打回</el-button>
       <el-button v-if="r.can_cancel" @click="cancel">
         {{ r.status === 'APPROVED' && r.has_lines ? '撤回未开单部分' : '撤回申请' }}
       </el-button>
       <el-button v-if="r.can_delete" type="danger" plain @click="remove">删除申请</el-button>
     </div>
-    <div v-else-if="r.has_lines" class="muted">该申请已生成领用行（已开单），不能修改或删除。</div>
+    <div v-if="r.has_lines" class="muted" style="margin-top: 6px">该申请已生成领用行（已开单），不能修改或删除；未签收的错绑行可由领料专员撤销绑定。</div>
+
+    <div v-if="r.logs?.length" class="card" style="margin-top: 12px">
+      <h3>流转与审批记录</h3>
+      <el-timeline>
+        <el-timeline-item
+          v-for="lg in [...r.logs].reverse()"
+          :key="lg.id"
+          :timestamp="lg.created_at"
+          :type="logType(lg.action)"
+          placement="top"
+        >
+          <div>
+            <b>{{ lg.action_name }}</b>
+            <span class="muted"> · {{ lg.operator }}</span>
+          </div>
+          <div v-if="lg.note" class="muted" style="margin-top: 2px">{{ lg.note }}</div>
+        </el-timeline-item>
+      </el-timeline>
+    </div>
+
     <ReqEditDialog v-model="editOpen" :req="r" @saved="onEdited" />
   </div>
 </template>
@@ -66,7 +124,16 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { cancelRequisition, decideRequisition, deleteRequisition, getRequisition } from '../apis/requisitions'
+import {
+  cancelRequisition,
+  claimIssueRequisition,
+  decideRequisition,
+  deleteRequisition,
+  getRequisition,
+  releaseIssueRequisition,
+  returnRequisition,
+  unbindErpLine
+} from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
 import { closeTab } from '../tabs'
 import { REQ_STATUS, dictName } from '../utils'
@@ -81,6 +148,14 @@ const note = ref('')
 const wxDrafts = ref([])
 const pushingTodo = ref(false)
 const editOpen = ref(false)
+
+function logType(action) {
+  if (['APPROVE', 'BIND'].includes(action)) return 'success'
+  if (['REJECT', 'RETURN'].includes(action)) return 'danger'
+  if (['ISSUE_CLAIM', 'UNBIND', 'RESUBMIT'].includes(action)) return 'warning'
+  return 'primary'
+}
+
 async function load() {
   r.value = await getRequisition(route.params.id)
   wxDrafts.value = []
@@ -94,6 +169,7 @@ async function load() {
     } catch { /* ignore */ }
   }
 }
+
 async function pushReqTodos() {
   pushingTodo.value = true
   try {
@@ -111,11 +187,59 @@ async function pushReqTodos() {
     pushingTodo.value = false
   }
 }
+
 async function decide(approve) {
   await decideRequisition(r.value.id, { approve, note: note.value })
   ElMessage.success(approve ? '已同意' : '已驳回')
   load()
 }
+
+function copyReq() {
+  router.push(`${mobile.value ? '/m' : ''}/apply?copy=${r.value.id}`)
+}
+
+async function doClaimIssue() {
+  await claimIssueRequisition(r.value.id)
+  ElMessage.success('已接单锁定，可前往金蝶开单并绑定')
+  load()
+}
+
+async function doReleaseIssue() {
+  await releaseIssueRequisition(r.value.id)
+  ElMessage.success('已释放接单')
+  load()
+}
+
+async function doReturnReq() {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      '请填写退单原因（如仓库无库存、物料禁用、项目或数量有误），提交后将打回给申请人修改重提。',
+      '退单打回',
+      { confirmButtonText: '确认退单', inputPlaceholder: '必填：退单原因', inputValidator: v => (v || '').trim() ? true : '请填写退单原因' }
+    )
+    reason = res.value
+  } catch { return }
+  await returnRequisition(r.value.id, reason)
+  ElMessage.success('已退单并通知申请人')
+  load()
+}
+
+async function doUnbind(line) {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `确认撤销未签收领用行 ${line.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
+      '撤销绑定',
+      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因（如绑错单据行）' }
+    )
+    reason = res.value || ''
+  } catch { return }
+  await unbindErpLine(line.id, reason)
+  ElMessage.success(`已撤销 ${line.code} 的开单绑定`)
+  load()
+}
+
 async function cancel() {
   const tip = r.value.status === 'APPROVED' && r.value.has_lines
     ? '确定撤回该申请的未开单部分？已生成的领用行不受影响。'
@@ -127,6 +251,7 @@ async function cancel() {
   ElMessage.success('已撤回')
   load()
 }
+
 async function remove() {
   const extra = r.value.status === 'APPROVED' ? '该申请虽已审核通过但尚未开单，' : ''
   try {
@@ -145,6 +270,7 @@ async function remove() {
     router.replace('/m/reqs')
   }
 }
+
 function onEdited() {
   load()
 }

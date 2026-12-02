@@ -8,7 +8,7 @@
         <el-option v-for="(n, k) in DOC_TYPES" :key="k" :value="k" :label="n" />
       </el-select>
       <el-input v-model="q" placeholder="单据号 / 备注" clearable style="width: 180px" @change="load" />
-      <template v-if="hasRole('KEEPER', 'ADMIN')">
+      <template v-if="hasPerm('erp:manage')">
         <el-dropdown split-button :disabled="syncing" @click="syncK3(false)" @command="syncK3(true)">
           {{ syncing ? '同步中…' : '从金蝶同步领料单' }}
           <template #dropdown><el-dropdown-menu><el-dropdown-item command="full">全量同步（忽略增量水位，较慢）</el-dropdown-item></el-dropdown-menu></template>
@@ -17,7 +17,7 @@
         <el-upload :show-file-list="false" :http-request="doImport" accept=".xlsx"><el-button><el-icon><Upload /></el-icon>Excel 导入</el-button></el-upload>
       </template>
     </div>
-    <div v-if="sync.configured && hasRole('KEEPER', 'ADMIN')" class="card sync-bar">
+    <div v-if="sync.configured && hasPerm('erp:manage')" class="card sync-bar">
       <span>金蝶自动同步：</span>
       <el-tag v-if="!sync.scheduler" type="danger" size="small">定时任务未启动（.env RMLM_SCHEDULER=0）</el-tag>
       <el-tag v-else-if="sync.auto?.enabled" type="success" size="small">每 {{ intervalText(sync.auto.interval) }}</el-tag>
@@ -26,7 +26,7 @@
       <span v-if="sync.scheduler && sync.auto?.next_run_at" class="muted">下次约 {{ sync.auto.next_run_at }} 后</span>
       <span v-if="!sync.last_run_at && sync.start_date" class="muted">首次同步从 {{ sync.start_date }} 起</span>
       <span class="grow" />
-      <el-button v-if="hasRole('ADMIN')" size="small" @click="openAuto">自动同步设置</el-button>
+      <el-button v-if="hasPerm('sys:sync_settings')" size="small" @click="openAuto">自动同步设置</el-button>
     </div>
     <div class="card" style="padding: 0">
       <el-table :data="rows" row-key="id">
@@ -48,15 +48,15 @@
         <el-table-column prop="remark" label="备注" show-overflow-tooltip />
         <el-table-column label="原单" width="150"><template #default="{ row }">{{ row.ref_doc_no || '' }}</template></el-table-column>
         <el-table-column label="状态 / 操作" width="250"><template #default="{ row }">
-          <el-button v-if="hasRole('KEEPER','ADMIN')" size="small" text @click="togglePosted(row)">{{ row.posted ? '改为未过账' : '标记已过账' }}</el-button>
+          <el-button v-if="hasPerm('erp:manage')" size="small" text @click="togglePosted(row)">{{ row.posted ? '改为未过账' : '标记已过账' }}</el-button>
           <template v-if="row.doc_type === 'TZ'">
             <el-tag v-if="row.finance_approved" type="success" size="small">财务已审</el-tag>
-            <el-button v-else-if="hasRole('FINANCE')" size="small" type="primary" @click="finApprove(row)">财务审核</el-button>
+            <el-button v-else-if="hasPerm('erp:finance_approve')" size="small" type="primary" @click="finApprove(row)">财务审核</el-button>
             <span v-else class="muted">待财务审核</span>
           </template>
           <template v-if="['TL','BF'].includes(row.doc_type)">
             <el-tag v-if="row.received" type="success" size="small">实物已接收</el-tag>
-            <el-button v-else-if="hasRole('WAREHOUSE')" size="small" type="primary" @click="receive(row)">确认实物</el-button>
+            <el-button v-else-if="hasPerm('wh:receive')" size="small" type="primary" @click="receive(row)">确认实物</el-button>
             <span v-else class="muted">待仓库确认</span>
           </template>
         </template></el-table-column>
@@ -109,7 +109,7 @@
 import { reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { hasRole } from '../store'
+import { hasPerm } from '../store'
 import { DOC_TYPES, today } from '../utils'
 import { useRefresh } from '../useRefresh'
 
@@ -123,7 +123,7 @@ const sync = ref({ configured: false })
 const autoDlg = ref(false)
 const auto = reactive({ enabled: true, interval: 15 })
 function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
-async function loadSync() { if (hasRole('KEEPER', 'ADMIN')) sync.value = await api.get('/api/erp/docs/sync/status') }
+async function loadSync() { if (hasPerm('erp:manage')) sync.value = await api.get('/api/erp/docs/sync/status') }
 function openAuto() { Object.assign(auto, { enabled: sync.value.auto.enabled, interval: sync.value.auto.interval }); autoDlg.value = true }
 async function saveAuto() {
   sync.value = await api.put('/api/erp/docs/sync/settings', { enabled: auto.enabled, interval: auto.interval })

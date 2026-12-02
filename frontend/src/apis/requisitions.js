@@ -1,4 +1,4 @@
-/** 领料申请与审核接口（独立域 API 封装，仅依赖基础传输层 api.js）。 */
+/** 领料申请、审核、专员接单/退单与错绑撤绑接口封装。 */
 import { api } from '../api'
 
 export const listRequisitions = ({ scope = 'mine', status = '', q = '' } = {}) => {
@@ -21,3 +21,11 @@ export const batchDeleteRequisitions = ids => api.post('/api/requisitions/batch-
 export const decideRequisition = (id, body) => api.post(`/api/requisitions/${id}/decide`, body)
 
 export const cancelRequisition = id => api.post(`/api/requisitions/${id}/cancel`)
+
+export const claimIssueRequisition = id => api.post(`/api/requisitions/${id}/issue-claim`)
+
+export const releaseIssueRequisition = id => api.post(`/api/requisitions/${id}/issue-release`)
+
+export const returnRequisition = (id, reason) => api.post(`/api/requisitions/${id}/return`, { reason })
+
+export const unbindErpLine = (lineId, reason = '') => api.post(`/api/erp/unbind/${lineId}`, { reason })

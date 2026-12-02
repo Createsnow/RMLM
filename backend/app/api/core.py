@@ -14,9 +14,9 @@ from ..db import get_db
 from ..errors import BizError, forbid, not_found
 from ..models import (AuditLog, Delegate, DictChange, DictItem, DocAlloc, ErpDoc, Event, Freeze, HistoryLine,
                       LedgerLine, Location, Material, ParallelCheck, PeriodClose, Photo, Project, ReconDiff,
-                      Requisition, Todo, User)
-from ..perms import (ROLES, ancestors, can_view_line, descendants, has_role, is_admin, require_role, validate_delegate,
-                     visible_user_ids)
+                      Requisition, RequisitionLog, Todo, User)
+from ..perms import (PERMISSIONS, ROLE_DESC, ROLES, admin_bypasses_sod, ancestors, can_view_line, descendants,
+                     has_perm, has_role, is_admin, require_perm, role_perms, validate_delegate, visible_user_ids)
 from ..security import current_user, hash_password, make_token, verify_password
 from ..services import clearance as clearancesvc
 from ..services import erp as erpsvc
@@ -98,10 +98,18 @@ def change_password(request: Request, body: PwIn, user: User = Depends(current_u
     return {"ok": True, "token": token}
 
 
-# ------------------------------------------------------------------ 账号与组织（创建账号时勾选角色）
+# ------------------------------------------------------------------ 账号与组织（按岗定责，创建账号时勾选岗位）
 @router.get("/roles")
 def roles():
-    return [{"code": k, "name": v} for k, v in ROLES.items()]
+    return [
+        {"code": k, "name": v, "desc": ROLE_DESC.get(k, ""), "perms": sorted(role_perms(k))}
+        for k, v in ROLES.items()
+    ]
+
+
+@router.get("/permissions")
+def permissions(user: User = Depends(current_user)):
+    return [{"code": k, "name": v} for k, v in PERMISSIONS.items()]
 
 
 @router.get("/users")
@@ -157,7 +165,7 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
 
 @router.post("/users")
 def create_user(body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     u = User(username=body.username.strip(), password_hash=hash_password(body.password or "Rmlm@123456"),
              must_change_pw=False)
     _apply_user(db, u, body)
@@ -170,7 +178,7 @@ def create_user(body: UserIn, user: User = Depends(current_user), db: Session = 
 
 @router.put("/users/{uid}")
 def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     u = get_or_404(db, User, uid, "账号")
     if u.id == user.id:
         if not body.active:
@@ -202,7 +210,7 @@ class UserActiveIn(BaseModel):
 
 @router.post("/users/{uid}/active")
 def set_user_active(uid: int, body: UserActiveIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     u = get_or_404(db, User, uid, "账号")
     if u.id == user.id and not body.active:
         raise BizError("不能停用当前登录账号")
@@ -217,7 +225,9 @@ def _user_biz_refs(db: Session, uid: int) -> list[str]:
     checks = [
         ("领料申请", select(Requisition.id).where(or_(
             Requisition.user_id == uid, Requisition.created_by == uid, Requisition.approver_id == uid,
-            Requisition.escalated_to_id == uid, Requisition.decided_by == uid))),
+            Requisition.escalated_to_id == uid, Requisition.decided_by == uid,
+            Requisition.issue_claimed_by == uid, Requisition.returned_by == uid))),
+        ("申请流转记录", select(RequisitionLog.id).where(RequisitionLog.operator_id == uid)),
         ("领用台账", select(LedgerLine.id).where(or_(
             LedgerLine.user_id == uid, LedgerLine.holder_id == uid, LedgerLine.issued_by == uid))),
         ("流转记录", select(Event.id).where(or_(
@@ -252,7 +262,7 @@ def _delete_user_row(db: Session, u: User) -> list[User]:
 
 @router.delete("/users/{uid}")
 def delete_user(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     u = get_or_404(db, User, uid, "账号")
     if u.id == user.id:
         raise BizError("不能删除当前登录账号")
@@ -272,7 +282,7 @@ class UserBatchDeleteIn(BaseModel):
 @router.post("/users/batch-delete")
 def batch_delete_users(body: UserBatchDeleteIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """批量删除尚未产生业务记录的账号（便于清理历史误同步账号）；当前账号与已有业务记录的账号自动跳过。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     uids = list(dict.fromkeys(body.ids))
     if not uids:
         raise BizError("请先选择要删除的账号")
@@ -330,8 +340,12 @@ def clearance(uid: int, user: User = Depends(current_user), db: Session = Depend
 @router.post("/users/{uid}/unfreeze")
 def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     u = get_or_404(db, User, uid, "账号")
-    if u.manager_id != user.id and not is_admin(user):
-        raise forbid("冻结后由直属上级确认解冻")
+    can_unfreeze = (
+        u.manager_id == user.id
+        or (has_perm(user, "team:unfreeze") and (u.id != user.id or admin_bypasses_sod(user)))
+    )
+    if not can_unfreeze:
+        raise forbid("冻结后由直属上级或审核专员确认解冻")
     if not u.frozen:
         raise BizError("该账号未冻结")
     u.frozen = False
@@ -346,7 +360,7 @@ def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends
 def import_users(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
     """批量建号（可选）。列：序号 | 岗位 | 姓名 | 直属上级 | 账号 | 角色(逗号分隔代码) | 企微UserID。
     角色列为空时只开使用人；企微 UserID 可空，之后由通讯录同步按姓名自动绑定。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     ws = load_workbook(file.file, read_only=True, data_only=True).active
     rows = [r for r in ws.iter_rows(min_row=2, values_only=True) if r and r[2]]
     created = 0
@@ -378,7 +392,7 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
 
 @router.get("/org/team")
 def my_team(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    if is_admin(user):
+    if has_perm(user, "team:unfreeze"):
         subs = list(db.scalars(select(User).where(
             User.active.is_(True), or_(User.id != user.id, User.frozen.is_(True))).order_by(User.id)))
         return {"subordinates": [user_out(u, db) for u in subs],
@@ -450,7 +464,7 @@ class ProjectIn(BaseModel):
 @router.post("/projects")
 def save_project(body: ProjectIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """ERP 项目档案镜像（只读同步 / 导入 / 手工维护）。"""
-    require_role(user, "KEEPER", "ADMIN")
+    require_perm(user, "master:edit")
     p = db.scalar(select(Project).where(Project.code == body.code.strip())) or Project(code=body.code.strip())
     p.name, p.customer_code, p.closed = body.name, body.customer_code, body.closed
     db.add(p)
@@ -482,7 +496,7 @@ class MaterialIn(BaseModel):
 
 @router.post("/materials")
 def save_material(body: MaterialIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "KEEPER", "ADMIN")
+    require_perm(user, "master:edit")
     m = db.scalar(select(Material).where(Material.code == body.code.strip())) or Material(code=body.code.strip())
     m.name, m.spec, m.unit, m.unit_price, m.category = body.name, body.spec, body.unit, body.unit_price, body.category
     db.add(m)
@@ -507,7 +521,7 @@ def master_sync_status(user: User = Depends(current_user), db: Session = Depends
 @router.post("/master/sync/material")
 def master_sync_material(full: bool = False, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """立即从金蝶同步物料。默认增量（按修改日期），full=true 全量。"""
-    require_role(user, "KEEPER", "ADMIN")
+    require_perm(user, "master:edit")
     try:
         return master_sync.sync_materials(db, full=full)
     except K3Error as e:
@@ -531,7 +545,7 @@ class LocationIn(BaseModel):
 
 @router.post("/locations")
 def save_location(body: LocationIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN", "WAREHOUSE", "KEEPER")
+    require_perm(user, "wh:location")
     if body.kind not in ("STOCK", "STATION", "SCRAP_BOX"):
         raise BizError("位置类型只能是库位 / 工位 / 报废箱")
     loc = db.scalar(select(Location).where(Location.code == body.code.strip())) or Location(code=body.code.strip())
@@ -569,7 +583,7 @@ def dict_changes(user: User = Depends(current_user), db: Session = Depends(get_d
 
 @router.post("/dict-changes")
 def request_dict_change(body: DictChangeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "dict:propose")
     if body.action not in ("ADD", "DISABLE", "RENAME"):
         raise BizError("只能新增、停用或改名，不允许删除")
     if not body.reason.strip():
@@ -591,7 +605,7 @@ def request_dict_change(body: DictChangeIn, user: User = Depends(current_user), 
 
 @router.post("/dict-changes/{cid}/decide")
 def decide_dict_change(cid: int, approve: bool, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "VP")
+    require_perm(user, "dict:approve")
     c = get_or_404(db, DictChange, cid)
     if c.status != "PENDING":
         raise BizError("已处理")
@@ -652,7 +666,7 @@ def _can_sync_wecom_todo(db: Session, user: User, t: Todo) -> bool:
         r = db.get(Requisition, t.ref_id)
         return bool(
             r and (user.id in (r.user_id, r.created_by, r.approver_id, r.decided_by, r.escalated_to_id)
-                   or has_role(user, "KEEPER"))
+                   or has_perm(user, "issue:view", "req:approve"))
         )
     if t.ref_type == "line" and t.ref_id:
         ln = db.get(LedgerLine, t.ref_id)
@@ -666,12 +680,12 @@ def _can_sync_wecom_todo(db: Session, user: User, t: Todo) -> bool:
         ln = db.get(LedgerLine, ev.line_id)
         return bool(ln and can_view_line(db, user, ln))
     if t.ref_type == "diff":
-        return has_role(user, "KEEPER", "FINANCE", "DEPT_HEAD", "VP")
+        return has_perm(user, "recon:view")
     if t.ref_type in ("erpline", "erpdoc"):
-        return has_role(user, "KEEPER", "FINANCE", "WAREHOUSE")
+        return has_perm(user, "erp:view")
     if t.ref_type == "dictchange" and t.ref_id:
         dc = db.get(DictChange, t.ref_id)
-        return bool(dc and (dc.requested_by == user.id or has_role(user, "VP")))
+        return bool(dc and (dc.requested_by == user.id or has_perm(user, "dict:approve")))
     if t.ref_type == "user" and t.ref_id:
         vis = visible_user_ids(db, user)
         return vis is None or t.ref_id in vis
@@ -801,7 +815,7 @@ def _can_view_photo(db: Session, user: User, p: Photo) -> bool:
 # ------------------------------------------------------------------ 审计与任务
 @router.get("/audit")
 def audit(limit: int = 200, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:audit")
     names = {u.id: u.name for u in db.scalars(select(User))}
     return [{"id": a.id, "user": names.get(a.user_id), "method": a.method, "path": a.path, "status": a.status,
              "body": a.body, "ip": a.ip, "at": s(a.at)}
@@ -810,14 +824,14 @@ def audit(limit: int = 200, user: User = Depends(current_user), db: Session = De
 
 @router.get("/admin/wecom/status")
 def wecom_status(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     return wecom.status(db)
 
 
 @router.get("/admin/wecom/sync-scope")
 def wecom_get_sync_scope(user: User = Depends(current_user), db: Session = Depends(get_db)):
     """获取当前企微通讯录同步范围（网页已选部门节点 / .env 配置 / 应用可见范围）。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     return wecom.sync_scope(db)
 
 
@@ -829,14 +843,14 @@ class WeComSyncScopeIn(BaseModel):
 @router.put("/admin/wecom/sync-scope")
 def wecom_set_sync_scope(body: WeComSyncScopeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """保存网页选择的企微同步部门节点（存 sys_setting，空列表表示清除网页覆盖）。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     return wecom.save_sync_scope(db, user.id, body.dept_ids, body.include_children)
 
 
 @router.post("/admin/wecom/sync-depts")
 def wecom_sync_depts(user: User = Depends(current_user), db: Session = Depends(get_db)):
     """仅同步企业微信部门架构树（不拉取成员，秒级完成），供管理员挑选同步节点。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     try:
         return wecom.sync_depts(db)
     except wecom.WeComError as e:
@@ -854,7 +868,7 @@ class WeComSyncIn(BaseModel):
 def wecom_sync_contacts(body: WeComSyncIn | None = Body(default=None),
                         user: User = Depends(current_user), db: Session = Depends(get_db)):
     """从企业微信同步通讯录目录缓存（支持指定部门节点或仅核对已开通账号），绝不自动新建账号。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     try:
         return wecom.run_sync(
             db,
@@ -872,7 +886,7 @@ def wecom_directory(dept_id: int | None = None, include_children: bool = True, q
                     status: str = "all", include_inactive: bool = False,
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
     """查看已同步的企微部门架构与成员目录（含开通状态、工号、直属上级匹配结果）。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     return wecom.directory(db, dept_id=dept_id, include_children=include_children, q=q,
                            status_filter=status, include_inactive=include_inactive)
 
@@ -890,7 +904,7 @@ class WeComProvisionIn(BaseModel):
 @router.post("/admin/wecom/provision")
 def wecom_provision(body: WeComProvisionIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """从企微通讯录缓存中单人或批量开通系统账号，自动带入工号、岗位、UserID 并关联直属上级。"""
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:users")
     return wecom.provision_members(db, userids=body.userids, roles=body.roles, password=body.password,
                                    username=body.username, emp_no=body.emp_no, title=body.title,
                                    manager_id=body.manager_id, format_user=user_out)
@@ -898,7 +912,7 @@ def wecom_provision(body: WeComProvisionIn, user: User = Depends(current_user), 
 
 @router.post("/admin/jobs/{name}")
 def run_job(name: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    require_role(user, "ADMIN")
+    require_perm(user, "sys:audit")
     fn = {"tick": jobs.tick, "quarter_hour": jobs.quarter_hour, "daily": jobs.daily, "weekly": jobs.weekly,
           "quarterly": jobs.quarterly, "monthly": jobs.monthly}.get(name)
     if not fn:

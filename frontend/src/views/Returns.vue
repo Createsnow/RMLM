@@ -5,7 +5,7 @@
       <el-col :md="15" :xs="24">
         <div class="card" style="padding: 0">
           <el-table :data="rows" @selection-change="v => (sel = v)">
-            <el-table-column v-if="hasRole('KEEPER')" type="selection" width="40" />
+            <el-table-column v-if="hasPerm('disposal:allocate')" type="selection" width="40" />
             <el-table-column label="物料码" width="130"><template #default="{ row }"><router-link :to="`/line/${row.line_id}`" class="mono">{{ row.code }}</router-link></template></el-table-column>
             <el-table-column label="物料"><template #default="{ row }">{{ row.material_code }} {{ row.material }}</template></el-table-column>
             <el-table-column label="退库 / 待摊" width="120"><template #default="{ row }">{{ row.qty }} / <b>{{ row.rest }}</b> {{ row.unit }}</template></el-table-column>
@@ -15,7 +15,7 @@
           </el-table>
         </div>
       </el-col>
-      <el-col :md="9" :xs="24" v-if="hasRole('KEEPER')">
+      <el-col :md="9" :xs="24" v-if="hasPerm('disposal:allocate')">
         <div class="card">
           <h3>匹配金蝶退料单</h3>
           <div class="muted" style="margin-bottom: 8px">先在金蝶合并开退料单，再输入单号从金蝶取回（接口未配置时到「ERP 单据」录入 / 导入）。</div>
@@ -42,7 +42,7 @@ defineProps({ embedded: Boolean })
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { hasRole } from '../store'
+import { hasPerm } from '../store'
 
 const rows = ref([])
 const sel = ref([])
@@ -65,7 +65,7 @@ async function fetchDoc() {
 const selSum = computed(() => +sel.value.reduce((a, r) => a + +r.rest, 0).toFixed(3))
 async function load() {
   rows.value = await api.get('/api/returns/pending')
-  if (hasRole('KEEPER')) docs.value = await api.get('/api/erp/docs?doc_type=TL')
+  if (hasPerm('disposal:allocate')) docs.value = await api.get('/api/erp/docs?doc_type=TL')
 }
 async function allocate() {
   result.value = await api.post('/api/returns/allocate', { erp_doc_id: docId.value, event_ids: sel.value.map(r => r.event_id) })

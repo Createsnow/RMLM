@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..errors import BizError
 from ..models import ErpDoc, ErpLine, HistoryLine, Material, User
-from ..perms import require_role
+from ..perms import require_perm
 from .common import D, qs
 
 VIRTUAL_PROJECT = "试制-未立项"
@@ -105,7 +105,7 @@ def _backfill_project(db: Session, doc_no: str | None, material_code: str | None
 
 
 def import_xlsx(db: Session, op: User, fileobj) -> dict:
-    require_role(op, "KEEPER", "ADMIN")
+    require_perm(op, "history:import")
     ws = load_workbook(fileobj, read_only=True, data_only=True).active
     batch = f"HB{clock.now().strftime('%Y%m%d%H%M')}{secrets.token_hex(2).upper()}"
     stats = {"batch": batch, "count": 0, "mapped": 0, "unmapped": 0, "backfilled": 0, "virtual": 0, "skipped": 0}

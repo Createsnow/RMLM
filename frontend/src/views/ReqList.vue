@@ -20,6 +20,7 @@
         <el-radio-button value="PENDING">待审核 ({{ counts.PENDING }})</el-radio-button>
         <el-radio-button value="APPROVED">已通过 ({{ counts.APPROVED }})</el-radio-button>
         <el-radio-button value="REJECTED">已驳回 ({{ counts.REJECTED }})</el-radio-button>
+        <el-radio-button value="RETURNED">已退单 ({{ counts.RETURNED }})</el-radio-button>
         <el-radio-button value="CANCELLED">已撤回 ({{ counts.CANCELLED }})</el-radio-button>
       </el-radio-group>
       <span class="grow" />
@@ -55,10 +56,11 @@
         <el-table-column label="申请号" width="165">
           <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
         </el-table-column>
-        <el-table-column label="状态" width="110">
+        <el-table-column label="状态" width="120">
           <template #default="{ row }">
-            <el-tag :type="REQ_STATUS[row.status][1]" size="small">{{ REQ_STATUS[row.status][0] }}</el-tag>
+            <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[row.status]?.[0] || row.status }}</el-tag>
             <div v-if="row.has_lines" class="muted" style="margin-top: 2px">已开单</div>
+            <div v-else-if="row.issue_claimed_by && row.status === 'APPROVED'" class="muted" style="margin-top: 2px">{{ row.issue_claimed_by }} 开单中</div>
           </template>
         </el-table-column>
         <el-table-column prop="user" label="使用人" width="85" />
@@ -82,17 +84,12 @@
         </el-table-column>
         <el-table-column prop="approver" label="审核人" width="85" />
         <el-table-column prop="created_at" label="提交时间" width="155" />
-        <el-table-column label="操作" width="165" fixed="right">
+        <el-table-column label="操作" width="210" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="openEdit(row)">修改</el-button>
+            <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="openEdit(row)">{{ row.status === 'PENDING' ? '修改' : '重提' }}</el-button>
+            <el-button size="small" link @click.stop="copyRow(row)">复制</el-button>
             <el-button v-if="row.can_cancel" size="small" link type="warning" @click.stop="doCancel(row)">撤回</el-button>
             <el-button v-if="row.can_delete" size="small" link type="danger" @click.stop="doDelete(row)">删除</el-button>
-            <el-button
-              v-if="!row.can_edit && !row.can_cancel && !row.can_delete"
-              size="small"
-              link
-              @click.stop="openDetail(row)"
-            >详情</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -114,7 +111,8 @@
         <div class="m-foot">
           <span class="muted">审核人 {{ row.approver }} · {{ row.created_at }}</span>
           <div class="m-ops" @click.stop>
-            <el-button v-if="row.can_edit" size="small" link type="primary" @click="openEdit(row)">修改</el-button>
+            <el-button v-if="row.can_edit" size="small" link type="primary" @click="openEdit(row)">{{ row.status === 'PENDING' ? '修改' : '重提' }}</el-button>
+            <el-button size="small" link @click="copyRow(row)">复制</el-button>
             <el-button v-if="row.can_cancel" size="small" link type="warning" @click="doCancel(row)">撤回</el-button>
             <el-button v-if="row.can_delete" size="small" link type="danger" @click="doDelete(row)">删除</el-button>
           </div>
@@ -143,7 +141,7 @@ import { useRefresh } from '../useRefresh'
 import { REQ_STATUS, dictName } from '../utils'
 
 const VALID_SCOPES = ['mine', 'all']
-const VALID_STATUSES = ['', 'PENDING', 'APPROVED', 'REJECTED', 'CANCELLED']
+const VALID_STATUSES = ['', 'PENDING', 'APPROVED', 'REJECTED', 'RETURNED', 'CANCELLED']
 
 const route = useRoute()
 const router = useRouter()
@@ -163,7 +161,7 @@ const editOpen = ref(false)
 const editingReq = ref(null)
 
 const counts = computed(() => {
-  const c = { all: rows.value.length, PENDING: 0, APPROVED: 0, REJECTED: 0, CANCELLED: 0 }
+  const c = { all: rows.value.length, PENDING: 0, APPROVED: 0, REJECTED: 0, RETURNED: 0, CANCELLED: 0 }
   for (const r of rows.value) {
     if (c[r.status] !== undefined) c[r.status] += 1
   }
@@ -212,6 +210,10 @@ function onStatusChange() {
 
 function openDetail(row) {
   router.push(`${prefix.value}/req/${row.id}`)
+}
+
+function copyRow(row) {
+  router.push(`${prefix.value}/apply?copy=${row.id}`)
 }
 
 function openEdit(row) {

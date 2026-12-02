@@ -51,7 +51,7 @@
           </el-col>
         </el-row>
       </el-tab-pane>
-      <el-tab-pane v-if="hasRole('KEEPER','FINANCE','ADMIN','DEPT_HEAD','VP')" label="月度清单" name="monthly">
+      <el-tab-pane v-if="hasPerm('report:monthly')" label="月度清单" name="monthly">
         <el-date-picker v-model="period" type="month" value-format="YYYY-MM" @change="load" style="margin-bottom: 12px" />
         <div v-if="monthly">
           <div class="card"><h3>R06「其他」原因申请（月度复盘逐条清理）</h3>
@@ -78,14 +78,14 @@
           </div>
         </div>
       </el-tab-pane>
-      <el-tab-pane v-if="hasRole('KEEPER','FINANCE','ADMIN','DEPT_HEAD','VP')" label="双轨抽查" name="parallel">
+      <el-tab-pane v-if="hasPerm('parallel:view')" label="双轨抽查" name="parallel">
         <div v-if="par">
           <div class="page-head" style="margin-bottom: 10px">
             <el-date-picker v-model="weekDate" type="week" format="YYYY [第] ww [周]" value-format="YYYY-MM-DD" @change="loadPar" />
             <span class="sub">第 1 月并行期：每周从当周签收的行里抽 {{ par.summary.sample_size }} 单与旧表比对，连续两周一致率 ≥ {{ par.summary.target }}% 即可进入收口</span>
             <span class="grow" />
             <el-tag :type="par.summary.exit_ok ? 'success' : 'info'">{{ par.summary.exit_ok ? '已满足退出条件，可进入收口' : '未满足退出条件' }}</el-tag>
-            <el-button v-if="hasRole('KEEPER','ADMIN') && !par.rows.length" type="primary" @click="samplePar">抽取 {{ par.week }} 样本</el-button>
+            <el-button v-if="hasPerm('parallel:manage') && !par.rows.length" type="primary" @click="samplePar">抽取 {{ par.week }} 样本</el-button>
           </div>
           <div class="card"><h3>{{ par.week }} 样本（{{ par.rows.length }}）</h3>
             <el-table :data="par.rows" size="small" empty-text="本周尚未抽样">
@@ -95,7 +95,7 @@
               <el-table-column prop="project" label="项目" width="110" />
               <el-table-column prop="user" label="使用人" width="80" />
               <el-table-column label="与旧表比对" width="300"><template #default="{ row }">
-                <template v-if="hasRole('KEEPER','ADMIN')">
+                <template v-if="hasPerm('parallel:manage')">
                   <el-radio-group v-model="row.result" size="small" @change="v => markPar(row, v)">
                     <el-radio-button value="MATCH">一致</el-radio-button><el-radio-button value="DIFF">不一致</el-radio-button>
                   </el-radio-group>
@@ -145,7 +145,7 @@ import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { hasRole } from '../store'
+import { hasPerm } from '../store'
 import { STATUS_TYPE, dictName, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 

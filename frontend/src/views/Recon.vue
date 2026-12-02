@@ -4,7 +4,7 @@
       <h2>对账与关账</h2>
       <span class="sub">锚点 = 单据号 + 行号 + 数量；差额必须为 0 才能关账（每月 3 日前完成上月关账）</span>
       <span class="grow" />
-      <el-button @click="run"><el-icon><Refresh /></el-icon>立即对账</el-button>
+      <el-button v-if="hasPerm('recon:run')" @click="run"><el-icon><Refresh /></el-icon>立即对账</el-button>
     </div>
     <div v-if="sum" class="kpis">
       <div class="kpi g"><div class="l">已平单据</div><div class="v">{{ sum.balanced }}</div><div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已过账单据）</div></div>
@@ -37,17 +37,17 @@
             </template></el-table-column>
             <el-table-column label="操作" width="150"><template #default="{ row }">
               <template v-if="row.state !== 'RESOLVED'">
-                <el-button v-if="!row.claimed_at && hasRole('KEEPER')" size="small" @click="claim(row)">认领</el-button>
-                <el-button v-if="row.claimed_at && hasRole('FINANCE','ADMIN') && (row.owner_id !== store.user?.id || isAdmin())" size="small" type="primary" @click="openResolve(row)">关闭差异</el-button>
+                <el-button v-if="!row.claimed_at && hasPerm('recon:claim')" size="small" @click="claim(row)">认领</el-button>
+                <el-button v-if="row.claimed_at && hasPerm('recon:resolve') && (row.owner_id !== store.user?.id || adminBypassesSod())" size="small" type="primary" @click="openResolve(row)">关闭差异</el-button>
                 <span v-else-if="row.claimed_at" class="muted">待财务 / IT 关闭</span>
-                <span v-else-if="!hasRole('KEEPER')" class="muted">待领料专员认领</span>
+                <span v-else-if="!hasPerm('recon:claim')" class="muted">待对账专员认领</span>
               </template>
               <el-tag v-else type="success" size="small">已平</el-tag>
             </template></el-table-column>
           </el-table>
         </div>
       </el-tab-pane>
-      <el-tab-pane v-if="hasRole('KEEPER', 'ADMIN', 'FINANCE')" label="冲销" name="reversals">
+      <el-tab-pane v-if="hasPerm('reversal:view')" label="冲销" name="reversals">
         <Reversals embedded />
       </el-tab-pane>
       <el-tab-pane label="月末关账" name="close">
@@ -58,7 +58,7 @@
             <el-table-column label="差额不为 0 的差异" width="160"><template #default="{ row }"><b :style="{ color: row.open_diffs ? '#c0392b' : '#1c7f47' }">{{ row.open_diffs }}</b></template></el-table-column>
             <el-table-column label="状态"><template #default="{ row }">
               <el-tag v-if="row.closed" type="success" size="small">已关账 {{ row.closed_at }}</el-tag>
-              <el-button v-else-if="hasRole('FINANCE')" size="small" type="primary" @click="close(row.period)">关账</el-button>
+              <el-button v-else-if="hasPerm('recon:close')" size="small" type="primary" @click="close(row.period)">关账</el-button>
               <span v-else class="muted">未关账</span>
             </template></el-table-column>
           </el-table>
@@ -90,14 +90,14 @@ import { reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { hasRole, isAdmin, store } from '../store'
+import { adminBypassesSod, hasPerm, store } from '../store'
 import { dictName, dictOptions } from '../utils'
 import { useRefresh } from '../useRefresh'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
 const TABS = ['diffs', 'reversals', 'close']
-const tab = ref(TABS.includes(route.query.tab) && (route.query.tab !== 'reversals' || hasRole('KEEPER', 'ADMIN', 'FINANCE')) ? route.query.tab : 'diffs')
+const tab = ref(TABS.includes(route.query.tab) && (route.query.tab !== 'reversals' || hasPerm('reversal:view')) ? route.query.tab : 'diffs')
 const METHODS = { REVERSAL: '冲销', ADJUST: '调整单', BIND: '补登', ALLOC: '重新分摊' }
 const periods = ref([])
 const sum = ref(null)

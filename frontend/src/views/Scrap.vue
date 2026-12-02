@@ -3,7 +3,7 @@
     <div class="page-head">
       <h2 v-if="!embedded">报废批次</h2><span class="sub">整件报废先贴标入箱，每周按箱号生成批次清单，统一开金蝶报废单核销；残料不走此流程</span>
       <span class="grow" />
-      <el-button v-if="hasRole('KEEPER')" type="primary" @click="build">生成本周批次</el-button>
+      <el-button v-if="hasPerm('scrap:build')" type="primary" @click="build">生成本周批次</el-button>
     </div>
     <div class="card">
       <h3>待入批次的整件报废（{{ pending.length }}）</h3>
@@ -18,7 +18,7 @@
     </div>
     <div class="card">
       <h3>批次</h3>
-      <div v-if="hasRole('KEEPER')" style="display: flex; gap: 6px; margin-bottom: 10px; max-width: 460px">
+      <div v-if="hasPerm('disposal:allocate')" style="display: flex; gap: 6px; margin-bottom: 10px; max-width: 460px">
         <el-input v-model="fetchNo" placeholder="金蝶报废单号，取回后可在下面选择" @keyup.enter="fetchDoc" />
         <el-button :loading="fetching" :disabled="!fetchNo.trim()" @click="fetchDoc">从金蝶取单</el-button>
       </div>
@@ -30,7 +30,7 @@
         <el-table-column label="状态" width="220"><template #default="{ row }">
           <template v-if="row.status === 'BOUND'"><el-tag type="success" size="small">已核销 {{ row.erp_doc_no }}</el-tag>
             <el-tag v-if="row.received" size="small" style="margin-left: 4px">实物已交仓</el-tag></template>
-          <template v-else-if="hasRole('KEEPER')">
+          <template v-else-if="hasPerm('disposal:allocate')">
             <el-tag v-if="row.erp_doc_no" type="warning" size="small" style="margin-right: 4px">部分核销 {{ row.erp_doc_no }}</el-tag>
             <el-select v-model="pick[row.id]" placeholder="选报废出库单" size="small" style="width: 140px">
               <el-option v-for="d in docs" :key="d.id" :value="d.id" :label="d.no" />
@@ -50,7 +50,7 @@ defineProps({ embedded: Boolean })
 import { reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { hasRole } from '../store'
+import { hasPerm } from '../store'
 
 const pending = ref([])
 const batches = ref([])
@@ -71,7 +71,7 @@ async function fetchDoc() {
 async function load() {
   pending.value = await api.get('/api/scrap/pending')
   batches.value = await api.get('/api/scrap/batches')
-  if (hasRole('KEEPER')) docs.value = await api.get('/api/erp/docs?doc_type=BF')
+  if (hasPerm('disposal:allocate')) docs.value = await api.get('/api/erp/docs?doc_type=BF')
 }
 async function build() { const r = await api.post('/api/scrap/batches/build'); ElMessage.success(r.created.length ? `已生成 ${r.created.join('、')}` : '没有新的待处置报废'); load() }
 async function bind(row) {

@@ -3,7 +3,7 @@
     <div class="page-head">
       <h2>数据字典</h2><span class="sub">业务只能选、不能加；变更由系统管理员提出、研发副总批准，只能新增 / 停用 / 改名，不能删除</span>
       <span class="grow" />
-      <el-button v-if="hasRole('ADMIN')" type="primary" @click="dlg = true">提出变更</el-button>
+      <el-button v-if="hasPerm('dict:propose')" type="primary" @click="dlg = true">提出变更</el-button>
     </div>
     <el-row :gutter="14">
       <el-col v-for="(items, t) in store.dicts" :key="t" :md="12" :xs="24">
@@ -33,7 +33,7 @@
         <el-table-column prop="reason" label="原因" />
         <el-table-column prop="requested_by" label="提出人" width="90" />
         <el-table-column label="状态" width="170"><template #default="{ row }">
-          <template v-if="row.status === 'PENDING' && hasRole('VP')">
+          <template v-if="row.status === 'PENDING' && hasPerm('dict:approve')">
             <el-button size="small" type="primary" @click="decide(row, true)">批准</el-button><el-button size="small" @click="decide(row, false)">驳回</el-button>
           </template>
           <span v-else>{{ { PENDING: '待批准', APPROVED: '已批准', REJECTED: '已驳回' }[row.status] }}</span>
@@ -58,7 +58,7 @@
 import { reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { hasRole, store } from '../store'
+import { hasPerm, store } from '../store'
 import { dictName, loadDicts } from '../utils'
 import { useRefresh } from '../useRefresh'
 

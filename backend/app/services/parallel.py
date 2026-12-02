@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..errors import BizError
 from ..models import LedgerLine, Material, ParallelCheck, Project, User
-from ..perms import require_role
+from ..perms import require_perm
 from .common import qs
 
 SAMPLE_SIZE = 20
@@ -35,7 +35,7 @@ def week_range(week: str) -> tuple[datetime, datetime]:
 
 
 def sample(db: Session, op: User, week: str | None = None) -> list[ParallelCheck]:
-    require_role(op, "KEEPER", "ADMIN")
+    require_perm(op, "parallel:manage")
     week = week or week_of(clock.today())
     start, end = week_range(week)
     have = list(db.scalars(select(ParallelCheck).where(ParallelCheck.week == week)))
@@ -54,7 +54,7 @@ def sample(db: Session, op: User, week: str | None = None) -> list[ParallelCheck
 
 
 def mark(db: Session, op: User, pc: ParallelCheck, result: str, note: str | None) -> ParallelCheck:
-    require_role(op, "KEEPER", "ADMIN")
+    require_perm(op, "parallel:manage")
     if result not in ("MATCH", "DIFF"):
         raise BizError("比对结果只能是一致或不一致")
     if result == "DIFF" and not (note or "").strip():

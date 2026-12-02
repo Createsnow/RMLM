@@ -1,6 +1,10 @@
 <template>
   <div>
-    <div class="page-head"><h2>出库开单</h2><span class="sub">在金蝶开领料单时请在备注里写中台申请号，系统自动匹配；匹配不上再手工绑定（一物一行）</span></div>
+    <div class="page-head">
+      <h2>出库开单</h2>
+      <span class="sub">按岗接单防撞车；金蝶开领料单备注写申请号自动匹配，匹配不上再手工绑定；缺料或有误可退单打回</span>
+    </div>
+
     <div class="card" v-if="ext.length">
       <h3>外部受让待认领（{{ ext.length }}）<span class="muted">受让人不在通讯录；指派到系统账号后由受让人确认，确认前持有人不变</span></h3>
       <el-table :data="ext" size="small">
@@ -14,6 +18,7 @@
         </template></el-table-column>
       </el-table>
     </div>
+
     <div class="card" v-if="sug.length">
       <h3>自动匹配建议（{{ sug.length }}）</h3>
       <el-table :data="sug" size="small">
@@ -23,23 +28,54 @@
         <el-table-column width="100"><template #default="{ row }"><el-button size="small" type="primary" @click="bind(row.req_item_id, row.erp_line_id)">绑定</el-button></template></el-table-column>
       </el-table>
     </div>
+
     <div class="card">
       <h3>待开单的申请（已审核）</h3>
-      <el-table :data="items" size="small">
+      <el-table :data="items" size="small" empty-text="当前没有待开单的申请">
         <el-table-column label="申请" width="200"><template #default="{ row }">
-          <router-link :to="`/req/${row.req.id}`">{{ row.req.no }}</router-link>
+          <router-link :to="`/req/${row.req.id}`" class="mono">{{ row.req.no }}</router-link>
           <div class="muted">{{ row.req.user }} · {{ row.req.project }}</div>
+        </template></el-table-column>
+        <el-table-column label="接单状态" width="135"><template #default="{ row }">
+          <el-tag v-if="row.req.issue_claimed_by" :type="row.req.issue_claimed_by_id === store.user?.id ? 'success' : 'warning'" size="small">
+            {{ row.req.issue_claimed_by }} 处理中
+          </el-tag>
+          <span v-else class="muted">待接单</span>
         </template></el-table-column>
         <el-table-column label="物料"><template #default="{ row }">{{ row.it.material_code }} {{ row.it.material }}</template></el-table-column>
         <el-table-column label="申请数量" width="100"><template #default="{ row }">{{ row.it.qty }} {{ row.it.unit }}</template></el-table-column>
-        <el-table-column label="已有领用行" width="160"><template #default="{ row }">
-          <span v-for="l in row.it.lines" :key="l.id" class="mono">{{ l.code }} </span>
-        </template></el-table-column>
-        <el-table-column label="操作" width="160"><template #default="{ row }">
-          <el-button v-if="needsBind(row)" size="small" type="primary" @click="openBind(row)">绑定 ERP 单行</el-button>
+        <el-table-column label="操作" width="280"><template #default="{ row }">
+          <el-button v-if="row.req.can_claim_issue" size="small" @click="doClaim(row.req)">接单</el-button>
+          <el-button v-if="row.req.can_release_issue" size="small" type="warning" plain @click="doRelease(row.req)">释放</el-button>
+          <el-button
+            v-if="hasPerm('issue:bind')"
+            size="small"
+            type="primary"
+            :disabled="lockedByOther(row.req)"
+            @click="openBind(row)"
+          >绑定 ERP 单行</el-button>
+          <el-button v-if="row.req.can_return_req" size="small" type="danger" plain @click="doReturn(row.req)">退单</el-button>
         </template></el-table-column>
       </el-table>
     </div>
+
+    <div class="card" v-if="unsignedBound.length">
+      <h3>已绑定待签收（错绑可撤销绑定）</h3>
+      <el-table :data="unsignedBound" size="small">
+        <el-table-column label="申请" width="180"><template #default="{ row }">
+          <router-link :to="`/req/${row.req.id}`" class="mono">{{ row.req.no }}</router-link>
+          <div class="muted">{{ row.req.user }} · {{ row.req.project }}</div>
+        </template></el-table-column>
+        <el-table-column label="物料"><template #default="{ row }">{{ row.it.material_code }} {{ row.it.material }}</template></el-table-column>
+        <el-table-column label="领用行" width="150"><template #default="{ row }">
+          <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
+        </template></el-table-column>
+        <el-table-column label="操作" width="120"><template #default="{ row }">
+          <el-button v-if="row.line.can_unbind" size="small" type="danger" plain @click="doUnbind(row.line)">撤销绑定</el-button>
+        </template></el-table-column>
+      </el-table>
+    </div>
+
     <el-dialog v-model="dlg" title="绑定金蝶领料单行" width="560px">
       <div class="muted" style="margin-bottom: 8px">{{ cur?.it.material_code }} {{ cur?.it.material }} · 申请 {{ cur?.it.qty }} {{ cur?.it.unit }}</div>
       <el-table :data="candidates" size="small" highlight-current-row @current-change="r => (pick = r)">
@@ -56,8 +92,15 @@
 
 <script setup>
 import { computed, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import {
+  claimIssueRequisition,
+  releaseIssueRequisition,
+  returnRequisition,
+  unbindErpLine
+} from '../apis/requisitions'
+import { hasPerm, isAdmin, store } from '../store'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { useRefresh } from '../useRefresh'
 
@@ -71,8 +114,19 @@ const cur = ref(null)
 const pick = ref(null)
 const needsBind = x => !x.it.lines.length
 const items = computed(() => reqs.value.flatMap(r => r.items.map(it => ({ req: r, it }))).filter(needsBind))
+const unsignedBound = computed(() =>
+  reqs.value.flatMap(r =>
+    r.items.flatMap(it =>
+      (it.lines || []).filter(l => !l.signed && l.can_unbind).map(line => ({ req: r, it, line }))
+    )
+  )
+)
 const candidates = computed(() => !cur.value ? [] : docs.value.flatMap(d => d.lines.filter(l => !l.bound_line && l.material_code === cur.value.it.material_code)
   .map(l => ({ ...l, doc_no: d.no, posted: d.posted }))))
+
+function lockedByOther(req) {
+  return !!(req.issue_claimed_by_id && req.issue_claimed_by_id !== store.user?.id && !isAdmin())
+}
 
 async function doAssign(row) {
   await api.post(`/api/transfers/${row.event_id}/assign?to_user_id=${assign[row.event_id]}`)
@@ -81,7 +135,7 @@ async function doAssign(row) {
   ext.value = await api.get('/api/transfers/external')
 }
 async function load() {
-  ext.value = await api.get('/api/transfers/external')
+  ext.value = hasPerm('transfer:assign') ? await api.get('/api/transfers/external') : []
   reqs.value = await api.get('/api/requisitions?scope=issue')
   sug.value = await api.get('/api/erp/suggestions')
   docs.value = [...await api.get('/api/erp/docs?doc_type=LL'), ...await api.get('/api/erp/docs?doc_type=AB')]
@@ -90,6 +144,44 @@ function openBind(row) { cur.value = row; pick.value = null; dlg.value = true }
 async function bind(req_item_id, erp_line_id) {
   const l = await api.post('/api/erp/bind', { req_item_id, erp_line_id })
   ElMessage.success(`已生成领用行 ${l.code}，已通知使用人签收`)
+  load()
+}
+async function doClaim(req) {
+  await claimIssueRequisition(req.id)
+  ElMessage.success(`已接单 ${req.no}`)
+  load()
+}
+async function doRelease(req) {
+  await releaseIssueRequisition(req.id)
+  ElMessage.success(`已释放 ${req.no}`)
+  load()
+}
+async function doReturn(req) {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `请填写申请 ${req.no} 的退单原因（如仓库无库存、物料停用、数量或项目有误），退单后将通知申请人修改重提。`,
+      '退单打回',
+      { confirmButtonText: '确认退单', inputPlaceholder: '必填：退单原因', inputValidator: v => (v || '').trim() ? true : '请填写退单原因' }
+    )
+    reason = res.value
+  } catch { return }
+  await returnRequisition(req.id, reason)
+  ElMessage.success(`已退单 ${req.no}`)
+  load()
+}
+async function doUnbind(line) {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `确认撤销未签收领用行 ${line.code} 的开单绑定？`,
+      '撤销绑定',
+      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
+    )
+    reason = res.value || ''
+  } catch { return }
+  await unbindErpLine(line.id, reason)
+  ElMessage.success(`已撤销 ${line.code} 的开单绑定`)
   load()
 }
 useRefresh(load)

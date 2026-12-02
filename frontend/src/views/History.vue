@@ -4,7 +4,7 @@
       <h2>历史台账</h2>
       <span class="sub">旧台账有效明细一次导入、只读，只用于查询与总量核对；不生成领用行、不进对账差异、不计入验收指标</span>
       <span class="grow" />
-      <el-upload v-if="hasRole('KEEPER', 'ADMIN')" :show-file-list="false" accept=".xlsx" :http-request="upload">
+      <el-upload v-if="hasPerm('history:import')" :show-file-list="false" accept=".xlsx" :http-request="upload">
         <el-button type="primary"><el-icon><Upload /></el-icon>导入旧台账 Excel</el-button>
       </el-upload>
     </div>
@@ -77,7 +77,7 @@
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { hasRole } from '../store'
+import { hasPerm } from '../store'
 import { dictName, dictOptions } from '../utils'
 import { useRefresh } from '../useRefresh'
 

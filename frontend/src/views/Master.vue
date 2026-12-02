@@ -8,11 +8,11 @@
     </el-tabs>
     <div class="actions-bar">
       <el-input v-model="q" placeholder="搜索" clearable style="width: 200px" @change="load" />
-      <el-button type="primary" @click="openNew"><el-icon><Plus /></el-icon>新增</el-button>
-      <el-upload v-if="tab !== 'location' && hasRole('KEEPER','ADMIN')" :show-file-list="false" :http-request="doImport" accept=".xlsx">
+      <el-button v-if="(tab === 'location' && hasPerm('wh:location')) || (tab !== 'location' && hasPerm('master:edit'))" type="primary" @click="openNew"><el-icon><Plus /></el-icon>新增</el-button>
+      <el-upload v-if="tab !== 'location' && hasPerm('master:edit')" :show-file-list="false" :http-request="doImport" accept=".xlsx">
         <el-button><el-icon><Upload /></el-icon>Excel 导入</el-button>
       </el-upload>
-      <template v-if="tab === 'material' && hasRole('KEEPER','ADMIN')">
+      <template v-if="tab === 'material' && hasPerm('master:edit')">
         <el-button :loading="syncing" :disabled="!sync.configured" @click="doSync(false)"><el-icon><Refresh /></el-icon>从金蝶同步</el-button>
         <el-button link :disabled="!sync.configured || syncing" @click="doSync(true)">全量</el-button>
       </template>
@@ -62,7 +62,7 @@
 import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { hasRole } from '../store'
+import { hasPerm } from '../store'
 import { useRefresh } from '../useRefresh'
 
 const KINDS = { STOCK: '库位', STATION: '工位', SCRAP_BOX: '报废箱' }

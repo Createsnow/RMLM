@@ -113,7 +113,7 @@ def org(api):
         a1 = mk("a1", "组员甲一", "USER", lead_a)
         a2 = mk("a2", "组员甲二", "USER", lead_a)
         b1 = mk("b1", "组员乙一", "USER", lead_b)
-        keeper = mk("keeper", "领料员", "USER,KEEPER", head)
+        keeper = mk("keeper", "领料员", "USER,KEEPER,RECON", head)
         mk("wh", "仓管", "USER,WAREHOUSE")
         mk("fin", "财务", "USER,FINANCE")
         mk("admin", "管理员", "USER,ADMIN")
