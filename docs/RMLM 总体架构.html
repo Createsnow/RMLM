@@ -28,8 +28,29 @@ h2{font-size:18px;margin:0 0 4px;text-wrap:balance}
 section{display:grid;gap:10px;min-width:0}
 .scroll{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px}
 .scroll svg{display:block;width:100%;height:auto}
-#arch{min-width:780px} #flow{min-width:1240px}
-.cap{color:var(--muted);font-size:13px;margin:0;max-width:80ch}
+#arch{min-width:780px} #flow{min-width:1360px}
+.cap{color:var(--muted);font-size:13px;margin:0;max-width:84ch}
+.legend{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:12.5px;color:var(--muted);align-items:center}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:14px;height:14px;border-radius:3px;border:1.4px solid;display:inline-block;box-sizing:border-box}
+.roles-box{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;display:grid;gap:12px}
+.roles-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 14px}
+.roles-head h3{font-size:14.5px;margin:0}
+.roles-head .note{font-size:12.5px;color:var(--muted)}
+.roles-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
+.rcard{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px;display:grid;gap:4px;align-content:start}
+.rcard.gov{border-style:dashed;background:var(--surface)}
+.rcard-top{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.rcard-name{font-size:13px;font-weight:700}
+.rcard-code{font-family:var(--f-mono);font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:99px;background:var(--accent-soft);color:var(--accent)}
+.rcard.gov .rcard-code{background:var(--wms-soft);color:var(--wms)}
+.rcard-post{font-size:11.5px;font-weight:600;color:var(--new)}
+.rcard-desc{font-size:12px;color:var(--muted);line-height:1.5}
+.rpill{fill:var(--accent-soft);stroke:var(--accent);stroke-opacity:.35;stroke-width:.8}
+.rpillt{font-family:var(--f-mono);font-size:9.5px;font-weight:700;fill:var(--accent)}
+.rpill-new{fill:var(--new-soft);stroke:var(--new);stroke-opacity:.45;stroke-width:.8}
+.rpillt-new{font-family:var(--f-mono);font-size:9.5px;font-weight:700;fill:var(--new)}
+.rsub{font-size:10.5px;fill:var(--muted)}
 ul.bounds{margin:0;padding-left:1.2em;display:grid;gap:6px;max-width:80ch}
 ul.bounds b{color:var(--fg)}
 ol.ask{margin:0;padding-left:1.4em;display:grid;gap:6px;max-width:80ch}
@@ -75,7 +96,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
 <div class="wrap">
 <header>
   <h1>研发物料管家 RMLM 总体架构</h1>
-  <p class="lead">v1.2（2026-11-25，对应 <code>rmlm-v1</code> 分支 8db3d96）：在 v1.1（简版蓝图 V1.1 + 双端原型 + 仓储赋码）基础上，按业务 2026-11-25 确认的细节需求和四轮代码检查更新。<b>绿色标出的是 v1.1 之后新增或改动的部分</b>：整单批量签收；去向增加 D08 委外加工、D09 展会 / 出差（外出只改位置）、D10 外部送样；金蝶研发领料按“研发测试 / 客供领料其他出库单”自动拉取，退料 / 报废单按单号取单；金蝶反审核进差异池；有待复核冲销不能关账；审核通过派“待开单”；处置类待办办完自动关闭；离职检查扩到待确认转交和未开完单的申请；改直属上级后改派待审的续期 / 改归还日；最上级不冻结。金蝶只读、企业微信只做入口、仓储赋码、OA 不接，均不变。</p>
+  <p class="lead">v1.3（2026-12-03，对应 <code>rmlm-v1</code> 分支 478c38d）：在 v1.2（简版蓝图 V1.1 + 仓储赋码 + 整单签收 + 金蝶拉单与按单号取单）基础上，按“按岗定责、人岗分离、不写死到具体人”完成权限与主流程重构。<b>绿色标出的是 v1.2 之后新增或改动的部分</b>：主流程泳道细化到 <b>7 条岗位执行泳道 + 3 个治理/监督/只读岗位</b>（覆盖全部 10 个标准岗位与动态直属上级汇报链）；新增独立岗位 <code>RECON</code>（对账专员）与 <code>APPROVER</code>（审核专员），显式呈现 <code>WAREHOUSE</code>（仓库）与 <code>ADMIN / FINANCE</code> 职责分离（SoD，生产可配 <code>RMLM_STRICT_SOD=1</code>）；领料执行补齐接单锁定/释放、退单打回重提、未签收错绑撤绑及申请流转历史；全面移除紧急领用（先领后审）；企微升级为原生「待办」+ 应用消息卡片混合兜底与目录点选开通。金蝶只读、企业微信做入口、仓储赋码、OA 不接，均不变。</p>
 </header>
 
 <section>
@@ -99,23 +120,23 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     <!-- 第一行：业务主链 -->
     <rect x="60" y="172" width="143" height="96" rx="7" class="modn"/><rect x="161" y="164" width="36" height="16" rx="8" class="tag-n"/><text x="179" y="176" text-anchor="middle" class="tagn">改动</text>
       <text x="131.5" y="196" text-anchor="middle" class="t">申请与审核</text>
-      <text x="131.5" y="218" text-anchor="middle" class="s">直属上级同意/驳回</text><text x="131.5" y="236" text-anchor="middle" class="s">紧急领用先领后审</text><text x="131.5" y="254" text-anchor="middle" class="s">通过即派待开单</text>
-    <rect x="215" y="172" width="143" height="96" rx="7" class="modn"/><rect x="316" y="164" width="36" height="16" rx="8" class="tag-n"/><text x="334" y="176" text-anchor="middle" class="tagn">改动</text>
+      <text x="131.5" y="218" text-anchor="middle" class="s">按岗/汇报链审核</text><text x="131.5" y="236" text-anchor="middle" class="s">接单锁定·退单重提</text><text x="131.5" y="254" text-anchor="middle" class="s">错绑撤绑·流转留痕</text>
+    <rect x="215" y="172" width="143" height="96" rx="7" class="mod"/>
       <text x="286.5" y="196" text-anchor="middle" class="t">台账与动作</text>
       <text x="286.5" y="218" text-anchor="middle" class="s">签收扫仓储码·一码一行</text><text x="286.5" y="236" text-anchor="middle" class="s">整单批量签收</text><text x="286.5" y="254" text-anchor="middle" class="s">外出 D08/D09 只改位置</text>
     <rect x="370" y="172" width="143" height="96" rx="7" class="mod"/><text x="441.5" y="196" text-anchor="middle" class="t">退库与报废</text>
       <text x="441.5" y="218" text-anchor="middle" class="s">多对多分摊·先进先出</text><text x="441.5" y="236" text-anchor="middle" class="s">残料按损耗清零</text><text x="441.5" y="254" text-anchor="middle" class="s">整件按箱批次开单</text>
     <rect x="525" y="172" width="143" height="96" rx="7" class="modn"/><rect x="626" y="164" width="36" height="16" rx="8" class="tag-n"/><text x="644" y="176" text-anchor="middle" class="tagn">改动</text>
       <text x="596.5" y="196" text-anchor="middle" class="t">对账与关账</text>
-      <text x="596.5" y="218" text-anchor="middle" class="s">单号+行号+数量</text><text x="596.5" y="236" text-anchor="middle" class="s">金蝶反审核进差异池</text><text x="596.5" y="254" text-anchor="middle" class="s">待复核冲销须先处理</text>
+      <text x="596.5" y="218" text-anchor="middle" class="s">对账专员认领/冲销</text><text x="596.5" y="236" text-anchor="middle" class="s">财务/IT 职责分离关差</text><text x="596.5" y="254" text-anchor="middle" class="s">待复核冲销须先处理</text>
 
     <!-- 第二行：支撑 -->
     <rect x="60" y="284" width="143" height="96" rx="7" class="modn"/><rect x="161" y="276" width="36" height="16" rx="8" class="tag-n"/><text x="179" y="288" text-anchor="middle" class="tagn">改动</text>
-      <text x="131.5" y="308" text-anchor="middle" class="t">主数据与账号</text>
-      <text x="131.5" y="330" text-anchor="middle" class="s">物料·项目·库位·角色</text><text x="131.5" y="348" text-anchor="middle" class="s">改上级改派续期审核</text><text x="131.5" y="366" text-anchor="middle" class="s">离职：结存·转交·申请</text>
+      <text x="131.5" y="308" text-anchor="middle" class="t">主数据与岗位权限</text>
+      <text x="131.5" y="330" text-anchor="middle" class="s">按岗定责(10岗)·权限点</text><text x="131.5" y="348" text-anchor="middle" class="s">企微目录点选开通</text><text x="131.5" y="366" text-anchor="middle" class="s">离职：结存·转交·申请</text>
     <rect x="215" y="284" width="143" height="96" rx="7" class="modn"/><rect x="316" y="276" width="36" height="16" rx="8" class="tag-n"/><text x="334" y="288" text-anchor="middle" class="tagn">改动</text>
       <text x="286.5" y="308" text-anchor="middle" class="t">待办与通知</text>
-      <text x="286.5" y="330" text-anchor="middle" class="s">站内待办·推送企微</text><text x="286.5" y="348" text-anchor="middle" class="s">事情办完自动关闭</text><text x="286.5" y="366" text-anchor="middle" class="s">48h 上级·3 天三级</text>
+      <text x="286.5" y="330" text-anchor="middle" class="s">企微原生待办+卡片兜底</text><text x="286.5" y="348" text-anchor="middle" class="s">办结自动销项关闭</text><text x="286.5" y="366" text-anchor="middle" class="s">48h 上级·3 天三级</text>
     <rect x="370" y="284" width="143" height="96" rx="7" class="mod"/>
       <text x="441.5" y="308" text-anchor="middle" class="t">报表看板</text>
       <text x="441.5" y="330" text-anchor="middle" class="s">验收六个数字</text><text x="441.5" y="348" text-anchor="middle" class="s">按项目在制·今日待办</text><text x="441.5" y="366" text-anchor="middle" class="s">流向事件·字典复盘</text>
@@ -177,16 +198,82 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     <path d="M230,690 H270" class="ln dash" marker-end="url(#ah)"/><text x="278" y="694" class="s">待接口化 / 一次性导入</text>
     <rect x="450" y="682" width="16" height="16" rx="3" class="erpb"/><text x="472" y="694" class="s">金蝶记结果</text>
     <rect x="556" y="682" width="16" height="16" rx="3" class="app"/><text x="578" y="694" class="s">中台记过程</text>
-    <rect x="662" y="682" width="16" height="16" rx="3" class="modn"/><text x="684" y="694" class="s">v1.2 新增 / 改动</text>
+    <rect x="662" y="682" width="16" height="16" rx="3" class="modn"/><text x="684" y="694" class="s">v1.3 新增 / 改动</text>
   </svg>
   </div>
   <p class="cap">外部系统：金蝶只读（物料、研发领料单已接 WebAPI：研发领料 = 其他出库单中“研发测试其他出库单”“客供领料其他出库单”，每 15 分钟增量拉取；退料 / 报废单在分摊、批次核销时按单号取回；A 转 B、调整单一期手工录入 / Excel 导入；项目档案表单待确认，暂用 Excel 导入；均待内网联调）；企业微信确定使用；仓储系统已在用，实物条码由仓储赋码：签收时实时查码核对，拆分时调接口申请新码（接口由本系统拟定、仓储实现，见《仓储接口规范》），查不到的码一律拦下。旧台账 Excel 只导入一次，作为历史基线供查询和总量核对，不生成领用行、不参与对账与考核。</p>
 </section>
 
 <section>
-  <h2>二、业务主流程</h2>
-  <div class="scroll"><svg id="flow" role="img" aria-label="业务主流程泳道图：上面四条泳道是人员（使用人、直属上级、领料专员、财务与 IT），下面四条是系统（企业微信、RMLM 中台、金蝶 ERP、仓储系统），从提需求到月度关账"></svg></div>
-  <p class="cap">泳道分两组：上面四条是人，下面四条是系统（企业微信、RMLM 中台、金蝶 ERP、仓储系统）。人工步骤里的蓝字标出在哪个系统里操作：“在 RMLM”的步骤用手机或电脑都可以（系统按屏幕自动选界面），现场扫码用手机或 PDA 扫码枪更方便；领料专员开单在金蝶。企业微信只给一个入口：工作台应用点开就是 RMLM 网页并免密登录（手机企微在内置浏览器里打开，电脑版企微同样可用），另外负责通讯录和消息推送，不保存业务数据，所以它的泳道里只有推送节点。虚线是系统之间自动取数（金蝶领料单每 15 分钟拉取；退料 / 报废单分摊时按单号取；签收时实时向仓储查码），绿色为 v1.2 改动的节点。图中只画主路径。物料在仓库入库时已由仓储系统赋码贴标（B1），系统生成领用行时只有行号，使用人签收时必须扫实物上的仓储码，系统实时向仓储核对“已出库、物料一致、出库单号是本单、没挂过别的行”，扫到的码数量合计须等于领用数量，扫了几个码就分成几条领用行（B2）。签收有两条路，进同一套校验：直接扫仓储码；或扫 / 输入 ERP 单据号，系统列出这张单上属于本人的行，逐行签收，一人领整单时也可整单批量签收（v1.2，限同一张已过账单据、整单拍一组照片、仍要扫码，任何一行不通过整笔不生效）。拆分时系统向仓储接口申请新码（拆出的每份和余量各一个），本系统打印标签贴上，原码立即失效。使用登记按去向卡附加要求：D01 必须填出货单号，D03 必须选产线工位，D02 送实验室后 30 天未回填结论进预警待办，D10 外部送样必须写收样方；D08 委外加工、D09 展会 / 出差不扣结存，只改位置（可填临时位置文本），回来后“更新位置”选回固定库位。转交的受让人不在通讯录时标“外部·待认领”，持有人和责任不变，由领料专员指派到账号后再走受让人确认。审核通过即给领料专员推送“待开单”，开够申请数量后自动关闭。开单过账后系统自动拉单建行；定时任务巡检超时、超期、冻结、差异并按三级升级推送企微；处置类待办（超期、须全额退库、结项清零、待开退料单等）事情办完自动关闭，不再误升级。金蝶已过账的单据被反审核 / 作废，进差异池并提醒领料专员；关账前该月及之前不能有待复核的冲销。</p>
+  <h2>二、业务主流程（含岗位角色）</h2>
+  <div class="scroll"><svg id="flow" role="img" aria-label="业务主流程泳道图：上面七条泳道是岗位角色（使用人 USER、直属上级/审核专员 APPROVER、领料专员 KEEPER、仓库 WAREHOUSE、对账专员 RECON、系统管理员 ADMIN、财务 FINANCE），下面四条是系统（企业微信、RMLM 中台、金蝶 ERP、仓储系统），从提需求到月末关账"></svg></div>
+  <div class="legend">
+    <span><i class="sw" style="background:var(--surface);border-color:var(--line)"></i>岗位人工步骤（蓝字为操作所在系统）</span>
+    <span><i class="sw" style="background:var(--new-soft);border-color:var(--new)"></i>v1.3 按岗定责新增 / 改动步骤</span>
+    <span><i class="sw" style="background:var(--accent-soft);border-color:var(--accent)"></i>RMLM 中台自动</span>
+    <span><i class="sw" style="background:var(--erp-soft);border-color:var(--erp)"></i>金蝶 ERP</span>
+    <span><i class="sw" style="background:var(--wms-soft);border-color:var(--wms)"></i>仓储系统</span>
+    <span>虚线：系统自动取数 / 查码</span>
+  </div>
+  <div class="roles-box">
+    <div class="roles-head">
+      <h3>主流程岗位角色清单（10 标准岗位 + 动态汇报链）</h3>
+      <span class="note">按岗定责、人岗分离：支持一人多岗（如小团队 <code>KEEPER + RECON</code> 兼岗）与一岗多人按任务池协同；生产开启 <code>RMLM_STRICT_SOD=1</code> 时单据级职责分离对含 <code>ADMIN</code> 在内的全部岗位生效</span>
+    </div>
+    <div class="roles-grid">
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">使用人</span><span class="rcard-code">USER</span></div>
+        <div class="rcard-post">领料申请岗（全员默认）</div>
+        <div class="rcard-desc">提需求、修改重提、撤回与复制再来一单；本人扫仓储码签收（不许代签）；登记耗用、损耗、拆分、暂存/外出、转交、退库与报废。</div>
+      </div>
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">直属上级 / 审核专员</span><span class="rcard-code">APPROVER</span></div>
+        <div class="rcard-post">领料审核岗（组织汇报链 + 岗位池）</div>
+        <div class="rcard-desc">直属上级由汇报关系自动得出，<code>APPROVER</code> 形成按岗审核池（无上级兜底 <code>VP</code>）；审核非本人领料申请与延期、支持同级/上级代理审核及账号解冻。</div>
+      </div>
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">领料专员</span><span class="rcard-code">KEEPER</span></div>
+        <div class="rcard-post">领料执行岗</div>
+        <div class="rcard-desc">接单锁定/释放防撞单、退单打回重提、金蝶开领料/退料/报废单、未签收错绑撤绑、退料分摊、报废批次核销、指派外部受让人、代录与基础资料维护。</div>
+      </div>
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">仓库</span><span class="rcard-code">WAREHOUSE</span></div>
+        <div class="rcard-post">仓库管理岗</div>
+        <div class="rcard-desc">按金蝶领料单发实物（仓储条码随实物出库）；退库/报废实物入仓入箱并在 RMLM 确认实物收货；维护库位、工位与报废箱。</div>
+      </div>
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">对账专员</span><span class="rcard-code">RECON</span></div>
+        <div class="rcard-post">对账专员岗（可与 KEEPER 兼岗）</div>
+        <div class="rcard-desc">执行对账、认领差异池任务、发起中台侧冲销（与 IT 复核职责分离）及双轨并行期每周 20 单抽查。</div>
+      </div>
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">系统管理员（IT）</span><span class="rcard-code">ADMIN</span></div>
+        <div class="rcard-post">系统管理岗（SoD 复核）</div>
+        <div class="rcard-desc">复核中台冲销（不可自发自复）、关闭已认领差异（不可自认自关）、处理结存异常锁行、账号与岗位分配、企微/金蝶同步与审计日志运维。</div>
+      </div>
+      <div class="rcard">
+        <div class="rcard-top"><span class="rcard-name">财务</span><span class="rcard-code">FINANCE</span></div>
+        <div class="rcard-post">财务关账岗（SoD 关账）</div>
+        <div class="rcard-desc">审核 ERP 调整单（TZ）、关闭已认领差异（必选原因码 C01–C06 且差额为 0）、每月 3 日前完成上月中台关账、查看成本报表。</div>
+      </div>
+      <div class="rcard gov">
+        <div class="rcard-top"><span class="rcard-name">部门负责人</span><span class="rcard-code">DEPT_HEAD</span></div>
+        <div class="rcard-post">部门管理岗（全流程监督与升级）</div>
+        <div class="rcard-desc">查看全范围领用台账、超期挂账、损耗与对账报表；承接 48 小时未处理待办的二级升级督办。</div>
+      </div>
+      <div class="rcard gov">
+        <div class="rcard-top"><span class="rcard-name">研发副总</span><span class="rcard-code">VP</span></div>
+        <div class="rcard-post">高层治理岗（兜底审批与治理）</div>
+        <div class="rcard-desc">顶层审批兜底（无直属上级或超 24 小时审核升级）、接收超 3 天未关闭的三级挂账督办、批准数据字典变更。</div>
+      </div>
+      <div class="rcard gov">
+        <div class="rcard-top"><span class="rcard-name">项目视图</span><span class="rcard-code">PROJECT_VIEW</span></div>
+        <div class="rcard-post">项目管理岗（全流程只读）</div>
+        <div class="rcard-desc">按项目只读查看领用明细、实时结存、流向记录与物料金额，不参与台账写入与审批操作。</div>
+      </div>
+    </div>
+  </div>
+  <p class="cap">泳道分两组：上面七条是主流程执行岗位（使用人 <code>USER</code>、直属上级 / 审核专员 <code>APPROVER</code>、领料专员 <code>KEEPER</code>、仓库 <code>WAREHOUSE</code>、对账专员 <code>RECON</code>、系统管理员 <code>ADMIN</code>、财务 <code>FINANCE</code>），下面四条是系统（企业微信、RMLM 中台、金蝶 ERP、仓储系统）；另设部门负责人 <code>DEPT_HEAD</code>、研发副总 <code>VP</code>、项目视图 <code>PROJECT_VIEW</code> 三个治理 / 监督 / 只读岗位贯穿全链。人工步骤里的蓝字标出操作所在系统：“在 RMLM”的步骤电脑或手机皆可用（按屏幕自动适配），现场扫码优先手机或 PDA 扫码枪；领料 / 退料 / 报废开单在金蝶。企业微信只做入口、通讯录目录缓存与待办触达（企微内优先调起原生「待办」并在办结时自动销项，失败或普通浏览器自动降级为企微应用消息卡片），不保存业务数据。虚线是系统间自动取数或查码，绿色为 v1.3 按岗定责新增或改动的步骤。图中仅画主路径：审核通过后领料专员在 RMLM 接单锁定防撞单，有误可退单打回使用人修改重提，错绑未签收可撤绑；签收须本人扫码拍照（逐行或整单签收），实时向仓储核对“已出库、物料一致、出库单号一致、未被占用”，一码一行进入 S1；退库 / 整件报废由使用人登记即扣结存（S6），领料专员在金蝶开单并在 RMLM 先进先出分摊 / 按箱核销（S7），仓库在 RMLM 确认实物收货；对账差异由对账专员认领并可发起中台冲销，由系统管理员（IT）复核冲销、财务审核 ERP 调整单（TZ）并按职责分离关闭差异，差额清零且无待审冲销后由财务在每月 3 日前关账。</p>
 </section>
 
 <section>
@@ -206,7 +293,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     <li>D02 可靠性实验的结论回填期限默认 30 天，超期派预警待办给持有人，并按现有机制 48 小时升级直属上级。</li>
     <li>外部受让人由领料专员指派到系统账号（新人由管理员先在用户管理开号）；指派前持有人和超期责任都不变。</li>
     <li>历史基线：此前方案写的是“历史台账不导入、从零开始”，现按简版蓝图 5.2 改为“导入为只读基线”，仅查询和总量核对，不影响任何考核数字。</li>
-    <li>双轨抽查样本：每周从当周签收的行里随机抽 20 行（不足 20 行全抽），由领料专员对照旧表登记结果。</li>
+    <li>双轨抽查样本：每周从当周签收的行里随机抽 20 行（不足 20 行全抽），由对账专员（小团队可兼领料专员）对照旧表登记结果。</li>
     <li>D01 出货单号先手填（不校验金蝶出货单），金蝶销售出库单表单确认后再接校验。</li>
     <li>仓储码签收校验：签收必须扫码。每个码实时向仓储核对：已出库、物料与领用行一致、有出库单号时须是本行的金蝶单、没挂过别的行；扫到的码数量合计须等于领用数量，扫了几个码就分成几条领用行，对账按单据行合计。</li>
         <li>仓储接口出错时签收 / 拆分整笔不生效，提示稍后重试；未配置仓储接口时本系统发 RM 临时码，仅供开发、演示。</li>
@@ -219,50 +306,80 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
 
 <script>
 (function(){
-  // 泳道分两组：0–3 是人，4–7 是系统
-  var LANES=["使用人","直属上级","领料专员","财务 + IT","企业微信","RMLM 中台","金蝶 ERP","仓储系统"], SYS=4;
-  var LW=96, CW=108, BW=96, BH=64, LH=84, COLS=11;
-  var W=LW+COLS*CW+8, H=LANES.length*LH;
-  // [泳道, 列, 标题, 说明行, 在哪个系统操作（人工步骤）, 本次改动]
+  // 泳道分两组：0–6 是岗位角色（主流程执行岗），7–10 是系统
+  var LANES=[
+    {name:"使用人",code:"USER",post:"领料申请岗 · 全员默认"},
+    {name:"直属上级 / 审核专员",code:"APPROVER / VP兜底",post:"领料审核岗 · 含代理",isNew:1},
+    {name:"领料专员",code:"KEEPER",post:"领料执行岗"},
+    {name:"仓库",code:"WAREHOUSE",post:"仓库管理岗",isNew:1},
+    {name:"对账专员",code:"RECON · 可兼 KEEPER",post:"对账专员岗",isNew:1},
+    {name:"系统管理员（IT）",code:"ADMIN",post:"系统管理岗 · SoD",isNew:1},
+    {name:"财务",code:"FINANCE",post:"财务关账岗 · SoD"},
+    {name:"企业微信",sys:1},
+    {name:"RMLM 中台",sys:1},
+    {name:"金蝶 ERP",sys:1},
+    {name:"仓储系统",sys:1}
+  ], SYS=7;
+  var LW=158, CW=116, BW=102, BH=68, LH=88, COLS=12;
+  var W=LW+COLS*CW+10, H=LANES.length*LH;
+  // [泳道, 列, 标题, 说明行, 操作所在系统（人工步骤）, 本次改动]
   var N={
     n1:[0,0,"提需求",["项目从 ERP 选","原因 R01–R06"],"RMLM"],
-    w1:[7,0,"入库赋码贴标",["仓储统一赋码","B1 已赋码"]],
-    s1:[5,1,"生成申请",["待直属上级审核"]],
-    x1:[4,1,"推送审核待办",["4h 提醒·24h 升级"]],
-    x4:[4,2,"推送待开单",["给领料专员"],null,1],
-    n2:[1,2,"审核",["同意或驳回"],"RMLM"],
-    n3:[2,3,"开领料单",["备注写申请号"],"金蝶"],
-    e1:[6,3,"领料出库",["QTCK 过账"]],
-    w2:[7,3,"实物出库",["仓储码随实物走"]],
-    s2:[5,4,"自动生成领用行",["按申请号匹配","只有行号 · S0"]],
-    x2:[4,4,"推送签收待办",["点开直达本行"]],
-    n4:[0,5,"扫仓储码签收",["逐行或整单签收","不许代签 · S1"],"RMLM",1],
-    n5:[0,6,"使用与流转",["拆分换码·转交","外出只改位置"],"RMLM",1],
+    w1:[10,0,"入库赋码贴标",["仓储统一赋码","B1 已赋码"]],
+    s1:[8,1,"生成申请",["按汇报链/岗路由","记流转历史"],null,1],
+    x1:[7,1,"推送审核待办",["原生待办/卡片","4h 提醒·24h 升级"],null,1],
+    n2:[1,2,"审核把关",["同意或驳回","支持代理·升级"],"RMLM",1],
+    x4:[7,2,"推送待开单",["派领料专员岗池"]],
+    n3:[2,3,"接单开领料单",["接单锁定·可退单","备注写申请号"],"RMLM/金蝶",1],
+    e1:[9,3,"领料出库",["QTCK 过账","研发/客供出库"]],
+    w2:[10,3,"实物出库",["仓储码随实物走"]],
+    n_wh1:[3,4,"按单发实物",["核对单据发料","带仓储码交接"],"现场/仓储",1],
+    s2:[8,4,"自动生成领用行",["按申请号匹配","可撤绑 · S0"],null,1],
+    x2:[7,4,"推送签收待办",["点开直达本行"]],
+    n4:[0,5,"扫仓储码签收",["逐行或整单签收","不许代签 · S1"],"RMLM"],
+    n5:[0,6,"使用与流转",["拆分换码·转交","外出只改位置"],"RMLM"],
     n6:[0,7,"退库/报废登记",["登记即扣结存","S6 待开单"],"RMLM"],
     n7:[2,7,"开退料/报废单",["多行并一单","报废每周按箱"],"金蝶"],
-    e2:[6,7,"退料·报废出库",["QTRK·报废单"]],
-    w3:[7,7,"实物归位",["退库入仓·报废入箱"]],
-    s3:[5,8,"分摊到行",["先进先出","S7 已结案"]],
-    s4:[5,9,"每日对账",["单号+行号+数量","含金蝶反审核"],null,1],
-    x3:[4,9,"差异派单",["办完自动关闭","未办 48h 升级"],null,1],
-    n8:[2,9,"认领差异",["选原因码·消差"],"RMLM"],
-    n9:[3,10,"关闭与关账",["差异清零·冲销已审","每月 3 日前"],"RMLM",1]
+    e2:[9,7,"退料·报废过账",["QTRK · 报废单"]],
+    n_wh2:[3,8,"实物收货确认",["确认退库/报废","实物入仓入箱"],"RMLM",1],
+    s3:[8,8,"分摊与核销",["领料专员分摊","先进先出 · S7"]],
+    w3:[10,8,"实物归位",["退库入仓","报废入箱"]],
+    s4:[8,9,"每日对账",["单号+行号+数量","含金蝶反审核"]],
+    x3:[7,9,"差异派单",["派对账专员岗池","办完自动关闭"],null,1],
+    n8:[4,9,"认领与发冲销",["认领差异·发冲销","双轨抽查"],"RMLM",1],
+    n9:[5,10,"复核冲销/关差",["中台冲销复核","SoD 二人分离"],"RMLM",1],
+    n10:[6,10,"审调整单/关差",["审 TZ 调整单","SoD 二人分离"],"RMLM",1],
+    n11:[6,11,"月末关账",["差额为 0·无待审","每月 3 日前"],"RMLM"]
   };
-  // [起点, 终点, 标注, 虚线=系统自动拉取数据, "bottom"=从终点底部进入（避免与同一终点的其他连线重叠）]
-  var E=[["n1","s1"],["s1","x1"],["x1","n2"],["n2","n3"],["n2","x4"],["x4","n3"],["n3","e1","过账"],["w1","w2"],
-         ["e1","s2","拉单",1],["w2","s2","签收时查码",1,"bottom"],["s2","x2"],["x2","n4"],["n4","n5"],["n5","n6"],
-         ["n6","n7"],["n7","e2","过账"],["e2","w3"],["e2","s3","按单号取",1],["s3","s4"],["s4","x3"],["x3","n8"],["n8","n9"]];
-  function bx(id){var n=N[id];return {x:LW+n[1]*CW+7,y:n[0]*LH+10,l:n[0],c:n[1]}}
+  // [起点, 终点, 标注, 虚线=系统自动拉取数据, "bottom"=从终点底部进入]
+  var E=[
+    ["n1","s1"],["s1","x1"],["x1","n2"],["n2","x4"],["n2","n3"],["x4","n3"],
+    ["n3","e1","过账"],["w1","w2"],["e1","w2"],["n3","n_wh1"],
+    ["e1","s2","拉单",1],["w2","s2","签收时查码",1,"bottom"],["s2","x2"],
+    ["n_wh1","n4"],["x2","n4"],["n4","n5"],["n5","n6"],["n6","n7"],
+    ["n7","e2","过账"],["n7","n_wh2"],["e2","s3","按单号取",1],["e2","w3"],
+    ["s3","s4"],["s4","x3"],["x3","n8"],["n8","n9"],["n8","n10"],["n9","n11"],["n10","n11"]
+  ];
+  function bx(id){var n=N[id];return {x:LW+n[1]*CW+(CW-BW)/2,y:n[0]*LH+(LH-BH)/2,l:n[0],c:n[1]}}
+  function pillW(t){
+    var w=14;
+    for(var i=0;i<t.length;i++) w+=t.charCodeAt(i)>127?10:6;
+    return Math.max(44,Math.min(LW-24,w));
+  }
   var s='<defs><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>';
-  LANES.forEach(function(name,i){
-    var sys=i>=SYS;
-    s+='<rect x="0" y="'+i*LH+'" width="'+W+'" height="'+LH+'" class="'+(sys?'lanes':'lane')+(i%2)+'"/>';
-    if(i) s+='<line x1="0" x2="'+W+'" y1="'+i*LH+'" y2="'+i*LH+'" class="'+(i===SYS?'lanesep2':'lanesep')+'"/>';
+  LANES.forEach(function(lane,i){
+    var y0=i*LH, sys=!!lane.sys;
+    s+='<rect x="0" y="'+y0+'" width="'+W+'" height="'+LH+'" class="'+(sys?'lanes':'lane')+(i%2)+'"/>';
+    if(i) s+='<line x1="0" x2="'+W+'" y1="'+y0+'" y2="'+y0+'" class="'+(i===SYS?'lanesep2':'lanesep')+'"/>';
     if(sys){
-      s+='<text x="12" y="'+(i*LH+LH/2-2)+'" class="lanet lanetsys">'+name+'</text>';
-      s+='<text x="12" y="'+(i*LH+LH/2+14)+'" class="lanesub">系统</text>';
+      s+='<text x="14" y="'+(y0+LH/2-2)+'" class="lanet lanetsys">'+lane.name+'</text>';
+      s+='<text x="14" y="'+(y0+LH/2+14)+'" class="lanesub">系统</text>';
     } else {
-      s+='<text x="12" y="'+(i*LH+LH/2+4)+'" class="lanet">'+name+'</text>';
+      var pw=pillW(lane.code), pcls=lane.isNew?'rpill-new':'rpill', tcls=lane.isNew?'rpillt-new':'rpillt';
+      s+='<text x="12" y="'+(y0+26)+'" class="lanet">'+lane.name+'</text>';
+      s+='<rect x="12" y="'+(y0+34)+'" width="'+pw+'" height="18" rx="9" class="'+pcls+'"/>';
+      s+='<text x="'+(12+pw/2)+'" y="'+(y0+46.5)+'" text-anchor="middle" class="'+tcls+'">'+lane.code+'</text>';
+      s+='<text x="12" y="'+(y0+70)+'" class="rsub">'+lane.post+'</text>';
     }
   });
   s+='<line x1="'+LW+'" x2="'+LW+'" y1="0" y2="'+H+'" class="lanesep"/>';
@@ -271,7 +388,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     if(e[4]==='bottom'){
       var bsx=a.x+BW, bsy=a.y+BH/2, bcx=b.x+BW/2;
       d='M'+bsx+','+bsy+' H'+bcx+' V'+(b.y+BH+2);
-      if(e[2]) s+='<text x="'+(bsx+8)+'" y="'+(bsy-5)+'" class="c">'+e[2]+'</text>';
+      if(e[2]) s+='<text x="'+(bsx+8)+'" y="'+(bsy-6)+'" class="c">'+e[2]+'</text>';
     } else if(a.c===b.c){
       var x=a.x+BW/2;
       d=b.l>a.l ? 'M'+x+','+(a.y+BH)+' V'+(b.y-2) : 'M'+x+','+a.y+' V'+(b.y+BH+2);
@@ -279,11 +396,11 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     } else {
       var sx=a.x+BW, sy=a.y+BH/2, ty=b.y+BH/2, mx=sx+(CW-BW)/2;
       d=sy===ty ? 'M'+sx+','+sy+' H'+(b.x-2) : 'M'+sx+','+sy+' H'+mx+' V'+ty+' H'+(b.x-2);
-      if(e[2]) s+='<text x="'+(sx+2)+'" y="'+(sy-5)+'" class="c">'+e[2]+'</text>';
+      if(e[2]) s+='<text x="'+(sx+3)+'" y="'+(sy-6)+'" class="c">'+e[2]+'</text>';
     }
     s+='<path d="'+d+'" class="ln'+(e[3]?' dash':'')+'" marker-end="url(#ah2)"/>';
   });
-  var LANECLS={4:'n-wx',5:'n-sys',6:'n-erp',7:'n-wms'};
+  var LANECLS={7:'n-wx',8:'n-sys',9:'n-erp',10:'n-wms'};
   Object.keys(N).forEach(function(id){
     var n=N[id], p=bx(id), cx=p.x+BW/2, lines=n[3], where=n[4];
     var cls=n[5]?'n-new':(LANECLS[n[0]]||'n-act');
