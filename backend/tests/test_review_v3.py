@@ -147,7 +147,7 @@ def test_qconfirm_requires_balance_and_lapse_skips_cleared_lines(org, ref):
 # ------------------------------------------------------------------ 二 15：未过账单据不能确认实物
 def test_warehouse_cannot_receive_unposted_doc(org, ref):
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], posted=False)
-    r = org.post("wh", f"/api/erp/docs/{tl['id']}/receive")
+    r = org.post("keeper", f"/api/erp/docs/{tl['id']}/receive")
     assert r.status_code == 400 and "过账" in r.json()["detail"]
 
 

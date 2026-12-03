@@ -32,10 +32,12 @@ def _add_user(username: str, name: str, roles: str, manager_id: int | None = Non
 def test_rbac_roles_and_atomic_permissions(org, ref):
     """验证 /api/roles、/api/permissions、user.perms 以及纯 KEEPER / 纯 RECON / 纯 APPROVER 的按岗权限边界。"""
     roles = {r["code"]: r for r in org.ok(org.get("admin", "/api/roles"))}
-    assert {"USER", "APPROVER", "KEEPER", "RECON", "WAREHOUSE", "FINANCE", "DEPT_HEAD", "VP", "PROJECT_VIEW", "ADMIN"} <= set(roles)
-    assert roles["KEEPER"]["desc"] and "issue:return_req" in roles["KEEPER"]["perms"]
+    assert set(roles) == {"USER", "APPROVER", "KEEPER", "RECON", "FINANCE", "DEPT_HEAD", "VP", "PROJECT_VIEW", "ADMIN"}
+    assert "WAREHOUSE" not in roles
+    assert roles["KEEPER"]["desc"] and {"issue:return_req", "wh:receive", "wh:location"} <= set(roles["KEEPER"]["perms"])
     assert "recon:claim" not in roles["KEEPER"]["perms"]
     assert "recon:claim" in roles["RECON"]["perms"] and "issue:bind" not in roles["RECON"]["perms"]
+    assert "wh:receive" not in roles["RECON"]["perms"]
     assert "req:approve" in roles["APPROVER"]["perms"]
 
     perms_catalog = {p["code"] for p in org.ok(org.get("admin", "/api/permissions"))}
@@ -78,6 +80,10 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     assert org.post("k_only", "/api/recon/run").status_code == 403
     assert org.post("k_only", "/api/reversals", {"event_id": ev["id"], "reason": "越权测试"}).status_code == 403
     assert org.post("k_only", "/api/parallel/sample").status_code == 403
+    # 纯 KEEPER 具备退料/报废单实物收货确认权限（原 WAREHOUSE 职能已并入 KEEPER），纯 RECON 无权
+    tl_recv_doc = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 2}], who="k_only")
+    assert org.post("r_only", f"/api/erp/docs/{tl_recv_doc['id']}/receive").status_code == 403
+    assert org.ok(org.post("k_only", f"/api/erp/docs/{tl_recv_doc['id']}/receive"))["received"] is True
 
     # 3. 纯 RECON 可以对账、认领差异、发起冲销、双轨抽查，但不能访问出库开单/绑定/退单/退料分摊/编辑主数据
     assert org.get("r_only", "/api/requisitions?scope=issue").status_code == 403
@@ -271,3 +277,26 @@ def test_init_db_one_time_recon_migration(org):
     with dbmod.SessionLocal() as db:
         u = db.get(User, uid)
         assert u.role_set == {"USER", "KEEPER"}
+
+
+def test_init_db_one_time_warehouse_merge_migration(org):
+    """一次性升级迁移：存量 WAREHOUSE 账号自动平滑合并为 KEEPER，且不残留已移除角色代码。"""
+    uid1 = _add_user("legacy_wh_only", "存量纯仓管", "USER,WAREHOUSE")
+    uid2 = _add_user("legacy_wh_mix", "存量兼职仓管", "USER,FINANCE,WAREHOUSE")
+    with dbmod.SessionLocal() as db:
+        flag = db.get(SysSetting, "migrated_role_merge_warehouse_v1")
+        if flag:
+            db.delete(flag)
+            db.commit()
+    init_db()
+    with dbmod.SessionLocal() as db:
+        u1 = db.get(User, uid1)
+        u2 = db.get(User, uid2)
+        assert u1.role_set == {"USER", "KEEPER"}
+        assert u2.role_set == {"USER", "FINANCE", "KEEPER"}
+        # 迁移标记生效后再次启动不再改写已有角色
+        u1.roles = "USER"
+        db.commit()
+    init_db()
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, uid1).role_set == {"USER"}

@@ -41,7 +41,7 @@ def main() -> None:
     eng2 = mk("demo_eng2", "演示-工程师乙", "助理工艺工程师", "USER", lead)
     tester = mk("demo_lab1", "演示-测试员", "实验室测试员", "USER", lab)
     keeper = mk("demo_keeper", "演示-领料专员", "助理工艺工程师", "USER,KEEPER", head)
-    mk("demo_wh", "演示-仓管", "仓库管理员", "USER,WAREHOUSE")
+    mk("demo_recon", "演示-对账专员", "工艺计划员", "USER,RECON", head)
     mk("demo_fin", "演示-财务", "成本会计", "USER,FINANCE")
     mk("demo_it", "演示-IT", "系统管理员", "USER,ADMIN")
     mk("demo_pm", "演示-项目经理", "项目管理工程师", "USER,PROJECT_VIEW", head)

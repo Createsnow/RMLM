@@ -10,7 +10,7 @@ const approver = () => !!(hasPerm('req:approve') || store.user?.is_manager || (s
 const manager = () => !!(hasPerm('team:unfreeze') || store.user?.is_manager)
 const perms = (...p) => () => hasPerm(...p)
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
-export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'WAREHOUSE', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP', 'PROJECT_VIEW')
+export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP', 'PROJECT_VIEW')
 
 /**
  * 功能项：path 菜单地址；desc 一句话说明（侧栏第二行、工作台卡片）；show 是否可见（默认全部）；

@@ -6,7 +6,7 @@
        ├─ 组长 lead_a ── 组员 a1, a2
        ├─ 组长 lead_b ── 组员 b1
        └─ 领料专员 keeper
-    仓库 wh、财务 fin、系统管理员 admin、admin2
+    财务 fin、系统管理员 admin、admin2
 """
 import io
 import os
@@ -114,7 +114,6 @@ def org(api):
         a2 = mk("a2", "组员甲二", "USER", lead_a)
         b1 = mk("b1", "组员乙一", "USER", lead_b)
         keeper = mk("keeper", "领料员", "USER,KEEPER,RECON", head)
-        mk("wh", "仓管", "USER,WAREHOUSE")
         mk("fin", "财务", "USER,FINANCE")
         mk("admin", "管理员", "USER,ADMIN")
         mk("admin2", "管理员二", "USER,ADMIN")

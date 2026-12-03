@@ -119,7 +119,7 @@ def finance_approve(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
 def warehouse_receive(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
     require_perm(op, "wh:receive")
     if doc.doc_type not in ("TL", "BF"):
-        raise BizError("只有退料单 / 报废单需要仓库确认实物")
+        raise BizError("只有退料单 / 报废单需要确认实物")
     if not doc.posted:
         raise BizError(f"单据 {doc.no} 在金蝶尚未过账，过账后再确认实物")
     doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()

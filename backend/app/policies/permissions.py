@@ -13,7 +13,7 @@ PERMISSIONS: dict[str, str] = {
     # 审核域
     "req:approve": "审核领料申请与延期（按审核岗）",
     "team:unfreeze": "解冻账号新领用权限",
-    # 领料执行域（开单、领料、退料、退单）
+    # 领料执行域（开单、领料、退料、退单、实物确认与库位）
     "issue:view": "查看待开单队列",
     "issue:claim": "接单锁定与释放待开单申请",
     "issue:bind": "绑定 ERP 领料单生成领用行",
@@ -24,7 +24,6 @@ PERMISSIONS: dict[str, str] = {
     "disposal:view": "查看退库与报废工作台",
     "disposal:allocate": "退料单分摊与报废批次核销",
     "scrap:build": "生成整件报废批次",
-    # 仓库域
     "wh:receive": "退料/报废单实物收货确认",
     "wh:location": "维护库位/工位/报废箱",
     # ERP 单据与基础资料域
@@ -64,7 +63,6 @@ ROLES: dict[str, str] = {
     "APPROVER": "审核专员",
     "KEEPER": "领料专员",
     "RECON": "对账专员",
-    "WAREHOUSE": "仓库",
     "FINANCE": "财务",
     "DEPT_HEAD": "部门负责人",
     "VP": "研发副总",
@@ -76,9 +74,8 @@ ROLES: dict[str, str] = {
 ROLE_DESC: dict[str, str] = {
     "USER": "领料申请岗（全员默认）：提交、修改重提与撤回申请，本人签收及登记领用去向/退库/报废",
     "APPROVER": "领料审核岗：审核非本人领料申请与延期、解冻账号（直属上级由汇报关系自动具备，无需重复勾选）",
-    "KEEPER": "领料执行岗：开单绑定、接单防撞车、退单打回、错绑撤绑、退料分摊、报废核销、代录与基础资料维护",
+    "KEEPER": "领料执行岗：开单绑定、接单防撞车、退单打回、错绑撤绑、退料分摊、报废核销、退料/报废实物收货确认、库位与基础资料维护及代录",
     "RECON": "对账专员岗：执行对账、认领差异、发起冲销与双轨抽查（小团队可与领料专员兼岗）",
-    "WAREHOUSE": "仓库管理岗：查看 ERP 单据、确认退料/报废实物收货、维护库位与报废箱",
     "FINANCE": "财务关账岗：审核 ERP 调整单（TZ）、关闭已认领差异、执行月末关账、查看成本报表",
     "DEPT_HEAD": "部门管理岗：查看台账、挂账、损耗与对账报表，承接异常升级",
     "VP": "高层治理岗：顶层审批兜底、批准数据字典变更、接收三级挂账督办",
@@ -111,6 +108,7 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
         "erp:manage",
         "master:view",
         "master:edit",
+        "wh:receive",
         "wh:location",
         "history:view",
         "history:import",
@@ -126,14 +124,6 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
         "parallel:view",
         "parallel:manage",
         "report:monthly",
-        "history:view",
-    }),
-    "WAREHOUSE": frozenset({
-        "erp:view",
-        "disposal:view",
-        "wh:receive",
-        "wh:location",
-        "master:view",
         "history:view",
     }),
     "FINANCE": frozenset({

@@ -79,6 +79,11 @@ def init_db() -> None:
                 if "KEEPER" in u.role_set and "RECON" not in u.role_set:
                     u.roles = ",".join(sorted(u.role_set | {"RECON"}))
             db.add(SysSetting(key="migrated_role_split_recon_v1", value="1"))
+        if not db.get(SysSetting, "migrated_role_merge_warehouse_v1"):
+            for u in db.scalars(select(User).where(User.roles.like("%WAREHOUSE%"))):
+                if "WAREHOUSE" in u.role_set:
+                    u.roles = ",".join(sorted((u.role_set - {"WAREHOUSE"}) | {"KEEPER"}))
+            db.add(SysSetting(key="migrated_role_merge_warehouse_v1", value="1"))
         db.commit()
 
 

@@ -63,7 +63,7 @@ def test_admin_single_account_full_workflow(api):
     api.ok(api.post("solo_admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
     assert api.ok(api.get("solo_admin", f"/api/lines/{line['id']}"))["balance"] == "10"
 
-    # 4. 退库分摊 + 仓库确认实物 + 整件报废批次生成与核销
+    # 4. 退库分摊 + 实物收货确认 + 整件报废批次生成与核销
     out = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/return", {"qty": 4, "photos": [api.photo("solo_admin")]}))
     ret_ev = [e for e in out["events"] if e["etype"] == "RETURN"][0]
     tl = api.ok(api.post("solo_admin", "/api/erp/docs", {
@@ -213,13 +213,14 @@ def test_non_admin_restrictions_unchanged(org, ref):
     assert org.get("a1", "/api/requisitions?scope=issue").status_code == 403
     assert org.post("a1", "/api/scrap/batches/build").status_code == 403
     assert org.post("keeper", "/api/recon/close/2026-10").status_code == 403
-    assert org.post("wh", "/api/recon/close/2026-10").status_code == 403
+    assert org.post("vp", "/api/recon/close/2026-10").status_code == 403
 
     ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
     tz = erp_doc(org, "TZ", [{"material_code": "M-CABLE", "qty": -5, "ref_line_no": 1}], ref_doc_no=ll["no"])
     assert org.post("keeper", f"/api/erp/docs/{tz['id']}/finance-approve").status_code == 403
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 5}])
-    assert org.post("keeper", f"/api/erp/docs/{tl['id']}/receive").status_code == 403
+    assert org.post("fin", f"/api/erp/docs/{tl['id']}/receive").status_code == 403
+    assert org.ok(org.post("keeper", f"/api/erp/docs/{tl['id']}/receive"))["received"] is True
 
     # 领料专员代签收仍被拒绝
     line = issue(org, ref, who="a1", sign=False)

@@ -17,7 +17,6 @@ ALL_SCOPE_ROLES = {
     "FINANCE",
     "ADMIN",
     "PROJECT_VIEW",
-    "WAREHOUSE",
 }
 
 

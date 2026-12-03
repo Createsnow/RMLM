@@ -229,7 +229,7 @@ class ErpDoc(Base):
     ref_doc_no: Mapped[str | None] = mapped_column(String(64))  # 调整单所调整的原单
     finance_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     finance_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    received: Mapped[bool] = mapped_column(Boolean, default=False)  # 退料/报废：仓库确认实物
+    received: Mapped[bool] = mapped_column(Boolean, default=False)  # 退料/报废：实物收货确认（领料执行岗）
     received_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     received_at: Mapped[datetime | None] = mapped_column(DateTime)
     source: Mapped[str] = mapped_column(String(16), default="MANUAL")  # MANUAL / IMPORT / API

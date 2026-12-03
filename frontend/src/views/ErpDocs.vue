@@ -57,7 +57,7 @@
           <template v-if="['TL','BF'].includes(row.doc_type)">
             <el-tag v-if="row.received" type="success" size="small">实物已接收</el-tag>
             <el-button v-else-if="hasPerm('wh:receive')" size="small" type="primary" @click="receive(row)">确认实物</el-button>
-            <span v-else class="muted">待仓库确认</span>
+            <span v-else class="muted">待实物确认</span>
           </template>
         </template></el-table-column>
       </el-table>
