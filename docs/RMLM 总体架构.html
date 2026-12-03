@@ -181,7 +181,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     <rect x="760" y="360" width="200" height="150" rx="8" class="wxb"/>
       <text x="776" y="384" class="t">企业微信</text><rect x="878" y="371" width="70" height="18" rx="9" class="tag-a"/><text x="913" y="384" text-anchor="middle" class="tagt">确定使用</text>
       <text x="776" y="406" class="s">① 登录：网页授权免密</text><text x="776" y="422" class="s">② 入口：点开进 RMLM 网页</text>
-      <text x="776" y="438" class="s">③ 通讯录：人员·上级·离职</text><text x="776" y="454" class="s">④ 消息：待办·升级·关账提醒</text>
+      <text x="776" y="438" class="s">③ 目录：点选开通·上级·离职</text><text x="776" y="454" class="s">④ 待办：原生待办 + 卡片兜底</text>
       <text x="776" y="476" class="s">账号以企微 UserID 关联</text><text x="776" y="494" class="s">推送失败每 15 分钟补发</text>
     <path d="M758,414 H693" class="ln" marker-end="url(#ah)"/><text x="725" y="407" text-anchor="middle" class="c">登录·通讯录</text>
     <path d="M692,470 H757" class="ln" marker-end="url(#ah)"/><text x="725" y="463" text-anchor="middle" class="c">推送</text>
@@ -229,7 +229,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
       <div class="rcard">
         <div class="rcard-top"><span class="rcard-name">直属上级 / 审核专员</span><span class="rcard-code">APPROVER</span></div>
         <div class="rcard-post">领料审核岗（组织汇报链 + 岗位池）</div>
-        <div class="rcard-desc">直属上级由汇报关系自动得出，<code>APPROVER</code> 形成按岗审核池（无上级兜底 <code>VP</code>）；审核非本人领料申请与延期、支持同级/上级代理审核及账号解冻。</div>
+        <div class="rcard-desc">直属上级由汇报关系自动得出，<code>APPROVER</code> 形成按岗审核池（无上级兜底 <code>VP → APPROVER → ADMIN</code>）；审核非本人领料申请与延期、支持同级/上级代理审核及账号解冻。</div>
       </div>
       <div class="rcard">
         <div class="rcard-top"><span class="rcard-name">领料专员</span><span class="rcard-code">KEEPER</span></div>
@@ -277,7 +277,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     <li><b>金蝶只读。</b>中台不写金蝶，两边只用“单据号 + 行号 + 数量”对账。物料档案每天增量同步；研发领料（其他出库单·研发测试 / 客供领料）每 15 分钟拉取，过账后按备注里的申请号自动生成领用行，使用人直接签收；匹配不上的由领料专员手工绑定，开单数量合计不能超过申请数量。退料 / 报废单不批量拉，分摊或批次核销时输入金蝶单号按单取回。A 转 B、调整单一期手工录入；项目档案表单待确认，暂用 Excel 导入。</li>
     <li><b>物料码取自仓储。</b>条码由仓储系统统一赋码，本系统不另编一套码。两个接口由本系统拟定、仓储实现：查询条码（物料、数量、状态、出库单号）、拆分申请新码（幂等，余量也换新码）。一件一码、一批一码都支持。拆分守恒、最多三层、父子追溯照旧；新码由本系统打印 50×30mm 二维码标签。</li>
     <li><b>旧台账一次导入。</b>只作历史基线，用于查询和总量核对，不生成领用行、不参与对账和验收指标；第 3 月起旧文件转只读归档。</li>
-    <li><b>确定使用企业微信，只做入口。</b>工作台应用主页填 RMLM 网址（RMLM_PUBLIC_URL 根地址），点开就是 RMLM 网页，网页授权免密登录，手机和电脑版企微都可用；不经过企微时用浏览器打开、账号密码登录；企微通讯录同步仅拉取应用可见范围的部门树与成员目录到缓存表，由管理员在「从企微开通」按部门/搜索点选开通账号，绝不自动建号，同时每日核对已开通账号的姓名、工号、岗位、直属上级与离职状态（离职人员须名下结存清零、转给他的转交已处理、本人未开完单的申请已撤回才停用）；待办、升级和关账提醒推送应用消息，失败每 15 分钟补发、最多 3 次，以站内待办为准。OA 不接。</li>
+    <li><b>确定使用企业微信，只做入口。</b>工作台应用主页填 RMLM 网址（RMLM_PUBLIC_URL 根地址），点开就是 RMLM 网页，网页授权免密登录，手机和电脑版企微都可用；不经过企微时用浏览器打开、账号密码登录；企微通讯录同步仅拉取应用可见范围的部门树与成员目录到缓存表，由管理员在「从企微开通」按部门/搜索点选开通账号，绝不自动建号，同时每日核对已开通账号的姓名、工号、岗位、直属上级与离职状态（离职人员须名下结存清零、转给他的转交已处理、本人未开完单的申请已撤回才停用）；待办采用混合兜底（企微内提交优先走原生「待办」<code>ww.createTodo</code> 且办结自动销项，普通浏览器/定时任务/唤起失败及纯通知类走企微应用消息卡片兜底），推送与销项失败每 15 分钟补发、最多 3 次，以站内待办为准。OA 不接。</li>
     <li><b>部署。</b>应用放内网（要访问金蝶内网地址），由 DMZ 的 HTTPS 反向代理以企业已备案域名对外（RMLM_PUBLIC_URL，需在企微后台设为可信域名），出口 IP 填进企微后台的企业可信 IP。密钥只写在服务器 .env。</li>
   </ul>
 </section>
