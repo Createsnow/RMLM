@@ -1,0 +1,1253 @@
+"""对账差异企业微信消息卡推送配置、时段/定时调度与汇总发送。
+
+设计原则：
+- 只控制对账差异相关的企业微信消息卡发送（RECON_CLAIM / RECON_RESOLVE / ref_type == "diff" 升级与挂账）；
+- 不修改对账计算逻辑、站内待办流转，也不影响其他业务类型的企微推送与原生待办；
+- 全部配置保存在现有 sys_setting（key = recon_card_push_config），定时汇总状态保存在 job_run（name = recon_card_digest），
+  无需改表结构；默认关闭（enabled=False），避免上线未配好时间前刷屏。
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import logging
+import re
+from collections.abc import Callable
+from datetime import date, datetime, time, timedelta
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ... import clock
+from ...config import settings
+from ...errors import BizError
+from ...models import JobRun, Material, ReconDiff, SysSetting, Todo, User
+from ...perms import ROLES, admin_bypasses_sod
+from ..common import users_with_role
+from .client import WeComClient, make_client
+from .constants import MAX_TRIES, WeComError
+
+log = logging.getLogger("rmlm.wecom.recon_card")
+
+CONFIG_KEY = "recon_card_push_config"
+DIGEST_JOB = "recon_card_digest"
+
+# 与 services/recon.py KIND_NAMES 保持一致（不反向导入 services.recon，满足架构分层约束）
+DIFF_KIND_LABELS: dict[str, str] = {
+    "LL_UNBOUND": "ERP 有单、中台无明细",
+    "LL_MISMATCH": "领料数量不一致",
+    "TL_MISMATCH": "退料分摊不平",
+    "BF_MISMATCH": "报废分摊不平",
+    "EVT_NO_ERP": "中台已退/报废、ERP 无单",
+    "ERP_UNPOSTED": "ERP 单据已反审核 / 作废",
+}
+DIFF_KINDS: tuple[str, ...] = tuple(DIFF_KIND_LABELS.keys())
+
+INTERVALS: tuple[int, ...] = (15, 30, 60, 120, 240, 480, 720, 1440)
+# 调度器每 15 分钟巡检一次：间隔模式留 2 分钟抖动余量；固定时间点模式留 60 分钟窗口避免错过当次巡检，
+# 同时防止下午刚启用早上时间点时立刻误补发
+INTERVAL_SLACK = timedelta(minutes=2)
+DAILY_SLOT_GRACE = timedelta(minutes=60)
+
+WEEKDAYS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
+WEEKDAY_OPTIONS = [
+    {"value": 1, "label": "周一"},
+    {"value": 2, "label": "周二"},
+    {"value": 3, "label": "周三"},
+    {"value": 4, "label": "周四"},
+    {"value": 5, "label": "周五"},
+    {"value": 6, "label": "周六"},
+    {"value": 7, "label": "周日"},
+]
+
+LINK_PRESETS = [
+    {"value": "/recon", "label": "对账与关账页（/recon）"},
+    {"value": "/recon?tab=diffs", "label": "对账差异页签（/recon?tab=diffs）"},
+    {"value": "/m/todos", "label": "手机端我的待办（/m/todos）"},
+]
+
+SCENE_LABELS = {
+    "claim": "待认领差异",
+    "resolve": "待关闭差异",
+    "escalate": "超时升级 / 三级挂账",
+}
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+DEFAULT_CONFIG: dict = {
+    "enabled": False,
+    "mode": "digest",  # digest 定时汇总 / realtime 实时逐条
+    "weekdays": [1, 2, 3, 4, 5],
+    "window_enabled": True,
+    "window_start": "09:00",
+    "window_end": "18:00",
+    "outside_window_policy": "defer",  # defer 顺延至下个允许时段 / skip 跳过不发
+    "schedule_type": "daily_times",  # daily_times 每天固定时间点 / interval 固定间隔
+    "daily_times": ["09:00"],
+    "interval_minutes": 60,
+    "skip_when_empty": True,
+    "only_on_change": False,
+    "scenes": {
+        "claim": True,
+        "resolve": True,
+        "escalate": True,
+    },
+    "diff_kinds": list(DIFF_KINDS),
+    "recipient_mode": "default",  # default 按系统默认岗位 / custom 自定义岗位与人员
+    "claim_roles": ["RECON"],
+    "claim_user_ids": [],
+    "resolve_roles": ["FINANCE", "ADMIN"],
+    "resolve_user_ids": [],
+    "extra_user_ids": [],
+    "title_prefix": "【对账差异】",
+    "btn_text": "查看",
+    "link_path": "/recon",
+    "digest_max_items": 5,
+    "realtime_max_per_run": 20,
+}
+
+
+# ------------------------------------------------------------------ 辅助判定
+def is_recon_diff_todo(t: Todo) -> bool:
+    """是否为对账差异相关待办/通知（不涉及月末关账提醒 CLOSE_REMIND 或其他业务待办）。"""
+    return t.ref_type == "diff" or t.kind in ("RECON_CLAIM", "RECON_RESOLVE")
+
+
+def todo_scene(t: Todo) -> str:
+    if t.is_notice or (t.level or 1) >= 2:
+        return "escalate"
+    if t.kind == "RECON_RESOLVE":
+        return "resolve"
+    return "claim"
+
+
+def _parse_hhmm(raw: str) -> time:
+    m = _HHMM_RE.fullmatch((raw or "").strip())
+    if not m:
+        raise BizError(f"时间格式不正确：{raw}，应为 HH:MM（如 09:00）")
+    return time(int(m.group(1)), int(m.group(2)))
+
+
+def _norm_int_list(raw, *, field_label: str, min_val: int = 1, max_val: int | None = None, strict: bool = False) -> list[int]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple, set)):
+        if strict:
+            raise BizError(f"{field_label}格式不正确")
+        return []
+    out: list[int] = []
+    for item in raw:
+        try:
+            v = int(item)
+        except (TypeError, ValueError):
+            if strict:
+                raise BizError(f"{field_label}包含无效值：{item}") from None
+            continue
+        if v < min_val or (max_val is not None and v > max_val):
+            if strict:
+                raise BizError(f"{field_label}包含超出范围的值：{v}")
+            continue
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def _norm_str_list(raw, *, allowed: set[str] | tuple[str, ...], field_label: str, strict: bool = False) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple, set)):
+        if strict:
+            raise BizError(f"{field_label}格式不正确")
+        return []
+    allowed_set = set(allowed)
+    out: list[str] = []
+    for item in raw:
+        val = str(item or "").strip()
+        if not val:
+            continue
+        if val not in allowed_set:
+            if strict:
+                raise BizError(f"{field_label}包含不支持的选项：{val}")
+            continue
+        if val not in out:
+            out.append(val)
+    return out
+
+
+def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
+    """将输入配置合并默认值并规范化；strict=True 时对非法项抛出中文 BizError。"""
+    src = raw if isinstance(raw, dict) else {}
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+
+    if "enabled" in src:
+        cfg["enabled"] = bool(src["enabled"])
+
+    if "mode" in src:
+        mode = str(src["mode"] or "").strip()
+        if mode in ("digest", "realtime"):
+            cfg["mode"] = mode
+        elif strict:
+            raise BizError("推送模式只能选择定时汇总（digest）或实时逐条（realtime）")
+
+    if "weekdays" in src:
+        wds = sorted(_norm_int_list(src["weekdays"], field_label="生效星期", min_val=1, max_val=7, strict=strict))
+        cfg["weekdays"] = wds
+
+    if "window_enabled" in src:
+        cfg["window_enabled"] = bool(src["window_enabled"])
+
+    for field, label in (("window_start", "允许开始时间"), ("window_end", "允许结束时间")):
+        if field in src and src[field] is not None:
+            val = str(src[field]).strip()
+            if _HHMM_RE.fullmatch(val):
+                cfg[field] = val
+            elif strict:
+                raise BizError(f"{label}格式不正确：{val}，应为 HH:MM（如 09:00）")
+
+    if "outside_window_policy" in src:
+        pol = str(src["outside_window_policy"] or "").strip()
+        if pol in ("defer", "skip"):
+            cfg["outside_window_policy"] = pol
+        elif strict:
+            raise BizError("非允许时段策略只能选顺延发送（defer）或跳过不发（skip）")
+
+    if "schedule_type" in src:
+        st = str(src["schedule_type"] or "").strip()
+        if st in ("daily_times", "interval"):
+            cfg["schedule_type"] = st
+        elif strict:
+            raise BizError("定时调度方式只能选每天固定时间点（daily_times）或固定间隔（interval）")
+
+    if "daily_times" in src:
+        dts = src["daily_times"]
+        if isinstance(dts, str):
+            dts = [p.strip() for p in dts.split(",") if p.strip()]
+        if not isinstance(dts, (list, tuple)):
+            if strict:
+                raise BizError("每日发送时间点格式不正确")
+            dts = []
+        clean_times: list[str] = []
+        for t_str in dts:
+            s = str(t_str or "").strip()
+            if not s:
+                continue
+            if not _HHMM_RE.fullmatch(s):
+                if strict:
+                    raise BizError(f"发送时间点格式不正确：{s}，应为 HH:MM（如 09:00）")
+                continue
+            if s not in clean_times:
+                clean_times.append(s)
+        clean_times.sort()
+        if strict and len(clean_times) > 12:
+            raise BizError("每日发送时间点最多设置 12 个")
+        cfg["daily_times"] = clean_times[:12]
+
+    if "interval_minutes" in src:
+        try:
+            iv = int(src["interval_minutes"])
+        except (TypeError, ValueError):
+            if strict:
+                raise BizError("推送间隔格式不正确") from None
+            iv = DEFAULT_CONFIG["interval_minutes"]
+        if iv in INTERVALS:
+            cfg["interval_minutes"] = iv
+        elif strict:
+            raise BizError(f"推送间隔只能选 {'、'.join(str(i) for i in INTERVALS)} 分钟")
+
+    if "skip_when_empty" in src:
+        cfg["skip_when_empty"] = bool(src["skip_when_empty"])
+    if "only_on_change" in src:
+        cfg["only_on_change"] = bool(src["only_on_change"])
+
+    if "scenes" in src:
+        sc = src["scenes"]
+        if isinstance(sc, dict):
+            for k in ("claim", "resolve", "escalate"):
+                if k in sc:
+                    cfg["scenes"][k] = bool(sc[k])
+        elif strict:
+            raise BizError("触发环节配置格式不正确")
+
+    if "diff_kinds" in src:
+        cfg["diff_kinds"] = _norm_str_list(src["diff_kinds"], allowed=DIFF_KINDS, field_label="差异类型", strict=strict)
+
+    if "recipient_mode" in src:
+        rm = str(src["recipient_mode"] or "").strip()
+        if rm in ("default", "custom"):
+            cfg["recipient_mode"] = rm
+        elif strict:
+            raise BizError("接收人模式只能选系统默认（default）或自定义（custom）")
+
+    for field, label in (("claim_roles", "待认领接收岗位"), ("resolve_roles", "待关闭接收岗位")):
+        if field in src:
+            cfg[field] = _norm_str_list(src[field], allowed=set(ROLES), field_label=label, strict=strict)
+
+    for field, label in (
+        ("claim_user_ids", "待认领指定人员"),
+        ("resolve_user_ids", "待关闭指定人员"),
+        ("extra_user_ids", "额外抄送人员"),
+    ):
+        if field in src:
+            cfg[field] = _norm_int_list(src[field], field_label=label, min_val=1, strict=strict)
+
+    if "title_prefix" in src and src["title_prefix"] is not None:
+        prefix = str(src["title_prefix"]).strip()
+        if strict and len(prefix) > 20:
+            raise BizError("卡片标题前缀不能超过 20 个字")
+        cfg["title_prefix"] = prefix[:20]
+
+    if "btn_text" in src and src["btn_text"] is not None:
+        btn = str(src["btn_text"]).strip()
+        if strict and (not btn or len(btn) > 8):
+            raise BizError("卡片按钮文案须为 1~8 个字")
+        cfg["btn_text"] = (btn or "查看")[:8]
+
+    if "link_path" in src and src["link_path"] is not None:
+        lp = str(src["link_path"]).strip()
+        if strict:
+            if not lp or not lp.startswith("/") or lp.startswith("//") or len(lp) > 120:
+                raise BizError("跳转路径必须以单个 / 开头（站内路径），且不超过 120 个字符")
+        if lp.startswith("/") and not lp.startswith("//"):
+            cfg["link_path"] = lp[:120]
+
+    for field, label, lo, hi in (
+        ("digest_max_items", "汇总展示条数上限", 1, 20),
+        ("realtime_max_per_run", "实时单批推送上限", 1, 100),
+    ):
+        if field in src and src[field] is not None:
+            try:
+                val = int(src[field])
+            except (TypeError, ValueError):
+                if strict:
+                    raise BizError(f"{label}必须为整数") from None
+                val = DEFAULT_CONFIG[field]
+            if val < lo or val > hi:
+                if strict:
+                    raise BizError(f"{label}须在 {lo}~{hi} 之间")
+                val = max(lo, min(hi, val))
+            cfg[field] = val
+
+    # 严格业务组合校验
+    if strict:
+        if not cfg["weekdays"]:
+            raise BizError("请至少勾选 1 个生效星期")
+        if cfg["schedule_type"] == "daily_times" and not cfg["daily_times"]:
+            raise BizError("定时汇总选择「每天固定时间点」时，请至少设置 1 个发送时间点")
+        if cfg["enabled"]:
+            if not any(cfg["scenes"].values()):
+                raise BizError("开启推送时，请至少选择 1 个触发环节（待认领 / 待关闭 / 升级挂账）")
+            if not cfg["diff_kinds"]:
+                raise BizError("开启推送时，请至少选择 1 种差异类型")
+            if cfg["recipient_mode"] == "custom":
+                if cfg["scenes"]["claim"] and not (cfg["claim_roles"] or cfg["claim_user_ids"] or cfg["extra_user_ids"]):
+                    raise BizError("自定义接收人模式下，已启用「待认领差异」，请配置待认领接收岗位、指定人员或额外抄送人")
+                if cfg["scenes"]["resolve"] and not (cfg["resolve_roles"] or cfg["resolve_user_ids"] or cfg["extra_user_ids"]):
+                    raise BizError("自定义接收人模式下，已启用「待关闭差异」，请配置待关闭接收岗位、指定人员或额外抄送人")
+
+    return cfg
+
+
+def get_config(db: Session) -> dict:
+    """读取网页保存的对账差异消息卡配置；未配置时返回默认（关闭）。"""
+    row = db.get(SysSetting, CONFIG_KEY)
+    if row is None or not (row.value or "").strip():
+        return copy.deepcopy(DEFAULT_CONFIG)
+    try:
+        loaded = json.loads(row.value)
+    except ValueError:
+        return copy.deepcopy(DEFAULT_CONFIG)
+    return normalize_config(loaded, strict=False)
+
+
+def save_config(db: Session, user_id: int, raw: dict) -> dict:
+    """校验并保存网页配置到 sys_setting；切换为关闭或定时模式时清理遗留的顺延实时待办标记。"""
+    cfg = normalize_config(raw, strict=True)
+    # 校验自定义人员 ID 确实存在
+    all_uids = sorted(set(cfg["claim_user_ids"]) | set(cfg["resolve_user_ids"]) | set(cfg["extra_user_ids"]))
+    if all_uids:
+        existing_ids = set(db.scalars(select(User.id).where(User.id.in_(all_uids))))
+        missing = [i for i in all_uids if i not in existing_ids]
+        if missing:
+            raise BizError(f"指定的接收人不存在（ID：{', '.join(str(i) for i in missing)}）")
+
+    payload = json.dumps(cfg, ensure_ascii=False)
+    row = db.get(SysSetting, CONFIG_KEY)
+    if row is None:
+        db.add(SysSetting(key=CONFIG_KEY, value=payload, updated_by=user_id))
+    else:
+        row.value = payload
+        row.updated_by = user_id
+        row.updated_at = clock.now()
+
+    # 若已关闭或切换到定时汇总模式，清掉旧的 WAIT 顺延状态，避免切回实时模式时突然补发陈年旧卡
+    if not cfg["enabled"] or cfg["mode"] != "realtime":
+        for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT")):
+            if is_recon_diff_todo(t):
+                t.push_state = None
+    db.flush()
+    return cfg
+
+
+# ------------------------------------------------------------------ 时间窗口与定时计划
+def is_in_window(cfg: dict, dt: datetime | None = None) -> bool:
+    """判断给定时刻是否落在生效星期与允许发送时段内。"""
+    dt = dt or clock.now()
+    weekdays = cfg.get("weekdays") or []
+    if dt.isoweekday() not in weekdays:
+        return False
+    if not cfg.get("window_enabled", True):
+        return True
+    start = _parse_hhmm(cfg.get("window_start") or "09:00")
+    end = _parse_hhmm(cfg.get("window_end") or "18:00")
+    cur = time(dt.hour, dt.minute)
+    if start == end:
+        return True
+    if start < end:
+        return start <= cur <= end
+    # 支持跨夜时段（例如 22:00 ~ 06:00）
+    return cur >= start or cur <= end
+
+
+def due_digest_slot(cfg: dict, jr: JobRun | None, now: datetime | None = None) -> str | None:
+    """定时汇总是否到点：到点返回本次槽位标识（写入 job_run.last_key），否则返回 None。"""
+    now = now or clock.now()
+    if not cfg.get("enabled") or cfg.get("mode") != "digest":
+        return None
+    weekdays = set(cfg.get("weekdays") or [])
+    if not weekdays:
+        return None
+
+    stype = cfg.get("schedule_type") or "daily_times"
+    last_key = jr.last_key if jr else None
+
+    if stype == "daily_times":
+        times = cfg.get("daily_times") or []
+        if not times:
+            return None
+        # 检查昨天与今天（覆盖 23:45 → 次日 00:05 跨零点巡检），取最近一个落入 [slot, slot + 60m) 的槽位
+        candidates: list[tuple[datetime, str]] = []
+        for delta_days in (-1, 0):
+            d = now.date() + timedelta(days=delta_days)
+            if d.isoweekday() not in weekdays:
+                continue
+            for t_str in times:
+                slot_dt = datetime.combine(d, _parse_hhmm(t_str))
+                if slot_dt <= now < slot_dt + DAILY_SLOT_GRACE:
+                    candidates.append((slot_dt, f"{d.isoformat()} {t_str}"))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0])
+        _, slot_key = candidates[-1]
+        if last_key and not last_key.startswith("iv:") and last_key >= slot_key:
+            return None
+        return slot_key
+
+    # interval 模式：结合生效星期 + 可选允许时段 + 距上次推送满间隔
+    if not is_in_window(cfg, now):
+        return None
+    iv = int(cfg.get("interval_minutes") or 60)
+    if jr is None or jr.last_run_at is None:
+        return f"iv:{now.strftime('%Y-%m-%d %H:%M')}"
+    if now - jr.last_run_at >= timedelta(minutes=iv) - INTERVAL_SLACK:
+        return f"iv:{now.strftime('%Y-%m-%d %H:%M')}"
+    return None
+
+
+def next_digest_run(cfg: dict, jr: JobRun | None, now: datetime | None = None) -> datetime | None:
+    """推算下一次定时汇总推送时间，供前端状态条展示。"""
+    now = now or clock.now()
+    if not cfg.get("enabled") or cfg.get("mode") != "digest":
+        return None
+    weekdays = set(cfg.get("weekdays") or [])
+    if not weekdays:
+        return None
+
+    stype = cfg.get("schedule_type") or "daily_times"
+    last_key = jr.last_key if jr else None
+
+    if stype == "daily_times":
+        times = cfg.get("daily_times") or []
+        if not times:
+            return None
+        for offset in range(0, 8):
+            d = now.date() + timedelta(days=offset)
+            if d.isoweekday() not in weekdays:
+                continue
+            for t_str in times:
+                slot_dt = datetime.combine(d, _parse_hhmm(t_str))
+                slot_key = f"{d.isoformat()} {t_str}"
+                if last_key and not last_key.startswith("iv:") and last_key >= slot_key:
+                    continue
+                if slot_dt >= now or (slot_dt <= now < slot_dt + DAILY_SLOT_GRACE):
+                    return max(slot_dt, now) if slot_dt < now else slot_dt
+        return None
+
+    # interval 模式
+    iv = int(cfg.get("interval_minutes") or 60)
+    base = now if (jr is None or jr.last_run_at is None) else max(now, jr.last_run_at + timedelta(minutes=iv))
+    if is_in_window(cfg, base):
+        return base
+    # 找不到当前窗口时，向前搜索最近一个满足星期和允许时段开始时刻的时间点
+    start_t = _parse_hhmm(cfg.get("window_start") or "09:00") if cfg.get("window_enabled", True) else time(0, 0)
+    for offset in range(0, 8):
+        d = base.date() + timedelta(days=offset)
+        if d.isoweekday() not in weekdays:
+            continue
+        cand = datetime.combine(d, start_t)
+        if cand >= base and is_in_window(cfg, cand):
+            return cand
+    return None
+
+
+# ------------------------------------------------------------------ 实时模式判定与发送
+def todo_matches_config(db: Session, cfg: dict, t: Todo) -> bool:
+    """检查单条对账差异待办是否命中网页配置的触发环节与差异类型。"""
+    scene = todo_scene(t)
+    if not (cfg.get("scenes") or {}).get(scene, False):
+        return False
+    allowed_kinds = set(cfg.get("diff_kinds") or [])
+    if not allowed_kinds:
+        return False
+    if t.ref_type == "diff" and t.ref_id:
+        d = db.get(ReconDiff, t.ref_id)
+        if d is not None and d.kind not in allowed_kinds:
+            return False
+    return True
+
+
+def _resolve_users_by_roles_and_ids(db: Session, roles: list[str], user_ids: list[int]) -> list[User]:
+    by_id: dict[int, User] = {}
+    for r in roles:
+        for u in users_with_role(db, r):
+            by_id[u.id] = u
+    if user_ids:
+        for u in db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True))):
+            by_id[u.id] = u
+    return [by_id[k] for k in sorted(by_id)]
+
+
+def _realtime_recipients_for_group(db: Session, cfg: dict, group_todos: list[Todo]) -> list[User]:
+    rep = group_todos[0]
+    scene = todo_scene(rep)
+    extra_ids = cfg.get("extra_user_ids") or []
+    if cfg.get("recipient_mode") == "custom" and scene == "claim":
+        users = _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], list(cfg.get("claim_user_ids") or []) + list(extra_ids))
+    elif cfg.get("recipient_mode") == "custom" and scene == "resolve":
+        users = _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], list(cfg.get("resolve_user_ids") or []) + list(extra_ids))
+    else:
+        uids = list({t.user_id for t in group_todos} | set(extra_ids))
+        users = _resolve_users_by_roles_and_ids(db, [], uids)
+    # 按企微 userid 去重，过滤未绑定企微账号的人员
+    out: list[User] = []
+    seen_wx: set[str] = set()
+    for u in users:
+        if u.active and u.wecom_userid and u.wecom_userid not in seen_wx:
+            seen_wx.add(u.wecom_userid)
+            out.append(u)
+    return out
+
+
+def has_realtime_recipient(db: Session, cfg: dict, t: Todo) -> bool:
+    return bool(_realtime_recipients_for_group(db, cfg, [t]))
+
+
+def realtime_action(db: Session, t: Todo, cfg: dict | None = None, now: datetime | None = None) -> str:
+    """判定新产生的对账差异待办在实时模式下的动作：SEND / WAIT / SKIP。"""
+    cfg = cfg if cfg is not None else get_config(db)
+    if not cfg.get("enabled") or cfg.get("mode") != "realtime":
+        return "SKIP"
+    if not todo_matches_config(db, cfg, t):
+        return "SKIP"
+    if not has_realtime_recipient(db, cfg, t):
+        return "SKIP"
+    if is_in_window(cfg, now):
+        return "SEND"
+    return "WAIT" if cfg.get("outside_window_policy") == "defer" else "SKIP"
+
+
+def _card_url(link_path: str) -> str:
+    base = settings.public_url
+    path = (link_path or "/recon").strip()
+    if not path.startswith("/"):
+        path = "/" + path
+    return base + path
+
+
+def _prefixed_title(prefix: str, title: str) -> str:
+    p = (prefix or "").strip()
+    t = (title or "").strip()
+    if not p or t.startswith(p):
+        return t[:60]
+    return f"{p}{t}"[:60]
+
+
+def _send_card(client: WeComClient, userids: list[str], title: str, desc: str, url: str, btntxt: str = "查看") -> dict:
+    btn = (btntxt or "查看").strip()[:12] or "查看"
+    if btn == "查看":
+        return client.send_card(userids, title, desc, url)
+    try:
+        return client.send_card(userids, title, desc, url, btntxt=btn)
+    except TypeError:
+        return client.send_card(userids, title, desc, url)
+
+
+def _realtime_card_of(db: Session, cfg: dict, t: Todo) -> tuple[str, str]:
+    scene = todo_scene(t)
+    head = "通知" if t.is_notice else SCENE_LABELS.get(scene, "对账差异")
+    lines = [f"{head} · {t.created_at:%m-%d %H:%M}"]
+    if t.ref_type == "diff" and t.ref_id:
+        d = db.get(ReconDiff, t.ref_id)
+        if d is not None:
+            mat = db.get(Material, d.material_id) if d.material_id else None
+            ref = f"{d.erp_doc_no} 第{d.erp_line_no}行" if d.erp_doc_no else d.key
+            mat_name = f" · {mat.name}" if mat else ""
+            lines.append(f"{ref}{mat_name}（差额 {d.diff.normalize():f}）")
+    if t.due_at:
+        lines.append(f"请在 {t.due_at:%m-%d %H:%M} 前处理")
+    if (t.level or 1) >= 2:
+        lines.append("已升级")
+    if not t.is_notice:
+        lines.append("已同步企微待办，点击直接进入系统处理" if t.wecom_todo_id else "点击直接进入系统处理")
+    return _prefixed_title(cfg.get("title_prefix") or "", t.title), "\n".join(lines)[:250]
+
+
+def send_realtime_todos(
+    db: Session,
+    todos: list[Todo],
+    client: WeComClient | None = None,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict:
+    """发送一批对账差异实时消息卡（支持时段顺延、环节/类型筛选、自定义接收人、防刷屏折叠）。"""
+    stats = {"sent": 0, "failed": 0}
+    if not todos:
+        return stats
+    cfg = get_config(db)
+    now = clock.now()
+
+    if not cfg.get("enabled") or cfg.get("mode") != "realtime":
+        for t in todos:
+            t.push_state = None
+        db.flush()
+        return stats
+
+    eligible: list[Todo] = []
+    for t in todos:
+        if not t.is_notice and t.state != "OPEN":
+            t.push_state = None
+            continue
+        if not todo_matches_config(db, cfg, t):
+            t.push_state = None
+            continue
+        eligible.append(t)
+
+    if not eligible:
+        db.flush()
+        return stats
+
+    if not is_in_window(cfg, now):
+        pol = cfg.get("outside_window_policy") or "defer"
+        for t in eligible:
+            t.push_state = "WAIT" if pol == "defer" else None
+        db.flush()
+        return stats
+
+    # 按同一业务差异事项聚合，避免自定义接收人/抄送人收到重复卡片
+    groups: list[list[Todo]] = []
+    group_idx: dict[tuple, int] = {}
+    for t in eligible:
+        key = (t.kind, t.ref_type, t.ref_id, t.level, t.is_notice)
+        idx = group_idx.get(key)
+        if idx is None:
+            group_idx[key] = len(groups)
+            groups.append([t])
+        else:
+            groups[idx].append(t)
+
+    # 构建每个企微接收人的待发事项队列
+    use_per_todo = cfg.get("recipient_mode") == "default" and not (cfg.get("extra_user_ids") or [])
+    by_wx: dict[str, list[tuple[int, Todo, list[Todo]]]] = {}
+    group_has_target: dict[int, bool] = {}
+
+    for g_id, g_todos in enumerate(groups):
+        if use_per_todo:
+            matched_any = False
+            for t in g_todos:
+                u = db.get(User, t.user_id)
+                if not u or not u.active or not u.wecom_userid:
+                    t.push_state = None
+                    continue
+                matched_any = True
+                by_wx.setdefault(u.wecom_userid, []).append((g_id, t, [t]))
+            group_has_target[g_id] = matched_any
+        else:
+            recips = _realtime_recipients_for_group(db, cfg, g_todos)
+            if not recips:
+                for t in g_todos:
+                    t.push_state = None
+                group_has_target[g_id] = False
+                continue
+            group_has_target[g_id] = True
+            rep = g_todos[0]
+            for u in recips:
+                by_wx.setdefault(u.wecom_userid, []).append((g_id, rep, g_todos))
+
+    if not by_wx:
+        db.flush()
+        return stats
+
+    url = _card_url(cfg.get("link_path") or "/recon")
+    btn = cfg.get("btn_text") or "查看"
+    cap = max(1, int(cfg.get("realtime_max_per_run") or 20))
+    prefix = cfg.get("title_prefix") or ""
+
+    todo_failed: set[int] = set()
+    todo_touched: set[int] = set()
+
+    own = client is None
+    client = client or client_factory()
+    try:
+        for wx_uid, items in by_wx.items():
+            # 超过单批每人上限时：前 cap-1 条逐条发送，其余折叠成 1 条汇总卡片防刷屏
+            if len(items) > cap:
+                singles = items[: cap - 1]
+                folded = items[cap - 1 :]
+            else:
+                singles = items
+                folded = []
+
+            for _, rep, affected in singles:
+                title, desc = _realtime_card_of(db, cfg, rep)
+                for t in affected:
+                    todo_touched.add(t.id)
+                try:
+                    _send_card(client, [wx_uid], title, desc, url, btntxt=btn)
+                    stats["sent"] += 1
+                except WeComError as e:
+                    stats["failed"] += 1
+                    for t in affected:
+                        todo_failed.add(t.id)
+                    log.warning("push recon todo %s to %s failed: %s", rep.id, wx_uid, e)
+
+            if folded:
+                folded_todos = [t for _, _, aff in folded for t in aff]
+                for t in folded_todos:
+                    todo_touched.add(t.id)
+                fold_title = _prefixed_title(prefix, f"另有 {len(folded)} 条对账差异待处理")
+                preview_lines = [f"对账差异提醒 · {now:%m-%d %H:%M}"]
+                for idx, (_, rep, _) in enumerate(folded[:3], start=1):
+                    preview_lines.append(f"{idx}. {rep.title[:36]}")
+                if len(folded) > 3:
+                    preview_lines.append(f"……共 {len(folded)} 条，点击进入系统查看全部")
+                else:
+                    preview_lines.append("点击进入系统查看全部")
+                try:
+                    _send_card(client, [wx_uid], fold_title, "\n".join(preview_lines)[:250], url, btntxt=btn)
+                    stats["sent"] += 1
+                except WeComError as e:
+                    stats["failed"] += 1
+                    for t in folded_todos:
+                        todo_failed.add(t.id)
+                    log.warning("push folded recon todos to %s failed: %s", wx_uid, e)
+    finally:
+        if own:
+            client.close()
+
+    by_id = {t.id: t for t in eligible}
+    for tid in todo_touched:
+        t = by_id[tid]
+        if tid in todo_failed:
+            t.push_tries += 1
+            t.push_state = "FAIL" if t.push_tries >= MAX_TRIES else "PENDING"
+        else:
+            t.push_state = "SENT"
+
+    db.flush()
+    return stats
+
+
+def flush_deferred(
+    db: Session,
+    client: WeComClient | None = None,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict:
+    """每 15 分钟巡检：发送非时段内顺延暂存（push_state=WAIT）的对账差异消息卡。"""
+    rows = [
+        t
+        for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT").order_by(Todo.id).limit(500))
+        if is_recon_diff_todo(t)
+    ]
+    if not rows:
+        return {"sent": 0, "failed": 0, "deferred": 0}
+    cfg = get_config(db)
+    if not cfg.get("enabled") or cfg.get("mode") != "realtime":
+        for t in rows:
+            t.push_state = None
+        db.flush()
+        return {"sent": 0, "failed": 0, "cleared": len(rows)}
+    if not is_in_window(cfg):
+        return {"sent": 0, "failed": 0, "deferred": len(rows)}
+    return send_realtime_todos(db, rows, client=client, client_factory=client_factory)
+
+
+# ------------------------------------------------------------------ 定时汇总模式
+def _fmt_qty(v) -> str:
+    t = format(v.normalize(), "f")
+    return "0" if t in ("-0", "") else t
+
+
+def _diff_brief(d: ReconDiff, mat_names: dict[int, str]) -> str:
+    kname = DIFF_KIND_LABELS.get(d.kind, d.kind)
+    ref = f"{d.erp_doc_no}#{d.erp_line_no}" if d.erp_doc_no and d.erp_line_no else (d.erp_doc_no or d.key)
+    mat = mat_names.get(d.material_id, "") if d.material_id else ""
+    mat_part = f" {mat[:12]}" if mat else ""
+    return f"[{kname}] {ref}{mat_part} 差{_fmt_qty(d.diff)}"
+
+
+def _job(db: Session) -> JobRun:
+    jr = db.get(JobRun, DIGEST_JOB)
+    if jr is None:
+        jr = JobRun(name=DIGEST_JOB)
+        db.add(jr)
+    return jr
+
+
+def build_digest_payload(db: Session, cfg: dict) -> dict:
+    """按配置聚合当前未平对账差异与升级待办，生成按人合并的汇总消息卡列表（纯只读，可用于预览或发送）。"""
+    scenes = cfg.get("scenes") or {}
+    allowed_kinds = set(cfg.get("diff_kinds") or [])
+    now = clock.now()
+
+    open_diffs = list(
+        db.scalars(
+            select(ReconDiff)
+            .where(ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
+            .order_by(ReconDiff.id.desc())
+        )
+    )
+    filtered_diffs = [d for d in open_diffs if d.kind in allowed_kinds]
+    claim_diffs = [d for d in filtered_diffs if d.state == "OPEN"] if scenes.get("claim") else []
+    resolve_diffs = [d for d in filtered_diffs if d.state == "CLAIMED"] if scenes.get("resolve") else []
+
+    diff_by_id = {d.id: d for d in open_diffs}
+    escalate_todos: list[Todo] = []
+    if scenes.get("escalate"):
+        for t in db.scalars(
+            select(Todo)
+            .where(Todo.ref_type == "diff", Todo.state == "OPEN")
+            .order_by(Todo.id.desc())
+        ):
+            if not (t.is_notice or (t.level or 1) >= 2):
+                continue
+            d = diff_by_id.get(t.ref_id) if t.ref_id else None
+            if d is None or d.kind not in allowed_kinds:
+                continue
+            escalate_todos.append(t)
+
+    matched_diffs = claim_diffs + resolve_diffs
+    # 供 only_on_change 比对的确定性指纹
+    sig_obj = {
+        "diffs": sorted((d.id, d.state, _fmt_qty(d.diff), d.kind, d.owner_id or 0) for d in matched_diffs),
+        "escalates": sorted((t.id, t.user_id, t.level, t.is_notice) for t in escalate_todos),
+    }
+    signature = hashlib.sha1(json.dumps(sig_obj, separators=(",", ":")).encode()).hexdigest()[:16]
+
+    mat_ids = {d.material_id for d in filtered_diffs if d.material_id}
+    mat_names = (
+        {m.id: m.name for m in db.scalars(select(Material).where(Material.id.in_(mat_ids)))}
+        if mat_ids else {}
+    )
+
+    # 计算各类接收人
+    extra_users = _resolve_users_by_roles_and_ids(db, [], list(cfg.get("extra_user_ids") or []))
+    if cfg.get("recipient_mode") == "custom":
+        claim_pool = _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], cfg.get("claim_user_ids") or [])
+        resolve_pool = _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], cfg.get("resolve_user_ids") or [])
+    else:
+        claim_pool = users_with_role(db, "RECON") or users_with_role(db, "KEEPER")
+        resolve_pool = _resolve_users_by_roles_and_ids(db, ["FINANCE", "ADMIN"], [])
+
+    # 每个接收人聚合：claim_diffs / resolve_diffs / escalate_todos
+    per_user: dict[int, dict] = {}
+    user_cache: dict[int, User] = {}
+
+    def _slot(u: User) -> dict:
+        user_cache[u.id] = u
+        return per_user.setdefault(u.id, {"claim": [], "resolve": [], "escalate": []})
+
+    # 待认领差异
+    for d in claim_diffs:
+        targets = {u.id: u for u in claim_pool}
+        if cfg.get("recipient_mode") == "default" and d.owner_id:
+            owner = db.get(User, d.owner_id)
+            if owner and owner.active:
+                targets[owner.id] = owner
+        for u in extra_users:
+            targets[u.id] = u
+        for u in targets.values():
+            _slot(u)["claim"].append(d)
+
+    # 待关闭差异
+    for d in resolve_diffs:
+        targets = {u.id: u for u in resolve_pool}
+        if cfg.get("recipient_mode") == "default":
+            # 尊重职责分离：认领人不收到自己待关闭的提醒（除非管理员在开发模式下豁免）
+            if d.owner_id and d.owner_id in targets and not admin_bypasses_sod(targets[d.owner_id]):
+                targets.pop(d.owner_id, None)
+        for u in extra_users:
+            targets[u.id] = u
+        for u in targets.values():
+            _slot(u)["resolve"].append(d)
+
+    # 超时升级 / 三级挂账
+    for t in escalate_todos:
+        targets: dict[int, User] = {}
+        u = db.get(User, t.user_id)
+        if u and u.active:
+            targets[u.id] = u
+        for ex in extra_users:
+            targets[ex.id] = ex
+        for tu in targets.values():
+            _slot(tu)["escalate"].append(t)
+
+    # 无差异但关闭了「无差异跳过」时，仍给配置的汇总接收人发一条正常日报卡片
+    total_items = len(claim_diffs) + len(resolve_diffs) + len(escalate_todos)
+    if total_items == 0 and not cfg.get("skip_when_empty", True):
+        fallback_users: dict[int, User] = {}
+        if scenes.get("claim"):
+            for u in claim_pool:
+                fallback_users[u.id] = u
+        if scenes.get("resolve"):
+            for u in resolve_pool:
+                fallback_users[u.id] = u
+        for u in extra_users:
+            fallback_users[u.id] = u
+        for u in fallback_users.values():
+            _slot(u)
+
+    url = _card_url(cfg.get("link_path") or "/recon")
+    prefix = cfg.get("title_prefix") or ""
+    btn = cfg.get("btn_text") or "查看"
+    max_items = max(1, int(cfg.get("digest_max_items") or 5))
+
+    messages: list[dict] = []
+    unlinked: list[dict] = []
+    seen_wx: set[str] = set()
+
+    for uid in sorted(per_user):
+        u = user_cache[uid]
+        if not u.active:
+            continue
+        if not u.wecom_userid:
+            unlinked.append({"user_id": u.id, "user_name": u.name, "username": u.username})
+            continue
+        if u.wecom_userid in seen_wx:
+            continue
+        seen_wx.add(u.wecom_userid)
+
+        bucket = per_user[uid]
+        c_list: list[ReconDiff] = bucket["claim"]
+        r_list: list[ReconDiff] = bucket["resolve"]
+        e_list: list[Todo] = bucket["escalate"]
+
+        # 去重统计当前用户涉及的差异总数
+        uniq_diff_ids = {d.id for d in c_list} | {d.id for d in r_list}
+        if not uniq_diff_ids and not e_list:
+            title = _prefixed_title(prefix, f"对账正常（{now:%m-%d %H:%M} 无未平差异）")
+            desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无符合条件的未平对账差异。\n点击进入对账与关账页查看详情。"
+            diff_count = 0
+        else:
+            count_for_title = len(uniq_diff_ids) if uniq_diff_ids else len(e_list)
+            title = _prefixed_title(prefix, f"待处理对账差异汇总（共 {count_for_title} 条）")
+            parts: list[str] = []
+            if c_list:
+                parts.append(f"待认领 {len(c_list)} 条")
+            if r_list:
+                parts.append(f"待关闭 {len(r_list)} 条")
+            if e_list:
+                parts.append(f"升级督办 {len(e_list)} 条")
+            lines = [f"{' · '.join(parts)}（{now:%m-%d %H:%M}）"]
+
+            # 按待认领 → 待关闭 → 升级顺序摘录前 max_items 条
+            shown_diffs: list[ReconDiff] = []
+            seen_dids: set[int] = set()
+            for d in c_list + r_list:
+                if d.id not in seen_dids:
+                    seen_dids.add(d.id)
+                    shown_diffs.append(d)
+
+            item_lines: list[str] = []
+            for d in shown_diffs[:max_items]:
+                item_lines.append(_diff_brief(d, mat_names))
+            if len(item_lines) < max_items and e_list:
+                for t in e_list[: max_items - len(item_lines)]:
+                    item_lines.append(t.title[:40])
+
+            for idx, txt in enumerate(item_lines, start=1):
+                lines.append(f"{idx}. {txt}")
+
+            total_listed = len(shown_diffs) if shown_diffs else len(e_list)
+            if total_listed > len(item_lines):
+                lines.append(f"……另有 {total_listed - len(item_lines)} 条，点击进入系统处理")
+            else:
+                lines.append("点击直接进入系统处理")
+            desc = "\n".join(lines)[:250]
+            diff_count = count_for_title
+
+        messages.append({
+            "user_id": u.id,
+            "user_name": u.name,
+            "wecom_userid": u.wecom_userid,
+            "title": title,
+            "description": desc,
+            "url": url,
+            "btn_text": btn,
+            "diff_count": diff_count,
+            "claim_count": len(c_list),
+            "resolve_count": len(r_list),
+            "escalate_count": len(e_list),
+        })
+
+    return {
+        "matched_diffs": len(matched_diffs),
+        "claim_count": len(claim_diffs),
+        "resolve_count": len(resolve_diffs),
+        "escalate_count": len(escalate_todos),
+        "signature": signature,
+        "messages": messages,
+        "unlinked_recipients": unlinked,
+    }
+
+
+def preview_digest(db: Session, draft_config: dict | None = None) -> dict:
+    """预览当前汇总消息卡效果（不发企微、不落库；支持用前端未保存草稿预览）。"""
+    cfg = normalize_config(draft_config, strict=True) if draft_config is not None else get_config(db)
+    payload = build_digest_payload(db, cfg)
+    skip_reason = None
+    if payload["matched_diffs"] == 0 and payload["escalate_count"] == 0 and cfg.get("skip_when_empty", True):
+        skip_reason = "当前无符合条件的未平对账差异（已开启「无差异跳过」）"
+    elif not payload["messages"]:
+        skip_reason = "没有可推送的企微接收人（请检查岗位/指定人员配置及企微账号绑定）"
+    return {
+        "configured": settings.wecom_enabled,
+        "matched_diffs": payload["matched_diffs"],
+        "claim_count": payload["claim_count"],
+        "resolve_count": payload["resolve_count"],
+        "escalate_count": payload["escalate_count"],
+        "recipient_count": len(payload["messages"]),
+        "skip_reason": skip_reason,
+        "messages": payload["messages"],
+        "unlinked_recipients": payload["unlinked_recipients"],
+    }
+
+
+def send_digest(
+    db: Session,
+    *,
+    force: bool = False,
+    draft_config: dict | None = None,
+    client: WeComClient | None = None,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict | None:
+    """发送定时汇总消息卡。force=False 按网页时间计划触发；force=True 为管理员手动立即发送一次。"""
+    if not settings.wecom_enabled:
+        if force:
+            raise BizError("未配置企业微信（请先在 .env 填写 WECOM_CORP_ID、WECOM_AGENT_ID、WECOM_SECRET）")
+        return None
+
+    cfg = normalize_config(draft_config, strict=True) if draft_config is not None else get_config(db)
+    jr = _job(db)
+    now = clock.now()
+
+    slot: str | None = None
+    if not force:
+        if not cfg.get("enabled") or cfg.get("mode") != "digest":
+            return {"skipped": "未开启定时汇总推送"}
+        slot = due_digest_slot(cfg, jr, now)
+        if slot is None:
+            return {"skipped": "未到定时推送时间"}
+
+    payload = build_digest_payload(db, cfg)
+    prev_result = {}
+    if jr.last_result:
+        try:
+            prev_result = json.loads(jr.last_result) or {}
+        except ValueError:
+            prev_result = {}
+
+    total_items = payload["matched_diffs"] + payload["escalate_count"]
+    if total_items == 0 and cfg.get("skip_when_empty", True):
+        summary = {
+            "sent": 0,
+            "failed": 0,
+            "matched_diffs": 0,
+            "escalate_count": 0,
+            "recipient_count": 0,
+            "skipped": "当前无符合条件的未平对账差异",
+            "manual": force,
+            "signature": payload["signature"],
+        }
+        if not force:
+            jr.last_key = slot
+            jr.last_run_at = now
+            jr.last_result = json.dumps(summary, ensure_ascii=False)
+            db.flush()
+        return summary
+
+    if not force and cfg.get("only_on_change") and prev_result.get("signature") == payload["signature"]:
+        summary = {
+            "sent": 0,
+            "failed": 0,
+            "matched_diffs": payload["matched_diffs"],
+            "escalate_count": payload["escalate_count"],
+            "recipient_count": len(payload["messages"]),
+            "skipped": "与上次推送相比差异无变化",
+            "manual": False,
+            "signature": payload["signature"],
+        }
+        jr.last_key = slot
+        jr.last_run_at = now
+        jr.last_result = json.dumps(summary, ensure_ascii=False)
+        db.flush()
+        return summary
+
+    messages = payload["messages"]
+    if not messages:
+        summary = {
+            "sent": 0,
+            "failed": 0,
+            "matched_diffs": payload["matched_diffs"],
+            "escalate_count": payload["escalate_count"],
+            "recipient_count": 0,
+            "skipped": "没有已绑定企业微信的有效接收人",
+            "manual": force,
+            "unlinked_recipients": payload["unlinked_recipients"],
+            "signature": payload["signature"],
+        }
+        if not force:
+            jr.last_key = slot
+            jr.last_run_at = now
+            jr.last_result = json.dumps({k: v for k, v in summary.items() if k != "unlinked_recipients"}, ensure_ascii=False)
+            db.flush()
+        return summary
+
+    sent, failed = 0, 0
+    errors: list[str] = []
+    own = client is None
+    client = client or client_factory()
+    try:
+        for msg in messages:
+            try:
+                _send_card(
+                    client,
+                    [msg["wecom_userid"]],
+                    msg["title"],
+                    msg["description"],
+                    msg["url"],
+                    btntxt=msg["btn_text"],
+                )
+                sent += 1
+            except WeComError as e:
+                failed += 1
+                errors.append(f"{msg['user_name']}：{e}")
+                log.warning("send recon digest to %s failed: %s", msg["wecom_userid"], e)
+    finally:
+        if own:
+            client.close()
+
+    summary = {
+        "sent": sent,
+        "failed": failed,
+        "matched_diffs": payload["matched_diffs"],
+        "claim_count": payload["claim_count"],
+        "resolve_count": payload["resolve_count"],
+        "escalate_count": payload["escalate_count"],
+        "recipient_count": len(messages),
+        "manual": force,
+        "signature": payload["signature"],
+    }
+    # 全部发送失败时不推进定时槽位，允许当前窗口内的下一次巡检重试
+    if sent > 0 or failed == 0:
+        jr.last_run_at = now
+        if not force and slot:
+            jr.last_key = slot
+        jr.last_result = json.dumps(summary, ensure_ascii=False)
+        db.flush()
+    out = {**summary, "unlinked_recipients": payload["unlinked_recipients"]}
+    if errors:
+        out["errors"] = errors[:20]
+    return out
+
+
+def run_scheduled_jobs(
+    db: Session,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict | None:
+    """每 15 分钟调度入口：顺延实时卡片补发 + 定时汇总按点推送。"""
+    if not settings.wecom_enabled:
+        return None
+    out: dict = {}
+    deferred = flush_deferred(db, client_factory=client_factory)
+    if deferred.get("sent") or deferred.get("failed") or deferred.get("cleared") or deferred.get("deferred"):
+        out["deferred"] = deferred
+    cfg = get_config(db)
+    if cfg.get("enabled") and cfg.get("mode") == "digest":
+        out["digest"] = send_digest(db, force=False, client_factory=client_factory)
+    return out or None
+
+
+def status(db: Session) -> dict:
+    """前端「对账与关账」状态条与配置弹窗所需的完整配置、元数据与运行状态。"""
+    cfg = get_config(db)
+    row = db.get(SysSetting, CONFIG_KEY)
+    jr = db.get(JobRun, DIGEST_JOB)
+    nxt = next_digest_run(cfg, jr)
+    last_result = None
+    if jr and jr.last_result:
+        try:
+            last_result = json.loads(jr.last_result)
+        except ValueError:
+            last_result = None
+
+    wait_count = sum(
+        1
+        for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT"))
+        if is_recon_diff_todo(t)
+    )
+    open_claim = db.scalar(
+        select(func.count()).select_from(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state == "OPEN")
+    ) or 0
+    open_resolve = db.scalar(
+        select(func.count()).select_from(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state == "CLAIMED")
+    ) or 0
+
+    updated_by_name = None
+    if row and row.updated_by:
+        u = db.get(User, row.updated_by)
+        updated_by_name = u.name if u else None
+
+    return {
+        "configured": settings.wecom_enabled,
+        "public_url_configured": bool(settings.public_url),
+        "scheduler": settings.enable_scheduler,
+        "config": cfg,
+        "in_window_now": is_in_window(cfg),
+        "pending_wait_count": wait_count,
+        "open_diff_stats": {"claim": open_claim, "resolve": open_resolve, "total": open_claim + open_resolve},
+        "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
+        "last_key": jr.last_key if jr else None,
+        "last_result": last_result,
+        "next_run_at": nxt.isoformat(sep=" ", timespec="minutes") if nxt else None,
+        "updated_at": row.updated_at.isoformat(sep=" ", timespec="seconds") if row and row.updated_at else None,
+        "updated_by": updated_by_name,
+        "options": {
+            "intervals": list(INTERVALS),
+            "weekdays": WEEKDAY_OPTIONS,
+            "diff_kinds": [{"code": k, "name": v} for k, v in DIFF_KIND_LABELS.items()],
+            "roles": [{"code": k, "name": v} for k, v in ROLES.items()],
+            "link_presets": LINK_PRESETS,
+        },
+    }
