@@ -14,7 +14,7 @@ from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Material, PeriodClose,
 from ..perms import (active_delegates, admin_bypasses_sod, can_view_line, has_perm, is_admin, require_perm,
                      visible_user_ids)
 from ..security import current_user
-from ..services import disposal, doc_sync, erp as erpsvc, ledger, lineops, recon, reports, todo_sweep
+from ..services import disposal, doc_sync, erp as erpsvc, ledger, lineops, recon, reports, todo_sweep, wecom
 from ..services import requisition as reqsvc
 from ..services.k3cloud import K3Error
 from ..services.recon import KIND_NAMES
@@ -861,6 +861,50 @@ def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
 def close(period: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     pc = recon.close_period(db, user, period)
     return {"period": pc.period, "closed": pc.closed}
+
+
+@router.get("/recon/card-push/settings")
+def get_recon_card_push_settings(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """获取对账差异企业微信消息卡推送配置、运行状态与可选项。"""
+    require_perm(user, "recon:view")
+    return wecom.recon_card_status(db)
+
+
+@router.put("/recon/card-push/settings")
+def save_recon_card_push_settings(
+    body: dict = Body(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """保存对账差异企微消息卡推送配置（仅系统管理员）。只控制企微消息卡，不影响站内待办与对账逻辑。"""
+    require_perm(user, "sys:sync_settings")
+    wecom.save_recon_card_config(db, user.id, body)
+    return wecom.recon_card_status(db)
+
+
+@router.post("/recon/card-push/preview")
+def preview_recon_card_push(
+    body: dict | None = Body(default=None),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """按当前配置（或未保存草稿）预览对账差异汇总消息卡接收人与文案，不实际发送。"""
+    require_perm(user, "sys:sync_settings")
+    draft = body if isinstance(body, dict) and body else None
+    return wecom.preview_recon_card_digest(db, draft_config=draft)
+
+
+@router.post("/recon/card-push/send-now")
+def send_recon_card_push_now(
+    body: dict | None = Body(default=None),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """立即按汇总方式向企微发送一次对账差异消息卡（仅系统管理员，支持传入当前草稿或沿用已保存配置）。"""
+    require_perm(user, "sys:sync_settings")
+    draft = body if isinstance(body, dict) and body else None
+    result = wecom.send_recon_card_digest(db, force=True, draft_config=draft)
+    return {"result": result, "status": wecom.recon_card_status(db)}
 
 
 # ================================================================== 报表

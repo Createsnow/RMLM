@@ -322,12 +322,20 @@ class WeComClient:
         return self.call("POST", "/cgi-bin/todo/update", self.secret, body=body)
 
     # -- 消息（纯通知类使用自建应用文本卡片通道）--
-    def send_card(self, userids: list[str], title: str, description: str, url: str) -> dict:
+    def send_card(
+        self,
+        userids: list[str],
+        title: str,
+        description: str,
+        url: str,
+        btntxt: str = "查看",
+    ) -> dict:
+        btn = (btntxt or "查看").strip()[:12] or "查看"
         body = {
             "touser": "|".join(userids),
             "msgtype": "textcard",
             "agentid": int(self.agent_id),
-            "textcard": {"title": title[:60], "description": description[:250], "url": url, "btntxt": "查看"},
+            "textcard": {"title": title[:60], "description": description[:250], "url": url, "btntxt": btn},
         }
         data = self.call("POST", "/cgi-bin/message/send", self.secret, body=body)
         if data.get("invaliduser"):

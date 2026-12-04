@@ -6,6 +6,7 @@
 - auth.py      : 企微 OAuth 网页授权登录
 - jssdk.py     : 企微 JS-SDK 企业/应用签名（供前端 ww.register + ww.createTodo 使用）
 - push.py      : 纯通知企微消息卡片推送 + 需处理待办企微原生「待办」草稿/绑定/销项同步
+- recon_card.py: 对账差异消息卡网页配置、时段顺延与定时汇总推送
 - scope.py     : 同步范围（部门节点）读写
 - cache.py     : 部门/成员拉取与缓存表写入
 - sync.py      : 部门树/节点增量同步与已开通账号核对
@@ -19,6 +20,7 @@ from ..clearance import blockers_text, offboard_blockers, open_lines
 from . import auth as _auth
 from . import jssdk as _jssdk
 from . import push as _push
+from . import recon_card as _recon_card
 from . import sync as _sync
 from .cache import extract_emp_no
 from .client import WeComClient, make_client
@@ -62,6 +64,13 @@ from .push import (
     mark_todo_closing,
     todo_content_of,
 )
+from .recon_card import (
+    get_config as recon_card_config,
+    is_recon_diff_todo,
+    preview_digest as preview_recon_card_digest,
+    save_config as save_recon_card_config,
+    status as recon_card_status,
+)
 from .scope import save_sync_scope, sync_scope
 
 public_base = _auth.public_base
@@ -89,6 +98,30 @@ def close_pending_todos(db: Session, ids: list[int] | None = None, client: WeCom
 
 def retry_pending(db: Session) -> dict | None:
     return _push.retry_pending(db, client_factory=make_client)
+
+
+def flush_deferred_recon_cards(db: Session, client: WeComClient | None = None) -> dict:
+    return _recon_card.flush_deferred(db, client=client, client_factory=make_client)
+
+
+def send_recon_card_digest(
+    db: Session,
+    *,
+    force: bool = False,
+    draft_config: dict | None = None,
+    client: WeComClient | None = None,
+) -> dict | None:
+    return _recon_card.send_digest(
+        db,
+        force=force,
+        draft_config=draft_config,
+        client=client,
+        client_factory=make_client,
+    )
+
+
+def run_recon_card_jobs(db: Session) -> dict | None:
+    return _recon_card.run_scheduled_jobs(db, client_factory=make_client)
 
 
 def sync_depts(db: Session, client: WeComClient | None = None) -> dict:
@@ -177,8 +210,10 @@ __all__ = [
     "end_request_todos",
     "extract_emp_no",
     "fallback_push_todos",
+    "flush_deferred_recon_cards",
     "install_push_hook",
     "install_request_todo_hook",
+    "is_recon_diff_todo",
     "is_wecom_request",
     "jssdk_signature",
     "link_of",
@@ -190,12 +225,18 @@ __all__ = [
     "mark_todo_closing",
     "offboard_blockers",
     "open_lines",
+    "preview_recon_card_digest",
     "provision_members",
     "public_base",
     "push_pending",
+    "recon_card_config",
+    "recon_card_status",
     "retry_pending",
+    "run_recon_card_jobs",
     "run_sync",
+    "save_recon_card_config",
     "save_sync_scope",
+    "send_recon_card_digest",
     "sign_ticket",
     "status",
     "suggest_username",

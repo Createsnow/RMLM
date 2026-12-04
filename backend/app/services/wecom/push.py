@@ -29,6 +29,7 @@ from ...models import Todo, User
 from ..hooks import register_todo_closed_hook, register_todo_hook
 from .client import WeComClient, make_client
 from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
+from . import recon_card
 
 log = logging.getLogger("rmlm.wecom")
 
@@ -181,6 +182,25 @@ def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
     return drafts
 
 
+def _queue_card_push(db: Session, t: Todo, queue: list[int]) -> bool:
+    """将单条待办按规则排入消息卡片推送队列；对账差异待办受网页配置的开关/模式/时段约束。"""
+    if recon_card.is_recon_diff_todo(t):
+        act = recon_card.realtime_action(db, t)
+        if act == "SEND":
+            t.push_state = "PENDING"
+            queue.append(t.id)
+            return True
+        if act == "WAIT":
+            t.push_state = "WAIT"
+        return False
+    u = db.get(User, t.user_id)
+    if not u or not u.active or not u.wecom_userid:
+        return False
+    t.push_state = "PENDING"
+    queue.append(t.id)
+    return True
+
+
 def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
     """将前端 ww.createTodo 返回的 todoId 绑定到站内待办；
     - 仍为 OPEN 时：同时补发可点击直达系统页面的应用消息卡片（已发过的不重复发）；
@@ -203,10 +223,7 @@ def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
         if t.state == "OPEN":
             t.wecom_todo_state = "OPEN"
             if settings.wecom_enabled and t.push_state is None:
-                u = db.get(User, t.user_id)
-                if u and u.active and u.wecom_userid:
-                    t.push_state = "PENDING"
-                    push_queue.append(t.id)
+                if _queue_card_push(db, t, push_queue):
                     pushed += 1
         else:
             t.wecom_todo_state = "CLOSING"
@@ -225,12 +242,8 @@ def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
     for t in todos:
         if t.is_notice or t.state != "OPEN" or t.wecom_todo_id or t.push_state is not None:
             continue
-        u = db.get(User, t.user_id)
-        if not u or not u.active or not u.wecom_userid:
-            continue
-        t.push_state = "PENDING"
-        queue.append(t.id)
-        queued += 1
+        if _queue_card_push(db, t, queue):
+            queued += 1
     db.flush()
     return {"ok": True, "queued": queued}
 
@@ -241,17 +254,17 @@ def mark_pending(db: Session, t: Todo) -> None:
     - 需处理待办（is_notice=False）：
       * 来自企微客户端（UA 含 wxwork）：记入 X-WeCom-Todos，交由前端调 ww.createTodo 创建原生待办；
       * 来自普通浏览器或后台定时任务：自动兜底排入企微消息卡片队列，避免漏单。
+    - 对账差异待办的消息卡发送单独受网页配置（开关、实时/汇总模式、时段/星期等）控制。
     """
     if not settings.wecom_enabled:
+        return
+    if t.is_notice or not is_wecom_request():
+        _queue_card_push(db, t, db.info.setdefault("wecom_push", []))
         return
     u = db.get(User, t.user_id)
     if u is None or not u.wecom_userid or not u.active:
         return
-    if t.is_notice or not is_wecom_request():
-        t.push_state = "PENDING"
-        db.info.setdefault("wecom_push", []).append(t.id)
-    else:
-        db.info.setdefault("wecom_todo_created", []).append(t.id)
+    db.info.setdefault("wecom_todo_created", []).append(t.id)
 
 
 def mark_todo_closing(db: Session, todo_ids: list[int]) -> None:
@@ -296,31 +309,38 @@ def push_pending(
     stats = {"sent": 0, "failed": 0}
     if not todos:
         return stats
-    own = client is None
-    client = client or client_factory()
-    try:
-        for t in todos:
-            if not t.is_notice and t.state != "OPEN":
-                t.push_state = None
-                continue
-            u = db.get(User, t.user_id)
-            if not u or not u.wecom_userid:
-                t.push_state = None
-                continue
-            title, desc = card_of(t)
-            try:
-                client.send_card([u.wecom_userid], title, desc, link_of(t))
-                t.push_state = "SENT"
-                stats["sent"] += 1
-            except WeComError as e:
-                t.push_tries += 1
-                if t.push_tries >= MAX_TRIES:
-                    t.push_state = "FAIL"
-                stats["failed"] += 1
-                log.warning("push notice todo %s failed: %s", t.id, e)
-    finally:
-        if own:
-            client.close()
+    normal_todos = [t for t in todos if not recon_card.is_recon_diff_todo(t)]
+    recon_todos = [t for t in todos if recon_card.is_recon_diff_todo(t)]
+    if normal_todos:
+        own = client is None
+        cli = client or client_factory()
+        try:
+            for t in normal_todos:
+                if not t.is_notice and t.state != "OPEN":
+                    t.push_state = None
+                    continue
+                u = db.get(User, t.user_id)
+                if not u or not u.wecom_userid:
+                    t.push_state = None
+                    continue
+                title, desc = card_of(t)
+                try:
+                    cli.send_card([u.wecom_userid], title, desc, link_of(t))
+                    t.push_state = "SENT"
+                    stats["sent"] += 1
+                except WeComError as e:
+                    t.push_tries += 1
+                    if t.push_tries >= MAX_TRIES:
+                        t.push_state = "FAIL"
+                    stats["failed"] += 1
+                    log.warning("push notice todo %s failed: %s", t.id, e)
+        finally:
+            if own:
+                cli.close()
+    if recon_todos:
+        r_stats = recon_card.send_realtime_todos(db, recon_todos, client=client, client_factory=client_factory)
+        stats["sent"] += r_stats["sent"]
+        stats["failed"] += r_stats["failed"]
     db.flush()
     return stats
 

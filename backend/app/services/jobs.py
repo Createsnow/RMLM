@@ -31,6 +31,7 @@ def _manager_or_head(db: Session, user_id: int) -> int | None:
 STEPS = {
     "push": "企微推送补发", "doc_sync": "拉取金蝶单据", "auto_bound": "自动生成领用行", "approve": "审核提醒与升级",
     "unbound": "ERP 有单无明细", "sweep": "关闭已办完的待办", "escalate_todo": "待办升级", "locked": "结存异常锁行",
+    "recon_card": "对账差异消息卡推送",
     "recon": "每日对账", "material_sync": "金蝶物料同步", "contact_sync": "企微通讯录同步", "lab": "D02 实验结论预警",
     "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "weekly": "报废批次", "quarterly": "季度任务",
     "monthly": "关账提醒",
@@ -137,7 +138,7 @@ def _lock_abnormal(db: Session) -> int:
     return n
 
 
-def quarter_hour(db: Session) -> dict:
+def quarter_hour(db: Session, *, run_recon_card: bool = True) -> dict:
     stats: dict = {
         "push": _step(db, "push", wecom.retry_pending),
         # 拉金蝶单据；按申请号自动生成领用行（含申请晚于单据审核通过的情况）
@@ -152,6 +153,8 @@ def quarter_hour(db: Session) -> dict:
     esc = _step(db, "escalate_todo", _escalate_todos)
     stats.update(esc if "error" not in esc else {"todo_l2": esc, "todo_l3": esc})
     stats["locked"] = _step(db, "locked", _lock_abnormal)
+    if run_recon_card:
+        stats["recon_card"] = _step(db, "recon_card", wecom.run_recon_card_jobs)
     db.flush()
     return stats
 
@@ -309,9 +312,11 @@ def tick(db: Session) -> dict:
     run_daily = _due(db, "daily", today.isoformat())
     # 每天首次巡检先同步金蝶物料档案再拉单据，避免新库或当日新增物料在单据同步时全报“物料编码不存在”
     mat_res = _step(db, "material_sync", master_sync.daily_sync) if run_daily else _UNSET
-    out = {"quarter_hour": quarter_hour(db)}
+    out = {"quarter_hour": quarter_hour(db, run_recon_card=not run_daily)}
     if run_daily:
         out["daily"] = daily(db, material_sync_res=mat_res)
+        # 每日对账跑完后再执行对账差异消息卡定时任务，保证当天首次巡检若正好落在汇总时间点也能包含最新差异
+        out["quarter_hour"]["recon_card"] = _step(db, "recon_card", wecom.run_recon_card_jobs)
     y, w, _ = today.isocalendar()
     if _due(db, "weekly", f"{y}-W{w:02d}"):
         out["weekly"] = _step(db, "weekly", weekly)
