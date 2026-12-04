@@ -6,19 +6,6 @@
       <span class="grow" />
       <el-button v-if="hasPerm('recon:run')" @click="run"><el-icon><Refresh /></el-icon>立即对账</el-button>
     </div>
-    <div v-if="pushStatus" class="card push-bar">
-      <span>对账差异企微消息卡：</span>
-      <el-tag v-if="!pushStatus.configured" type="warning" size="small">未配置企微（.env）</el-tag>
-      <el-tag v-else-if="!pushStatus.config?.enabled" type="info" size="small">已关闭</el-tag>
-      <el-tag v-else-if="pushStatus.config.mode === 'digest'" type="success" size="small">定时汇总 · {{ pushScheduleText }}</el-tag>
-      <el-tag v-else type="success" size="small">实时逐条 · {{ pushWindowText }}</el-tag>
-      <el-tag v-if="pushStatus.config?.enabled && !pushStatus.scheduler" type="danger" size="small">定时任务未启动</el-tag>
-      <span v-if="pushStatus.pending_wait_count" class="muted">待顺延 {{ pushStatus.pending_wait_count }} 条</span>
-      <span v-if="pushStatus.config?.enabled && pushStatus.config.mode === 'digest' && pushStatus.next_run_at" class="muted">下次约 {{ pushStatus.next_run_at }} 后</span>
-      <span v-if="pushStatus.last_run_at" class="muted">最近汇总 {{ pushStatus.last_run_at }}</span>
-      <span class="grow" />
-      <el-button v-if="hasPerm('sys:sync_settings')" size="small" @click="pushDlg = true"><el-icon><Setting /></el-icon>消息卡推送设置</el-button>
-    </div>
     <div v-if="sum" class="kpis">
       <div class="kpi g"><div class="l">已平单据</div><div class="v">{{ sum.balanced }}</div><div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已过账单据）</div></div>
       <div class="kpi" :class="{ bad: sum.diff_docs }"><div class="l">差异单据</div><div class="v">{{ sum.diff_docs }}</div><div class="s">需认领处理{{ sum.no_doc_diffs ? ` · 另有 ${sum.no_doc_diffs} 条无单差异` : '' }}</div></div>
@@ -95,12 +82,11 @@
       </el-form>
       <template #footer><el-button type="primary" @click="resolve">提交</el-button></template>
     </el-dialog>
-    <ReconCardPushDialog v-model="pushDlg" :status="pushStatus" @saved="st => { pushStatus = st }" />
   </div>
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -108,7 +94,6 @@ import { adminBypassesSod, hasPerm, store } from '../store'
 import { dictName, dictOptions } from '../utils'
 import { useRefresh } from '../useRefresh'
 import Reversals from './Reversals.vue'
-import ReconCardPushDialog from '../components/ReconCardPushDialog.vue'
 
 const route = useRoute()
 const TABS = ['diffs', 'reversals', 'close']
@@ -121,29 +106,10 @@ const state = ref('')
 const dlg = ref(false)
 const cur = ref(null)
 const rf = reactive({ reason_code: '', method: 'BIND', ref: '', note: '' })
-const pushStatus = ref(null)
-const pushDlg = ref(false)
-function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
-const pushScheduleText = computed(() => {
-  const c = pushStatus.value?.config
-  if (!c) return ''
-  if (c.schedule_type === 'interval') {
-    const iv = `每 ${intervalText(c.interval_minutes || 60)}`
-    return c.window_enabled ? `${iv}（${c.window_start}~${c.window_end}）` : iv
-  }
-  const times = c.daily_times || []
-  return times.length ? `每日 ${times.join('、')}` : '固定时间点'
-})
-const pushWindowText = computed(() => {
-  const c = pushStatus.value?.config
-  if (!c) return ''
-  return c.window_enabled ? `${c.window_start}~${c.window_end}` : '全天'
-})
 async function load() {
   periods.value = await api.get('/api/recon/periods')
   diffs.value = await api.get(`/api/recon/diffs?state=${state.value}`)
   sum.value = await api.get('/api/recon/summary')
-  pushStatus.value = await api.get('/api/recon/card-push/settings', { silent: true })
 }
 async function run() { const r = await api.post('/api/recon/run'); ElMessage.success(`已核对 ${r.checked} 项，新增差异 ${r.opened}`); load() }
 async function claim(row) { await api.post(`/api/recon/diffs/${row.id}/claim`); load() }
@@ -152,8 +118,3 @@ async function resolve() { await api.post(`/api/recon/diffs/${cur.value.id}/reso
 async function close(p) { await ElMessageBox.confirm(`确认关闭 ${p}？关账后该月不能再录单、不能冲销。`); await api.post(`/api/recon/close/${p}`); ElMessage.success('已关账'); load() }
 useRefresh(load)
 </script>
-
-<style scoped>
-.push-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 16px; font-size: 13px; }
-.push-bar .grow { flex: 1; }
-</style>

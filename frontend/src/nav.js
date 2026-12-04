@@ -62,9 +62,10 @@ export const MODULES = [
     ]
   },
   {
-    key: 'sys', title: '系统管理', icon: 'Setting', desc: '账号、岗位与操作留痕',
+    key: 'sys', title: '系统管理', icon: 'Setting', desc: '账号、推送与操作留痕',
     items: [
       { path: '/users', name: '用户管理', icon: 'UserFilled', desc: '账号、岗位分配与直属上级', show: perms('sys:users'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
+      { path: '/recon-push', name: '对账消息卡', icon: 'Message', desc: '对账差异企微推送开关与时间', show: perms('sys:sync_settings') },
       { path: '/audit', name: '审计日志', icon: 'List', desc: '所有写操作留痕', show: perms('sys:audit') }
     ]
   }
