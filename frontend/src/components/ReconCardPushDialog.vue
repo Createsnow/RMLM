@@ -158,7 +158,7 @@
           <el-form-item label="触发环节" required>
             <div class="rcp-col">
               <el-checkbox v-model="form.scenes.claim">待认领差异（新发现对账差异，提醒对账专员 / 领料专员认领）</el-checkbox>
-              <el-checkbox v-model="form.scenes.resolve">待关闭差异（差异已认领，提醒财务 / 系统管理员复核关闭）</el-checkbox>
+              <el-checkbox v-model="form.scenes.resolve">待关闭差异（差异已认领，提醒关账复核员 / 系统管理员复核关闭）</el-checkbox>
               <el-checkbox v-model="form.scenes.escalate">超时升级与三级挂账（48 小时二级升级、3 天三级挂账督办）</el-checkbox>
             </div>
           </el-form-item>
@@ -190,7 +190,7 @@
           </el-form-item>
 
           <div v-if="form.recipient_mode === 'default'" class="rcp-hint-box">
-            待认领差异 → <b>对账专员</b>（未配置时兜底领料专员）+ 经手人；待关闭差异 → <b>财务 + 系统管理员</b>（自动避开认领人）；超时升级 → 对应上级 / 研发副总。
+            待认领差异 → <b>对账专员</b>（未配置时兜底领料专员）+ 经手人；待关闭差异 → <b>关账复核员 + 系统管理员</b>（自动避开认领人）；超时升级 → 对应上级 / 管理员。
           </div>
 
           <template v-else>
@@ -217,7 +217,7 @@
           </template>
 
           <el-form-item label="额外抄送人">
-            <el-select v-model="form.extra_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可选：追加抄送给指定人员（如主管/财务负责人）" style="width: 100%">
+            <el-select v-model="form.extra_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可选：追加抄送给指定人员（如主管 / 关账复核员）" style="width: 100%">
               <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
             </el-select>
             <div class="muted">仅对已绑定企业微信账号的启用用户发卡；不修改系统站内待办派单和岗位权限。</div>

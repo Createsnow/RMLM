@@ -39,7 +39,7 @@
         <div v-if="pickedLeaderHint && !f.manager_id" class="wx-hint">
           企微直属上级为「{{ pickedLeaderHint }}」（尚未在本系统开通），待其开通后将自动关联；也可先在此手动指定。
         </div>
-        <div class="muted">审核人按"直属上级"确定；部门负责人的直属上级请设为研发副总。</div>
+        <div class="muted">审核人按"直属上级"确定；无直属上级时按岗位兜底（管理员 → 审核员 → 系统管理员）。</div>
       </el-form-item>
       <el-form-item label="岗位角色">
         <el-checkbox-group v-model="f.roles">
@@ -56,7 +56,7 @@
           </el-tooltip>
         </el-checkbox-group>
         <div class="muted" style="line-height: 1.5; margin-top: 4px">
-          按岗定责、支持一人多岗；鼠标悬停角色名可查看岗位职责说明（直属上级自动具备下属审核权限，无需重复勾选「审核专员」）。
+          按岗定责、支持一人多岗；鼠标悬停角色名可查看岗位职责说明（直属上级自动具备下属审核权限，无需重复勾选「审核员」）。
         </div>
       </el-form-item>
       <el-form-item :label="f.id ? '重置密码' : '初始密码'">

@@ -32,8 +32,14 @@ def _add_user(username: str, name: str, roles: str, manager_id: int | None = Non
 def test_rbac_roles_and_atomic_permissions(org, ref):
     """验证 /api/roles、/api/permissions、user.perms 以及纯 KEEPER / 纯 RECON / 纯 APPROVER 的按岗权限边界。"""
     roles = {r["code"]: r for r in org.ok(org.get("admin", "/api/roles"))}
-    assert set(roles) == {"USER", "APPROVER", "KEEPER", "RECON", "FINANCE", "DEPT_HEAD", "VP", "PROJECT_VIEW", "ADMIN"}
-    assert "WAREHOUSE" not in roles
+    assert set(roles) == {"USER", "APPROVER", "KEEPER", "RECON", "FINANCE", "MANAGER", "ADMIN"}
+    assert roles["USER"]["name"] == "申请人"
+    assert roles["APPROVER"]["name"] == "审核员"
+    assert roles["FINANCE"]["name"] == "关账复核员"
+    assert roles["MANAGER"]["name"] == "管理员"
+    assert not ({"WAREHOUSE", "DEPT_HEAD", "VP", "PROJECT_VIEW"} & set(roles))
+    assert "dict:approve" in roles["MANAGER"]["perms"] and "recon:view" in roles["MANAGER"]["perms"]
+    assert "sys:users" not in roles["MANAGER"]["perms"] and "recon:close" not in roles["MANAGER"]["perms"]
     assert roles["KEEPER"]["desc"] and {"issue:return_req", "wh:receive", "wh:location"} <= set(roles["KEEPER"]["perms"])
     assert "recon:claim" not in roles["KEEPER"]["perms"]
     assert "recon:claim" in roles["RECON"]["perms"] and "issue:bind" not in roles["RECON"]["perms"]
@@ -300,3 +306,35 @@ def test_init_db_one_time_warehouse_merge_migration(org):
     init_db()
     with dbmod.SessionLocal() as db:
         assert db.get(User, uid1).role_set == {"USER"}
+
+
+def test_init_db_one_time_simplify_manager_migration(org):
+    """一次性升级迁移：存量 VP / DEPT_HEAD 平滑合并为 MANAGER，PROJECT_VIEW 清理并保留基础申请人角色。"""
+    u_vp = _add_user("legacy_vp", "存量副总", "USER,VP")
+    u_head = _add_user("legacy_head", "存量部门负责人", "USER,DEPT_HEAD")
+    u_pm = _add_user("legacy_pm", "存量项目视图", "USER,PROJECT_VIEW")
+    u_mix = _add_user("legacy_mix", "存量兼职项目视图", "USER,KEEPER,PROJECT_VIEW")
+    with dbmod.SessionLocal() as db:
+        flag = db.get(SysSetting, "migrated_role_simplify_manager_v1")
+        if flag:
+            db.delete(flag)
+            db.commit()
+    init_db()
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, u_vp).role_set == {"USER", "MANAGER"}
+        assert db.get(User, u_head).role_set == {"USER", "MANAGER"}
+        assert db.get(User, u_pm).role_set == {"USER"}
+        assert db.get(User, u_mix).role_set == {"USER", "KEEPER"}
+        # 迁移标记生效后再次启动不覆盖管理员后续手工调整
+        db.get(User, u_vp).roles = "USER"
+        db.commit()
+    init_db()
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, u_vp).role_set == {"USER"}
+
+
+def test_top_level_manager_approval_fallback_skips_subordinate(org, ref):
+    """顶层管理员（无直属上级）提交申请时，兜底路由不能落给自己的下属（即使下属也是 MANAGER）。"""
+    req = make_req(org, ref, who="vp")
+    assert req["approver"] != "负责人"
+    assert req["approver"] in ("管理员", "管理员二")

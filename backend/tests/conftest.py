@@ -1,12 +1,12 @@
 """测试使用独立的 MySQL 库（默认 rmlm_test），每个用例前清空数据。
 
 组织（全部为虚构人员）：
-    研发副总 vp
-    └─ 部门负责人 head
+    顶层管理员 vp
+    └─ 部门经理 head
        ├─ 组长 lead_a ── 组员 a1, a2
        ├─ 组长 lead_b ── 组员 b1
        └─ 领料专员 keeper
-    财务 fin、系统管理员 admin、admin2
+    关账复核员 fin、系统管理员 admin、admin2
 """
 import io
 import os
@@ -106,15 +106,15 @@ def org(api):
             db.flush()
             return u
 
-        vp = mk("vp", "副总", "USER,VP")
-        head = mk("head", "负责人", "USER,DEPT_HEAD", vp)
+        vp = mk("vp", "副总", "USER,MANAGER")
+        head = mk("head", "负责人", "USER,MANAGER", vp)
         lead_a = mk("lead_a", "组长甲", "USER", head)
         lead_b = mk("lead_b", "组长乙", "USER", head)
         a1 = mk("a1", "组员甲一", "USER", lead_a)
         a2 = mk("a2", "组员甲二", "USER", lead_a)
         b1 = mk("b1", "组员乙一", "USER", lead_b)
         keeper = mk("keeper", "领料员", "USER,KEEPER,RECON", head)
-        mk("fin", "财务", "USER,FINANCE")
+        mk("fin", "关账复核员", "USER,FINANCE")
         mk("admin", "管理员", "USER,ADMIN")
         mk("admin2", "管理员二", "USER,ADMIN")
         db.add_all([

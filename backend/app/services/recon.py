@@ -138,7 +138,7 @@ def claim(db: Session, op: User, d: ReconDiff) -> ReconDiff:
         raise BizError("该差异已平")
     d.owner_id, d.claimed_at, d.state = op.id, clock.now(), "CLAIMED"
     close_todos(db, "diff", d.id, ("RECON_CLAIM",))
-    # 蓝图表 3-7：对账专员认领、处理；关闭差异由财务 + IT 完成（认领人与关闭人不同）
+    # 蓝图表 3-7：对账专员认领、处理；关闭差异由关账复核员 + 系统管理员完成（认领人与关闭人不同）
     title = f"对账差异待关闭：{KIND_NAMES.get(d.kind, d.kind)} {d.erp_doc_no or d.key}（认领人 {op.name}）"
     closers = {u.id for role in ("FINANCE", "ADMIN") for u in users_with_role(db, role)}
     if not admin_bypasses_sod(op):
@@ -149,12 +149,12 @@ def claim(db: Session, op: User, d: ReconDiff) -> ReconDiff:
 
 
 def resolve(db: Session, op: User, d: ReconDiff, reason_code: str, method: str, ref: str | None, note: str | None) -> ReconDiff:
-    # 蓝图表 3-7 第⑤步：关闭差异由财务 + IT 完成；对账专员只负责第④步认领
+    # 蓝图表 3-7 第⑤步：关闭差异由关账复核员 + 系统管理员完成；对账专员只负责第④步认领
     require_perm(op, "recon:resolve")
     if not d.claimed_at:
         raise BizError("该差异还没有对账专员认领，请先认领处理后再关闭")
     if d.owner_id == op.id and not admin_bypasses_sod(op):
-        raise BizError("认领人不能关闭自己认领的差异，请由其他财务或 IT 关闭")
+        raise BizError("认领人不能关闭自己认领的差异，请由其他关账复核员或系统管理员关闭")
     if reason_code not in dict_codes(db, "RECON_REASON"):
         raise BizError("请选择差异原因码（不允许「其他」）")
     if method not in ("REVERSAL", "ADJUST", "BIND", "ALLOC"):
@@ -164,7 +164,7 @@ def resolve(db: Session, op: User, d: ReconDiff, reason_code: str, method: str, 
         if not doc or doc.doc_type != "TZ":
             raise BizError("ERP 侧差错须引用调整单号")
         if not doc.finance_approved:
-            raise BizError("调整单尚未经财务审核")
+            raise BizError("调整单尚未经关账复核员复核")
     if method == "REVERSAL":
         ev = db.get(Event, int(ref)) if (ref or "").isdigit() else None
         if not ev or ev.etype != "REVERSAL" or ev.status != "EFFECTIVE":

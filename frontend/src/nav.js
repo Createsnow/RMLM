@@ -10,7 +10,7 @@ const approver = () => !!(hasPerm('req:approve') || store.user?.is_manager || (s
 const manager = () => !!(hasPerm('team:unfreeze') || store.user?.is_manager)
 const perms = (...p) => () => hasPerm(...p)
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
-export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'FINANCE', 'ADMIN', 'DEPT_HEAD', 'VP', 'PROJECT_VIEW')
+export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'FINANCE', 'MANAGER', 'ADMIN')
 
 /**
  * 功能项：path 菜单地址；desc 一句话说明（侧栏第二行、工作台卡片）；show 是否可见（默认全部）；
@@ -119,13 +119,13 @@ export function quickEntries(mods = visibleModules()) {
  * mine = 当前用户在该环节要动手；paths 按顺序取第一个能打开的地址作为链接。
  */
 export const FLOW = [
-  { name: '提交申请', who: '申请岗', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
-  { name: '审核把关', who: '直属上级 / 审核岗', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: approver },
+  { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
+  { name: '审核把关', who: '直属上级 / 审核员', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: approver },
   { name: '出库开单', who: '领料专员', hint: '接单开单、绑定或退单打回', paths: ['/issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
   { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单核销', paths: ['/dispose', '/ledger'], mine: () => true },
-  { name: '对账关账', who: '对账专员 · 财务', hint: '差异认领、复核关闭、差额为 0 关账', paths: ['/recon'], mine: perms('recon:claim', 'recon:resolve', 'recon:close') }
+  { name: '对账关账', who: '对账专员 · 关账复核员', hint: '差异认领、复核关闭、差额为 0 关账', paths: ['/recon'], mine: perms('recon:claim', 'recon:resolve', 'recon:close') }
 ]
 
 export function flowSteps(mods = visibleModules()) {

@@ -171,7 +171,7 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
     if not changes:
         return False
     if period_closed(db, doc.doc_date):
-        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，请财务开调整单")
+        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，请开具调整单")
     for c in changes:
         if c[0] == "posted":
             doc.posted = c[1]

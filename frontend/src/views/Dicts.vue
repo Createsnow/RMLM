@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-head">
-      <h2>数据字典</h2><span class="sub">业务只能选、不能加；变更由系统管理员提出、研发副总批准，只能新增 / 停用 / 改名，不能删除</span>
+      <h2>数据字典</h2><span class="sub">业务只能选、不能加；变更由系统管理员提出、管理员批准，只能新增 / 停用 / 改名，不能删除</span>
       <span class="grow" />
       <el-button v-if="hasPerm('dict:propose')" type="primary" @click="dlg = true">提出变更</el-button>
     </div>
@@ -49,7 +49,7 @@
         <el-form-item v-if="f.action === 'ADD'" label="说明"><el-input v-model="f.meaning" /></el-form-item>
         <el-form-item label="原因"><el-input v-model="f.reason" /></el-form-item>
       </el-form>
-      <template #footer><el-button type="primary" @click="submit">提交研发副总批准</el-button></template>
+      <template #footer><el-button type="primary" @click="submit">提交管理员批准</el-button></template>
     </el-dialog>
   </div>
 </template>

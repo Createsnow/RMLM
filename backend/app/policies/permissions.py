@@ -29,10 +29,10 @@ PERMISSIONS: dict[str, str] = {
     # ERP 单据与基础资料域
     "erp:view": "查看 ERP 单据",
     "erp:manage": "录入/导入/同步 ERP 单据与切换过账状态",
-    "erp:finance_approve": "财务审核 ERP 调整单（TZ）",
+    "erp:finance_approve": "复核 ERP 调整单（TZ）",
     "master:view": "查看基础资料",
     "master:edit": "维护项目与物料基础资料",
-    # 对账与财务关账域
+    # 对账与关账域
     "recon:view": "查看对账差异与汇总",
     "recon:run": "执行对账",
     "recon:claim": "认领对账差异",
@@ -59,14 +59,12 @@ ALL_PERMISSIONS: frozenset[str] = frozenset(PERMISSIONS)
 
 # 标准岗位定义（code -> 名称）
 ROLES: dict[str, str] = {
-    "USER": "使用人",
-    "APPROVER": "审核专员",
+    "USER": "申请人",
+    "APPROVER": "审核员",
     "KEEPER": "领料专员",
     "RECON": "对账专员",
-    "FINANCE": "财务",
-    "DEPT_HEAD": "部门负责人",
-    "VP": "研发副总",
-    "PROJECT_VIEW": "项目视图",
+    "FINANCE": "关账复核员",
+    "MANAGER": "管理员",
     "ADMIN": "系统管理员",
 }
 
@@ -76,11 +74,9 @@ ROLE_DESC: dict[str, str] = {
     "APPROVER": "领料审核岗：审核非本人领料申请与延期、解冻账号（直属上级由汇报关系自动具备，无需重复勾选）",
     "KEEPER": "领料执行岗：开单绑定、接单防撞车、退单打回、错绑撤绑、退料分摊、报废核销、退料/报废实物收货确认、库位与基础资料维护及代录",
     "RECON": "对账专员岗：执行对账、认领差异、发起冲销与双轨抽查（小团队可与领料专员兼岗）",
-    "FINANCE": "财务关账岗：审核 ERP 调整单（TZ）、关闭已认领差异、执行月末关账、查看成本报表",
-    "DEPT_HEAD": "部门管理岗：查看台账、挂账、损耗与对账报表，承接异常升级",
-    "VP": "高层治理岗：顶层审批兜底、批准数据字典变更、接收三级挂账督办",
-    "PROJECT_VIEW": "项目管理岗：只读查看项目领用明细、结存与金额",
-    "ADMIN": "系统管理岗（IT）：账号与岗位分配、企微/金蝶同步、审计日志、冲销复核与差异关闭",
+    "FINANCE": "关账复核岗：复核 ERP 调整单（TZ）、关闭已认领差异、执行月末中台关账、查看月度清单与对账报表",
+    "MANAGER": "业务管理岗：查看全范围台账、挂账、损耗与对账报表，顶层审批兜底、批准数据字典变更、承接异常升级与三级挂账督办",
+    "ADMIN": "系统管理岗（IT）：账号与岗位分配、企微/金蝶同步、审计日志、冲销复核与差异关闭（具备全部功能权限）",
 }
 
 # 岗位 → 原子权限点映射（按岗定责核心映射表）
@@ -138,20 +134,13 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
         "report:monthly",
         "history:view",
     }),
-    "DEPT_HEAD": frozenset({
-        "recon:view",
-        "parallel:view",
-        "report:monthly",
-        "history:view",
-    }),
-    "VP": frozenset({
+    "MANAGER": frozenset({
         "recon:view",
         "parallel:view",
         "report:monthly",
         "history:view",
         "dict:approve",
     }),
-    "PROJECT_VIEW": frozenset(),
     "ADMIN": ALL_PERMISSIONS,
 }
 

@@ -418,7 +418,7 @@ def test_wecom_directory_sync_and_provision(org, ref, wx):
     assert u2["manager_id"] is None
     u1 = org.ok(org.post("admin", "/api/users", {
         "username": "E001", "name": "余振龙", "emp_no": "E001", "title": "工程高级经理",
-        "wecom_userid": "WX001", "roles": ["USER", "DEPT_HEAD"],
+        "wecom_userid": "WX001", "roles": ["USER", "MANAGER"],
     }))
     with dbmod.SessionLocal() as db:
         assert db.get(User, u2["id"]).manager_id == u1["id"]

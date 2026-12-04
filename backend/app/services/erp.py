@@ -93,7 +93,7 @@ def set_posted(db: Session, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
     require_perm(op, "erp:manage")
     if doc.posted != posted and period_closed(db, doc.doc_date):
         # 关账后该月单据不能再变（同录入、金蝶同步的口径），否则已关账月份冒出新差异
-        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请财务开调整单")
+        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请开具调整单")
     doc.posted = posted
     after_doc_change(db, doc)
     return doc
@@ -110,7 +110,7 @@ def after_doc_change(db: Session, doc: ErpDoc) -> None:
 def finance_approve(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
     require_perm(op, "erp:finance_approve")
     if doc.doc_type != "TZ":
-        raise BizError("只有调整单需要财务审核")
+        raise BizError("只有调整单需要关账复核员复核")
     doc.finance_approved, doc.finance_by = True, op.id
     close_todos(db, "erpdoc", doc.id)
     return doc

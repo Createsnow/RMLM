@@ -52,7 +52,7 @@
               <template v-if="row.state !== 'RESOLVED'">
                 <el-button v-if="!row.claimed_at && hasPerm('recon:claim')" size="small" @click="claim(row)">认领</el-button>
                 <el-button v-if="row.claimed_at && hasPerm('recon:resolve') && (row.owner_id !== store.user?.id || adminBypassesSod())" size="small" type="primary" @click="openResolve(row)">关闭差异</el-button>
-                <span v-else-if="row.claimed_at" class="muted">待财务 / IT 关闭</span>
+                <span v-else-if="row.claimed_at" class="muted">待关账复核员 / IT 关闭</span>
                 <span v-else-if="!hasPerm('recon:claim')" class="muted">待对账专员认领</span>
               </template>
               <el-tag v-else type="success" size="small">已平</el-tag>
@@ -80,7 +80,7 @@
     </el-tabs>
     <el-dialog v-model="dlg" title="关闭差异" width="520px">
       <el-alert type="info" :closable="false" style="margin-bottom: 10px"
-        title="由财务 / IT 关闭领料专员已认领的差异（认领人不能关闭自己认领的）。中台侧差错：领料专员先在明细上发起冲销（IT 复核生效），填冲销事件号；ERP 侧差错：开金蝶调整单并经财务审核，填调整单号；漏登用补登，分摊不平用重新分摊。提交后系统重算，差额为 0 才能关闭。" />
+        title="由关账复核员 / 系统管理员关闭对账专员已认领的差异（认领人不能关闭自己认领的）。中台侧差错：对账专员先在明细上发起冲销（系统管理员复核生效），填冲销事件号；ERP 侧差错：开金蝶调整单并经关账复核员复核，填调整单号；漏登用补登，分摊不平用重新分摊。提交后系统重算，差额为 0 才能关闭。" />
       <el-form label-width="90px">
         <el-form-item label="原因码" required>
           <el-select v-model="rf.reason_code" style="width: 100%"><el-option v-for="d in dictOptions('RECON_REASON')" :key="d.code" :value="d.code" :label="`${d.code} ${d.name}`" /></el-select>

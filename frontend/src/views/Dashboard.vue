@@ -175,7 +175,7 @@ const personal = computed(() => [
 ])
 const roleQuick = computed(() => quickEntries(mods.value).filter(q => q.path !== '/reqs' && q.path !== '/ledger')
   .map(q => ({ ...q, badge: badgeOf(q) })))
-/** 常用功能分两组：「我的」人人都有；「岗位功能」按角色（审核人、领料专员、财务…） */
+/** 常用功能分两组：「我的」人人都有；「岗位功能」按角色（审核员、领料专员、关账复核员…） */
 const quickGroups = computed(() => [{ title: '我的', items: personal.value }, { title: '岗位功能', items: roleQuick.value }]
   .filter(g => g.items.length))
 const flow = computed(() => flowSteps(mods.value))

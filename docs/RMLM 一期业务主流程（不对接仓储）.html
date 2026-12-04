@@ -2,11 +2,11 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
 /* VOICE work：给业务、IT 看的技术流程图，与《RMLM 总体架构》同一套视觉
-   IDEA 泳道图：6 条岗位执行泳道 + 3 条系统泳道，从提需求到月末关账一条链，并附全量 9 标准岗位清单
+   IDEA 泳道图：6 条岗位执行泳道 + 3 条系统泳道，从提需求到月末关账一条链，并附全量 7 标准岗位清单
    PICTURE 九条泳道的主流程图，绿色节点为“不接仓储”后与 v1.3 总体架构不同的步骤
    COLOUR 白底、深墨、蓝（中台）、橙（金蝶）、绿（一期不接仓储差异 / 按岗标签）
    TYPE 系统中文字体
-   LAYOUT 标题 + 一句结论 → 全宽泳道图 + 9 岗位清单 → 两栏：可以先不做 / 仍要做；手机上单栏，图横向滚动 */
+   LAYOUT 标题 + 一句结论 → 全宽泳道图 + 7 岗位清单 → 两栏：可以先不做 / 仍要做；手机上单栏，图横向滚动 */
 :root{
   --bg:#f5f7fa; --surface:#ffffff; --fg:#16202c; --muted:#5a6676; --line:#cdd5df;
   --lane:#eceff4; --accent:#1d5fbf; --accent-soft:#e4edfb; --erp:#a8620a; --erp-soft:#fbefdc;
@@ -95,11 +95,11 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
 <div class="wrap">
 <header>
   <h1>一期业务主流程（不对接仓储 · 含岗位角色）</h1>
-  <p class="lead">v1.3（2026-12-03，对应 <code>rmlm-v1</code> 分支）：<b>一期不接仓储，物料码改由本系统发“行码”（RM 开头），按岗定责 9 岗位闭环照常跑通。</b>主流程细化为 <b>6 条岗位执行泳道 + 3 个治理/监督/只读岗位</b>（与《RMLM 总体架构》v1.3 完全一致，原独立仓库岗已并入领料专员 <code>KEEPER</code>，拆分出独立对账专员 <code>RECON</code> 与审核专员 <code>APPROVER</code>，并支持生产 <code>RMLM_STRICT_SOD=1</code> 职责分离）。领料单过账后系统自动匹配申请号生成领用行并直发行码（未签收错绑可撤绑）；使用人选单号或扫行码本人签收并打印标签贴在实物上；拆分时本系统发 RM 新码并打印标签。代码已原生支持该模式，不配置 <code>WMS_BASE_URL</code> / <code>WMS_TOKEN</code> 即自动启用。</p>
+  <p class="lead">v1.3（2026-12-04，对应 <code>rmlm-v1</code> 分支）：<b>一期不接仓储，物料码改由本系统发“行码”（RM 开头），按岗定责 7 岗位闭环照常跑通。</b>主流程细化为 <b>6 条岗位执行泳道 + 1 个业务管理岗</b>（与《RMLM 总体架构》v1.3 完全一致，原独立仓库岗已并入领料专员 <code>KEEPER</code>，原部门负责人/研发副总/项目视图精简整合为业务管理岗管理员 <code>MANAGER</code>，独立出对账专员 <code>RECON</code> 与审核员 <code>APPROVER</code>，原使用人/财务岗位更名为申请人/关账复核员，并支持生产 <code>RMLM_STRICT_SOD=1</code> 职责分离）。领料单过账后系统自动匹配申请号生成领用行并直发行码（未签收错绑可撤绑）；使用人选单号或扫行码本人签收并打印标签贴在实物上；拆分时本系统发 RM 新码并打印标签。代码已原生支持该模式，不配置 <code>WMS_BASE_URL</code> / <code>WMS_TOKEN</code> 即自动启用。</p>
 </header>
 
 <section>
-  <div class="scroll"><svg id="flow" role="img" aria-label="一期业务主流程泳道图：上面六条泳道是主流程执行岗位（使用人 USER、直属上级/审核专员 APPROVER、领料专员 KEEPER、对账专员 RECON、系统管理员 ADMIN、财务 FINANCE），下面三条是系统（企业微信、RMLM 中台、金蝶 ERP），不含仓储系统"></svg></div>
+  <div class="scroll"><svg id="flow" role="img" aria-label="一期业务主流程泳道图：上面六条泳道是主流程执行岗位（申请人 USER、直属上级/审核员 APPROVER、领料专员 KEEPER、对账专员 RECON、系统管理员 ADMIN、关账复核员 FINANCE），下面三条是系统（企业微信、RMLM 中台、金蝶 ERP），不含仓储系统"></svg></div>
   <div class="legend">
     <span><i class="sw" style="background:var(--surface);border-color:var(--line)"></i>岗位人工步骤（蓝字为操作所在系统）</span>
     <span><i class="sw" style="background:var(--new-soft);border-color:var(--new)"></i>不接仓储后与 v1.3 总体架构不同的步骤</span>
@@ -109,19 +109,19 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
   </div>
   <div class="roles-box">
     <div class="roles-head">
-      <h3>主流程岗位角色清单（9 标准岗位 + 动态汇报链）</h3>
+      <h3>主流程岗位角色清单（7 标准岗位 + 动态汇报链）</h3>
       <span class="note">按岗定责、人岗分离、不写死到具体人：支持一人多岗（如小团队 <code>KEEPER + RECON</code> 兼岗）与一岗多人按任务池协同；生产开启 <code>RMLM_STRICT_SOD=1</code> 时单据级职责分离对含 <code>ADMIN</code> 在内的全部岗位生效</span>
     </div>
     <div class="roles-grid">
       <div class="rcard">
-        <div class="rcard-top"><span class="rcard-name">使用人</span><span class="rcard-code">USER</span></div>
+        <div class="rcard-top"><span class="rcard-name">申请人</span><span class="rcard-code">USER</span></div>
         <div class="rcard-post">领料申请岗（全员默认）</div>
         <div class="rcard-desc">提需求、修改重提、撤回与复制再来一单；选单号或扫行码本人签收并拍照（不许代签）、打印贴 RM 行码；登记耗用、损耗、拆分、暂存/外出、转交、退库与报废。</div>
       </div>
       <div class="rcard">
-        <div class="rcard-top"><span class="rcard-name">直属上级 / 审核专员</span><span class="rcard-code">APPROVER</span></div>
+        <div class="rcard-top"><span class="rcard-name">直属上级 / 审核员</span><span class="rcard-code">APPROVER</span></div>
         <div class="rcard-post">领料审核岗（组织汇报链 + 岗位池）</div>
-        <div class="rcard-desc">直属上级由汇报关系自动得出，<code>APPROVER</code> 形成按岗审核池（无上级兜底 <code>VP → APPROVER → ADMIN</code>）；审核非本人领料申请与延期、支持同级/上级代理审核及账号解冻。</div>
+        <div class="rcard-desc">直属上级由汇报关系自动得出，<code>APPROVER</code> 形成按岗审核池（无上级兜底 <code>MANAGER → APPROVER → ADMIN</code>）；审核非本人领料申请与延期、支持同级/上级代理审核及账号解冻。</div>
       </div>
       <div class="rcard">
         <div class="rcard-top"><span class="rcard-name">领料专员</span><span class="rcard-code">KEEPER</span></div>
@@ -134,29 +134,19 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
         <div class="rcard-desc">执行对账、认领差异池任务、发起中台侧冲销（与 IT 复核职责分离）及双轨并行期每周 20 单抽查。</div>
       </div>
       <div class="rcard">
-        <div class="rcard-top"><span class="rcard-name">系统管理员（IT）</span><span class="rcard-code">ADMIN</span></div>
-        <div class="rcard-post">系统管理岗（SoD 复核）</div>
+        <div class="rcard-top"><span class="rcard-name">系统管理员</span><span class="rcard-code">ADMIN</span></div>
+        <div class="rcard-post">系统管理岗（IT · SoD 复核）</div>
         <div class="rcard-desc">复核中台冲销（不可自发自复）、关闭已认领差异（不可自认自关）、处理结存异常锁行、账号与岗位分配、企微目录点选开通/金蝶同步与审计日志运维。</div>
       </div>
       <div class="rcard">
-        <div class="rcard-top"><span class="rcard-name">财务</span><span class="rcard-code">FINANCE</span></div>
-        <div class="rcard-post">财务关账岗（SoD 关账）</div>
-        <div class="rcard-desc">审核 ERP 调整单（TZ）、关闭已认领差异（必选原因码 C01–C06 且差额为 0）、每月 3 日前完成上月中台关账、查看成本报表。</div>
+        <div class="rcard-top"><span class="rcard-name">关账复核员</span><span class="rcard-code">FINANCE</span></div>
+        <div class="rcard-post">关账复核岗（SoD 关账）</div>
+        <div class="rcard-desc">复核 ERP 调整单（TZ）、关闭已认领差异（必选原因码 C01–C06 且差额为 0）、每月 3 日前完成上月中台关账、查看月度清单与对账报表。</div>
       </div>
       <div class="rcard gov">
-        <div class="rcard-top"><span class="rcard-name">部门负责人</span><span class="rcard-code">DEPT_HEAD</span></div>
-        <div class="rcard-post">部门管理岗（全流程监督与升级）</div>
-        <div class="rcard-desc">查看全范围领用台账、超期挂账、损耗与对账报表；承接 48 小时未处理待办的二级升级督办。</div>
-      </div>
-      <div class="rcard gov">
-        <div class="rcard-top"><span class="rcard-name">研发副总</span><span class="rcard-code">VP</span></div>
-        <div class="rcard-post">高层治理岗（兜底审批与治理）</div>
-        <div class="rcard-desc">顶层审批兜底（无直属上级或超 24 小时审核升级）、接收超 3 天未关闭的三级挂账督办、批准数据字典变更。</div>
-      </div>
-      <div class="rcard gov">
-        <div class="rcard-top"><span class="rcard-name">项目视图</span><span class="rcard-code">PROJECT_VIEW</span></div>
-        <div class="rcard-post">项目管理岗（全流程只读）</div>
-        <div class="rcard-desc">按项目只读查看领用明细、实时结存、流向记录与物料金额，不参与台账写入与审批操作。</div>
+        <div class="rcard-top"><span class="rcard-name">管理员</span><span class="rcard-code">MANAGER</span></div>
+        <div class="rcard-post">业务管理岗（治理、监督与升级）</div>
+        <div class="rcard-desc">查看全范围领用台账、超期挂账、损耗与对账报表；顶层审批兜底（无直属上级或超 24 小时审核升级）、承接 48 小时二级升级兜底、接收超 3 天未关闭的三级挂账督办、批准数据字典变更。</div>
       </div>
     </div>
   </div>
@@ -180,7 +170,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
       <li><b>“临时码”字样改为“行码”</b>行详情页显示“本系统临时码（未接仓储）”，代码注释和文档写“仅供开发、测试、演示”。一期要正式使用，须改成“一期行码”。只改文字，不改逻辑。</li>
       <li><b>码绑定率口径</b>按蓝图“条码上线前以行码计”，每条签收的行都有行码，一期这一项基本恒为 100%，只能说明行码都已生成，不能说明标签真的贴了。如需考核贴标，要另加“已打印标签”记录。</li>
       <li><b>以后接仓储怎么切</b>配上仓储接口后，新生成的行走仓储码。切换前已签收的行继续用 RM 行码到结案，拆分也仍由本系统发码。切换时还没签收的行，签收时须扫仓储码。不做历史码替换。</li>
-      <li><b>岗位配置与内控开关</b>上线前按 9 标准岗位完成人岗分配（小团队可将 <code>KEEPER + RECON</code> 兼岗配给同一人；直属上级由汇报关系自动得出，无需重复勾选 <code>APPROVER</code>）；生产环境建议开启 <code>RMLM_STRICT_SOD=1</code>，使管理员同样遵守单据级职责分离。</li>
+      <li><b>岗位配置与内控开关</b>上线前按 7 标准岗位完成人岗分配（小团队可将 <code>KEEPER + RECON</code> 兼岗配给同一人；直属上级由汇报关系自动得出，无需重复勾选 <code>APPROVER</code>）；生产环境建议开启 <code>RMLM_STRICT_SOD=1</code>，使系统管理员同样遵守单据级职责分离。</li>
     </ol>
   </div>
 </section>
@@ -206,12 +196,12 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
 
   // 泳道分两组：0–5 是主流程执行岗位，6–8 是系统（不含仓储系统）
   const LANES=[
-    {name:"使用人",code:"USER",post:"领料申请岗 · 全员默认"},
-    {name:"直属上级 / 审核专员",code:"APPROVER / VP兜底",post:"领料审核岗 · 含代理",isNew:1},
+    {name:"申请人",code:"USER",post:"领料申请岗 · 全员默认"},
+    {name:"直属上级 / 审核员",code:"APPROVER / MANAGER",post:"领料审核岗 · 含代理",isNew:1},
     {name:"领料专员",code:"KEEPER",post:"领料执行岗 · 含实物确认",isNew:1},
     {name:"对账专员",code:"RECON · 可兼 KEEPER",post:"对账专员岗",isNew:1},
-    {name:"系统管理员（IT）",code:"ADMIN",post:"系统管理岗 · SoD",isNew:1},
-    {name:"财务",code:"FINANCE",post:"财务关账岗 · SoD"},
+    {name:"系统管理员",code:"ADMIN",post:"系统管理岗 · IT · SoD",isNew:1},
+    {name:"关账复核员",code:"FINANCE",post:"关账复核岗 · SoD"},
     {name:"企业微信",sys:1},
     {name:"RMLM 中台",sys:1},
     {name:"金蝶 ERP",sys:1}

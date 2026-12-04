@@ -21,7 +21,7 @@ def _manager_or_head(db: Session, user_id: int) -> int | None:
     u = db.get(User, user_id)
     if u and u.manager_id:
         return u.manager_id
-    heads = users_with_role(db, "DEPT_HEAD") or users_with_role(db, "VP")
+    heads = users_with_role(db, "MANAGER")
     return heads[0].id if heads and heads[0].id != user_id else None
 
 
@@ -114,8 +114,8 @@ def _escalate_todos(db: Session) -> dict:
             out["todo_l2"] += 1
         if age >= timedelta(days=3) and t.escalated < 2:
             t.escalated = 2
-            for vp in users_with_role(db, "VP"):
-                notify(db, vp.id, f"【三级挂账】{t.title}", t.ref_type, t.ref_id)
+            for mgr in users_with_role(db, "MANAGER"):
+                notify(db, mgr.id, f"【三级挂账】{t.title}", t.ref_type, t.ref_id)
             out["todo_l3"] += 1
     db.flush()
     return out
@@ -198,7 +198,7 @@ def _overdue(db: Session) -> dict:
             recently_released = db.scalar(select(Freeze.id).where(
                 Freeze.user_id == holder.id, Freeze.released_at.is_not(None),
                 Freeze.released_at > now - timedelta(days=14)).limit(1))
-            # 最上级（没有直属上级的人，如研发副总）不冻结：冻结后没人能解冻（业务确认 2026-11-25）
+            # 最上级（没有直属上级的人，如顶层管理员）不冻结：冻结后没人能解冻（业务确认 2026-11-25）
             if (standard and holder.manager_id and not holder.frozen and not recently_released
                     and (today - line.due_date).days > 14 and idle_since < now - timedelta(days=14)):
                 holder.frozen = True
@@ -284,7 +284,7 @@ def quarterly(db: Session) -> dict:
 
 
 def monthly(db: Session) -> dict:
-    """每月初提醒财务：上月须在 3 日前完成中台关账。"""
+    """每月初提醒关账复核员：上月须在 3 日前完成中台关账。"""
     today = clock.today()
     prev = (today.replace(day=1) - timedelta(days=1))
     period = period_of(prev)

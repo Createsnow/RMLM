@@ -179,7 +179,7 @@ def _push_approval(db: Session, req: Requisition, approver_id: int) -> None:
         if agent != req.user_id and agent not in pushed:
             add_todo(db, agent, "APPROVE", title + "【代理】", "req", req.id, due_hours=24, dedupe=True)
             pushed.add(agent)
-    # 静态审核专员岗（按岗派单，不写死具体人；任一人审完即自动关闭同岗所有待办）
+    # 静态审核员岗（按岗派单，不写死具体人；任一人审完即自动关闭同岗所有待办）
     for ap in users_with_role(db, "APPROVER"):
         if ap.id != req.user_id and ap.id not in pushed:
             add_todo(db, ap.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)

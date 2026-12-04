@@ -53,7 +53,7 @@ def test_user_admin_and_import(org, ref):
     wb = Workbook()
     ws = wb.active
     ws.append(["序号", "岗位", "姓名", "直属上级", "账号", "角色"])
-    ws.append([1, "工程经理", "导入甲", "/", "imp_a", "DEPT_HEAD"])
+    ws.append([1, "工程经理", "导入甲", "/", "imp_a", "MANAGER"])
     ws.append([2, "工程师", "导入乙", "导入甲", "imp_b", ""])
     buf = io.BytesIO()
     wb.save(buf)
@@ -61,7 +61,7 @@ def test_user_admin_and_import(org, ref):
                    files={"file": ("u.xlsx", buf.getvalue(), "application/octet-stream")})
     assert org.ok(r)["created"] == 2
     users = {x["username"]: x for x in org.ok(org.get("admin", "/api/users"))}
-    assert users["imp_b"]["manager_name"] == "导入甲" and "DEPT_HEAD" in users["imp_a"]["roles"]
+    assert users["imp_b"]["manager_name"] == "导入甲" and "MANAGER" in users["imp_a"]["roles"]
 
 
 def test_password_change(org):

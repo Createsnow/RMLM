@@ -33,8 +33,8 @@ def main() -> None:
         db.flush()
         return u
 
-    vp = mk("demo_vp", "演示-副总", "研发副总", "USER,VP")
-    head = mk("demo_head", "演示-经理", "工程高级经理", "USER,DEPT_HEAD", vp)
+    vp = mk("demo_vp", "演示-管理员", "研发副总", "USER,MANAGER")
+    head = mk("demo_head", "演示-经理", "工程高级经理", "USER,MANAGER", vp)
     lead = mk("demo_lead", "演示-组长", "工艺开发工程师", "USER", head)
     lab = mk("demo_lab", "演示-实验室组长", "可靠性工程师", "USER", head)
     eng1 = mk("demo_eng1", "演示-工程师甲", "助理工艺工程师", "USER", lead)
@@ -42,9 +42,9 @@ def main() -> None:
     tester = mk("demo_lab1", "演示-测试员", "实验室测试员", "USER", lab)
     keeper = mk("demo_keeper", "演示-领料专员", "助理工艺工程师", "USER,KEEPER", head)
     mk("demo_recon", "演示-对账专员", "工艺计划员", "USER,RECON", head)
-    mk("demo_fin", "演示-财务", "成本会计", "USER,FINANCE")
+    mk("demo_fin", "演示-关账复核员", "成本会计", "USER,FINANCE")
     mk("demo_it", "演示-IT", "系统管理员", "USER,ADMIN")
-    mk("demo_pm", "演示-项目经理", "项目管理工程师", "USER,PROJECT_VIEW", head)
+    mk("demo_approver", "演示-审核员", "项目管理工程师", "USER,APPROVER", head)
 
     db.add_all([
         Project(code="PDJ20251101", name="1195 客户 3456F 返修方案验证", customer_code="1195"),

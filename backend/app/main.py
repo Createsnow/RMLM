@@ -84,6 +84,17 @@ def init_db() -> None:
                 if "WAREHOUSE" in u.role_set:
                     u.roles = ",".join(sorted((u.role_set - {"WAREHOUSE"}) | {"KEEPER"}))
             db.add(SysSetting(key="migrated_role_merge_warehouse_v1", value="1"))
+        if not db.get(SysSetting, "migrated_role_simplify_manager_v1"):
+            legacy_mgr = {"DEPT_HEAD", "VP"}
+            legacy_all = legacy_mgr | {"PROJECT_VIEW"}
+            for u in db.scalars(select(User)):
+                if u.role_set & legacy_all:
+                    roles = u.role_set - legacy_all
+                    if u.role_set & legacy_mgr:
+                        roles.add("MANAGER")
+                    roles.add("USER")
+                    u.roles = ",".join(sorted(roles))
+            db.add(SysSetting(key="migrated_role_simplify_manager_v1", value="1"))
         db.commit()
 
 

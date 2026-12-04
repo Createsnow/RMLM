@@ -709,7 +709,7 @@ def line_request_decide(db: Session, req: Event, op: User, approve: bool, note: 
             or op.id in active_delegates(db, approver.id)
             or has_perm(op, "req:approve")
         ):
-            raise forbid("只有持有人的直属上级（或其代理人）或审核专员可以审核")
+            raise forbid("只有持有人的直属上级（或其代理人）或审核员可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
     req.status = "EFFECTIVE" if approve else "REJECTED"
@@ -761,7 +761,7 @@ def reversal_decide(db: Session, rev: Event, op: User, approve: bool, note: str 
     line = db.get(LedgerLine, rev.line_id)
     db.refresh(line, with_for_update=True)  # 与该行上的其他动作串行，结存按最新事件算
     if approve and period_closed(db, target.created_at):
-        # 发起时还没关账、复核前财务关了账：同样不能再改该月的数，只能驳回
+        # 发起时还没关账、复核前已完成关账：同样不能再改该月的数，只能驳回
         raise BizError(f"该事件所在月份 {target.created_at:%Y-%m} 已关账，冲销不能生效，请驳回；如需更正请在本月补登")
     if approve and target.etype == "SPLIT_OUT":
         kids = list(db.scalars(select(LedgerLine).where(LedgerLine.split_event_id == target.id)))

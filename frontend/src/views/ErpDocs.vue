@@ -50,9 +50,9 @@
         <el-table-column label="状态 / 操作" width="250"><template #default="{ row }">
           <el-button v-if="hasPerm('erp:manage')" size="small" text @click="togglePosted(row)">{{ row.posted ? '改为未过账' : '标记已过账' }}</el-button>
           <template v-if="row.doc_type === 'TZ'">
-            <el-tag v-if="row.finance_approved" type="success" size="small">财务已审</el-tag>
-            <el-button v-else-if="hasPerm('erp:finance_approve')" size="small" type="primary" @click="finApprove(row)">财务审核</el-button>
-            <span v-else class="muted">待财务审核</span>
+            <el-tag v-if="row.finance_approved" type="success" size="small">复核已审</el-tag>
+            <el-button v-else-if="hasPerm('erp:finance_approve')" size="small" type="primary" @click="finApprove(row)">调整单复核</el-button>
+            <span v-else class="muted">待复核</span>
           </template>
           <template v-if="['TL','BF'].includes(row.doc_type)">
             <el-tag v-if="row.received" type="success" size="small">实物已接收</el-tag>

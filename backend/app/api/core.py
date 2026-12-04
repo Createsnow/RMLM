@@ -331,7 +331,7 @@ def _check_clearance(db: Session, u: User) -> None:
 def clearance(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """离职 / 调岗检查：名下结存必须清零。停用账号、企微通讯录同步离职人员时都会执行。"""
     u = get_or_404(db, User, uid, "账号")
-    if not (has_role(user, "ADMIN", "DEPT_HEAD", "VP") or u.manager_id == user.id or u.id == user.id):
+    if not (has_role(user, "ADMIN", "MANAGER") or u.manager_id == user.id or u.id == user.id):
         raise forbid()
     c = _clearance(db, u)
     return {"user": u.name, "clear": not c["text"], **c}
@@ -345,7 +345,7 @@ def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends
         or (has_perm(user, "team:unfreeze") and (u.id != user.id or admin_bypasses_sod(user)))
     )
     if not can_unfreeze:
-        raise forbid("冻结后由直属上级或审核专员确认解冻")
+        raise forbid("冻结后由直属上级或审核员确认解冻")
     if not u.frozen:
         raise BizError("该账号未冻结")
     u.frozen = False
@@ -359,7 +359,7 @@ def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends
 @router.post("/users/import")
 def import_users(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
     """批量建号（可选）。列：序号 | 岗位 | 姓名 | 直属上级 | 账号 | 角色(逗号分隔代码) | 企微UserID。
-    角色列为空时只开使用人；企微 UserID 可空，之后由通讯录同步按姓名自动绑定。"""
+    角色列为空时只开申请人；企微 UserID 可空，之后由通讯录同步按姓名自动绑定。"""
     require_perm(user, "sys:users")
     ws = load_workbook(file.file, read_only=True, data_only=True).active
     rows = [r for r in ws.iter_rows(min_row=2, values_only=True) if r and r[2]]
@@ -555,7 +555,7 @@ def save_location(body: LocationIn, user: User = Depends(current_user), db: Sess
     return {"id": loc.id}
 
 
-# ------------------------------------------------------------------ 字典（变更需研发副总批准）
+# ------------------------------------------------------------------ 字典（变更需管理员批准）
 @router.get("/dicts")
 def dicts(user: User = Depends(current_user), db: Session = Depends(get_db)):
     out: dict[str, list] = {}
@@ -598,8 +598,8 @@ def request_dict_change(body: DictChangeIn, user: User = Depends(current_user), 
     db.flush()
     from ..services.common import add_todo, users_with_role
 
-    for vp in users_with_role(db, "VP"):
-        add_todo(db, vp.id, "DICT_APPROVE", f"字典变更待批准：{body.dict_type} {body.action} {body.code}", "dictchange", c.id)
+    for mgr in users_with_role(db, "MANAGER"):
+        add_todo(db, mgr.id, "DICT_APPROVE", f"字典变更待批准：{body.dict_type} {body.action} {body.code}", "dictchange", c.id)
     return {"id": c.id}
 
 

@@ -7,16 +7,14 @@ from ..errors import forbid
 from ..models import User
 from .permissions import ALL_PERMISSIONS, PERMISSIONS, ROLE_DESC, ROLE_PERMS, ROLES, role_perms, roles_with_perm
 
-# 可查看业务范围内全部台账的岗位（其中项目视图、财务等为只读，写权限按原子权限点另行判断）
+# 可查看业务范围内全部台账的岗位（其中管理员、关账复核员等按原子权限点另行区分读写权限）
 ALL_SCOPE_ROLES = {
     "APPROVER",
-    "DEPT_HEAD",
-    "VP",
     "KEEPER",
     "RECON",
     "FINANCE",
+    "MANAGER",
     "ADMIN",
-    "PROJECT_VIEW",
 }
 
 

@@ -138,7 +138,7 @@ class DictItem(Base):
 
 
 class DictChange(Base):
-    """字典变更：系统管理员提出，研发副总批准后生效。只能新增、停用、改名，不能删除。"""
+    """字典变更：系统管理员提出，管理员批准后生效。只能新增、停用、改名，不能删除。"""
     __tablename__ = "dict_change"
     id: Mapped[int] = mapped_column(primary_key=True)
     dict_type: Mapped[str] = mapped_column(String(32))
