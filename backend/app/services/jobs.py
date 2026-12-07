@@ -32,6 +32,7 @@ STEPS = {
     "push": "企微推送补发", "doc_sync": "拉取金蝶单据", "auto_bound": "自动生成领用行", "approve": "审核提醒与升级",
     "unbound": "ERP 有单无明细", "sweep": "关闭已办完的待办", "escalate_todo": "待办升级", "locked": "结存异常锁行",
     "recon_card": "对账差异消息卡推送",
+    "card_policy": "消息卡策略定时推送",
     "recon": "每日对账", "material_sync": "金蝶物料同步", "contact_sync": "企微通讯录同步", "lab": "D02 实验结论预警",
     "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "weekly": "报废批次", "quarterly": "季度任务",
     "monthly": "关账提醒",
@@ -155,6 +156,7 @@ def quarter_hour(db: Session, *, run_recon_card: bool = True) -> dict:
     stats["locked"] = _step(db, "locked", _lock_abnormal)
     if run_recon_card:
         stats["recon_card"] = _step(db, "recon_card", wecom.run_recon_card_jobs)
+        stats["card_policy"] = _step(db, "card_policy", wecom.run_card_policy_jobs)
     db.flush()
     return stats
 
@@ -315,8 +317,9 @@ def tick(db: Session) -> dict:
     out = {"quarter_hour": quarter_hour(db, run_recon_card=not run_daily)}
     if run_daily:
         out["daily"] = daily(db, material_sync_res=mat_res)
-        # 每日对账跑完后再执行对账差异消息卡定时任务，保证当天首次巡检若正好落在汇总时间点也能包含最新差异
+        # 每日对账/超期巡检跑完后再执行消息卡定时汇总，保证当天首次巡检若正好落在汇总时间点也能包含最新数据
         out["quarter_hour"]["recon_card"] = _step(db, "recon_card", wecom.run_recon_card_jobs)
+        out["quarter_hour"]["card_policy"] = _step(db, "card_policy", wecom.run_card_policy_jobs)
     y, w, _ = today.isocalendar()
     if _due(db, "weekly", f"{y}-W{w:02d}"):
         out["weekly"] = _step(db, "weekly", weekly)

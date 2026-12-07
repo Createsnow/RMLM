@@ -29,7 +29,7 @@ from ...models import Todo, User
 from ..hooks import register_todo_closed_hook, register_todo_hook
 from .client import WeComClient, make_client
 from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
-from . import recon_card
+from . import policy, recon_card
 
 log = logging.getLogger("rmlm.wecom")
 
@@ -182,23 +182,16 @@ def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
     return drafts
 
 
-def _queue_card_push(db: Session, t: Todo, queue: list[int]) -> bool:
-    """将单条待办按规则排入消息卡片推送队列；对账差异待办受网页配置的开关/模式/时段约束。"""
-    if recon_card.is_recon_diff_todo(t):
-        act = recon_card.realtime_action(db, t)
-        if act == "SEND":
-            t.push_state = "PENDING"
-            queue.append(t.id)
-            return True
-        if act == "WAIT":
-            t.push_state = "WAIT"
-        return False
-    u = db.get(User, t.user_id)
-    if not u or not u.active or not u.wecom_userid:
-        return False
-    t.push_state = "PENDING"
-    queue.append(t.id)
-    return True
+def _queue_card_push(db: Session, t: Todo, queue: list[int], *, after_native_bind: bool = False) -> bool:
+    """将单条待办按统一消息卡策略排入推送队列（返回是否排入即时发送队列）。"""
+    act = policy.todo_card_action(db, t, after_native_bind=after_native_bind)
+    if act == "SEND":
+        t.push_state = "PENDING"
+        queue.append(t.id)
+        return True
+    if act == "WAIT":
+        t.push_state = "WAIT"
+    return False
 
 
 def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
@@ -223,7 +216,7 @@ def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
         if t.state == "OPEN":
             t.wecom_todo_state = "OPEN"
             if settings.wecom_enabled and t.push_state is None:
-                if _queue_card_push(db, t, push_queue):
+                if _queue_card_push(db, t, push_queue, after_native_bind=True):
                     pushed += 1
         else:
             t.wecom_todo_state = "CLOSING"
@@ -309,18 +302,34 @@ def push_pending(
     stats = {"sent": 0, "failed": 0}
     if not todos:
         return stats
-    normal_todos = [t for t in todos if not recon_card.is_recon_diff_todo(t)]
-    recon_todos = [t for t in todos if recon_card.is_recon_diff_todo(t)]
-    if normal_todos:
+    buckets: dict[str, list[Todo]] = {
+        "direct": [],
+        "recon": [],
+        "erp_alerts": [],
+        "ledger_alerts": [],
+        "ops_alerts": [],
+    }
+    for t in todos:
+        ch, _, _ = policy.classify_todo(t)
+        if ch in ("recon", "erp_alerts", "ledger_alerts", "ops_alerts"):
+            buckets[ch].append(t)
+        else:
+            buckets["direct"].append(t)
+
+    if buckets["direct"]:
+        pol = policy.get_policy(db)
         own = client is None
         cli = client or client_factory()
         try:
-            for t in normal_todos:
+            for t in buckets["direct"]:
                 if not t.is_notice and t.state != "OPEN":
                     t.push_state = None
                     continue
+                if policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
+                    t.push_state = None
+                    continue
                 u = db.get(User, t.user_id)
-                if not u or not u.wecom_userid:
+                if not u or not u.active or not u.wecom_userid:
                     t.push_state = None
                     continue
                 title, desc = card_of(t)
@@ -337,10 +346,15 @@ def push_pending(
         finally:
             if own:
                 cli.close()
-    if recon_todos:
-        r_stats = recon_card.send_realtime_todos(db, recon_todos, client=client, client_factory=client_factory)
+    if buckets["recon"]:
+        r_stats = recon_card.send_realtime_todos(db, buckets["recon"], client=client, client_factory=client_factory)
         stats["sent"] += r_stats["sent"]
         stats["failed"] += r_stats["failed"]
+    for ch in ("erp_alerts", "ledger_alerts", "ops_alerts"):
+        if buckets[ch]:
+            m_stats = policy.send_managed_realtime_todos(db, ch, buckets[ch], client=client, client_factory=client_factory)
+            stats["sent"] += m_stats["sent"]
+            stats["failed"] += m_stats["failed"]
     db.flush()
     return stats
 
@@ -488,10 +502,11 @@ def retry_pending(
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict | None:
-    """每 15 分钟补发：提交后线程未发出的纯通知消息、以及未同步完成的企微原生待办销项。"""
+    """每 15 分钟补发：先清理已被策略关闭/转汇总的历史积压队列，再补发未发出的消息卡与原生待办销项。"""
     if not settings.wecom_enabled:
         return None
     try:
+        policy.clear_suppressed_queue(db)
         push_stats = push_pending(db, client_factory=client_factory)
         close_stats = close_pending_todos(db, client_factory=client_factory)
         return {

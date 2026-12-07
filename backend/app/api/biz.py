@@ -907,6 +907,59 @@ def send_recon_card_push_now(
     return {"result": result, "status": wecom.recon_card_status(db)}
 
 
+@router.get("/wecom/card-policy")
+def get_wecom_card_policy(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """获取企业微信消息卡统一推送总控策略、各通道状态、待发队列统计与全事件目录。"""
+    require_perm(user, "sys:sync_settings")
+    return wecom.card_policy_status(db)
+
+
+@router.put("/wecom/card-policy")
+def save_wecom_card_policy(
+    body: dict = Body(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """原子保存完整企微消息卡推送策略（含对账差异与其余四大通道），并自动清理被关闭通道的积压队列。"""
+    require_perm(user, "sys:sync_settings")
+    return wecom.save_card_policy(db, user.id, body)
+
+
+@router.post("/wecom/card-policy/preview")
+def preview_wecom_card_policy(
+    body: dict = Body(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """按指定通道（recon / erp_alerts / ledger_alerts）和当前草稿预览汇总消息卡效果，不实际发送。"""
+    require_perm(user, "sys:sync_settings")
+    channel = str((body or {}).get("channel") or "").strip()
+    draft = body.get("config") if isinstance(body.get("config"), dict) and body.get("config") else None
+    return wecom.preview_card_policy_digest(db, channel, draft_config=draft)
+
+
+@router.post("/wecom/card-policy/send-now")
+def send_wecom_card_policy_now(
+    body: dict = Body(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """手动立即发送一次指定通道（recon / erp_alerts / ledger_alerts）的汇总消息卡。"""
+    require_perm(user, "sys:sync_settings")
+    channel = str((body or {}).get("channel") or "").strip()
+    draft = body.get("config") if isinstance(body.get("config"), dict) and body.get("config") else None
+    result = wecom.send_card_policy_digest(db, channel, force=True, draft_config=draft)
+    return {"result": result, "status": wecom.card_policy_status(db)}
+
+
+@router.post("/wecom/card-policy/clear-queue")
+def clear_wecom_card_policy_queue(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """一键清理已被关闭或切换为定时汇总模式的通道在 todo 表中积压的历史待发队列。"""
+    require_perm(user, "sys:sync_settings")
+    cleanup = wecom.clear_card_policy_queue(db)
+    return {"cleanup": cleanup, "status": wecom.card_policy_status(db)}
+
+
 # ================================================================== 报表
 @router.get("/reports/dashboard")
 def dashboard(user: User = Depends(current_user), db: Session = Depends(get_db)):

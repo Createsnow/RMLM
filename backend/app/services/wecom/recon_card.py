@@ -380,9 +380,9 @@ def save_config(db: Session, user_id: int, raw: dict) -> dict:
         row.updated_by = user_id
         row.updated_at = clock.now()
 
-    # 若已关闭或切换到定时汇总模式，清掉旧的 WAIT 顺延状态，避免切回实时模式时突然补发陈年旧卡
+    # 若已关闭或切换到定时汇总模式，清掉旧的 PENDING / WAIT 队列，避免切回实时模式或下次补发时发出陈年旧卡
     if not cfg["enabled"] or cfg["mode"] != "realtime":
-        for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT")):
+        for t in db.scalars(select(Todo).where(Todo.push_state.in_(("PENDING", "WAIT")))):
             if is_recon_diff_todo(t):
                 t.push_state = None
     db.flush()
@@ -590,6 +590,16 @@ def _send_card(client: WeComClient, userids: list[str], title: str, desc: str, u
         return client.send_card(userids, title, desc, url, btntxt=btn)
     except TypeError:
         return client.send_card(userids, title, desc, url)
+
+
+# 供同包 policy.py 复用的公开别名
+HHMM_RE = _HHMM_RE
+parse_hhmm = _parse_hhmm
+norm_int_list = _norm_int_list
+norm_str_list = _norm_str_list
+card_url = _card_url
+prefixed_title = _prefixed_title
+send_card_message = _send_card
 
 
 def _realtime_card_of(db: Session, cfg: dict, t: Todo) -> tuple[str, str]:

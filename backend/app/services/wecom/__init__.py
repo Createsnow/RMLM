@@ -7,6 +7,7 @@
 - jssdk.py     : 企微 JS-SDK 企业/应用签名（供前端 ww.register + ww.createTodo 使用）
 - push.py      : 纯通知企微消息卡片推送 + 需处理待办企微原生「待办」草稿/绑定/销项同步
 - recon_card.py: 对账差异消息卡网页配置、时段顺延与定时汇总推送
+- policy.py    : 统一企微消息卡总控策略（实时业务待办 / 即时通知 / ERP 异常 / 台账预警 / 运维告警）
 - scope.py     : 同步范围（部门节点）读写
 - cache.py     : 部门/成员拉取与缓存表写入
 - sync.py      : 部门树/节点增量同步与已开通账号核对
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 from ..clearance import blockers_text, offboard_blockers, open_lines
 from . import auth as _auth
 from . import jssdk as _jssdk
+from . import policy as _policy
 from . import push as _push
 from . import recon_card as _recon_card
 from . import sync as _sync
@@ -63,6 +65,14 @@ from .push import (
     mark_pending,
     mark_todo_closing,
     todo_content_of,
+)
+from .policy import (
+    classify_todo as classify_wecom_todo,
+    clear_suppressed_queue as clear_card_policy_queue,
+    full_status as card_policy_status,
+    get_policy as card_policy_config,
+    preview_channel_digest as preview_card_policy_digest,
+    save_full_policy as save_card_policy,
 )
 from .recon_card import (
     get_config as recon_card_config,
@@ -122,6 +132,32 @@ def send_recon_card_digest(
 
 def run_recon_card_jobs(db: Session) -> dict | None:
     return _recon_card.run_scheduled_jobs(db, client_factory=make_client)
+
+
+def flush_deferred_policy_cards(db: Session, client: WeComClient | None = None) -> dict:
+    return _policy.flush_deferred(db, client=client, client_factory=make_client)
+
+
+def send_card_policy_digest(
+    db: Session,
+    channel: str,
+    *,
+    force: bool = False,
+    draft_config: dict | None = None,
+    client: WeComClient | None = None,
+) -> dict | None:
+    return _policy.send_channel_digest(
+        db,
+        channel,
+        force=force,
+        draft_config=draft_config,
+        client=client,
+        client_factory=make_client,
+    )
+
+
+def run_card_policy_jobs(db: Session) -> dict | None:
+    return _policy.run_scheduled_jobs(db, client_factory=make_client)
 
 
 def sync_depts(db: Session, client: WeComClient | None = None) -> dict:
@@ -204,12 +240,17 @@ __all__ = [
     "blockers_text",
     "build_todo_drafts",
     "card_of",
+    "card_policy_config",
+    "card_policy_status",
+    "classify_wecom_todo",
+    "clear_card_policy_queue",
     "close_pending_todos",
     "daily_sync",
     "directory",
     "end_request_todos",
     "extract_emp_no",
     "fallback_push_todos",
+    "flush_deferred_policy_cards",
     "flush_deferred_recon_cards",
     "install_push_hook",
     "install_request_todo_hook",
@@ -225,6 +266,7 @@ __all__ = [
     "mark_todo_closing",
     "offboard_blockers",
     "open_lines",
+    "preview_card_policy_digest",
     "preview_recon_card_digest",
     "provision_members",
     "public_base",
@@ -232,10 +274,13 @@ __all__ = [
     "recon_card_config",
     "recon_card_status",
     "retry_pending",
+    "run_card_policy_jobs",
     "run_recon_card_jobs",
     "run_sync",
+    "save_card_policy",
     "save_recon_card_config",
     "save_sync_scope",
+    "send_card_policy_digest",
     "send_recon_card_digest",
     "sign_ticket",
     "status",
