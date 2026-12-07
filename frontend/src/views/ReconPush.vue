@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-head">
-      <h2>对账消息卡</h2>
+      <h2>消息卡</h2>
       <span class="sub">配置对账差异的企业微信消息卡开关、发送时间、触发范围、接收人与卡片样式（不影响站内待办及其他业务推送）</span>
       <span class="grow" />
       <el-button v-if="canEdit" @click="resetDefault">恢复默认</el-button>

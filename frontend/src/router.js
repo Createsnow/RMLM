@@ -41,7 +41,7 @@ const routes = [
       { path: 'master', component: v('Master'), meta: { title: '基础资料' } },
       { path: 'dicts', component: v('Dicts'), meta: { title: '数据字典' } },
       { path: 'users', component: v('Users'), meta: { title: '用户管理' } },
-      { path: 'recon-push', component: v('ReconPush'), meta: { title: '对账消息卡' } },
+      { path: 'recon-push', component: v('ReconPush'), meta: { title: '消息卡' } },
       { path: 'delegates', component: v('Delegates'), meta: { title: '代理审核' } },
       { path: 'audit', component: v('Audit'), meta: { title: '审计日志' } },
       { path: 'password', component: v('Password'), meta: { title: '修改密码' } }
