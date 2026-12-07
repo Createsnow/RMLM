@@ -17,7 +17,7 @@ def test_admin_single_account_full_workflow(api):
     with dbmod.SessionLocal() as db:
         db.execute(text("DELETE FROM users"))
         db.add(User(username="solo_admin", name="系统管理员", roles="ADMIN,USER",
-                    password_hash=hash_password(PW), must_change_pw=False))
+                    password_hash=hash_password(PW)))
         p = Project(code="PDJ-SOLO", name="单账号测试项目", customer_code="C001")
         m = Material(code="M-SOLO", name="单账号测试料", spec="1m", unit="米", unit_price=10)
         db.add_all([p, m])

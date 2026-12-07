@@ -10,13 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import clock
-from ..errors import BizError
-from ..models import LedgerLine, Material, ParallelCheck, Project, User
+from ..errors import BizError, not_found
+from ..models import LedgerLine, Material, Project, User
 from ..perms import require_perm
-from .common import qs
+from .common import kv_get, kv_list, kv_set, qs
 
 SAMPLE_SIZE = 20
 PASS_RATE = 95.0
+PARALLEL_PREFIX = "parallel:"
 
 
 def week_of(d: date) -> str:
@@ -34,11 +35,18 @@ def week_range(week: str) -> tuple[datetime, datetime]:
     return s, s + timedelta(days=7)
 
 
-def sample(db: Session, op: User, week: str | None = None) -> list[ParallelCheck]:
+def list_week(db: Session, week: str) -> list[dict]:
+    rows = kv_get(db, f"{PARALLEL_PREFIX}{week}")
+    if not isinstance(rows, list):
+        return []
+    return sorted(rows, key=lambda x: x["id"])
+
+
+def sample(db: Session, op: User, week: str | None = None) -> list[dict]:
     require_perm(op, "parallel:manage")
     week = week or week_of(clock.today())
     start, end = week_range(week)
-    have = list(db.scalars(select(ParallelCheck).where(ParallelCheck.week == week)))
+    have = list_week(db, week)
     if have:
         return have
     pool = list(db.scalars(select(LedgerLine).where(
@@ -47,45 +55,70 @@ def sample(db: Session, op: User, week: str | None = None) -> list[ParallelCheck
     if not pool:
         raise BizError(f"{week} 没有新签收的领用行，无需抽查")
     picked = random.Random(week).sample(pool, min(SAMPLE_SIZE, len(pool)))
-    rows = [ParallelCheck(week=week, line_id=l.id) for l in sorted(picked, key=lambda x: x.id)]
-    db.add_all(rows)
-    db.flush()
+    all_weeks = kv_list(db, PARALLEL_PREFIX)
+    next_id = max((int(r["id"]) for rs in all_weeks.values() if isinstance(rs, list) for r in rs), default=0) + 1
+    now_str = clock.now().isoformat(sep=" ")
+    rows = []
+    for idx, l in enumerate(sorted(picked, key=lambda x: x.id)):
+        rows.append({
+            "id": next_id + idx,
+            "week": week,
+            "line_id": l.id,
+            "result": None,
+            "note": None,
+            "checked_by": None,
+            "checked_at": None,
+            "created_at": now_str,
+        })
+    kv_set(db, f"{PARALLEL_PREFIX}{week}", rows, updated_by=op.id)
     return rows
 
 
-def mark(db: Session, op: User, pc: ParallelCheck, result: str, note: str | None) -> ParallelCheck:
+def mark(db: Session, op: User, pid: int, result: str, note: str | None) -> dict:
     require_perm(op, "parallel:manage")
     if result not in ("MATCH", "DIFF"):
         raise BizError("比对结果只能是一致或不一致")
     if result == "DIFF" and not (note or "").strip():
         raise BizError("不一致时请写明差在哪里")
-    pc.result, pc.note, pc.checked_by, pc.checked_at = result, (note or "").strip() or None, op.id, clock.now()
-    db.flush()
-    return pc
+    for week, rows in kv_list(db, PARALLEL_PREFIX).items():
+        if not isinstance(rows, list):
+            continue
+        for r in rows:
+            if r.get("id") == pid:
+                r["result"] = result
+                r["note"] = (note or "").strip() or None
+                r["checked_by"] = op.id
+                r["checked_at"] = clock.now().isoformat(sep=" ")
+                kv_set(db, f"{PARALLEL_PREFIX}{week}", rows, updated_by=op.id)
+                return r
+    raise not_found("抽查记录")
 
 
-def rows_out(db: Session, rows: list[ParallelCheck]) -> list[dict]:
+def rows_out(db: Session, rows: list[dict]) -> list[dict]:
     users = {u.id: u.name for u in db.scalars(select(User))}
     out = []
     for r in rows:
-        l = db.get(LedgerLine, r.line_id)
+        l = db.get(LedgerLine, r["line_id"])
         m, p = db.get(Material, l.material_id), db.get(Project, l.project_id)
-        out.append({"id": r.id, "week": r.week, "line_id": l.id, "code": l.code, "material": m.name,
+        out.append({"id": r["id"], "week": r["week"], "line_id": l.id, "code": l.code, "material": m.name,
                     "material_code": m.code, "qty": qs(l.qty), "unit": m.unit, "project": p.code,
                     "user": users.get(l.user_id), "signed_at": l.signed_at.isoformat(sep=" ") if l.signed_at else None,
-                    "result": r.result, "note": r.note, "checked_by": users.get(r.checked_by),
-                    "checked_at": r.checked_at.isoformat(sep=" ") if r.checked_at else None})
+                    "result": r.get("result"), "note": r.get("note"), "checked_by": users.get(r.get("checked_by")),
+                    "checked_at": r.get("checked_at")})
     return out
 
 
 def summary(db: Session) -> dict:
     weeks: dict[str, dict] = {}
-    for r in db.scalars(select(ParallelCheck).order_by(ParallelCheck.week)):
-        w = weeks.setdefault(r.week, {"week": r.week, "sampled": 0, "checked": 0, "match": 0})
-        w["sampled"] += 1
-        if r.result:
-            w["checked"] += 1
-            w["match"] += r.result == "MATCH"
+    for week, rows in sorted(kv_list(db, PARALLEL_PREFIX).items()):
+        if not isinstance(rows, list):
+            continue
+        for r in rows:
+            w = weeks.setdefault(r.get("week") or week, {"week": r.get("week") or week, "sampled": 0, "checked": 0, "match": 0})
+            w["sampled"] += 1
+            if r.get("result"):
+                w["checked"] += 1
+                w["match"] += r["result"] == "MATCH"
     out = []
     for w in weeks.values():
         w["rate"] = round(w["match"] / w["checked"] * 100, 1) if w["checked"] else None

@@ -113,9 +113,10 @@ def test_tick_step_failure_does_not_roll_back_other_steps(org, ref, monkeypatch)
 
         fails = list(db.scalars(select(Todo).where(Todo.kind == "JOB_FAIL")))
         assert fails and "自动生成领用行" in fails[0].title
-        from app.models import JobRun, Requisition
+        from app.models import Requisition
+        from app.services.common import get_job
 
-        assert db.get(JobRun, "daily").last_key == clock.today().isoformat()
+        assert get_job(db, "daily").last_key == clock.today().isoformat()
         assert db.get(Requisition, req["id"]).escalation == 1
 
 
@@ -141,7 +142,5 @@ def test_tokens_issued_before_upgrade_still_work(org):
 
     with dbmod.SessionLocal() as db:
         user = db.scalar(select(User).where(User.username == "a1"))
-        user.must_change_pw = True
-        db.commit()
         old = jwt.encode({"sub": str(user.id), "exp": int(time.time()) + 3600}, settings.jwt_secret, algorithm="HS256")
     assert org.c.get("/api/lines", headers=_h(old)).status_code == 200

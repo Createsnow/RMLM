@@ -9,10 +9,10 @@ from sqlalchemy.orm import Session
 
 from .. import clock
 from ..errors import BizError
-from ..models import DocAlloc, ErpDoc, Event, LedgerLine, PeriodClose, ReconDiff, User
+from ..models import DocAlloc, ErpDoc, Event, LedgerLine, ReconDiff, User
 from ..perms import admin_bypasses_sod, has_perm, require_perm
 from .common import D, add_todo, close_todos, dict_codes, period_of, users_with_role
-from .queries import period_closed
+from .queries import period_closed, set_period_close
 
 KIND_NAMES = {
     "LL_UNBOUND": "ERP 有单、中台无明细",
@@ -177,7 +177,7 @@ def resolve(db: Session, op: User, d: ReconDiff, reason_code: str, method: str, 
     return d
 
 
-def close_period(db: Session, op: User, period: str) -> PeriodClose:
+def close_period(db: Session, op: User, period: str) -> dict:
     require_perm(op, "recon:close")
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period or ""):
         raise BizError("关账月份格式应为 YYYY-MM，如 2026-11")
@@ -193,9 +193,7 @@ def close_period(db: Session, op: User, period: str) -> PeriodClose:
                                                                          ReconDiff.diff != 0))
     if open_cnt:
         raise BizError(f"{period} 及之前还有 {open_cnt} 条差额不为 0 的差异，账不平不能关账")
-    pc = db.get(PeriodClose, period) or PeriodClose(period=period)
-    pc.closed, pc.closed_by, pc.closed_at = True, op.id, clock.now()
-    db.add(pc)
+    pc = set_period_close(db, period, closed=True, closed_by=op.id, closed_at=clock.now())
     close_todos(db, "period", int(period.replace("-", "")))
     return pc
 

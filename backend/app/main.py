@@ -73,7 +73,7 @@ def init_db() -> None:
                     db.add(DictItem(dict_type=dtype, code=code, name=name, meaning=meaning or None, sort=i))
         if not db.scalar(select(User.id).limit(1)):
             db.add(User(username=settings.admin_username, name="系统管理员", roles="ADMIN,USER",
-                        password_hash=hash_password(settings.admin_password), must_change_pw=False))
+                        password_hash=hash_password(settings.admin_password)))
         if not db.get(SysSetting, "migrated_role_split_recon_v1"):
             for u in db.scalars(select(User).where(User.roles.like("%KEEPER%"))):
                 if "KEEPER" in u.role_set and "RECON" not in u.role_set:

@@ -9,10 +9,10 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from .. import clock
-from ..models import ErpDoc, ErpLine, Freeze, JobRun, LedgerLine, Project, Requisition, Todo, User
+from ..models import ErpDoc, ErpLine, LedgerLine, Project, Requisition, Todo, User
 from ..perms import active_delegates, default_approver
 from . import disposal, doc_sync, erp, ledger, master_sync, recon, todo_sweep, wecom
-from .common import add_todo, close_todo, notify, period_of, quarter_of, users_with_role
+from .common import add_todo, close_todo, get_job, kv_get, kv_set, notify, period_of, quarter_of, save_job, users_with_role
 
 log = logging.getLogger("rmlm.jobs")
 
@@ -197,14 +197,13 @@ def _overdue(db: Session) -> dict:
             standard = (not line.long_cycle) or line.long_cycle_lapsed
             idle_since = c.last_action_at or line.created_at
             holder = db.get(User, line.holder_id)
-            recently_released = db.scalar(select(Freeze.id).where(
-                Freeze.user_id == holder.id, Freeze.released_at.is_not(None),
-                Freeze.released_at > now - timedelta(days=14)).limit(1))
+            recently_released = bool(holder.unfrozen_at and holder.unfrozen_at > now - timedelta(days=14))
             # 最上级（没有直属上级的人，如顶层管理员）不冻结：冻结后没人能解冻（业务确认 2026-11-25）
             if (standard and holder.manager_id and not holder.frozen and not recently_released
                     and (today - line.due_date).days > 14 and idle_since < now - timedelta(days=14)):
                 holder.frozen = True
-                db.add(Freeze(user_id=holder.id, line_id=line.id, reason=f"{line.code} 超期连续 2 周无动作"))
+                holder.frozen_at = now
+                holder.freeze_reason = f"{line.code} 超期连续 2 周无动作"
                 notify(db, holder.id, f"因 {line.code} 超期连续 2 周无动作，您的新领用已被冻结", "line", line.id)
                 if holder.manager_id:
                     add_todo(db, holder.manager_id, "UNFREEZE", f"{holder.name} 已被冻结新领用，请处理后解冻",
@@ -265,12 +264,11 @@ def weekly(db: Session) -> dict:
 
 def quarterly(db: Session) -> dict:
     """新季度第一天：发起长周期在用确认（7 天内完成）；记录季初超期快照。"""
-    from ..models import OverdueSnapshot
-
     q = quarter_of(clock.today())
     lines = list(db.scalars(select(LedgerLine).where(LedgerLine.signed.is_(True), LedgerLine.voided.is_(False))))
     calcs = ledger.load(db, lines)
     n = 0
+    overdue_ids: set[int] = set(kv_get(db, f"snapshot:overdue:{q}") or [])
     for line in lines:
         c = calcs[line.id]
         if c.balance <= 0:
@@ -280,7 +278,9 @@ def quarterly(db: Session) -> dict:
                      due_at=clock.now() + timedelta(days=7), dedupe=True)
             n += 1
         if ledger.is_overdue(line, c):
-            db.add(OverdueSnapshot(quarter=q, line_id=line.id))
+            overdue_ids.add(line.id)
+    if overdue_ids:
+        kv_set(db, f"snapshot:overdue:{q}", sorted(overdue_ids))
     db.flush()
     return {"qconfirm": n}
 
@@ -299,13 +299,10 @@ def monthly(db: Session) -> dict:
 
 # ------------------------------------------------------------------ 调度入口
 def _due(db: Session, name: str, key: str) -> bool:
-    jr = db.get(JobRun, name)
-    if jr is None:
-        jr = JobRun(name=name)
-        db.add(jr)
-    if jr.last_key == key:
+    jr = get_job(db, name)
+    if jr and jr.last_key == key:
         return False
-    jr.last_key, jr.last_run_at = key, clock.now()
+    save_job(db, name, last_key=key, last_run_at=clock.now())
     return True
 
 

@@ -10,10 +10,10 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..config import settings
 from ..models import (DictItem, DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode,
-                      OverdueSnapshot, Project, ReconDiff, Requisition, Todo, User)
+                      Project, ReconDiff, Requisition, Todo, User)
 from ..perms import visible_user_ids
 from . import ledger
-from .common import D, qs, quarter_of
+from .common import D, kv_get, qs, quarter_of
 
 
 def _pct(a, b) -> float | None:
@@ -165,7 +165,7 @@ def observe(db: Session, lines: list[LedgerLine], calcs) -> dict:
     alloc = dict(db.execute(select(DocAlloc.event_id, func.sum(DocAlloc.qty)).group_by(DocAlloc.event_id)).all())
     covered = sum(1 for e in scrap_events if D(alloc.get(e.id, 0)) >= D(e.qty))
     q = quarter_of(today)
-    snap = set(db.scalars(select(OverdueSnapshot.line_id).where(OverdueSnapshot.quarter == q)))
+    snap = set(kv_get(db, f"snapshot:overdue:{q}") or [])
     by_id = {l.id: l for l in lines}
     snap = {lid for lid in snap if lid in by_id}  # 分子分母都按本人可见范围（否则组长看到的清理率被别组的行拉低）
     cleared = sum(1 for lid in snap if not ledger.is_overdue(by_id[lid], calcs[lid], today))

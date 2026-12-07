@@ -5,7 +5,7 @@
 - 按单据号对齐：没有则新建（来源 API）；已有则更新过账状态、备注和各行数量、单价、项目号；
 - 金蝶里删掉的行，镜像里数量置 0（保留历史引用），由对账发现差额；
 - 已关账月份的单据在金蝶里被改，不改镜像，派待办给领料专员和管理员；
-- 增量：按金蝶"修改日期"，水位记在 job_run（k3_docs），下次从水位往前回退 10 分钟再拉，避免漏单；
+- 增量：按金蝶"修改日期"，水位记在 sys_setting（job:k3_docs），下次从水位往前回退 10 分钟再拉，避免漏单；
 - 自动同步的开关与间隔在网页「ERP 单据 → 自动同步设置」修改（管理员），存 sys_setting；
 - 首次同步（还没有水位）和手动全量同步不拉全部历史，只拉起始日期之后修改过的单据：
   K3_SYNC_START_DATE 固定日期优先，不填为今天往前 K3_SYNC_START_MONTHS 个月（默认 3 个月）；
@@ -25,9 +25,9 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..config import settings
 from ..errors import BizError
-from ..models import ErpDoc, ErpLine, JobRun, Material, SysSetting
+from ..models import ErpDoc, ErpLine, Material, SysSetting
 from . import erp, master_sync
-from .common import D, add_todo, close_todos, users_with_role
+from .common import D, JobState, add_todo, close_todos, get_job, put_job, users_with_role
 from .queries import period_closed
 from .master_sync import make_reader
 
@@ -63,12 +63,8 @@ def start_since() -> datetime:
     return datetime.combine(_months_ago(clock.today(), max(settings.k3_sync_start_months, 0)), datetime.min.time())
 
 
-def _job(db: Session) -> JobRun:
-    jr = db.get(JobRun, JOB)
-    if jr is None:
-        jr = JobRun(name=JOB)
-        db.add(jr)
-    return jr
+def _job(db: Session) -> JobState:
+    return get_job(db, JOB) or JobState(name=JOB)
 
 
 def auto_settings(db: Session) -> dict:
@@ -95,7 +91,7 @@ def save_auto_settings(db: Session, user_id: int, enabled: bool, interval: int) 
     return auto_settings(db)
 
 
-def _next_run(jr: JobRun | None, auto: dict) -> datetime | None:
+def _next_run(jr: JobState | None, auto: dict) -> datetime | None:
     """预计下次自动同步时间（在这个时间之后的第一次巡检执行，最多再晚 15 分钟）。"""
     if not auto["enabled"]:
         return None
@@ -105,7 +101,7 @@ def _next_run(jr: JobRun | None, auto: dict) -> datetime | None:
 
 
 def status(db: Session) -> dict:
-    jr = db.get(JobRun, JOB)
+    jr = get_job(db, JOB)
     auto = auto_settings(db)
     nxt = _next_run(jr, auto)
     return {
@@ -132,7 +128,7 @@ def auto_due(db: Session) -> bool:
     auto = auto_settings(db)
     if not auto["enabled"]:
         return False
-    jr = db.get(JobRun, JOB)
+    jr = get_job(db, JOB)
     if jr is None or jr.last_run_at is None:
         return True
     return clock.now() - jr.last_run_at >= timedelta(minutes=auto["interval"]) - SLACK
@@ -263,7 +259,7 @@ def apply_docs(db: Session, rows: list[dict]) -> dict:
     return _apply_docs(db, rows)[0]
 
 
-def _advance_watermark(jr: JobRun, ok_marks: list[datetime], fail_marks: list[datetime], has_errors: bool) -> None:
+def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[datetime], has_errors: bool) -> None:
     """安全推进增量水位：无错误时推到最大修改时间；部分失败时绝不越过最早的失败单据，避免失败单被增量永久跳过。"""
     old_mark: datetime | None = None
     if jr.last_key:
@@ -317,7 +313,7 @@ def sync_docs(db: Session, full: bool = False, reader=None) -> dict:
     # 落库只存汇总计数，不存错误明细列表（避免大批量报错撑爆 TEXT 字段；错误明细已记入日志）
     summary = {k: v for k, v in stats.items() if k != "errors"}
     jr.last_result = json.dumps(summary, ensure_ascii=False)
-    db.flush()
+    put_job(db, jr)
     return stats
 
 

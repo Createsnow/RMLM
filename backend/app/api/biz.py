@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..db import get_db
 from ..errors import BizError, forbid
-from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Material, PeriodClose, Project, ReconDiff, Requisition,
+from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Material, Project, ReconDiff, Requisition,
                       ScrapBatch, User)
 from ..perms import (active_delegates, admin_bypasses_sod, can_view_line, has_perm, is_admin, require_perm,
                      visible_user_ids)
@@ -17,6 +17,7 @@ from ..security import current_user
 from ..services import disposal, doc_sync, erp as erpsvc, ledger, lineops, recon, reports, todo_sweep, wecom
 from ..services import requisition as reqsvc
 from ..services.k3cloud import K3Error
+from ..services.queries import list_period_closes
 from ..services.recon import KIND_NAMES
 from .serial import check_photos, erp_doc_out, get_or_404, line_out, req_out, s
 
@@ -839,7 +840,7 @@ def recon_summary(period: str = "", user: User = Depends(current_user), db: Sess
 
 @router.get("/recon/periods")
 def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = {p.period: p for p in db.scalars(select(PeriodClose))}
+    rows = list_period_closes(db)
     diff_periods = set(db.scalars(select(ReconDiff.period).distinct()))
     cur = clock.today()
     months = set(diff_periods) | set(rows)
@@ -852,7 +853,7 @@ def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
     for p in sorted(months, reverse=True):
         open_cnt = len([d for d in db.scalars(select(ReconDiff).where(ReconDiff.period == p, ReconDiff.diff != 0))])
         pc = rows.get(p)
-        out.append({"period": p, "closed": bool(pc and pc.closed), "closed_at": s(pc.closed_at) if pc else None,
+        out.append({"period": p, "closed": bool(pc and pc.get("closed")), "closed_at": pc.get("closed_at") if pc else None,
                     "open_diffs": open_cnt})
     return out
 
@@ -860,7 +861,7 @@ def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
 @router.post("/recon/close/{period}")
 def close(period: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     pc = recon.close_period(db, user, period)
-    return {"period": pc.period, "closed": pc.closed}
+    return {"period": pc["period"], "closed": pc["closed"]}
 
 
 @router.get("/recon/card-push/settings")
@@ -1027,12 +1028,11 @@ def history_check(batch: str = "", user: User = Depends(current_user), db: Sessi
 # ================================================================== 双轨抽查
 @router.get("/parallel")
 def parallel_list(week: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    from ..models import ParallelCheck
     from ..services import parallel
 
     require_perm(user, "parallel:view")
     week = week or parallel.week_of(clock.today())
-    rows = list(db.scalars(select(ParallelCheck).where(ParallelCheck.week == week).order_by(ParallelCheck.id)))
+    rows = parallel.list_week(db, week)
     return {"week": week, "rows": parallel.rows_out(db, rows), "summary": parallel.summary(db)}
 
 
@@ -1052,8 +1052,7 @@ class ParallelIn(BaseModel):
 
 @router.post("/parallel/{pid}")
 def parallel_mark(pid: int, body: ParallelIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    from ..models import ParallelCheck
     from ..services import parallel
 
-    pc = parallel.mark(db, user, get_or_404(db, ParallelCheck, pid, "抽查记录"), body.result, body.note)
+    pc = parallel.mark(db, user, pid, body.result, body.note)
     return parallel.rows_out(db, [pc])[0]

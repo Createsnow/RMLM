@@ -63,10 +63,10 @@ def test_pending_reversal_cannot_take_effect_after_period_closed(org, ref):
     ev = _event(org, l1["id"], "CONSUME")[0]
     rv = org.ok(org.post("keeper", "/api/reversals", {"event_id": ev["id"], "reason": "误登"}))
     clock.set_now(datetime(2026, 12, 2, 9, 0))
-    from app.models import PeriodClose
+    from app.services.queries import set_period_close
 
     with dbmod.SessionLocal() as db:
-        db.add(PeriodClose(period="2026-11", closed=True))
+        set_period_close(db, "2026-11", closed=True)
         db.commit()
     r = org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True})
     assert r.status_code == 400 and "已关账" in r.json()["detail"]

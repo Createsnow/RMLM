@@ -22,7 +22,6 @@ def _add_user(username: str, name: str, roles: str, manager_id: int | None = Non
             roles=roles,
             manager_id=manager_id,
             password_hash=hash_password(PW),
-            must_change_pw=False,
         )
         db.add(u)
         db.commit()

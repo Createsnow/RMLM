@@ -1,6 +1,8 @@
-"""企业微信通讯录拉取与本地目录缓存写入（wecom_dept / wecom_member）。"""
+"""企业微信通讯录拉取与本地目录缓存写入（部门树存 sys_setting key=wecom_depts，成员存 wecom_member）。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 import logging
 
 from sqlalchemy import select
@@ -8,11 +10,56 @@ from sqlalchemy.orm import Session
 
 from ... import clock
 from ...config import settings
-from ...models import WeComDept, WeComMember
+from ...models import WeComMember
+from ..common import kv_get, kv_set
 from .client import WeComClient, fetch_user
 from .constants import DEFAULT_EMP_NO_ATTRS, NO_PRIVILEGE, STATUS_ACTIVE, WeComError
 
 log = logging.getLogger("rmlm.wecom")
+
+DEPTS_CACHE_KEY = "wecom_depts"
+
+
+@dataclass
+class CachedDept:
+    id: int
+    name: str
+    parent_id: int = 0
+    sort_order: int = 0
+    synced_at: datetime | None = None
+    members_synced_at: datetime | None = None
+
+
+def _parse_dt(raw: str | None) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def load_depts_cache(db: Session) -> list[CachedDept]:
+    """读取缓存的企微部门树，按 sort_order 降序、id 升序排列。"""
+    raw = kv_get(db, DEPTS_CACHE_KEY)
+    if not isinstance(raw, list):
+        return []
+    out: list[CachedDept] = []
+    for item in raw:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        out.append(
+            CachedDept(
+                id=int(item["id"]),
+                name=str(item.get("name") or ""),
+                parent_id=int(item.get("parent_id") or 0),
+                sort_order=int(item.get("sort_order") or 0),
+                synced_at=_parse_dt(item.get("synced_at")),
+                members_synced_at=_parse_dt(item.get("members_synced_at")),
+            )
+        )
+    out.sort(key=lambda d: (-d.sort_order, d.id))
+    return out
 
 
 def extract_emp_no(info: dict) -> str | None:
@@ -224,35 +271,34 @@ def save_depts_cache(
     replace_depts: bool,
     mark_members_synced: set[int] | None = None,
 ) -> None:
-    """更新企微部门树缓存；保留未涉及部门的 members_synced_at 时间戳。"""
+    """更新企微部门树缓存（存 sys_setting key=wecom_depts）；保留未涉及部门的 members_synced_at 时间戳。"""
     now = clock.now()
     synced_set = mark_members_synced or set()
-    existing_depts = {d.id: d for d in db.scalars(select(WeComDept))}
+    existing_depts = {d.id: d for d in load_depts_cache(db)}
+    merged: dict[int, CachedDept] = {} if replace_depts else dict(existing_depts)
     for did, d in dept_map.items():
-        row = existing_depts.get(did)
-        if row is None:
-            db.add(
-                WeComDept(
-                    id=did,
-                    name=d["name"][:128],
-                    parent_id=d["parentid"],
-                    sort_order=d["order"],
-                    synced_at=now,
-                    members_synced_at=now if did in synced_set else None,
-                )
-            )
-        else:
-            row.name = d["name"][:128]
-            row.parent_id = d["parentid"]
-            row.sort_order = d["order"]
-            row.synced_at = now
-            if did in synced_set:
-                row.members_synced_at = now
-    if replace_depts:
-        for did, row in existing_depts.items():
-            if did not in dept_map:
-                db.delete(row)
-    db.flush()
+        prev = existing_depts.get(did)
+        ms_at = now if did in synced_set else (prev.members_synced_at if prev else None)
+        merged[did] = CachedDept(
+            id=did,
+            name=d["name"][:128],
+            parent_id=int(d.get("parentid") or 0),
+            sort_order=int(d.get("order") or 0),
+            synced_at=now,
+            members_synced_at=ms_at,
+        )
+    payload = [
+        {
+            "id": d.id,
+            "name": d.name,
+            "parent_id": d.parent_id,
+            "sort_order": d.sort_order,
+            "synced_at": d.synced_at.isoformat() if d.synced_at else None,
+            "members_synced_at": d.members_synced_at.isoformat() if d.members_synced_at else None,
+        }
+        for d in sorted(merged.values(), key=lambda x: (-x.sort_order, x.id))
+    ]
+    kv_set(db, DEPTS_CACHE_KEY, payload)
 
 
 def save_members_cache(

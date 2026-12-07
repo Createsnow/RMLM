@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from ...config import settings
 from ...errors import BizError
-from ...models import SysSetting, WeComDept
+from ...models import SysSetting
+from ..common import kv_get
 from .constants import SCOPE_CHILDREN_KEY, SCOPE_DEPTS_KEY
 
 
@@ -60,8 +61,10 @@ def sync_scope(db: Session) -> dict:
         effective_depts = []
     dept_names: dict[str, str] = {}
     if effective_depts:
-        for d in db.scalars(select(WeComDept).where(WeComDept.id.in_(effective_depts))):
-            dept_names[str(d.id)] = d.name
+        want = set(effective_depts)
+        for d in (kv_get(db, "wecom_depts") or []):
+            if isinstance(d, dict) and d.get("id") in want:
+                dept_names[str(d["id"])] = str(d.get("name") or "")
     return {
         "dept_ids": web_depts,
         "include_children": include_children,

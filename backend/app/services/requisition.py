@@ -1,13 +1,12 @@
 """领料申请、按岗/汇报链审核、专员接单锁定与退单流转。"""
 from datetime import date
 
-from sqlalchemy import delete as sql_delete
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import clock
 from ..errors import BizError, forbid
-from ..models import LedgerLine, Material, MaterialCode, Project, ReqItem, Requisition, RequisitionLog, Todo, User
+from ..models import LedgerLine, Material, MaterialCode, Project, ReqItem, Requisition, Todo, User
 from ..perms import (
     active_delegates,
     admin_bypasses_sod,
@@ -62,17 +61,19 @@ def add_log(
     op: User | None,
     note: str | None = None,
     snapshot: dict | None = None,
-) -> RequisitionLog:
-    row = RequisitionLog(
-        req_id=req.id,
-        action=action,
-        operator_id=op.id if op else None,
-        note=(note or "").strip()[:500] or None,
-        snapshot=snapshot,
-    )
-    db.add(row)
+) -> dict:
+    cur = list(req.logs or [])
+    entry = {
+        "id": (cur[-1]["id"] + 1) if cur else 1,
+        "action": action,
+        "operator_id": op.id if op else None,
+        "note": (note or "").strip()[:500] or None,
+        "snapshot": snapshot,
+        "created_at": clock.now().isoformat(sep=" "),
+    }
+    req.logs = [*cur, entry]
     db.flush()
-    return row
+    return entry
 
 
 def _validate_fields(db: Session, user: User, data: dict):
@@ -440,7 +441,6 @@ def delete(db: Session, op: User, req: Requisition) -> None:
             t.ref_id = None
         else:
             db.delete(t)
-    db.execute(sql_delete(RequisitionLog).where(RequisitionLog.req_id == req.id))
     db.delete(req)
     db.flush()
 

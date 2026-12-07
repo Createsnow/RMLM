@@ -9,10 +9,12 @@ from sqlalchemy.orm import Session
 
 from ...config import settings
 from ...errors import BizError
-from ...models import JobRun, User, WeComDept, WeComMember
+from ...models import User, WeComMember
 from ...policies.roles import ROLES, descendants
 from ...security import hash_password
+from ..common import get_job
 from ..hooks import emit_manager_changed
+from .cache import CachedDept, load_depts_cache
 from .constants import ACTIVE_STATUSES, JOB
 from .scope import sync_scope
 
@@ -80,7 +82,7 @@ def link_subordinates(db: Session, leader: User) -> int:
     return linked
 
 
-def _dept_descendants(depts: list[WeComDept]) -> dict[int, set[int]]:
+def _dept_descendants(depts: list[CachedDept]) -> dict[int, set[int]]:
     children: dict[int, list[int]] = {}
     for d in depts:
         children.setdefault(d.parent_id, []).append(d.id)
@@ -112,7 +114,7 @@ def directory(
     include_inactive: bool = False,
 ) -> dict:
     """读取缓存的企微部门树与成员列表，并标注每个成员在 RMLM 的开通状态与直属上级匹配结果。"""
-    depts = list(db.scalars(select(WeComDept).order_by(WeComDept.sort_order.desc(), WeComDept.id.asc())))
+    depts = load_depts_cache(db)
     dept_by_id = {d.id: d for d in depts}
     sub_depts = _dept_descendants(depts)
 
@@ -209,7 +211,7 @@ def directory(
             "suggested_username": u.username if u else suggest_username(m.emp_no, m.userid, taken_usernames),
         })
 
-    jr = db.get(JobRun, JOB)
+    jr = get_job(db, JOB)
     return {
         "depts": dept_out,
         "members": members_out,
@@ -293,7 +295,6 @@ def provision_members(
             title=use_title,
             roles=role_str,
             password_hash=pw_hash,
-            must_change_pw=False,
             wecom_userid=m.userid,
             active=True,
         )
@@ -334,8 +335,8 @@ def provision_members(
 
 
 def status(db: Session) -> dict:
-    jr = db.get(JobRun, JOB)
-    depts = list(db.scalars(select(WeComDept)))
+    jr = get_job(db, JOB)
+    depts = load_depts_cache(db)
     dept_count = len(depts)
     synced_dept_count = sum(1 for d in depts if d.members_synced_at is not None)
     in_scope_active = list(

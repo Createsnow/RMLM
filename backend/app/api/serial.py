@@ -8,7 +8,7 @@ from .. import clock
 from ..config import settings
 from ..errors import BizError
 from ..models import (ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Photo, Project, ReqItem,
-                      Requisition, RequisitionLog, User)
+                      Requisition, User)
 from ..perms import ROLES, has_perm, is_admin, is_manager, proxy_check, user_perms
 from ..services import ledger, requisition as reqsvc
 from ..services.common import D
@@ -91,16 +91,15 @@ def req_out(db: Session, r: Requisition, viewer: User | None = None, detail: boo
         d["can_release_issue"] = reqsvc.can_release_issue(db, viewer, r)
         d["can_return_req"] = reqsvc.can_return_req(db, viewer, r)
     if detail:
-        logs = list(db.scalars(select(RequisitionLog).where(RequisitionLog.req_id == r.id).order_by(RequisitionLog.id)))
         d["logs"] = [{
-            "id": lg.id,
-            "action": lg.action,
-            "action_name": reqsvc.REQ_LOG_ACTIONS.get(lg.action, lg.action),
-            "operator": users(lg.operator_id) or "系统",
-            "note": lg.note,
-            "snapshot": lg.snapshot,
-            "created_at": s(lg.created_at),
-        } for lg in logs]
+            "id": lg.get("id", idx),
+            "action": lg["action"],
+            "action_name": reqsvc.REQ_LOG_ACTIONS.get(lg["action"], lg["action"]),
+            "operator": users(lg.get("operator_id")) or "系统",
+            "note": lg.get("note"),
+            "snapshot": lg.get("snapshot"),
+            "created_at": lg.get("created_at"),
+        } for idx, lg in enumerate(r.logs or [], start=1)]
     return d
 
 

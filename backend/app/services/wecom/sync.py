@@ -11,10 +11,10 @@ from sqlalchemy.orm import Session
 from ... import clock
 from ...config import settings
 from ...errors import BizError
-from ...models import JobRun, User, WeComMember
+from ...models import User, WeComMember
 from ...policies.roles import descendants
 from ..clearance import blockers_text, offboard_blockers
-from ..common import add_todo, close_todos, users_with_role
+from ..common import add_todo, close_todos, save_job, users_with_role
 from ..hooks import emit_manager_changed
 from .cache import (
     collect_depts,
@@ -344,11 +344,7 @@ def run_sync(
         client_factory=client_factory,
     )
     if not (stats.get("needs_scope_selection") and stats.get("mode") == "depts_only"):
-        jr = db.get(JobRun, JOB) or JobRun(name=JOB)
-        db.add(jr)
-        jr.last_run_at = clock.now()
-        jr.last_result = json.dumps(stats, ensure_ascii=False)
-        db.flush()
+        save_job(db, JOB, last_run_at=clock.now(), last_result=json.dumps(stats, ensure_ascii=False))
     return stats
 
 

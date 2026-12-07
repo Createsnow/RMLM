@@ -12,9 +12,9 @@ from .. import clock
 from ..config import settings
 from ..db import get_db
 from ..errors import BizError, forbid, not_found
-from ..models import (AuditLog, Delegate, DictChange, DictItem, DocAlloc, ErpDoc, Event, Freeze, HistoryLine,
-                      LedgerLine, Location, Material, ParallelCheck, PeriodClose, Photo, Project, ReconDiff,
-                      Requisition, RequisitionLog, Todo, User)
+from ..models import (AuditLog, Delegate, DictItem, DocAlloc, ErpDoc, Event, HistoryLine,
+                      LedgerLine, Location, Material, Photo, Project, ReconDiff,
+                      Requisition, Todo, User)
 from ..perms import (PERMISSIONS, ROLE_DESC, ROLES, admin_bypasses_sod, ancestors, can_view_line, descendants,
                      has_perm, has_role, is_admin, require_perm, role_perms, validate_delegate, visible_user_ids)
 from ..security import current_user, hash_password, make_token, verify_password
@@ -22,9 +22,10 @@ from ..services import clearance as clearancesvc
 from ..services import erp as erpsvc
 from ..services import jobs, ledger, master_sync, wecom
 from ..services.k3cloud import K3Error
-from ..services.common import close_todos, notify
+from ..services.common import close_todos, kv_get, kv_list, kv_set, notify
 from ..services.hooks import emit_manager_changed
 from ..services.photos import save_photo
+from ..services.queries import list_period_closes
 from .serial import get_or_404, s, user_out
 
 router = APIRouter(prefix="/api")
@@ -90,7 +91,7 @@ def change_password(request: Request, body: PwIn, user: User = Depends(current_u
         raise BizError("新密码至少 8 位")
     if body.new == body.old:
         raise BizError("新密码不能与原密码相同")
-    user.password_hash, user.must_change_pw = hash_password(body.new), False
+    user.password_hash = hash_password(body.new)
     user.token_version = (user.token_version or 0) + 1  # 其他设备上的旧登录凭证随即失效
     # 本设备换发新凭证，免得刚改完密码就被踢出；续期响应头也换成它（之前生成的续期凭证是旧版本号，已失效）
     token = make_token(user, getattr(request.state, "login_method", None) or "pw")
@@ -166,8 +167,7 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
 @router.post("/users")
 def create_user(body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_perm(user, "sys:users")
-    u = User(username=body.username.strip(), password_hash=hash_password(body.password or "Rmlm@123456"),
-             must_change_pw=False)
+    u = User(username=body.username.strip(), password_hash=hash_password(body.password or "Rmlm@123456"))
     _apply_user(db, u, body)
     db.add(u)
     db.flush()
@@ -193,7 +193,7 @@ def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: 
         db.flush()
         emit_manager_changed(db, u)
     if body.password:
-        u.password_hash, u.must_change_pw = hash_password(body.password), False  # 不强制改密码，本人可随时在“修改密码”里改
+        u.password_hash = hash_password(body.password)  # 不强制改密码，本人可随时在“修改密码”里改
         u.token_version = (u.token_version or 0) + 1  # 重置密码：此前发出的登录凭证全部失效
     if not body.active and u.active:
         _check_clearance(db, u)
@@ -227,7 +227,6 @@ def _user_biz_refs(db: Session, uid: int) -> list[str]:
             Requisition.user_id == uid, Requisition.created_by == uid, Requisition.approver_id == uid,
             Requisition.escalated_to_id == uid, Requisition.decided_by == uid,
             Requisition.issue_claimed_by == uid, Requisition.returned_by == uid))),
-        ("申请流转记录", select(RequisitionLog.id).where(RequisitionLog.operator_id == uid)),
         ("领用台账", select(LedgerLine.id).where(or_(
             LedgerLine.user_id == uid, LedgerLine.holder_id == uid, LedgerLine.issued_by == uid))),
         ("流转记录", select(Event.id).where(or_(
@@ -236,15 +235,32 @@ def _user_biz_refs(db: Session, uid: int) -> list[str]:
         ("ERP 单据", select(ErpDoc.id).where(or_(
             ErpDoc.created_by == uid, ErpDoc.finance_by == uid, ErpDoc.received_by == uid))),
         ("照片", select(Photo.id).where(Photo.uploader_id == uid)),
-        ("字典变更", select(DictChange.id).where(or_(
-            DictChange.requested_by == uid, DictChange.decided_by == uid))),
         ("对账差异", select(ReconDiff.id).where(ReconDiff.owner_id == uid)),
-        ("月度关账", select(PeriodClose.period).where(PeriodClose.closed_by == uid)),
         ("历史台账", select(HistoryLine.id).where(HistoryLine.imported_by == uid)),
-        ("双轨抽查", select(ParallelCheck.id).where(ParallelCheck.checked_by == uid)),
-        ("冻结记录", select(Freeze.id).where(or_(Freeze.user_id == uid, Freeze.released_by == uid))),
+        ("冻结记录", select(User.id).where(or_(
+            and_(User.id == uid, or_(User.frozen.is_(True), User.frozen_at.is_not(None), User.unfrozen_at.is_not(None))),
+            User.unfrozen_by == uid,
+        ))),
     ]
-    return [label for label, stmt in checks if db.scalar(stmt.limit(1)) is not None]
+    refs = [label for label, stmt in checks if db.scalar(stmt.limit(1)) is not None]
+    if any(
+        isinstance(lg, dict) and lg.get("operator_id") == uid
+        for logs in db.scalars(select(Requisition.logs).where(Requisition.logs.is_not(None)))
+        for lg in (logs or [])
+    ):
+        refs.append("申请流转记录")
+    if any(uid in (c.get("requested_by"), c.get("decided_by")) for c in _dict_changes_store(db)["items"]):
+        refs.append("字典变更")
+    if any(v.get("closed_by") == uid for v in list_period_closes(db).values()):
+        refs.append("月度关账")
+    if any(
+        isinstance(r, dict) and r.get("checked_by") == uid
+        for rows in kv_list(db, "parallel:").values()
+        if isinstance(rows, list)
+        for r in rows
+    ):
+        refs.append("双轨抽查")
+    return refs
 
 
 def _delete_user_row(db: Session, u: User) -> list[User]:
@@ -349,8 +365,8 @@ def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends
     if not u.frozen:
         raise BizError("该账号未冻结")
     u.frozen = False
-    for f in db.scalars(select(Freeze).where(Freeze.user_id == u.id, Freeze.released_at.is_(None))):
-        f.released_at, f.released_by = clock.now(), user.id
+    u.unfrozen_at = clock.now()
+    u.unfrozen_by = user.id
     close_todos(db, "user", u.id, ("UNFREEZE",))
     notify(db, u.id, f"{user.name} 已为您解冻新领用权限")
     return user_out(u, db)
@@ -375,7 +391,7 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
         if wx and db.scalar(select(User.id).where(User.wecom_userid == wx)):
             wx = None
         u = User(username=username, name=name, title=str(r[1] or ""), password_hash=hash_password("Rmlm@123456"),
-                 roles=",".join(sorted((roles & set(ROLES)) | {"USER"})), must_change_pw=False, wecom_userid=wx)
+                 roles=",".join(sorted((roles & set(ROLES)) | {"USER"})), wecom_userid=wx)
         db.add(u)
         by_name[name] = u
         created += 1
@@ -565,6 +581,20 @@ def dicts(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return out
 
 
+DICT_CHANGES_KEY = "dict_changes"
+
+
+def _dict_changes_store(db: Session) -> dict:
+    raw = kv_get(db, DICT_CHANGES_KEY)
+    if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+        return {"seq": int(raw.get("seq") or 0), "items": list(raw["items"])}
+    return {"seq": 0, "items": []}
+
+
+def _find_dict_change(db: Session, cid: int) -> dict | None:
+    return next((c for c in _dict_changes_store(db)["items"] if c.get("id") == cid), None)
+
+
 class DictChangeIn(BaseModel):
     dict_type: str
     action: str
@@ -576,9 +606,11 @@ class DictChangeIn(BaseModel):
 
 @router.get("/dict-changes")
 def dict_changes(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return [{"id": c.id, "dict_type": c.dict_type, "action": c.action, "code": c.code, "name": c.name,
-             "reason": c.reason, "status": c.status, "requested_by": db.get(User, c.requested_by).name,
-             "created_at": s(c.created_at)} for c in db.scalars(select(DictChange).order_by(DictChange.id.desc()))]
+    items = sorted(_dict_changes_store(db)["items"], key=lambda x: x["id"], reverse=True)
+    users = {u.id: u.name for u in db.scalars(select(User))}
+    return [{"id": c["id"], "dict_type": c["dict_type"], "action": c["action"], "code": c["code"], "name": c.get("name"),
+             "reason": c["reason"], "status": c["status"], "requested_by": users.get(c["requested_by"]),
+             "created_at": c.get("created_at")} for c in items]
 
 
 @router.post("/dict-changes")
@@ -593,32 +625,49 @@ def request_dict_change(body: DictChangeIn, user: User = Depends(current_user), 
         raise BizError("编码已存在")
     if body.action != "ADD" and not exists:
         raise BizError("编码不存在")
-    c = DictChange(**body.model_dump(), requested_by=user.id)
-    db.add(c)
-    db.flush()
+    store = _dict_changes_store(db)
+    cid = store["seq"] + 1
+    store["seq"] = cid
+    store["items"].append({
+        "id": cid,
+        **body.model_dump(),
+        "status": "PENDING",
+        "requested_by": user.id,
+        "decided_by": None,
+        "created_at": clock.now().isoformat(sep=" "),
+        "decided_at": None,
+    })
+    kv_set(db, DICT_CHANGES_KEY, store, updated_by=user.id)
     from ..services.common import add_todo, users_with_role
 
     for mgr in users_with_role(db, "MANAGER"):
-        add_todo(db, mgr.id, "DICT_APPROVE", f"字典变更待批准：{body.dict_type} {body.action} {body.code}", "dictchange", c.id)
-    return {"id": c.id}
+        add_todo(db, mgr.id, "DICT_APPROVE", f"字典变更待批准：{body.dict_type} {body.action} {body.code}", "dictchange", cid)
+    return {"id": cid}
 
 
 @router.post("/dict-changes/{cid}/decide")
 def decide_dict_change(cid: int, approve: bool, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_perm(user, "dict:approve")
-    c = get_or_404(db, DictChange, cid)
-    if c.status != "PENDING":
+    store = _dict_changes_store(db)
+    c = next((x for x in store["items"] if x.get("id") == cid), None)
+    if c is None:
+        raise not_found("记录")
+    if c["status"] != "PENDING":
         raise BizError("已处理")
-    c.status, c.decided_by, c.decided_at = ("APPROVED" if approve else "REJECTED"), user.id, clock.now()
-    close_todos(db, "dictchange", c.id)
+    c["status"] = "APPROVED" if approve else "REJECTED"
+    c["decided_by"] = user.id
+    c["decided_at"] = clock.now().isoformat(sep=" ")
+    kv_set(db, DICT_CHANGES_KEY, store, updated_by=user.id)
+    close_todos(db, "dictchange", cid)
     if approve:
-        item = db.scalar(select(DictItem).where(DictItem.dict_type == c.dict_type, DictItem.code == c.code))
-        if c.action == "ADD":
-            db.add(DictItem(dict_type=c.dict_type, code=c.code, name=c.name or c.code, meaning=c.meaning, sort=99))
-        elif c.action == "DISABLE":
+        item = db.scalar(select(DictItem).where(DictItem.dict_type == c["dict_type"], DictItem.code == c["code"]))
+        if c["action"] == "ADD":
+            db.add(DictItem(dict_type=c["dict_type"], code=c["code"], name=c.get("name") or c["code"],
+                            meaning=c.get("meaning"), sort=99))
+        elif c["action"] == "DISABLE":
             item.active, item.version = False, item.version + 1
         else:
-            item.name, item.version = c.name or item.name, item.version + 1
+            item.name, item.version = c.get("name") or item.name, item.version + 1
     return {"ok": True}
 
 
@@ -684,8 +733,8 @@ def _can_sync_wecom_todo(db: Session, user: User, t: Todo) -> bool:
     if t.ref_type in ("erpline", "erpdoc"):
         return has_perm(user, "erp:view")
     if t.ref_type == "dictchange" and t.ref_id:
-        dc = db.get(DictChange, t.ref_id)
-        return bool(dc and (dc.requested_by == user.id or has_perm(user, "dict:approve")))
+        dc = _find_dict_change(db, t.ref_id)
+        return bool(dc and (dc.get("requested_by") == user.id or has_perm(user, "dict:approve")))
     if t.ref_type == "user" and t.ref_id:
         vis = visible_user_ids(db, user)
         return vis is None or t.ref_id in vis

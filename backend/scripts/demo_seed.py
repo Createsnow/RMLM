@@ -28,7 +28,7 @@ def main() -> None:
 
     def mk(username, name, title, roles="USER", manager=None):
         u = User(username=username, name=name, title=title, roles=roles, password_hash=hash_password(PW),
-                 manager_id=manager.id if manager else None, must_change_pw=False)
+                 manager_id=manager.id if manager else None)
         db.add(u)
         db.flush()
         return u

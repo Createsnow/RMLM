@@ -16,6 +16,7 @@ from datetime import datetime
 os.environ.setdefault("RMLM_DATABASE_URL",
                       "mysql+pymysql://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4")
 os.environ["RMLM_SCHEDULER"] = "0"
+os.environ.setdefault("RMLM_STATIC_DIR", "__test_no_static__")
 os.environ.setdefault("RMLM_JWT_SECRET", "test-only-secret-0123456789abcdef")
 os.environ["RMLM_PHOTO_DIR"] = tempfile.mkdtemp(prefix="rmlm-photos-")
 
@@ -35,7 +36,16 @@ PW = "Passw0rd!"
 
 @pytest.fixture(scope="session", autouse=True)
 def _schema():
-    dbmod.Base.metadata.drop_all(dbmod.engine)
+    from sqlalchemy import inspect
+
+    with dbmod.engine.begin() as conn:
+        if dbmod.engine.dialect.name == "mysql":
+            conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+            for name in inspect(conn).get_table_names():
+                conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
+            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+        else:
+            dbmod.Base.metadata.drop_all(conn)
     init_db()
     yield
 
@@ -43,11 +53,16 @@ def _schema():
 @pytest.fixture(autouse=True)
 def _clean():
     with dbmod.engine.begin() as conn:
-        conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
-        for t in reversed(dbmod.Base.metadata.sorted_tables):
-            if t.name != "dict_item":
-                conn.execute(text(f"TRUNCATE TABLE `{t.name}`"))
-        conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+        if dbmod.engine.dialect.name == "mysql":
+            conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+            for t in reversed(dbmod.Base.metadata.sorted_tables):
+                if t.name != "dict_item":
+                    conn.execute(text(f"DELETE FROM `{t.name}`"))
+            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+        else:
+            for t in reversed(dbmod.Base.metadata.sorted_tables):
+                if t.name != "dict_item":
+                    conn.execute(t.delete())
     clock.set_now(datetime(2026, 11, 2, 9, 0, 0))
     yield
     clock.set_now(None)
@@ -101,7 +116,7 @@ def org(api):
 
         def mk(username, name, roles="USER", manager=None):
             u = User(username=username, name=name, roles=roles, password_hash=hash_password(PW),
-                     manager_id=manager.id if manager else None, must_change_pw=False)
+                     manager_id=manager.id if manager else None)
             db.add(u)
             db.flush()
             return u

@@ -180,7 +180,7 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
 
 
 def test_last_result_excludes_error_details_and_keeps_watermark_on_all_errors(org, ref, reader):
-    """大批量单据同步报错时，job_run.last_result 只存汇总计数（不写错误列表，防撑爆 TEXT），且全部失败不推进水位。"""
+    """大批量单据同步报错时，job:k3_docs 的 last_result 只存汇总计数（不写错误列表），且全部失败不推进水位。"""
     reader.rows = [_ll(f"QTCK-ERR-{i:04d}", "", [{"material_code": "NOPE", "qty": 1}]) for i in range(1500)]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["fetched"] == 1500 and st["created"] == 0 and st["error_count"] == 1500

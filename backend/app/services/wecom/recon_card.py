@@ -3,7 +3,7 @@
 设计原则：
 - 只控制对账差异相关的企业微信消息卡发送（RECON_CLAIM / RECON_RESOLVE / ref_type == "diff" 升级与挂账）；
 - 不修改对账计算逻辑、站内待办流转，也不影响其他业务类型的企微推送与原生待办；
-- 全部配置保存在现有 sys_setting（key = recon_card_push_config），定时汇总状态保存在 job_run（name = recon_card_digest），
+- 全部配置保存在现有 sys_setting（key = recon_card_push_config），定时汇总状态同样保存在 sys_setting（key = job:recon_card_digest），
   无需改表结构；默认关闭（enabled=False），避免上线未配好时间前刷屏。
 """
 from __future__ import annotations
@@ -22,9 +22,9 @@ from sqlalchemy.orm import Session
 from ... import clock
 from ...config import settings
 from ...errors import BizError
-from ...models import JobRun, Material, ReconDiff, SysSetting, Todo, User
+from ...models import Material, ReconDiff, SysSetting, Todo, User
 from ...perms import ROLES, admin_bypasses_sod
-from ..common import users_with_role
+from ..common import JobState, get_job, put_job, users_with_role
 from .client import WeComClient, make_client
 from .constants import MAX_TRIES, WeComError
 
@@ -409,8 +409,8 @@ def is_in_window(cfg: dict, dt: datetime | None = None) -> bool:
     return cur >= start or cur <= end
 
 
-def due_digest_slot(cfg: dict, jr: JobRun | None, now: datetime | None = None) -> str | None:
-    """定时汇总是否到点：到点返回本次槽位标识（写入 job_run.last_key），否则返回 None。"""
+def due_digest_slot(cfg: dict, jr: JobState | None, now: datetime | None = None) -> str | None:
+    """定时汇总是否到点：到点返回本次槽位标识（写入 job:recon_card_digest.last_key），否则返回 None。"""
     now = now or clock.now()
     if not cfg.get("enabled") or cfg.get("mode") != "digest":
         return None
@@ -454,7 +454,7 @@ def due_digest_slot(cfg: dict, jr: JobRun | None, now: datetime | None = None) -
     return None
 
 
-def next_digest_run(cfg: dict, jr: JobRun | None, now: datetime | None = None) -> datetime | None:
+def next_digest_run(cfg: dict, jr: JobState | None, now: datetime | None = None) -> datetime | None:
     """推算下一次定时汇总推送时间，供前端状态条展示。"""
     now = now or clock.now()
     if not cfg.get("enabled") or cfg.get("mode") != "digest":
@@ -816,12 +816,8 @@ def _diff_brief(d: ReconDiff, mat_names: dict[int, str]) -> str:
     return f"[{kname}] {ref}{mat_part} 差{_fmt_qty(d.diff)}"
 
 
-def _job(db: Session) -> JobRun:
-    jr = db.get(JobRun, DIGEST_JOB)
-    if jr is None:
-        jr = JobRun(name=DIGEST_JOB)
-        db.add(jr)
-    return jr
+def _job(db: Session) -> JobState:
+    return get_job(db, DIGEST_JOB) or JobState(name=DIGEST_JOB)
 
 
 def build_digest_payload(db: Session, cfg: dict) -> dict:
@@ -1103,7 +1099,7 @@ def send_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps(summary, ensure_ascii=False)
-            db.flush()
+            put_job(db, jr)
         return summary
 
     if not force and cfg.get("only_on_change") and prev_result.get("signature") == payload["signature"]:
@@ -1120,7 +1116,7 @@ def send_digest(
         jr.last_key = slot
         jr.last_run_at = now
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        db.flush()
+        put_job(db, jr)
         return summary
 
     messages = payload["messages"]
@@ -1140,7 +1136,7 @@ def send_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps({k: v for k, v in summary.items() if k != "unlinked_recipients"}, ensure_ascii=False)
-            db.flush()
+            put_job(db, jr)
         return summary
 
     sent, failed = 0, 0
@@ -1184,7 +1180,7 @@ def send_digest(
         if not force and slot:
             jr.last_key = slot
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        db.flush()
+        put_job(db, jr)
     out = {**summary, "unlinked_recipients": payload["unlinked_recipients"]}
     if errors:
         out["errors"] = errors[:20]
@@ -1213,7 +1209,7 @@ def status(db: Session) -> dict:
     """前端「对账与关账」状态条与配置弹窗所需的完整配置、元数据与运行状态。"""
     cfg = get_config(db)
     row = db.get(SysSetting, CONFIG_KEY)
-    jr = db.get(JobRun, DIGEST_JOB)
+    jr = get_job(db, DIGEST_JOB)
     nxt = next_digest_run(cfg, jr)
     last_result = None
     if jr and jr.last_result:

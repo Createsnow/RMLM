@@ -24,7 +24,7 @@ from . import policy as _policy
 from . import push as _push
 from . import recon_card as _recon_card
 from . import sync as _sync
-from .cache import extract_emp_no
+from .cache import CachedDept, extract_emp_no, load_depts_cache
 from .client import WeComClient, make_client
 from .constants import (
     ACTIVE_STATUSES,
@@ -215,6 +215,7 @@ def daily_sync(db: Session) -> dict | None:
 __all__ = [
     "ACTIVE_STATUSES",
     "API_FORBIDDEN",
+    "CachedDept",
     "DEFAULT_EMP_NO_ATTRS",
     "DEPT_NOT_FOUND",
     "IP_NOT_ALLOWED",
@@ -259,6 +260,7 @@ __all__ = [
     "jssdk_signature",
     "link_of",
     "link_subordinates",
+    "load_depts_cache",
     "login_by_code",
     "login_url",
     "make_client",

@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from . import clock
@@ -45,35 +46,23 @@ class User(Base):
     roles: Mapped[str] = mapped_column(String(255), default="USER")  # 逗号分隔
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     frozen: Mapped[bool] = mapped_column(Boolean, default=False)
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    freeze_reason: Mapped[str | None] = mapped_column(String(255))
+    unfrozen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    unfrozen_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     password_hash: Mapped[str] = mapped_column(String(128))
-    must_change_pw: Mapped[bool] = mapped_column(Boolean, default=False)  # 已不使用：业务确认不强制改密码（保留列，兼容已有数据）
     wecom_userid: Mapped[str | None] = mapped_column(String(64))  # 企业微信 UserID，用于免密登录、通讯录同步、消息推送
-    # failed_logins / locked_until：原密码输错锁定用，业务确认（2026-11-26）取消锁定后不再使用，保留列兼容已有数据
-    failed_logins: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    locked_until: Mapped[datetime | None] = mapped_column(DateTime)
     # 改密码 / 重置密码时 token_version + 1，旧登录凭证随即失效
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
-    manager: Mapped["User | None"] = relationship(remote_side=[id])
+    manager: Mapped["User | None"] = relationship(remote_side=[id], foreign_keys=[manager_id])
 
     __table_args__ = (Index("ux_users_wecom_userid", "wecom_userid", unique=True),)
 
     @property
     def role_set(self) -> set[str]:
         return {r for r in (self.roles or "").split(",") if r}
-
-
-class Freeze(Base):
-    """冻结记录：超期连续 2 周无动作 → 暂停新领用，由直属上级解冻。"""
-    __tablename__ = "freeze"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    line_id: Mapped[int | None] = mapped_column(ForeignKey("ledger_line.id"))
-    reason: Mapped[str] = mapped_column(String(255))
-    frozen_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
-    released_at: Mapped[datetime | None] = mapped_column(DateTime)
-    released_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
 
 
 class Delegate(Base):
@@ -137,23 +126,6 @@ class DictItem(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
 
 
-class DictChange(Base):
-    """字典变更：系统管理员提出，管理员批准后生效。只能新增、停用、改名，不能删除。"""
-    __tablename__ = "dict_change"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    dict_type: Mapped[str] = mapped_column(String(32))
-    action: Mapped[str] = mapped_column(String(16))  # ADD / DISABLE / RENAME
-    code: Mapped[str] = mapped_column(String(16))
-    name: Mapped[str | None] = mapped_column(String(64))
-    meaning: Mapped[str | None] = mapped_column(String(255))
-    reason: Mapped[str] = mapped_column(String(255))
-    status: Mapped[str] = mapped_column(String(16), default="PENDING")
-    requested_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    decided_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
-    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
 class Sequence(Base):
     __tablename__ = "seq"
     name: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -174,9 +146,6 @@ class Requisition(Base):
     expected_return: Mapped[date] = mapped_column(Date)
     long_cycle: Mapped[bool] = mapped_column(Boolean, default=False)
     long_cycle_months: Mapped[int | None] = mapped_column(Integer)
-    # urgent / urgent_note：原紧急领用（先领后审）用，已移除，保留列兼容已有数据
-    urgent: Mapped[bool] = mapped_column(Boolean, default=False)
-    urgent_note: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(16), default="PENDING")  # PENDING/APPROVED/REJECTED/RETURNED/CANCELLED
     approver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     escalated_to_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
@@ -191,6 +160,8 @@ class Requisition(Base):
     returned_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     returned_at: Mapped[datetime | None] = mapped_column(DateTime)
     return_note: Mapped[str | None] = mapped_column(String(255))
+    # 领料申请流转与审批历史（提交、修改、重提、审核、接单/释放、退单、撤回、绑定/撤绑）
+    logs: Mapped[list | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     items: Mapped[list["ReqItem"]] = relationship(back_populates="req", cascade="all, delete-orphan")
@@ -203,18 +174,6 @@ class ReqItem(Base):
     material_id: Mapped[int] = mapped_column(ForeignKey("material.id"))
     qty: Mapped[Decimal] = mapped_column(Qty)
     req: Mapped[Requisition] = relationship(back_populates="items")
-
-
-class RequisitionLog(Base):
-    """领料申请流转与审批历史：提交、修改、重提、审核通过/驳回、专员接单/释放、退单、撤回、开单绑定/撤绑。"""
-    __tablename__ = "requisition_log"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    req_id: Mapped[int] = mapped_column(ForeignKey("requisition.id"), index=True)
-    action: Mapped[str] = mapped_column(String(24))
-    operator_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    note: Mapped[str | None] = mapped_column(String(500))
-    snapshot: Mapped[dict | None] = mapped_column(JSON)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
 # ---------------------------------------------------------------- 金蝶单据镜像（只读）
@@ -280,11 +239,6 @@ class LedgerLine(Base):
     long_cycle_max: Mapped[date | None] = mapped_column(Date)  # 当前许可的最长期限
     signed: Mapped[bool] = mapped_column(Boolean, default=False)
     signed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    # urgent_*：原紧急领用（先领后审）用，已移除，保留列兼容已有数据
-    urgent: Mapped[bool] = mapped_column(Boolean, default=False)
-    urgent_deadline: Mapped[datetime | None] = mapped_column(DateTime)
-    urgent_resolved: Mapped[bool] = mapped_column(Boolean, default=True)
-    urgent_overdue: Mapped[bool] = mapped_column(Boolean, default=False)
     locked: Mapped[bool] = mapped_column(Boolean, default=False)
     lock_reason: Mapped[str | None] = mapped_column(String(255))
     self_issue: Mapped[bool] = mapped_column(Boolean, default=False)  # 自领自开
@@ -395,22 +349,6 @@ class ReconDiff(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
-class PeriodClose(Base):
-    __tablename__ = "period_close"
-    period: Mapped[str] = mapped_column(String(7), primary_key=True)
-    closed: Mapped[bool] = mapped_column(Boolean, default=False)
-    closed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
-class OverdueSnapshot(Base):
-    """季初超期挂账快照，用于"超期挂账清理率"。"""
-    __tablename__ = "overdue_snapshot"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    quarter: Mapped[str] = mapped_column(String(7), index=True)
-    line_id: Mapped[int] = mapped_column(Integer)
-
-
 # ---------------------------------------------------------------- 待办、照片、审计
 class Todo(Base):
     __tablename__ = "todo"
@@ -461,24 +399,17 @@ class AuditLog(Base):
     at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
 
 
-class JobRun(Base):
-    __tablename__ = "job_run"
-    name: Mapped[str] = mapped_column(String(32), primary_key=True)
-    last_run_at: Mapped[datetime | None] = mapped_column(DateTime)
-    last_key: Mapped[str | None] = mapped_column(String(32))  # 已执行过的周期标识（周/季/月），或同步任务的增量水位
-    last_result: Mapped[str | None] = mapped_column(Text)  # 最近一次执行结果（同步任务用，JSON 文本）
-
-
 class SysSetting(Base):
-    """网页上可改的系统设置（键值）。目前只有金蝶领料单自动同步的开关与间隔；新表，启动时自动建，不改已有表。"""
+    """系统设置与轻量状态键值表：同步配置、消息卡策略、定时任务水位(job:*)、月度关账(period_close:*)、
+    季初超期快照(snapshot:overdue:*)、字典变更(dict_changes)、双轨抽查(parallel:*)、企微部门树缓存(wecom_depts)。"""
     __tablename__ = "sys_setting"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
-    value: Mapped[str] = mapped_column(Text)
+    value: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"))
     updated_by: Mapped[int | None] = mapped_column(Integer)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=_now, onupdate=_now)
 
 
-# ---------------------------------------------------------------- 历史基线与双轨抽查（v1.1）
+# ---------------------------------------------------------------- 历史基线（v1.1）
 class HistoryLine(Base):
     """旧台账导入的历史基线（只读）。只用于查询与总量核对：不生成领用行、不参与对账与验收指标。"""
     __tablename__ = "history_line"
@@ -506,32 +437,7 @@ class HistoryLine(Base):
     imported_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
-class ParallelCheck(Base):
-    """双轨并行期抽查：每周抽 20 单，与旧表逐单比对。"""
-    __tablename__ = "parallel_check"
-    __table_args__ = (UniqueConstraint("week", "line_id"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    week: Mapped[str] = mapped_column(String(8), index=True)  # 2026-W45
-    line_id: Mapped[int] = mapped_column(ForeignKey("ledger_line.id"))
-    result: Mapped[str | None] = mapped_column(String(8))  # MATCH 一致 / DIFF 不一致；空为未比对
-    note: Mapped[str | None] = mapped_column(String(255))
-    checked_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    checked_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
-
-
-# ---------------------------------------------------------------- 企业微信通讯录缓存（目录池，不自动建系统账号）
-class WeComDept(Base):
-    """企业微信可见范围内的部门架构缓存，供管理员按部门挑选人员开通账号。"""
-    __tablename__ = "wecom_dept"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
-    name: Mapped[str] = mapped_column(String(128))
-    parent_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
-    sort_order: Mapped[int] = mapped_column(Integer, default=0)
-    synced_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
-    members_synced_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
+# ---------------------------------------------------------------- 企业微信通讯录成员缓存（目录池，不自动建系统账号）
 class WeComMember(Base):
     """企业微信可见范围内的成员目录缓存（姓名、工号、岗位、直属上级等），开通账号时自动带入。"""
     __tablename__ = "wecom_member"

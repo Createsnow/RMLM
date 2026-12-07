@@ -5,14 +5,40 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import ErpLine, LedgerLine, PeriodClose, ReqItem, Requisition
-from .common import D, period_of
+from ..models import ErpLine, LedgerLine, ReqItem, Requisition
+from .common import D, kv_get, kv_list, kv_set, period_of
+
+PERIOD_CLOSE_PREFIX = "period_close:"
 
 
 def period_closed(db: Session, d: date | datetime) -> bool:
     """指定日期所属月份是否已在中台关账。"""
-    pc = db.get(PeriodClose, period_of(d))
-    return bool(pc and pc.closed)
+    pc = kv_get(db, f"{PERIOD_CLOSE_PREFIX}{period_of(d)}")
+    return bool(isinstance(pc, dict) and pc.get("closed"))
+
+
+def list_period_closes(db: Session) -> dict[str, dict]:
+    """返回全部关账记录，映射为 {YYYY-MM: {"period", "closed", "closed_by", "closed_at"}}。"""
+    return {k: v for k, v in kv_list(db, PERIOD_CLOSE_PREFIX).items() if isinstance(v, dict)}
+
+
+def set_period_close(
+    db: Session,
+    period: str,
+    *,
+    closed: bool = True,
+    closed_by: int | None = None,
+    closed_at: datetime | None = None,
+) -> dict:
+    """写入或更新指定月份的中台关账状态（存储于 sys_setting key = period_close:YYYY-MM）。"""
+    data = {
+        "period": period,
+        "closed": bool(closed),
+        "closed_by": closed_by,
+        "closed_at": closed_at.isoformat(sep=" ") if closed_at else None,
+    }
+    kv_set(db, f"{PERIOD_CLOSE_PREFIX}{period}", data, updated_by=closed_by)
+    return data
 
 
 def issued_qty(db: Session, item: ReqItem) -> Decimal:

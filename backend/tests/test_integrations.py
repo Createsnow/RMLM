@@ -12,7 +12,7 @@ from sqlalchemy import inspect, select, text
 from app import db as dbmod
 from app.config import settings
 from app.main import upgrade_schema
-from app.models import Material, Todo, User, WeComDept, WeComMember
+from app.models import Material, Todo, User, WeComMember
 from app.services import k3cloud, master_sync, wecom
 
 from .helpers import issue, make_req
@@ -394,7 +394,8 @@ def test_wecom_directory_sync_and_provision(org, ref, wx):
     assert st["depts"] == 3 and st["members"] == 5 and st["scope_empty"] is False
     with dbmod.SessionLocal() as db:
         assert db.scalar(select(User).where(User.wecom_userid == "WX001")) is None  # 绝不自动建系统账号
-        assert db.get(WeComDept, 11).name == "工艺组"
+        depts_by_id = {d.id: d for d in wecom.load_depts_cache(db)}
+        assert depts_by_id[11].name == "工艺组"
         assert db.get(WeComMember, "WX002").emp_no == "E002"
 
     ws = org.ok(org.get("admin", "/api/admin/wecom/status"))
@@ -613,7 +614,7 @@ def test_wecom_sync_with_app_secret_only(org, ref, wx_client, monkeypatch):
         st = wecom.run_sync(db, wx_client(calls, agent_scope=([], [2], [])))
         db.commit()
         bound_ids = set(db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None))))
-        cached_depts = list(db.scalars(select(WeComDept)))
+        cached_depts = wecom.load_depts_cache(db)
         cached_members = {m.userid: m for m in db.scalars(select(WeComMember))}
     assert st["depts"] == 1 and st["members"] == 2 and st["bound"] == 1 and st["checked"] == 2
     assert bound_ids == {"zhang", "li"}
@@ -845,7 +846,7 @@ def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
     assert r0["needs_scope_selection"] is True and r0["mode"] == "depts_only"
     assert r0["depts"] == 8 and r0["members"] == 0
     with dbmod.SessionLocal() as db:
-        assert len(list(db.scalars(select(WeComDept)))) == 8
+        assert len(wecom.load_depts_cache(db)) == 8
         assert len(list(db.scalars(select(WeComMember)))) == 0
 
     # 2. 每日定时任务在未选节点的大企业场景下：安全退回仅核对已开通账号（不拉全公司目录）
@@ -860,9 +861,10 @@ def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
     r1 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
     assert r1["needs_scope_selection"] is False and r1["members"] == 2
     with dbmod.SessionLocal() as db:
-        assert len(list(db.scalars(select(WeComDept)))) == 8  # 保留完整部门树
-        assert db.get(WeComDept, 10).members_synced_at is not None
-        assert db.get(WeComDept, 11).members_synced_at is None
+        depts_by_id = {d.id: d for d in wecom.load_depts_cache(db)}
+        assert len(depts_by_id) == 8  # 保留完整部门树
+        assert depts_by_id[10].members_synced_at is not None
+        assert depts_by_id[11].members_synced_at is None
         in_scope = {m.userid for m in db.scalars(select(WeComMember).where(WeComMember.in_scope.is_(True)))}
         assert in_scope == {"u_rd0", "u_rd1"}
 
@@ -872,7 +874,8 @@ def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
     with dbmod.SessionLocal() as db:
         in_scope = {m.userid for m in db.scalars(select(WeComMember).where(WeComMember.in_scope.is_(True)))}
         assert in_scope == {"u_rd0", "u_rd1", "u_fin"}
-        assert db.get(WeComDept, 11).members_synced_at is not None
+        depts_by_id = {d.id: d for d in wecom.load_depts_cache(db)}
+        assert depts_by_id[11].members_synced_at is not None
 
     # 5. 仅同步部门树（不拉成员） & 仅核对已开通账号
     r3 = org.ok(org.post("admin", "/api/admin/wecom/sync-depts"))

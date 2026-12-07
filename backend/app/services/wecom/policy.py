@@ -8,7 +8,7 @@
   3. erp_alerts      : ERP 单据异常与关账（ERP_UNBOUND / ERP_UNPOSTED / CLOSE_REMIND 及升级，默认关闭，开启推荐定时汇总）
   4. ledger_alerts   : 台账到期与周期预警（OVERDUE / RENEW_REMIND / PROJECT_CLOSED / LAB_CONCLUSION / QCONFIRM / UNFREEZE / OFFBOARD 及升级，默认工作日定时汇总）
   5. ops_alerts      : 系统运维告警（LOCKED_LINE / SYNC_FAIL / JOB_FAIL 及升级，默认开启并按人折叠防刷屏）
-- 零表结构变更：配置落库 sys_setting，定时汇总状态落库 job_run（erp_card_digest / ledger_card_digest）。
+- 零表结构变更：配置与定时汇总状态均落库 sys_setting（job:erp_card_digest / job:ledger_card_digest）。
 """
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ from sqlalchemy.orm import Session
 from ... import clock
 from ...config import settings
 from ...errors import BizError
-from ...models import JobRun, SysSetting, Todo, User
-from ..common import users_with_role
+from ...models import SysSetting, Todo, User
+from ..common import JobState, get_job, put_job, users_with_role
 from . import recon_card
 from .client import WeComClient, make_client
 from .constants import MAX_TRIES, WeComError
@@ -950,13 +950,9 @@ def flush_deferred(
 
 
 # ------------------------------------------------------------------ 定时汇总引擎（erp_alerts / ledger_alerts）
-def _job(db: Session, channel: str) -> JobRun:
+def _job(db: Session, channel: str) -> JobState:
     name = DIGEST_JOB_BY_CHANNEL[channel]
-    jr = db.get(JobRun, name)
-    if jr is None:
-        jr = JobRun(name=name)
-        db.add(jr)
-    return jr
+    return get_job(db, name) or JobState(name=name)
 
 
 def _resolve_active_users(db: Session, user_ids: list[int]) -> list[User]:
@@ -1198,7 +1194,7 @@ def send_channel_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps(summary, ensure_ascii=False)
-            db.flush()
+            put_job(db, jr)
         return summary
 
     if not force and cfg.get("only_on_change") and prev_result.get("signature") == payload["signature"]:
@@ -1215,7 +1211,7 @@ def send_channel_digest(
         jr.last_key = slot
         jr.last_run_at = now
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        db.flush()
+        put_job(db, jr)
         return summary
 
     messages = payload["messages"]
@@ -1235,7 +1231,7 @@ def send_channel_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps({k: v for k, v in summary.items() if k != "unlinked_recipients"}, ensure_ascii=False)
-            db.flush()
+            put_job(db, jr)
         return summary
 
     sent, failed = 0, 0
@@ -1276,7 +1272,7 @@ def send_channel_digest(
         if not force and slot:
             jr.last_key = slot
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        db.flush()
+        put_job(db, jr)
     out = {**summary, "unlinked_recipients": payload["unlinked_recipients"]}
     if errors:
         out["errors"] = errors[:20]
@@ -1305,7 +1301,7 @@ def run_scheduled_jobs(
 
 # ------------------------------------------------------------------ 总控台聚合读写接口
 def _channel_runtime(db: Session, channel: str, cfg: dict, open_by_sub: dict[str, int], pending: int, wait: int) -> dict:
-    jr = db.get(JobRun, DIGEST_JOB_BY_CHANNEL[channel]) if channel in DIGEST_JOB_BY_CHANNEL else None
+    jr = get_job(db, DIGEST_JOB_BY_CHANNEL[channel]) if channel in DIGEST_JOB_BY_CHANNEL else None
     last_result = None
     if jr and jr.last_result:
         try:

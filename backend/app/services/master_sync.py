@@ -4,7 +4,7 @@
 - 按编码对齐：有则更新名称、规格、单位、分组，没有则新建；
 - 金蝶禁用的物料在中台置为停用：保留历史领用行的引用，但不能再申请；
 - 单价不从物料档案取（金蝶物料档案基本不维护单价），金额以 ERP 单据行单价为准；
-- 增量：按金蝶"修改日期"，水位记在 job_run（k3_material），下次从水位往前回退 10 分钟再拉，避免漏单。
+- 增量：按金蝶"修改日期"，水位记在 sys_setting（job:k3_material），下次从水位往前回退 10 分钟再拉，避免漏单。
 """
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..config import settings
 from ..errors import BizError
-from ..models import JobRun, Material
-from .common import add_todo, users_with_role
+from ..models import Material
+from .common import JobState, add_todo, get_job, put_job, users_with_role
 
 log = logging.getLogger("rmlm.sync")
 
@@ -40,16 +40,12 @@ def _cut(v: str | None, n: int) -> str | None:
     return v[:n] if v else v
 
 
-def _job(db: Session) -> JobRun:
-    jr = db.get(JobRun, JOB)
-    if jr is None:
-        jr = JobRun(name=JOB)
-        db.add(jr)
-    return jr
+def _job(db: Session) -> JobState:
+    return get_job(db, JOB) or JobState(name=JOB)
 
 
 def status(db: Session) -> dict:
-    jr = db.get(JobRun, JOB)
+    jr = get_job(db, JOB)
     return {
         "configured": settings.k3_enabled,
         "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
@@ -123,7 +119,7 @@ def sync_materials(db: Session, full: bool = False, reader=None) -> dict:
     stats["since"] = since.isoformat(sep=" ", timespec="seconds") if since else None
     jr.last_run_at = clock.now()
     jr.last_result = json.dumps(stats, ensure_ascii=False)
-    db.flush()
+    put_job(db, jr)
     return stats
 
 

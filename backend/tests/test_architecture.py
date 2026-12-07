@@ -139,3 +139,27 @@ def test_core_layer_and_adapter_boundaries():
     for m in [k for k in mods if k.startswith("services/wecom")]:
         bad = [t for t in edges[m] if t.startswith(forbidden_prefixes)]
         assert not bad, f"{m} 不得耦合核心业务域：{bad}"
+
+
+def test_consolidated_schema_table_count_and_no_legacy_columns():
+    """校验数据表精简结果（23 张核心表）且已移除历史废弃列。"""
+    import app.models  # noqa: F401
+    from app.db import Base
+
+    tables = set(Base.metadata.tables)
+    expected = {
+        "users", "delegate", "project", "material", "location", "dict_item", "seq",
+        "requisition", "req_item", "erp_doc", "erp_line", "ledger_line", "material_code",
+        "event", "doc_alloc", "scrap_batch", "recon_diff", "todo", "photo",
+        "audit_log", "sys_setting", "history_line", "wecom_member",
+    }
+    assert tables == expected
+    assert len(tables) == 23
+
+    # 已废弃列不再存在
+    assert not ({"must_change_pw", "failed_logins", "locked_until"} & set(Base.metadata.tables["users"].columns.keys()))
+    assert not ({"urgent", "urgent_note"} & set(Base.metadata.tables["requisition"].columns.keys()))
+    assert not (
+        {"urgent", "urgent_deadline", "urgent_resolved", "urgent_overdue"}
+        & set(Base.metadata.tables["ledger_line"].columns.keys())
+    )

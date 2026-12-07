@@ -1,11 +1,13 @@
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import json
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .. import clock
-from ..models import DictItem, Sequence, Todo, User
+from ..models import DictItem, Sequence, SysSetting, Todo, User
 from .hooks import emit_todo_created, emit_todos_closed
 
 
@@ -67,6 +69,108 @@ def dict_codes(db: Session, dict_type: str, active_only: bool = True) -> dict[st
     if active_only:
         q = q.where(DictItem.active.is_(True))
     return {d.code: d.name for d in db.scalars(q)}
+
+
+# ------------------------------------------------------------------ 统一键值与定时任务状态（sys_setting）
+JOB_PREFIX = "job:"
+
+
+def kv_get(db: Session, key: str, default=None):
+    """读取 sys_setting 中以 JSON 存储的值；不存在或解析失败返回 default。"""
+    row = db.get(SysSetting, key)
+    if row is None or not row.value:
+        return default
+    try:
+        return json.loads(row.value)
+    except ValueError:
+        return default
+
+
+def kv_set(db: Session, key: str, value, *, updated_by: int | None = None) -> SysSetting:
+    """将 JSON 可序列化值写入 sys_setting（有则更新，无则新建）。"""
+    payload = json.dumps(value, ensure_ascii=False)
+    now = clock.now()
+    row = db.get(SysSetting, key)
+    if row is None:
+        row = SysSetting(key=key, value=payload, updated_by=updated_by, updated_at=now)
+        db.add(row)
+    else:
+        row.value = payload
+        row.updated_by = updated_by
+        row.updated_at = now
+    db.flush()
+    return row
+
+
+def kv_list(db: Session, prefix: str) -> dict[str, object]:
+    """按前缀读取 sys_setting 中的 JSON 值，返回 {去掉前缀后的子键: 反序列化值}。"""
+    out: dict[str, object] = {}
+    for row in db.scalars(select(SysSetting).where(SysSetting.key.like(f"{prefix}%")).order_by(SysSetting.key)):
+        sub = row.key[len(prefix):]
+        try:
+            out[sub] = json.loads(row.value) if row.value else None
+        except ValueError:
+            continue
+    return out
+
+
+@dataclass
+class JobState:
+    """定时任务与外部同步任务的运行状态 / 增量水位（落库 sys_setting，key = job:<name>）。"""
+    name: str
+    last_run_at: datetime | None = None
+    last_key: str | None = None
+    last_result: str | None = None
+
+
+def get_job(db: Session, name: str) -> JobState | None:
+    data = kv_get(db, f"{JOB_PREFIX}{name}")
+    if not isinstance(data, dict):
+        return None
+    raw_at = data.get("last_run_at")
+    last_run_at = None
+    if isinstance(raw_at, str) and raw_at:
+        try:
+            last_run_at = datetime.fromisoformat(raw_at)
+        except ValueError:
+            last_run_at = None
+    return JobState(
+        name=name,
+        last_run_at=last_run_at,
+        last_key=data.get("last_key"),
+        last_result=data.get("last_result"),
+    )
+
+
+def put_job(db: Session, jr: JobState) -> JobState:
+    kv_set(
+        db,
+        f"{JOB_PREFIX}{jr.name}",
+        {
+            "last_run_at": jr.last_run_at.isoformat() if jr.last_run_at else None,
+            "last_key": jr.last_key,
+            "last_result": jr.last_result,
+        },
+    )
+    return jr
+
+
+def save_job(
+    db: Session,
+    name: str,
+    *,
+    last_run_at: datetime | None = None,
+    last_key: str | None = None,
+    last_result: str | None = None,
+) -> JobState:
+    cur = get_job(db, name) or JobState(name=name)
+    if last_run_at is not None:
+        cur.last_run_at = last_run_at
+    if last_key is not None:
+        cur.last_key = last_key
+    if last_result is not None:
+        cur.last_result = last_result
+    return put_job(db, cur)
 
 
 # ------------------------------------------------------------------ 待办与通知
