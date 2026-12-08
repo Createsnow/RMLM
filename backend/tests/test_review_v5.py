@@ -24,8 +24,11 @@ def _h(token):
 
 # ------------------------------------------------------------------ 6 不强制改密码（2026-11-26 业务确认），可随时自己改
 def test_initial_or_reset_password_not_forced_to_change(org, ref):
-    org.ok(org.post("admin", "/api/users", {"username": "newbie", "name": "新人", "manager_id": ref.user("lead_a")}))
-    tok = org.ok(_login(org, "newbie", "Rmlm@123456"))["token"]
+    org.ok(org.post("admin", "/api/users", {"username": "newbie", "name": "新人", "emp_no": "50999", "manager_id": ref.user("lead_a")}))
+    tok = org.ok(_login(org, "newbie", "adt#50999"))["token"]
+    # 无工号时默认密码退回 adt#+账号
+    org.ok(org.post("admin", "/api/users", {"username": "noemp", "name": "无工号新人", "manager_id": ref.user("lead_a")}))
+    assert _login(org, "noemp", "adt#noemp").status_code == 200
     assert "must_change_pw" not in org.c.get("/api/auth/me", headers=_h(tok)).json()
     assert org.c.get("/api/lines", headers=_h(tok)).status_code == 200  # 初始密码登录后各功能直接可用
     # 管理员重置密码后同样不强制

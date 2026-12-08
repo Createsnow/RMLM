@@ -401,11 +401,12 @@ def test_wecom_directory_sync_and_provision(org, ref, wx):
     ws = org.ok(org.get("admin", "/api/admin/wecom/status"))
     assert ws["dept_count"] == 3 and ws["member_count"] == 4 and ws["unbound_count"] == 4
 
-    # 1. 目录查询：部门树统计、子部门筛选、工号/姓名搜索、默认账号推荐
+    # 1. 目录查询：部门树统计（含已开通/待开通计数）、子部门筛选、工号/姓名搜索、默认账号推荐
     d = org.ok(org.get("admin", "/api/admin/wecom/directory"))
-    assert d["total_members"] == 4 and d["unbound_total"] == 4
+    assert d["total_members"] == 4 and d["bound_total"] == 0 and d["unbound_total"] == 4
     dept_map = {x["id"]: x for x in d["depts"]}
-    assert dept_map[10]["member_count"] == 4 and dept_map[11]["member_count"] == 1 and dept_map[12]["member_count"] == 2
+    assert dept_map[10]["member_count"] == 4 and dept_map[10]["bound_count"] == 0
+    assert dept_map[11]["member_count"] == 1 and dept_map[12]["member_count"] == 2
     assert len(org.ok(org.get("admin", "/api/admin/wecom/directory?dept_id=12"))["members"]) == 2
     hit = org.ok(org.get("admin", "/api/admin/wecom/directory?q=E002"))["members"]
     assert len(hit) == 1 and hit[0]["userid"] == "WX002" and hit[0]["suggested_username"] == "E002"
@@ -424,16 +425,25 @@ def test_wecom_directory_sync_and_provision(org, ref, wx):
     with dbmod.SessionLocal() as db:
         assert db.get(User, u2["id"]).manager_id == u1["id"]
 
-    # 3. 批量同批开通 WX003（上级是 WX001）与 WX004（上级是同批的 WX003）→ 一次性全部连好上下级
+    # 3. 批量同批开通 WX003（上级是 WX001）与 WX004（上级是同批的 WX003）→ 一次性全部连好上下级，且各人初始密码为 adt#+各自工号
     batch = org.ok(org.post("admin", "/api/admin/wecom/provision", {
         "userids": ["WX003", "WX004", "WX002", "WX005"],  # WX002 已开通、WX005 已离职均自动跳过
         "roles": ["USER", "KEEPER"],
     }))
     assert batch["created"] == 2 and batch["skipped"] == 2
+    assert batch["initial_password"] == "adt#+工号"
     by_u = {u["username"]: u for u in batch["users"]}
     assert by_u["E003"]["manager_id"] == u1["id"]
     assert by_u["E004"]["manager_id"] == by_u["E003"]["id"]
     assert "KEEPER" in by_u["E003"]["roles"]
+    assert org.c.post("/api/auth/login", json={"username": "E003", "password": "adt#E003"}).status_code == 200
+    assert org.c.post("/api/auth/login", json={"username": "E004", "password": "adt#E004"}).status_code == 200
+    assert org.c.post("/api/auth/login", json={"username": "E002", "password": "adt#E002"}).status_code == 200
+
+    d2 = org.ok(org.get("admin", "/api/admin/wecom/directory"))
+    assert d2["bound_total"] == 4 and d2["unbound_total"] == 0
+    dept_map2 = {x["id"]: x for x in d2["depts"]}
+    assert dept_map2[10]["bound_count"] == 4 and dept_map2[12]["bound_count"] == 2
 
     ws2 = org.ok(org.get("admin", "/api/admin/wecom/status"))
     assert ws2["unbound_count"] == 0
@@ -868,9 +878,9 @@ def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
         in_scope = {m.userid for m in db.scalars(select(WeComMember).where(WeComMember.in_scope.is_(True)))}
         assert in_scope == {"u_rd0", "u_rd1"}
 
-    # 4. 临时按单节点增量同步部门 11（财务）：新增财务成员，同时保留已同步的研发成员
+    # 4. 临时按单节点增量同步部门 11（财务）：新增财务成员，同时保留已同步的研发成员；不额外串行查无关部门的已开通账号
     r2 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts", {"dept_ids": [11], "include_children": False}))
-    assert r2["mode"] == "partial" and r2["members"] == 1
+    assert r2["mode"] == "partial" and r2["members"] == 1 and r2["checked"] == 0
     with dbmod.SessionLocal() as db:
         in_scope = {m.userid for m in db.scalars(select(WeComMember).where(WeComMember.in_scope.is_(True)))}
         assert in_scope == {"u_rd0", "u_rd1", "u_fin"}
@@ -882,3 +892,8 @@ def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
     assert r3["depts"] == 8 and r3["scope_empty"] is False
     r4 = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts", {"only_bound_users": True}))
     assert r4["mode"] == "bound_only" and r4["checked"] == 1 and r4["members"] == 0
+
+    # 6. 企微单人开通不传密码时，返回并设置该成员的 adt#+工号
+    one = org.ok(org.post("admin", "/api/admin/wecom/provision", {"userids": ["u_fin"], "roles": ["USER"]}))
+    assert one["created"] == 1 and one["initial_password"] == "adt#FN01"
+    assert org.c.post("/api/auth/login", json={"username": "FN01", "password": "adt#FN01"}).status_code == 200

@@ -17,7 +17,7 @@ from ..models import (AuditLog, Delegate, DictItem, DocAlloc, ErpDoc, Event, His
                       Requisition, Todo, User)
 from ..perms import (PERMISSIONS, ROLE_DESC, ROLES, admin_bypasses_sod, ancestors, can_view_line, descendants,
                      has_perm, has_role, is_admin, require_perm, role_perms, validate_delegate, visible_user_ids)
-from ..security import current_user, hash_password, make_token, verify_password
+from ..security import current_user, default_initial_password, hash_password, make_token, verify_password
 from ..services import clearance as clearancesvc
 from ..services import erp as erpsvc
 from ..services import jobs, ledger, master_sync, wecom
@@ -167,7 +167,8 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
 @router.post("/users")
 def create_user(body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_perm(user, "sys:users")
-    u = User(username=body.username.strip(), password_hash=hash_password(body.password or "Rmlm@123456"))
+    raw_pw = (body.password or "").strip() or default_initial_password(body.emp_no, fallback=body.username)
+    u = User(username=body.username.strip(), password_hash=hash_password(raw_pw))
     _apply_user(db, u, body)
     db.add(u)
     db.flush()
@@ -390,7 +391,8 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
         wx = str(r[6]).strip() if len(r) > 6 and r[6] else None
         if wx and db.scalar(select(User.id).where(User.wecom_userid == wx)):
             wx = None
-        u = User(username=username, name=name, title=str(r[1] or ""), password_hash=hash_password("Rmlm@123456"),
+        u = User(username=username, name=name, title=str(r[1] or ""),
+                 password_hash=hash_password(default_initial_password(None, fallback=username)),
                  roles=",".join(sorted((roles & set(ROLES)) | {"USER"})), wecom_userid=wx)
         db.add(u)
         by_name[name] = u
@@ -403,7 +405,7 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
             m = by_name[mgr]
             if m.id != u.id and m.id not in descendants(db, u.id):
                 u.manager_id = m.id
-    return {"created": created, "initial_password": "Rmlm@123456"}
+    return {"created": created, "initial_password": "adt#+工号/账号"}
 
 
 @router.get("/org/team")

@@ -57,7 +57,7 @@
       </el-table>
     </div>
 
-    <div class="muted">批量导入列：序号 | 岗位 | 姓名 | 直属上级（姓名，顶层填 /）| 账号 | 角色（代码逗号分隔，可空）| 企微 UserID（可空）。初始密码 Rmlm@123456，请提醒本人登录后在“修改密码”里自行修改（系统不强制）。</div>
+    <div class="muted">批量导入列：序号 | 岗位 | 姓名 | 直属上级（姓名，顶层填 /）| 账号 | 角色（代码逗号分隔，可空）| 企微 UserID（可空）。初始密码默认为 adt#+工号（无工号则为 adt#+账号），请提醒本人登录后在“修改密码”里自行修改（系统不强制）。</div>
     <div v-if="wx.configured" class="muted wx-status-line">
       <span>
         已启用企业微信（{{ wxScopeSummary }}；已缓存 {{ wx.dept_count ?? 0 }} 个部门、已拉成员 {{ wx.synced_dept_count ?? 0 }} 个部门 / {{ wx.member_count ?? 0 }} 名在职成员，待开通 {{ wx.unbound_count ?? 0 }} 人；绝不自动建号，{{ wx.last_run_at ? '最近同步 ' + wx.last_run_at : '尚未同步' }}）

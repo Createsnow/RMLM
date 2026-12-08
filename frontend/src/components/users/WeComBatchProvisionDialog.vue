@@ -28,7 +28,7 @@
         </el-checkbox-group>
       </el-form-item>
       <el-form-item label="统一初始密码">
-        <el-input v-model="form.password" placeholder="留空则为 Rmlm@123456（企微内打开免密登录）" />
+        <el-input v-model="form.password" placeholder="留空则按各人工号生成 adt#+工号（企微内打开免密登录）" />
       </el-form-item>
     </el-form>
     <template #footer>

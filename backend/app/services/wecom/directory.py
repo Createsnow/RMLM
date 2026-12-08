@@ -11,7 +11,7 @@ from ...config import settings
 from ...errors import BizError
 from ...models import User, WeComMember
 from ...policies.roles import ROLES, descendants
-from ...security import hash_password
+from ...security import default_initial_password, hash_password
 from ..common import get_job
 from ..hooks import emit_manager_changed
 from .cache import CachedDept, load_depts_cache
@@ -141,18 +141,34 @@ def directory(
         for root_id in scope_cfg["effective_dept_ids"]:
             configured_dept_ids |= sub_depts.get(root_id, {root_id}) if inc_cfg else {root_id}
 
+    parent_of = {d.id: d.parent_id for d in depts}
+    dept_total: dict[int, int] = {}
+    dept_bound: dict[int, int] = {}
+    for m in active_scope:
+        is_bound = m.userid in user_by_wx
+        seen_anc: set[int] = set()
+        for did in _m_depts(m):
+            cur = did
+            while cur and cur in dept_by_id and cur not in seen_anc:
+                seen_anc.add(cur)
+                cur = parent_of.get(cur, 0)
+        for anc in seen_anc:
+            dept_total[anc] = dept_total.get(anc, 0) + 1
+            if is_bound:
+                dept_bound[anc] = dept_bound.get(anc, 0) + 1
+
     dept_out = []
     for d in depts:
-        scope_ids = sub_depts.get(d.id, {d.id})
-        hits = [m for m in active_scope if any(x in scope_ids for x in _m_depts(m))]
-        unbound = sum(1 for m in hits if m.userid not in user_by_wx)
+        total_cnt = dept_total.get(d.id, 0)
+        bound_cnt = dept_bound.get(d.id, 0)
         dept_out.append({
             "id": d.id,
             "name": d.name,
             "parent_id": d.parent_id,
             "sort_order": d.sort_order,
-            "member_count": len(hits),
-            "unbound_count": unbound,
+            "member_count": total_cnt,
+            "bound_count": bound_cnt,
+            "unbound_count": total_cnt - bound_cnt,
             "members_synced_at": d.members_synced_at.isoformat(sep=" ", timespec="seconds") if d.members_synced_at else None,
             "in_sync_scope": (d.id in configured_dept_ids) if configured_dept_ids else True,
         })
@@ -212,11 +228,13 @@ def directory(
         })
 
     jr = get_job(db, JOB)
+    bound_total = sum(1 for m in active_scope if m.userid in user_by_wx)
     return {
         "depts": dept_out,
         "members": members_out,
         "total_members": len(active_scope),
-        "unbound_total": sum(1 for m in active_scope if m.userid not in user_by_wx),
+        "bound_total": bound_total,
+        "unbound_total": len(active_scope) - bound_total,
         "sync_scope": scope_cfg,
         "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
     }
@@ -257,10 +275,11 @@ def provision_members(
         if not mgr:
             raise BizError("直属上级不存在")
 
-    raw_pw = (password or "").strip() or "Rmlm@123456"
-    pw_hash = hash_password(raw_pw)
+    custom_pw = (password or "").strip()
+    custom_pw_hash = hash_password(custom_pw) if custom_pw else None
 
     created_pairs: list[tuple[User, WeComMember]] = []
+    created_pws: list[str] = []
     skipped = 0
     for uid in uids:
         m = members.get(uid)
@@ -288,19 +307,23 @@ def provision_members(
             use_username = suggest_username(use_emp_no, m.userid, taken_usernames)
         taken_usernames.add(use_username)
 
+        user_raw_pw = custom_pw or default_initial_password(use_emp_no, fallback=use_username)
+        user_pw_hash = custom_pw_hash or hash_password(user_raw_pw)
+
         u = User(
             username=use_username,
             name=m.name,
             emp_no=use_emp_no,
             title=use_title,
             roles=role_str,
-            password_hash=pw_hash,
+            password_hash=user_pw_hash,
             wecom_userid=m.userid,
             active=True,
         )
         db.add(u)
         by_wx[m.userid] = u
         created_pairs.append((u, m))
+        created_pws.append(user_raw_pw)
 
     if not created_pairs:
         raise BizError("所选人员均已开通或不可开通")
@@ -325,11 +348,12 @@ def provision_members(
         linked_total += link_subordinates(db, u)
 
     fmt = format_user or _default_user_dict
+    pw_label = custom_pw or (created_pws[0] if len(created_pws) == 1 else "adt#+工号")
     return {
         "created": len(created_pairs),
         "skipped": skipped,
         "linked_subordinates": linked_total,
-        "initial_password": raw_pw,
+        "initial_password": pw_label,
         "users": [fmt(u, db) for u, _ in created_pairs],
     }
 

@@ -11,7 +11,7 @@
         <div>
           <span class="wx-drawer-title">从企微通讯录开通账号</span>
           <span class="muted" style="margin-left: 10px">
-            已拉取 {{ totalMembers }} 名在职成员，待开通 {{ unboundTotal }} 人{{ lastRunAt ? ` · 最近同步 ${lastRunAt}` : '' }}
+            已拉取 {{ totalMembers }} 名在职成员，已开通 {{ boundTotal }} 人，待开通 {{ unboundTotal }} 人{{ lastRunAt ? ` · 最近同步 ${lastRunAt}` : '' }}
           </span>
         </div>
         <div class="wx-drawer-actions">
@@ -84,9 +84,12 @@
               <template #default="{ data }">
                 <div class="wx-tree-node">
                   <span class="wx-tree-name" :title="data.name">{{ data.name }}</span>
-                  <span v-if="data.id !== null && !data.members_synced_at && data.member_count === 0" class="wx-tree-unsynced">未拉取</span>
-                  <span v-else class="wx-tree-cnt">
-                    <span v-if="data.unbound_count > 0" class="wx-tree-new" title="待开通人数">{{ data.unbound_count }}</span>
+                  <span v-if="!data.members_synced_at && data.member_count === 0" class="wx-tree-unsynced" title="尚未同步成员">/</span>
+                  <span v-else class="wx-tree-cnt" :title="`已开通 ${boundCount(data)} / 共 ${data.member_count} 人`">
+                    <span
+                      v-if="boundCount(data) > 0"
+                      :class="boundCount(data) >= data.member_count ? 'wx-tree-done' : 'wx-tree-new'"
+                    >{{ boundCount(data) }}</span>
                     <span class="muted">/{{ data.member_count }}</span>
                   </span>
                 </div>
@@ -156,6 +159,13 @@
                 <span v-else class="muted">不可开通</span>
               </template>
             </el-table-column>
+            <template #empty>
+              <div v-if="dirDeptId !== null && dirStatus === 'unbound' && !dirQ && activeDeptObj?.member_count > 0 && activeDeptObj?.unbound_count === 0" class="wx-all-bound">
+                <span>「{{ activeDeptName }}」全部 {{ activeDeptObj.member_count }} 名成员均已开通账号</span>
+                <el-button size="small" type="primary" link @click="dirStatus = 'all'">查看全部成员</el-button>
+              </div>
+              <span v-else>暂无数据</span>
+            </template>
           </el-table>
         </div>
       </div>
@@ -219,14 +229,24 @@ const dirTableRef = ref(null)
 const treeRef = ref(null)
 const batchDlg = ref(false)
 
+const boundTotal = computed(() => Math.max(0, (props.totalMembers || 0) - (props.unboundTotal || 0)))
+const hasAnySyncedDept = computed(() => props.depts.some(d => d.members_synced_at))
 const scopeDeptTree = computed(() => buildDeptTree(props.depts))
 const deptTree = computed(() => [{
   id: null,
   name: '全部已同步人员',
   member_count: props.totalMembers,
+  bound_count: boundTotal.value,
   unbound_count: props.unboundTotal,
+  members_synced_at: hasAnySyncedDept.value ? 'synced' : null,
   children: scopeDeptTree.value
 }])
+
+function boundCount(d) {
+  if (!d) return 0
+  if (typeof d.bound_count === 'number') return d.bound_count
+  return Math.max(0, (d.member_count || 0) - (d.unbound_count || 0))
+}
 const defaultExpandedKeys = computed(() => [null, ...scopeDeptTree.value.map(c => c.id)])
 const hasUnsyncedDepts = computed(() => props.depts.some(d => !d.members_synced_at))
 const deptSubtreeSynced = computed(() => buildSyncedDeptSet(props.depts))
@@ -403,6 +423,16 @@ function onBatchDone() {
 .wx-tree-new {
   color: var(--brand);
   font-weight: 700;
+}
+.wx-tree-done {
+  color: #16a34a;
+  font-weight: 700;
+}
+.wx-all-bound {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
 }
 .wx-table-pane {
   flex: 1;

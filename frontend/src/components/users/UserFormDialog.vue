@@ -60,7 +60,7 @@
         </div>
       </el-form-item>
       <el-form-item :label="f.id ? '重置密码' : '初始密码'">
-        <el-input v-model="f.password" :placeholder="f.id ? '留空不改' : '留空则为 Rmlm@123456（企微内打开免密登录）'" />
+        <el-input v-model="f.password" :placeholder="f.id ? '留空不改' : defaultPwPlaceholder" />
       </el-form-item>
       <el-form-item v-if="f.id" label="启用">
         <el-switch v-model="f.active" :disabled="f.id === currentUserId" />
@@ -101,6 +101,12 @@ const saving = ref(false)
 const pickWxUid = ref('')
 const pickFilter = ref('')
 const pickedLeaderHint = ref('')
+
+const defaultPwPlaceholder = computed(() => {
+  const emp = (f.emp_no || '').trim()
+  if (emp) return `留空则为 adt#${emp}（企微内打开免密登录）`
+  return '留空则为 adt#+工号（无工号则为 adt#+账号；企微内打开免密登录）'
+})
 
 const filteredPickMembers = computed(() => {
   const kw = pickFilter.value.trim().toLowerCase()

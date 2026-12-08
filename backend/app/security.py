@@ -21,6 +21,13 @@ from .models import User
 
 RENEW_HEADER = "X-New-Token"
 RENEW_AFTER = 600  # 凭证签发满 10 分钟后，下次请求时续期（避免每个请求都换新凭证）
+DEFAULT_PASSWORD_PREFIX = "adt#"
+
+
+def default_initial_password(emp_no: str | None = None, *, fallback: str | None = None) -> str:
+    """生成默认初始密码：adt#+工号（未填工号时退回 adt#+账号，两者皆空时为 adt#123456）。"""
+    suffix = (emp_no or "").strip() or (fallback or "").strip() or "123456"
+    return f"{DEFAULT_PASSWORD_PREFIX}{suffix}"
 
 
 def hash_password(pw: str) -> str:

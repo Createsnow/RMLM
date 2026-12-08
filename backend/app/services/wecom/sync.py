@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Callable
 
 from sqlalchemy import select
@@ -36,6 +37,7 @@ from .constants import (
 from .scope import sync_scope
 
 log = logging.getLogger("rmlm.wecom")
+_SYNC_LOCK = threading.Lock()
 
 
 def sync_depts(
@@ -45,9 +47,11 @@ def sync_depts(
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
     """仅同步企微可见范围内的部门树（不拉取成员，秒级完成），供管理员在网页选择需要同步的节点。"""
+    if not _SYNC_LOCK.acquire(blocking=False):
+        raise BizError("企业微信通讯录正在同步中，请稍候再试", 409)
     own = client is None
-    client = client or client_factory()
     try:
+        client = client or client_factory()
         if settings.wecom_sync_depts or settings.wecom_sync_tags:
             scope_users, scope_depts, scope_tags = [], list(settings.wecom_sync_depts), list(settings.wecom_sync_tags)
         else:
@@ -69,8 +73,9 @@ def sync_depts(
             save_depts_cache(db, dept_map, replace_depts=True, mark_members_synced=None)
         return {"depts": len(dept_map), "scope_empty": False}
     finally:
-        if own:
+        if own and client is not None:
             client.close()
+        _SYNC_LOCK.release()
 
 
 def _bind_unbound_from_infos(users: list[User], dir_infos: dict[str, dict], used_wx: set[str]) -> int:
@@ -126,6 +131,34 @@ def sync_contacts(
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
     """同步企微通讯录目录缓存 + 核对已开通账号（绝不自动新建系统账号）。"""
+    if not _SYNC_LOCK.acquire(blocking=False):
+        raise BizError("企业微信通讯录正在同步中，请稍候再试", 409)
+    try:
+        return _sync_contacts_locked(
+            db,
+            client,
+            dept_ids=dept_ids,
+            include_children=include_children,
+            only_bound_users=only_bound_users,
+            force=force,
+            is_daily=is_daily,
+            client_factory=client_factory,
+        )
+    finally:
+        _SYNC_LOCK.release()
+
+
+def _sync_contacts_locked(
+    db: Session,
+    client: WeComClient | None = None,
+    *,
+    dept_ids: list[int] | None = None,
+    include_children: bool | None = None,
+    only_bound_users: bool = False,
+    force: bool = False,
+    is_daily: bool = False,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict:
     own = client is None
     client = client or client_factory()
     stats: dict = {
@@ -211,7 +244,11 @@ def sync_contacts(
 
         infos.update(dir_infos)
         stats["bound"] = _bind_unbound_from_infos(users, dir_infos, used_wx)
-        targets = [u for u in users if u.active and u.wecom_userid]
+        # 单部门节点增量同步仅核对本次拉到的成员，避免逐个串行查全公司无关账号导致耗时几十秒
+        if stats["mode"] == "partial":
+            targets = [u for u in users if u.active and u.wecom_userid and u.wecom_userid in infos]
+        else:
+            targets = [u for u in users if u.active and u.wecom_userid]
         stats["checked"] = len(targets)
 
         for u in targets:
@@ -250,7 +287,7 @@ def sync_contacts(
             client.close()
 
     # 直属上级：取企微 direct_leader 第一位，且仅当该上级也已在本系统白名单中启用、未离职、不会形成环路时更新
-    by_wx_active = {u.wecom_userid: u for u in targets if u.wecom_userid}
+    by_wx_active = {u.wecom_userid: u for u in users if u.active and u.wecom_userid}
     changed_mgr: list[User] = []
     for u in targets:
         uid = u.wecom_userid
@@ -315,7 +352,7 @@ def sync_contacts(
                 2,
                 dedupe=True,
             )
-    else:
+    elif stats["mode"] != "partial":
         close_todos(db, "job", 2, ("SYNC_FAIL",))
 
     db.flush()
