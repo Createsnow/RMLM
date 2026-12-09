@@ -4,11 +4,11 @@ import threading
 import time
 from datetime import datetime
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.errors import BizError
-from app.models import Event, LedgerLine, User
-from app.services import lineops
+from app.core.errors import BizError
+from app.db.models import Event, LedgerLine, User
+from app.modules.ledger.services import lineops
 
 from .helpers import erp_doc, issue
 

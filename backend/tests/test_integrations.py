@@ -1,4 +1,4 @@
-"""外部接口：金蝶物料同步、企业微信（登录 / 通讯录 / 推送）、表结构补列。
+"""外部接口：金蝶物料同步、企业微信（登录 / 通讯录 / 推送）。
 
 金蝶与企微都不真正连接：金蝶用 httpx.MockTransport 模拟 WebAPI，企微用假客户端。
 """
@@ -7,13 +7,13 @@ from datetime import datetime
 
 import httpx
 import pytest
-from sqlalchemy import inspect, select, text
+from sqlalchemy import select
 
 from app import db as dbmod
-from app.config import settings
-from app.main import upgrade_schema
-from app.models import Material, Todo, User, WeComMember
-from app.services import k3cloud, master_sync, wecom
+from app.core.config import settings
+from app.db.models import Material, Todo, User, WeComMember
+from app.modules.master.services import master_sync
+from app.platform import k3cloud, wecom
 
 from .helpers import issue, make_req
 
@@ -159,19 +159,6 @@ def test_material_sync_creates_updates_and_disables(org, ref, monkeypatch):
 def test_material_sync_requires_config(org):
     r = org.post("keeper", "/api/master/sync/material")
     assert r.status_code == 400 and "未配置金蝶" in r.json()["detail"]
-
-
-# ------------------------------------------------------------------ 表结构补列
-def test_upgrade_schema_adds_missing_columns(org):
-    with dbmod.engine.begin() as conn:
-        conn.execute(text("ALTER TABLE material DROP COLUMN active"))
-        conn.execute(text("ALTER TABLE material DROP COLUMN synced_at"))
-    upgrade_schema()
-    cols = {c["name"] for c in inspect(dbmod.engine).get_columns("material")}
-    assert {"active", "synced_at"} <= cols
-    with dbmod.SessionLocal() as db:  # 已有物料补列后默认启用
-        assert all(m.active for m in db.scalars(select(Material)))
-    upgrade_schema()  # 重复执行无副作用
 
 
 # ------------------------------------------------------------------ 企业微信
@@ -694,7 +681,7 @@ def test_wecom_push_outbox(org, ref, wx):
 def test_wecom_native_todo_lifecycle(org, ref, wx):
     """企微客户端内完整闭环：UA 含 wxwork → 不发消息卡片、响应头透出待办 ID → 草稿聚合（含代理人） → 绑定 todoId → 审核办结自动调 todo/update 销项；取消/失败走 fallback 兜底发卡片。"""
     import hashlib
-    from app.models import Delegate
+    from app.db.models import Delegate
 
     with dbmod.SessionLocal() as db:
         db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"

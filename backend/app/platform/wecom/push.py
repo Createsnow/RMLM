@@ -1,0 +1,525 @@
+"""企业微信推送与原生「待办」双通道协同同步（单向注册到 services.hooks，不反向侵入 common.py）。
+
+通道划分（双通道协同 + 兜底）：
+- 纯通知类（is_notice=True，如审核结果、4 小时催审、三级挂账、代提交提醒）：
+  走企业微信自建应用消息通道（POST /cgi-bin/message/send 文本卡片）。
+- 需处理待办（is_notice=False，全部业务待办如审核、待开单、待签收、转交确认、超期等）：
+  1) 在企业微信客户端内（User-Agent 含 wxwork）提交时：通过响应头 X-WeCom-Todos 通知前端自动唤起
+     JS-SDK ww.createTodo 写入企微原生「待办」并回传 todoId 绑定；因企微原生待办本身不支持超链接跳转，
+     绑定成功后后端自动给处理人补发一条可点击直达系统页面的应用消息卡片（已发过的不重复发）；
+     若用户取消或客户端不支持/无权限，前端调用 /api/wecom/todos/fallback 同样兜底发提醒卡片；
+  2) 在普通电脑浏览器提交，或由后台定时任务 / 外部同步产生时：因无法调起前端 JS-SDK，
+     服务端自动推送企微自建应用提醒卡片，避免漏单；处理人在企微内也可在「我的待办」补录原生待办；
+  3) 站内待办关闭时，后端自动调 POST /cgi-bin/todo/update 将绑定的企微原生待办置为已完成（失败定时补发）。
+"""
+from __future__ import annotations
+
+import contextvars
+import logging
+import threading
+from collections.abc import Callable
+
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
+
+from ...core import clock
+from ...core.config import settings
+from ...core.errors import BizError
+from ...db.models import Todo, User
+from ..hooks import register_todo_closed_hook, register_todo_hook
+from .client import WeComClient, make_client
+from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
+from . import policy, recon_card
+
+log = logging.getLogger("rmlm.wecom")
+
+KIND_NAMES = {
+    "APPROVE": "待审核",
+    "ISSUE": "待开单",
+    "SIGN": "待签收",
+    "TRANSFER_CONFIRM": "待确认转交",
+    "TRANSFER_ASSIGN": "待指派转交",
+    "RETURN_DOC": "待开退料单",
+    "LINE_APPROVE": "待审续期/改期",
+    "REVERSAL_REVIEW": "待复核冲销",
+    "RECON_CLAIM": "待认领差异",
+    "RECON_RESOLVE": "待关闭差异",
+    "DICT_APPROVE": "待批字典变更",
+    "OVERDUE": "超期处理",
+    "MUST_RETURN": "须全额退库",
+    "PROJECT_CLOSED": "结项清零",
+    "RENEW_REMIND": "续期提醒",
+    "LAB_CONCLUSION": "回填实验结论",
+    "QCONFIRM": "季度在用确认",
+    "UNFREEZE": "待解冻",
+    "CLOSE_REMIND": "关账提醒",
+    "ERP_UNBOUND": "补登领用行",
+    "LOCKED_LINE": "锁行修正",
+    "OFFBOARD": "离职清零",
+    "ERP_UNPOSTED": "单据反审核",
+    "SYNC_FAIL": "同步失败",
+    "JOB_FAIL": "定时任务出错",
+    "NOTICE": "通知",
+}
+
+# 单次 HTTP 请求上下文：
+# - _req_todo_bucket：收集本次企微客户端请求中已提交的非通知待办 ID（写回 X-WeCom-Todos 响应头）
+# - _req_in_wecom：标识本次请求是否来自企业微信客户端（UA 含 wxwork）；非企微客户端或后台定时任务自动走消息卡片兜底
+_req_todo_bucket: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "rmlm_wecom_req_todos",
+    default=None,
+)
+_req_in_wecom: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "rmlm_wecom_in_client",
+    default=False,
+)
+
+
+def begin_request_todos(in_wecom: bool = False) -> tuple[list[int], tuple[contextvars.Token, contextvars.Token]]:
+    """中间件进入请求时调用：记录是否企微客户端，并准备可变列表收集本次请求已提交的待办 ID。"""
+    bucket: list[int] = []
+    return bucket, (_req_todo_bucket.set(bucket), _req_in_wecom.set(bool(in_wecom)))
+
+
+def end_request_todos(tokens: tuple[contextvars.Token, contextvars.Token]) -> None:
+    bucket_tok, wx_tok = tokens
+    _req_todo_bucket.reset(bucket_tok)
+    _req_in_wecom.reset(wx_tok)
+
+
+def is_wecom_request() -> bool:
+    return bool(_req_in_wecom.get())
+
+
+def link_of(t: Todo) -> str:
+    base = settings.public_url
+    if t.kind == "APPROVE" and t.ref_type == "req" and t.ref_id:
+        path = f"/m/req/{t.ref_id}"
+    elif t.kind in ("APPROVE", "LINE_APPROVE"):
+        path = "/m/approve"
+    elif t.kind == "TRANSFER_CONFIRM" and t.ref_type == "event" and t.ref_id:
+        path = f"/m/todos?transfer={t.ref_id}"
+    elif t.ref_type == "req" and t.ref_id:
+        path = f"/m/req/{t.ref_id}"
+    elif t.ref_type == "line" and t.ref_id:
+        path = f"/m/line/{t.ref_id}"
+    else:
+        path = "/m/todos"
+    return base + path
+
+
+def card_of(t: Todo) -> tuple[str, str]:
+    kind = "通知" if t.is_notice else KIND_NAMES.get(t.kind, "待办")
+    lines = [f"{kind} · {t.created_at:%m-%d %H:%M}"]
+    if t.due_at:
+        lines.append(f"请在 {t.due_at:%m-%d %H:%M} 前处理")
+    if t.level >= 2:
+        lines.append("已升级")
+    if not t.is_notice:
+        lines.append("已同步企微待办，点击直接进入系统处理" if t.wecom_todo_id else "点击直接进入系统处理")
+    return t.title, "\n".join(lines)
+
+
+def todo_content_of(t: Todo, *, title_override: str | None = None) -> str:
+    """生成企业微信原生待办文案：简明标题 + 应用入口提示（企微原生待办不支持超链接，跳转由配套应用消息卡片承载）。"""
+    title = (title_override or t.title or "").strip()
+    prefix = "【研发物料】"
+    head = title if title.startswith(prefix) else f"{prefix}{title}"
+    return f"{head}（请在「研发物料管家」处理）"
+
+
+def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
+    """把一组未完成且未同步的非通知待办，按同一业务事项聚合为 ww.createTodo 预填草稿。"""
+    groups: dict[tuple, list[tuple[Todo, User]]] = {}
+    for t in todos:
+        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
+            continue
+        u = db.get(User, t.user_id)
+        if not u or not u.active or not u.wecom_userid:
+            continue
+        key = (t.kind, t.ref_type, t.ref_id, t.level)
+        groups.setdefault(key, []).append((t, u))
+
+    now_ts = int(clock.now().timestamp())
+    drafts: list[dict] = []
+    for (kind, _ref_type, _ref_id, _level), pairs in groups.items():
+        # 按参与人 userid 去重并遵循企微单条待办最多 20 位参与人的限制分批
+        by_uid: list[tuple[str, str, list[Todo]]] = []
+        uid_index: dict[str, int] = {}
+        for t, u in pairs:
+            idx = uid_index.get(u.wecom_userid)
+            if idx is None:
+                uid_index[u.wecom_userid] = len(by_uid)
+                by_uid.append((u.wecom_userid, u.name, [t]))
+            else:
+                by_uid[idx][2].append(t)
+
+        for start in range(0, len(by_uid), MAX_TODO_ATTENDEES):
+            chunk = by_uid[start : start + MAX_TODO_ATTENDEES]
+            chunk_todos = [t for _, _, ts in chunk for t in ts]
+            attendees = [uid for uid, _, _ in chunk]
+            attendee_names = [name for _, name, _ in chunk]
+            rep = next((t for t in chunk_todos if not (t.title or "").endswith("【代理】")), chunk_todos[0])
+            title = (rep.title or "").strip()
+            if len(attendees) > 1 and title.endswith("【代理】"):
+                title = title[: -len("【代理】")].strip()
+            dues = [t.due_at for t in chunk_todos if t.due_at is not None]
+            end_time: int | None = None
+            if dues:
+                ts = int(min(dues).timestamp())
+                if ts > now_ts:
+                    end_time = ts
+            drafts.append({
+                "todo_ids": [t.id for t in chunk_todos],
+                "kind": kind,
+                "kind_name": KIND_NAMES.get(kind, "待办"),
+                "title": title,
+                "content": todo_content_of(rep, title_override=title),
+                "attendees": attendees,
+                "attendee_names": attendee_names,
+                "end_time": end_time,
+            })
+    return drafts
+
+
+def _queue_card_push(db: Session, t: Todo, queue: list[int], *, after_native_bind: bool = False) -> bool:
+    """将单条待办按统一消息卡策略排入推送队列（返回是否排入即时发送队列）。"""
+    act = policy.todo_card_action(db, t, after_native_bind=after_native_bind)
+    if act == "SEND":
+        t.push_state = "PENDING"
+        queue.append(t.id)
+        return True
+    if act == "WAIT":
+        t.push_state = "WAIT"
+    return False
+
+
+def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
+    """将前端 ww.createTodo 返回的 todoId 绑定到站内待办；
+    - 仍为 OPEN 时：同时补发可点击直达系统页面的应用消息卡片（已发过的不重复发）；
+    - 若绑定时站内已关闭：立刻排入销项，不补发卡片。
+    """
+    wid = (wecom_todo_id or "").strip()
+    if not wid:
+        raise BizError("缺少企业微信待办 ID")
+    if len(wid) > 128:
+        raise BizError("企业微信待办 ID 长度超出限制")
+
+    bound = 0
+    pushed = 0
+    push_queue = db.info.setdefault("wecom_push", [])
+    for t in todos:
+        if t.is_notice:
+            continue
+        t.wecom_todo_id = wid
+        t.wecom_todo_tries = 0
+        if t.state == "OPEN":
+            t.wecom_todo_state = "OPEN"
+            if settings.wecom_enabled and t.push_state is None:
+                if _queue_card_push(db, t, push_queue, after_native_bind=True):
+                    pushed += 1
+        else:
+            t.wecom_todo_state = "CLOSING"
+            db.info.setdefault("wecom_todo_close", []).append(t.id)
+        bound += 1
+    db.flush()
+    return {"ok": True, "bound": bound, "wecom_todo_id": wid, "pushed": pushed}
+
+
+def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
+    """企微内唤起 ww.createTodo 取消或失败时，兜底改发企微自建应用提醒卡片（已绑定或已发过的不重复发）。"""
+    queued = 0
+    if not settings.wecom_enabled:
+        return {"ok": True, "queued": 0}
+    queue = db.info.setdefault("wecom_push", [])
+    for t in todos:
+        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id or t.push_state is not None:
+            continue
+        if _queue_card_push(db, t, queue):
+            queued += 1
+    db.flush()
+    return {"ok": True, "queued": queued}
+
+
+def mark_pending(db: Session, t: Todo) -> None:
+    """待办创建钩子（混合兜底）：
+    - 纯通知类（is_notice=True）：排入企微自建应用消息推送队列（textcard）；
+    - 需处理待办（is_notice=False）：
+      * 来自企微客户端（UA 含 wxwork）：记入 X-WeCom-Todos，交由前端调 ww.createTodo 创建原生待办；
+      * 来自普通浏览器或后台定时任务：自动兜底排入企微消息卡片队列，避免漏单。
+    - 对账差异待办的消息卡发送单独受网页配置（开关、实时/汇总模式、时段/星期等）控制。
+    """
+    if not settings.wecom_enabled:
+        return
+    if t.is_notice or not is_wecom_request():
+        _queue_card_push(db, t, db.info.setdefault("wecom_push", []))
+        return
+    u = db.get(User, t.user_id)
+    if u is None or not u.wecom_userid or not u.active:
+        return
+    db.info.setdefault("wecom_todo_created", []).append(t.id)
+
+
+def mark_todo_closing(db: Session, todo_ids: list[int]) -> None:
+    """待办关闭钩子：已绑定企微原生待办的记录排入销项队列，事务提交后调用 todo/update 标记完成。"""
+    if not settings.wecom_enabled or not todo_ids:
+        return
+    rows = list(
+        db.scalars(
+            select(Todo).where(
+                Todo.id.in_(todo_ids),
+                Todo.wecom_todo_id.is_not(None),
+                Todo.wecom_todo_state == "OPEN",
+            )
+        )
+    )
+    if not rows:
+        return
+    queue = db.info.setdefault("wecom_todo_close", [])
+    for t in rows:
+        t.wecom_todo_state = "CLOSING"
+        queue.append(t.id)
+    db.flush()
+
+
+def push_pending(
+    db: Session,
+    ids: list[int] | None = None,
+    client: WeComClient | None = None,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict:
+    """发送待推送的企微消息卡片（纯通知类、原生待办配套直达卡片、以及普通浏览器/后台任务/唤起失败的兜底卡片）。"""
+    stmt = (
+        select(Todo)
+        .where(Todo.push_state == "PENDING")
+        .order_by(Todo.id)
+        .limit(500)
+    )
+    if ids:
+        stmt = stmt.where(Todo.id.in_(ids))
+    todos = list(db.scalars(stmt))
+    stats = {"sent": 0, "failed": 0}
+    if not todos:
+        return stats
+    buckets: dict[str, list[Todo]] = {
+        "direct": [],
+        "recon": [],
+        "erp_alerts": [],
+        "ledger_alerts": [],
+        "ops_alerts": [],
+    }
+    for t in todos:
+        ch, _, _ = policy.classify_todo(t)
+        if ch in ("recon", "erp_alerts", "ledger_alerts", "ops_alerts"):
+            buckets[ch].append(t)
+        else:
+            buckets["direct"].append(t)
+
+    if buckets["direct"]:
+        pol = policy.get_policy(db)
+        own = client is None
+        cli = client or client_factory()
+        try:
+            for t in buckets["direct"]:
+                if not t.is_notice and t.state != "OPEN":
+                    t.push_state = None
+                    continue
+                if policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
+                    t.push_state = None
+                    continue
+                u = db.get(User, t.user_id)
+                if not u or not u.active or not u.wecom_userid:
+                    t.push_state = None
+                    continue
+                title, desc = card_of(t)
+                try:
+                    cli.send_card([u.wecom_userid], title, desc, link_of(t))
+                    t.push_state = "SENT"
+                    stats["sent"] += 1
+                except WeComError as e:
+                    t.push_tries += 1
+                    if t.push_tries >= MAX_TRIES:
+                        t.push_state = "FAIL"
+                    stats["failed"] += 1
+                    log.warning("push notice todo %s failed: %s", t.id, e)
+        finally:
+            if own:
+                cli.close()
+    if buckets["recon"]:
+        r_stats = recon_card.send_realtime_todos(db, buckets["recon"], client=client, client_factory=client_factory)
+        stats["sent"] += r_stats["sent"]
+        stats["failed"] += r_stats["failed"]
+    for ch in ("erp_alerts", "ledger_alerts", "ops_alerts"):
+        if buckets[ch]:
+            m_stats = policy.send_managed_realtime_todos(db, ch, buckets[ch], client=client, client_factory=client_factory)
+            stats["sent"] += m_stats["sent"]
+            stats["failed"] += m_stats["failed"]
+    db.flush()
+    return stats
+
+
+def close_pending_todos(
+    db: Session,
+    ids: list[int] | None = None,
+    client: WeComClient | None = None,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict:
+    """同步关闭已绑定的企业微信原生待办（POST /cgi-bin/todo/update）。"""
+    stmt = (
+        select(Todo)
+        .where(Todo.wecom_todo_state == "CLOSING", Todo.wecom_todo_id.is_not(None))
+        .order_by(Todo.id)
+        .limit(500)
+    )
+    if ids:
+        stmt = stmt.where(Todo.id.in_(ids))
+    todos = list(db.scalars(stmt))
+    stats = {"closed": 0, "failed": 0}
+    if not todos:
+        return stats
+
+    by_wid: dict[str, list[Todo]] = {}
+    for t in todos:
+        if t.wecom_todo_id:
+            by_wid.setdefault(t.wecom_todo_id, []).append(t)
+
+    own = client is None
+    client = client or client_factory()
+    try:
+        for wid, group in by_wid.items():
+            still_open = db.scalar(
+                select(Todo.id)
+                .where(Todo.wecom_todo_id == wid, Todo.state == "OPEN")
+                .limit(1)
+            )
+            try:
+                if still_open is None:
+                    client.update_todo(wid, status=0)
+                else:
+                    attendees = []
+                    seen_uids: set[str] = set()
+                    for t in group:
+                        u = db.get(User, t.user_id)
+                        if u and u.wecom_userid and u.wecom_userid not in seen_uids:
+                            seen_uids.add(u.wecom_userid)
+                            attendees.append({"userid": u.wecom_userid, "status": 0})
+                    if attendees:
+                        client.update_todo(wid, attendees=attendees)
+                for t in group:
+                    t.wecom_todo_state = "CLOSED"
+                stats["closed"] += 1
+            except WeComError as e:
+                for t in group:
+                    t.wecom_todo_tries += 1
+                    if t.wecom_todo_tries >= MAX_TRIES:
+                        t.wecom_todo_state = "CLOSE_FAIL"
+                stats["failed"] += 1
+                log.warning("close wecom todo %s failed: %s", wid, e)
+    finally:
+        if own:
+            client.close()
+    db.flush()
+    return stats
+
+
+def _collect_request_todos(session: Session) -> None:
+    ids = session.info.pop("wecom_todo_created", None)
+    if not ids or not settings.wecom_enabled:
+        return
+    bucket = _req_todo_bucket.get()
+    if bucket is not None:
+        bucket.extend(ids)
+
+
+def _drop_request_todos(session: Session) -> None:
+    session.info.pop("wecom_todo_created", None)
+
+
+def _push_after_commit(session: Session) -> None:
+    push_ids = session.info.pop("wecom_push", None)
+    close_ids = session.info.pop("wecom_todo_close", None)
+    if (not push_ids and not close_ids) or not settings.wecom_enabled:
+        return
+
+    def run() -> None:
+        from ...db import SessionLocal
+
+        with SessionLocal() as db:
+            try:
+                if push_ids:
+                    push_pending(db, push_ids)
+                if close_ids:
+                    close_pending_todos(db, close_ids)
+                db.commit()
+            except Exception:  # noqa: BLE001  推送/销项失败留给定时任务补发
+                db.rollback()
+                log.exception("wecom async sync failed")
+
+    threading.Thread(target=run, daemon=True, name="wecom-push").start()
+
+
+def _drop_on_rollback(session: Session) -> None:
+    session.info.pop("wecom_push", None)
+    session.info.pop("wecom_todo_close", None)
+    session.info.pop("wecom_todo_created", None)
+
+
+_req_hook_installed = False
+_installed = False
+
+
+def install_request_todo_hook() -> None:
+    """安装同步轻量的提交钩子：将本次请求已提交的非通知待办 ID 收集到请求上下文（不启后台线程）。"""
+    global _req_hook_installed
+    register_todo_hook(mark_pending)
+    register_todo_closed_hook(mark_todo_closing)
+    if _req_hook_installed:
+        return
+    from ...db import SessionLocal
+
+    event.listen(SessionLocal, "after_commit", _collect_request_todos)
+    event.listen(SessionLocal, "after_soft_rollback", lambda s, _t: _drop_request_todos(s))
+    _req_hook_installed = True
+
+
+def install_push_hook() -> None:
+    """应用启动时调用：事务提交后再异步推送通知消息与同步销项企微原生待办。"""
+    global _installed
+    install_request_todo_hook()
+    if _installed:
+        return
+    from ...db import SessionLocal
+
+    event.listen(SessionLocal, "after_commit", _push_after_commit)
+    event.listen(SessionLocal, "after_soft_rollback", lambda s, _t: _drop_on_rollback(s))
+    _installed = True
+
+
+def retry_pending(
+    db: Session,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict | None:
+    """每 15 分钟补发：先清理已被策略关闭/转汇总的历史积压队列，再补发未发出的消息卡与原生待办销项。"""
+    if not settings.wecom_enabled:
+        return None
+    try:
+        policy.clear_suppressed_queue(db)
+        push_stats = push_pending(db, client_factory=client_factory)
+        close_stats = close_pending_todos(db, client_factory=client_factory)
+        return {
+            "sent": push_stats["sent"],
+            "failed": push_stats["failed"],
+            "todo_closed": close_stats["closed"],
+            "todo_close_failed": close_stats["failed"],
+        }
+    except Exception as e:  # noqa: BLE001
+        log.exception("wecom retry failed")
+        return {"error": str(e)[:200]}
+
+
+# 模块加载时向基础待办钩子单向注册；未开启 wecom_enabled 时钩子直接短路返回
+register_todo_hook(mark_pending)
+register_todo_closed_hook(mark_todo_closing)

@@ -3,7 +3,7 @@
 结存为 0 的季度确认、未过账单据不能确认实物、代登率与字典使用率排除已冲销事件。"""
 from datetime import date, datetime, timedelta
 
-from app import clock
+from app.core import clock
 
 from .helpers import erp_doc, issue, make_req
 
@@ -83,13 +83,13 @@ def test_auto_bind_skips_doc_exceeding_requested_qty(org, ref):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     from app import db as dbmod
-    from app.services import doc_sync
+    from app.modules.erp.services import doc_sync
 
     with dbmod.SessionLocal() as db:
         stats = doc_sync.apply_docs(db, [{"no": "QTCK-OVER-1", "doc_type": "LL", "doc_date": "2026-11-02",
                                           "posted": True, "remark": req["no"], "lines": [
                                               {"line_no": 1, "material_code": "M-CABLE", "qty": 12}]}])
-        from app.services import erp
+        from app.modules.erp.services import erp
 
         assert stats["created"] == 1 and erp.auto_bind(db) == 0
         db.commit()

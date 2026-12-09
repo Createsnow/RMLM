@@ -124,7 +124,7 @@ def build_frontend() -> None:
 DB_CHECK = """
 import sys
 from sqlalchemy import create_engine, text
-from app.config import settings
+from app.core.config import settings
 try:
     with create_engine(settings.database_url).connect() as c:
         c.execute(text("SELECT 1"))

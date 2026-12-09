@@ -1,4 +1,4 @@
-"""仓储系统对接：签收扫仓储条码（一个码一条领用行）、拆分向仓储申请新码、扫码找待签收行、码绑定率、表结构升级。
+"""仓储系统对接：签收扫仓储条码（一个码一条领用行）、拆分向仓储申请新码、扫码找待签收行、码绑定率。
 
 仓储系统不真正连接：用 httpx.MockTransport 模拟一个按《仓储接口规范》实现的仓储服务。
 """
@@ -7,14 +7,13 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from sqlalchemy import inspect, select, text
+from sqlalchemy import select
 
 from app import db as dbmod
-from app.config import settings
-from app.errors import BizError
-from app.main import upgrade_schema
-from app.models import LedgerLine, MaterialCode
-from app.services import wms
+from app.core.config import settings
+from app.core.errors import BizError
+from app.db.models import LedgerLine, MaterialCode
+from app.platform import wms
 
 from .helpers import issue
 
@@ -192,22 +191,6 @@ def test_split_request_is_idempotent():
 def test_without_wms_keeps_rm_codes(org, ref):
     line = issue(org, ref, qty=10)
     assert line["code"].startswith("RM") and line["signed"]
-
-
-# ------------------------------------------------------------------ 表结构升级
-def test_upgrade_schema_relaxes_unique_and_widens_codes(org):
-    with dbmod.engine.begin() as conn:
-        conn.execute(text("ALTER TABLE ledger_line ADD UNIQUE INDEX erp_line_id (erp_line_id)"))
-        conn.execute(text("ALTER TABLE material_code MODIFY code VARCHAR(32) NOT NULL"))
-    upgrade_schema()
-    insp = inspect(dbmod.engine)
-    uniq = [i for i in insp.get_indexes("ledger_line") if i["unique"] and i["column_names"] == ["erp_line_id"]]
-    assert uniq == []
-    assert any(i["column_names"] == ["erp_line_id"] for i in insp.get_indexes("ledger_line"))
-    assert {c["name"]: c for c in insp.get_columns("material_code")}["code"]["type"].length == 64
-    # 其他唯一索引保留
-    assert any(i["unique"] and i["column_names"] == ["code"] for i in insp.get_indexes("ledger_line"))
-    upgrade_schema()
 
 
 def test_unified_scan_finds_pending_line_for_wms_barcode(org, ref, fake):

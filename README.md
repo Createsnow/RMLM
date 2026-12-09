@@ -16,12 +16,27 @@
 ## 目录
 
 ```
-backend/            FastAPI 应用（app/）、测试（tests/）、演示数据脚本（scripts/demo_seed.py）
-frontend/           Vue 3 前端；Dockerfile + nginx.conf（web 镜像）
-docs/               系统方案、术语表、仓储接口规范、总体架构图、运维手册
-deploy/backup.sh    Docker 部署的每日备份脚本
-Dockerfile          api 镜像
-docker-compose.yml  api + web（数据库用公司 MySQL，不随附）
+backend/
+  app/
+    main.py         应用装配入口（注册中间件、健康检查、9 个业务模块与前端静态托管）
+    core/           配置、错误码、时钟、安全鉴权、默认字典、进程内调度器
+    db/             MySQL 连接池、23 张无外键模型、唯一建表源（migration/V1__init.sql）、启动自动建表与强校验、种子数据
+    middleware/     X-Request-ID 追踪与写操作审计留痕
+    schemas/        公共 Pydantic 请求体
+    api/            公共依赖、健康探针（/api/health、/health/live、/health/ready）、序列化原语
+    platform/       模块注册器、领域钩子、命名锁、权限策略、公共工具与外部客户端（金蝶/企微/仓储/照片）
+    modules/        9 个单向依赖业务模块（org / master / requisition / ledger / recon / erp / disposal / reports / ops）
+  scripts/          演示数据脚本（demo_seed.py）
+  tests/            pytest 单元、集成与架构/表归属/建表守卫测试
+frontend/           Vue 3 前端（src/modules 模块菜单、src/i18n 简中/英/越三语、scripts/i18n.mjs 词条生成与校验）
+devtools/           本地与 CI 辅助工具（模块依赖检查、表归属检查、SQL 同步校验、测试库重建，不随镜像部署）
+docs/               文档导航（docs/README.md）、系统方案、术语表、仓储接口规范、总体架构图、运维手册
+deploy/
+  schema.sql        完整 MySQL 8 建表脚本（与 backend/app/db/migration/V1__init.sql 保持完全一致，CI 强校验）
+  backup.sh         Docker 部署的每日备份脚本
+.github/workflows/  ci.yml（模块依赖方向、表归属、SQL 一致性、MySQL 8 pytest、前端多语言检查与构建）
+Dockerfile          api 镜像（内置 app/db/migration/V1__init.sql）
+docker-compose.yml  api + web（数据库用公司 MySQL 8，不随附）
 .env.example        配置模板：本机运行与 Docker 部署共用一份 .env
 ```
 
@@ -42,7 +57,7 @@ docker compose up -d --build
 
 `.env` 上线前至少改这几项：
 
-- `DB_HOST` 等数据库连接：写公司 MySQL 服务器的 IP 或域名（不能写 127.0.0.1，那是容器自己）。库要提前建好（utf8mb4），表在首次启动时自动建。
+- `DB_HOST` 等数据库连接：写公司 MySQL 服务器的 IP 或域名（不能写 127.0.0.1，那是容器自己）。库要提前建好（utf8mb4）；可提前执行 `deploy/schema.sql` 建表，也可直接启动服务由程序自动建表。服务启动时会自动创建缺失的表，并对数据库中**已存在的表**做严格结构检查（字段、类型/长度、可空性、主键、唯一约束、索引、禁止物理外键），如发现问题直接启动失败，不做运行时 `ALTER TABLE` 补列。
 - `RMLM_JWT_SECRET`（至少 16 位随机字符）、`RMLM_ADMIN_PASSWORD`。
 - 金蝶 `K3_*`、企微 `WECOM_*`、`RMLM_PUBLIC_URL`、仓储 `WMS_*` 按需填写。
 

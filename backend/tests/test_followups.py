@@ -4,9 +4,9 @@ from datetime import datetime
 
 import pytest
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.services import doc_sync
+from app.modules.erp.services import doc_sync
 
 from .helpers import erp_doc, issue, make_req
 

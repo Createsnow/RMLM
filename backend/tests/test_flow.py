@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from app import clock
+from app.core import clock
 
 from .helpers import erp_doc, issue, make_req
 

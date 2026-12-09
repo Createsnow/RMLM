@@ -3,10 +3,10 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select, text
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.models import Material, Project, User
-from app.security import hash_password
+from app.db.models import Material, Project, User
+from app.core.security import hash_password
 
 from .conftest import PW
 from .helpers import erp_doc, issue, make_req
@@ -23,7 +23,7 @@ def test_admin_single_account_full_workflow(api):
         db.add_all([p, m])
         db.flush()
         pid, mid = p.id, m.id
-        from app.models import Location
+        from app.db.models import Location
         db.add(Location(code="BOX-SOLO", name="报废箱", kind="SCRAP_BOX"))
         db.commit()
 
@@ -229,8 +229,8 @@ def test_non_admin_restrictions_unchanged(org, ref):
 
 def test_admin_modify_disable_delete_other_accounts(org, ref):
     """系统管理员可修改、停用/启用、删除其他账户；不可停用/删除本人或取消本人管理员角色；已有业务记录的账号不可删除。"""
-    from app.models import Delegate, Todo
-    from app.services.common import add_todo
+    from app.db.models import Delegate, Todo
+    from app.platform.common import add_todo
 
     admin_id = ref.user("admin")
     admin2_id = ref.user("admin2")

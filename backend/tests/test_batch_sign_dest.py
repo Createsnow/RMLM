@@ -4,7 +4,7 @@
 """
 from datetime import timedelta
 
-from app import clock
+from app.core import clock
 
 from .helpers import erp_doc, issue, make_req
 from .test_wms import fake  # noqa: F401  仓储模拟服务 fixture

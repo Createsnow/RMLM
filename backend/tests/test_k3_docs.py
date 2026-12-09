@@ -8,9 +8,10 @@ from datetime import date, datetime
 import httpx
 import pytest
 
-from app import clock
-from app.config import settings
-from app.services import doc_sync, k3cloud
+from app.core import clock
+from app.core.config import settings
+from app.modules.erp.services import doc_sync
+from app.platform import k3cloud
 
 from .helpers import issue, make_req
 
@@ -192,7 +193,7 @@ def test_pulled_customer_supplied_ll_creates_line(org, ref):
 def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_backfill(org):
     """K3CloudReader 按编码补查物料：优先查当前组织，未命中的不限组织补查，并能在空物料库下一次性拉通领料单与按单取单。"""
     from app import db as dbmod
-    from app.models import Material
+    from app.db.models import Material
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)

@@ -8,13 +8,15 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from app import clock
+from app.core import clock
 from app.db import SessionLocal
 from app.main import init_db
-from app.models import Location, Material, Project, User
-from app.security import hash_password
-from app.services import erp, lineops, requisition
-from app.services.photos import save_photo
+from app.db.models import Location, Material, Project, User
+from app.core.security import hash_password
+from app.modules.erp.services import erp
+from app.modules.ledger.services import lineops
+from app.modules.requisition.services import requisition
+from app.platform.photos import save_photo
 
 PW = "Demo@1234"
 

@@ -25,11 +25,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import text
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
 from app.main import app, init_db
-from app.models import Location, Material, Project, User
-from app.security import hash_password
+from app.db.models import Location, Material, Project, User
+from app.core.security import hash_password
 
 PW = "Passw0rd!"
 
@@ -40,10 +40,8 @@ def _schema():
 
     with dbmod.engine.begin() as conn:
         if dbmod.engine.dialect.name == "mysql":
-            conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
             for name in inspect(conn).get_table_names():
                 conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
-            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
         else:
             dbmod.Base.metadata.drop_all(conn)
     init_db()
@@ -54,11 +52,9 @@ def _schema():
 def _clean():
     with dbmod.engine.begin() as conn:
         if dbmod.engine.dialect.name == "mysql":
-            conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
             for t in reversed(dbmod.Base.metadata.sorted_tables):
                 if t.name != "dict_item":
                     conn.execute(text(f"DELETE FROM `{t.name}`"))
-            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
         else:
             for t in reversed(dbmod.Base.metadata.sorted_tables):
                 if t.name != "dict_item":

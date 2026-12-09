@@ -21,3 +21,11 @@ def test_health_ready_db_down(monkeypatch):
         r = c.get("/health/ready")
         assert r.status_code == 503 and r.json()["db"] == "DOWN"
         assert c.get("/health/live").status_code == 200
+
+
+def test_request_id_header():
+    with TestClient(app) as c:
+        r1 = c.get("/api/health")
+        assert r1.status_code == 200 and r1.headers.get("X-Request-ID")
+        r2 = c.get("/api/health", headers={"X-Request-ID": "trace-abc-123"})
+        assert r2.headers.get("X-Request-ID") == "trace-abc-123"

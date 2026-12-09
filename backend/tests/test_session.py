@@ -4,9 +4,9 @@ import time
 import jwt
 
 from app import db as dbmod
-from app.config import settings
-from app.models import User
-from app.security import RENEW_AFTER, RENEW_HEADER
+from app.core.config import settings
+from app.db.models import User
+from app.core.security import RENEW_AFTER, RENEW_HEADER
 from tests.conftest import PW
 
 

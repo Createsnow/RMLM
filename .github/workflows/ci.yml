@@ -1,0 +1,77 @@
+name: RMLM CI
+
+on:
+  push:
+    branches: ["main", "rmlm-v1"]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend Checks & Pytest (MySQL 8)
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: rmlm_test
+          MYSQL_USER: rmlm
+          MYSQL_PASSWORD: rmlm_dev
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Check module dependencies & layer boundaries
+        run: python devtools/check_module_deps.py
+
+      - name: Check table write ownership & schema SQL consistency
+        run: |
+          python devtools/check_table_ownership.py
+          python devtools/sync_schema_sql.py --check
+
+      - name: Run pytest against MySQL 8
+        working-directory: backend
+        env:
+          RMLM_DATABASE_URL: mysql+pymysql://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4
+        run: pytest -q
+
+  frontend:
+    name: Frontend i18n Check & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Check frontend i18n dictionary consistency
+        working-directory: frontend
+        run: npm run i18n:check
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build

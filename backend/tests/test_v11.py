@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from openpyxl import Workbook
 
-from app import clock
+from app.core import clock
 
 from .helpers import erp_doc, issue, make_req
 

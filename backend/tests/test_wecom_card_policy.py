@@ -4,12 +4,13 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import settings
-from app.models import ErpDoc, ErpLine, Material, Todo, User
-from app.services import jobs, wecom
-from app.services.common import add_todo, notify
+from app.core.config import settings
+from app.db.models import ErpDoc, ErpLine, Material, Todo, User
+from app.modules.ops.services import jobs
+from app.platform import wecom
+from app.platform.common import add_todo, notify
 
 from .helpers import erp_doc, make_req
 

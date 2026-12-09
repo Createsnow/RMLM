@@ -3,10 +3,10 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import settings
-from app.models import ReqItem, Requisition, Todo, User
+from app.core.config import settings
+from app.db.models import ReqItem, Requisition, Todo, User
 
 from .helpers import erp_doc, make_req
 

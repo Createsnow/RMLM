@@ -2,7 +2,7 @@
 from sqlalchemy import select
 
 from app import db as dbmod
-from app.models import User
+from app.db.models import User
 
 from .helpers import erp_doc
 

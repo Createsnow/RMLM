@@ -3,12 +3,12 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import settings
+from app.core.config import settings
 from app.main import init_db
-from app.models import SysSetting, Todo, User
-from app.security import hash_password
+from app.db.models import SysSetting, Todo, User
+from app.core.security import hash_password
 
 from .conftest import PW
 from .helpers import erp_doc, issue, make_req

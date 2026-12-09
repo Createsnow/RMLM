@@ -4,11 +4,12 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import settings
-from app.models import ReconDiff, Todo, User
-from app.services import jobs, wecom
+from app.core.config import settings
+from app.db.models import ReconDiff, Todo, User
+from app.modules.ops.services import jobs
+from app.platform import wecom
 
 from .helpers import erp_doc, make_req
 
@@ -442,7 +443,7 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     }))
     # 直接插入一张未跑过 recon.run 的 ERP 单据，模拟当天首次 tick 在 09:05 运行
     with dbmod.SessionLocal() as db:
-        from app.models import ErpDoc, ErpLine, Material
+        from app.db.models import ErpDoc, ErpLine, Material
 
         mat = db.scalar(select(Material).where(Material.code == "M-CABLE"))
         doc = ErpDoc(no="QTCK-TICK-ORDER", doc_type="LL", doc_date=datetime(2026, 11, 11).date(), posted=True)

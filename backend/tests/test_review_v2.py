@@ -3,9 +3,9 @@
 锁定行上的转交无法拒绝、手工改已关账月份单据的过账状态、报废单据覆盖率把已冲销事件算进分母。"""
 from datetime import datetime
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.models import LedgerLine
+from app.db.models import LedgerLine
 
 from .helpers import erp_doc, issue, make_req
 
@@ -63,7 +63,7 @@ def test_pending_reversal_cannot_take_effect_after_period_closed(org, ref):
     ev = _event(org, l1["id"], "CONSUME")[0]
     rv = org.ok(org.post("keeper", "/api/reversals", {"event_id": ev["id"], "reason": "误登"}))
     clock.set_now(datetime(2026, 12, 2, 9, 0))
-    from app.services.queries import set_period_close
+    from app.platform.queries import set_period_close
 
     with dbmod.SessionLocal() as db:
         set_period_close(db, "2026-11", closed=True)

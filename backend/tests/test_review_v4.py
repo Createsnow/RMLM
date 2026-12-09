@@ -5,7 +5,7 @@
 四、关账月份格式未校验。"""
 from datetime import datetime, timedelta
 
-from app import clock
+from app.core import clock
 
 from .helpers import erp_doc, issue, make_req
 
@@ -69,7 +69,7 @@ def test_overdue_todo_stays_while_still_overdue(org, ref):
 def test_must_return_todo_closes_after_full_return(org, ref):
     """升级前遗留的"须全额退库"待办，退完后仍要自动关闭。"""
     from app import db as dbmod
-    from app.services.common import add_todo
+    from app.platform.common import add_todo
 
     line = issue(org, ref, qty=10)
     with dbmod.SessionLocal() as db:
@@ -83,7 +83,7 @@ def test_must_return_todo_closes_after_full_return(org, ref):
 # ------------------------------------------------------------------ 一、项目结项清零：清零即关
 def test_project_closed_todo_closes_after_cleared(org, ref):
     from app import db as dbmod
-    from app.models import Project
+    from app.db.models import Project
 
     l1 = issue(org, ref, qty=10)
     with dbmod.SessionLocal() as db:
@@ -168,7 +168,7 @@ def test_close_period_rejects_bad_format(org, ref):
 # ================================================================== 业务答复（2026-11-25）后的修改：M / N / O / P
 def _put_user(org, ref, username, **kw):
     from app import db as dbmod
-    from app.models import User
+    from app.db.models import User
 
     with dbmod.SessionLocal() as db:
         u = db.get(User, ref.user(username))
@@ -243,7 +243,7 @@ def test_cannot_cancel_fully_issued(org, ref):
 # ------------------------------------------------------------------ O：最上级不冻结
 def test_top_level_holder_not_frozen(org, ref):
     from app import db as dbmod
-    from app.models import User
+    from app.db.models import User
 
     issue(org, ref, who="vp", approver="admin", qty=10)   # 研发副总没有直属上级
     issue(org, ref, who="a1", qty=10)

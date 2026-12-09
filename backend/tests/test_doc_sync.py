@@ -8,11 +8,11 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import settings
-from app.models import ErpDoc, ErpLine, LedgerLine, Todo, User
-from app.services import doc_sync
+from app.core.config import settings
+from app.db.models import ErpDoc, ErpLine, LedgerLine, Todo, User
+from app.modules.erp.services import doc_sync
 
 from .helpers import erp_doc, make_req
 
@@ -169,7 +169,7 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
     reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 5}])]
     org.ok(org.post("keeper", "/api/erp/docs/sync"))
     with dbmod.SessionLocal() as db:  # 让这张单据平账，好关 11 月
-        ln = db.scalar(select(ErpLine).join(ErpDoc).where(ErpDoc.no == "QTCK-0008"))
+        ln = db.scalar(select(ErpLine).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpDoc.no == "QTCK-0008"))
         ln.qty = 0
         db.commit()
     clock.set_now(datetime(2026, 12, 2, 10, 0))
@@ -192,8 +192,9 @@ def test_last_result_excludes_error_details_and_keeps_watermark_on_all_errors(or
 
 
 def test_tick_syncs_materials_before_docs(org, reader, k3_on, monkeypatch):
-    from app.models import Material
-    from app.services import jobs, master_sync
+    from app.db.models import Material
+    from app.modules.master.services import master_sync
+    from app.modules.ops.services import jobs
 
     with dbmod.SessionLocal() as db:
         db.query(Material).delete()
@@ -216,7 +217,7 @@ def test_tick_syncs_materials_before_docs(org, reader, k3_on, monkeypatch):
 
 def test_doc_sync_auto_backfills_missing_and_forbidden_materials_on_empty_db(org, ref, monkeypatch):
     """空库或白天新增物料场景：直接同步领料单时自动按缺失编码回查金蝶补齐物料（含已禁用历史物料，建入后置停用）。"""
-    from app.models import Material
+    from app.db.models import Material
 
     with dbmod.SessionLocal() as db:
         db.query(Material).delete()

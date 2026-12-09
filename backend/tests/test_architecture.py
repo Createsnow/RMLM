@@ -1,11 +1,25 @@
-"""架构分层与依赖守卫测试：自动防止循环引用、跨层反向引用与核心模块耦合回退。"""
+"""架构分层、模块单向依赖、表归属写入边界与独立建表 DDL 守卫测试。"""
 from __future__ import annotations
 
 import ast
 from collections import defaultdict
 from pathlib import Path
+import re
 
 APP_ROOT = Path(__file__).resolve().parents[1] / "app"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 23 张独立表的唯一写入归属契约（平台基础设施表归 platform，审计日志归 middleware，其余 17 张业务表归各业务模块）
+NON_MODULE_TABLE_OWNERS: dict[str, set[str]] = {
+    "audit_log": {"middleware"},
+    "seq": {"platform"},
+    "sys_setting": {"platform"},
+    "todo": {"platform"},
+    "photo": {"platform"},
+    "wecom_member": {"platform"},
+}
+# 启动种子脚本允许初始化的表
+BOOTSTRAP_SEED_TABLES: set[str] = {"dict_item", "users", "sys_setting"}
 
 
 def _collect_modules() -> dict[str, Path]:
@@ -87,7 +101,7 @@ def test_no_circular_imports():
                 cyc = path[path.index(v):]
                 i = min(range(len(cyc)), key=lambda idx: cyc[idx])
                 cycles.add(tuple(cyc[i:] + cyc[:i]))
-            elif len(path) < 15:
+            elif len(path) < 20:
                 dfs(v, path + [v])
 
     for m in sorted(mods):
@@ -96,54 +110,142 @@ def test_no_circular_imports():
     assert not cycles, "发现模块循环引用：\n" + "\n".join(" -> ".join(c) + " -> " + c[0] for c in sorted(cycles))
 
 
-def test_no_upward_imports_into_api():
-    """服务层、策略层、模型层均不得反向引用 api/*。"""
-    mods = _collect_modules()
-    edges = _build_import_graph(mods)
-    bad = [
-        f"{src} -> {tgt}"
-        for src, tgts in sorted(edges.items())
-        for tgt in sorted(tgts)
-        if tgt.startswith("api/") and not src.startswith("api/") and src != "main"
-    ]
-    assert not bad, "发现跨层反向引用 api/*：\n" + "\n".join(bad)
-
-
-def test_core_layer_and_adapter_boundaries():
-    """校验核心基础文件、独立策略层与企微适配器的最小依赖边界。"""
+def test_layer_boundaries():
+    """校验 core / db / platform / api 四层底座不得反向依赖业务模块 modules/*。"""
     mods = _collect_modules()
     edges = _build_import_graph(mods)
 
-    # hooks 零运行时内部依赖
-    assert edges["services/hooks"] == set()
+    for m in mods:
+        if m.startswith(("core/", "db/", "platform/", "api/")):
+            bad = [t for t in edges[m] if t.startswith(("modules/", "middleware/"))]
+            assert not bad, f"底层模块 {m} 不得反向依赖上层：{bad}"
+        if m.startswith(("core/", "db/")):
+            bad = [t for t in edges[m] if t.startswith(("platform/", "api/"))]
+            assert not bad, f"核心/数据层 {m} 不得依赖平台或接口层：{bad}"
 
-    # common 不得依赖企微或任何业务域服务
-    assert edges["services/common"] <= {"clock", "models", "services/hooks"}
+    # platform 内部关键边界
+    assert edges["platform/hooks"] == set()
+    assert edges["platform/common"] <= {"core/clock", "db/models", "platform/hooks"}
+    assert edges["platform/queries"] <= {"db/models", "platform/common"}
+    assert edges["platform/wecom/constants"] == set()
+    assert edges["platform/wecom/client"] <= {"core/config", "core/errors", "platform/wecom/constants"}
 
-    # queries 只依赖 models 和 common
-    assert edges["services/queries"] <= {"models", "services/common"}
+    for m in [k for k in mods if k.startswith("platform/policies")]:
+        bad = [t for t in edges[m] if t.startswith(("modules/", "platform/wecom", "api/"))]
+        assert not bad, f"策略层 {m} 不得耦合外围或业务模块：{bad}"
 
-    # clearance 离职检查独立于企微与 API 层
-    assert not any(t.startswith("services/wecom") or t.startswith("api/") for t in edges["services/clearance"])
 
-    # policies 策略层不得反向依赖 services 或 api
-    for m in [k for k in mods if k.startswith("policies")]:
-        assert not any(t.startswith(("services/", "api/")) for t in edges[m]), f"{m} 不得依赖上层：{edges[m]}"
+def test_unidirectional_module_dependencies_and_public_api_only():
+    """校验 9 个业务模块间的单向依赖契约：
+    1. 只允许依赖 module.py 中 depends_on 声明的下游模块；
+    2. 跨模块引用必须经过目标模块的 api.py，严禁直接穿透内部 services/ 或 routes.py；
+    3. 模块依赖图严格无环。
+    """
+    from app.modules import ALL_MODULES
 
-    # wecom 协议客户端只依赖 config / errors / constants
-    assert edges["services/wecom/constants"] == set()
-    assert edges["services/wecom/client"] <= {"config", "errors", "services/wecom/constants"}
+    declared = {spec.name: set(spec.depends_on) for spec in ALL_MODULES}
+    assert set(declared) == {"org", "master", "requisition", "ledger", "recon", "erp", "disposal", "reports", "ops"}
 
-    # wecom 适配层不得反向侵入台账/申请/对账/API 层
-    forbidden_prefixes = ("services/lineops", "services/requisition", "services/ledger", "services/erp", "services/recon", "api/")
-    for m in [k for k in mods if k.startswith("services/wecom")]:
-        bad = [t for t in edges[m] if t.startswith(forbidden_prefixes)]
-        assert not bad, f"{m} 不得耦合核心业务域：{bad}"
+    # 检查声明依赖无环
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def check_dag(name: str) -> None:
+        assert name not in visiting, f"业务模块声明依赖存在环：{name}"
+        if name in visited:
+            return
+        visiting.add(name)
+        for dep in declared[name]:
+            assert dep in declared, f"模块 {name} 声明了未知依赖：{dep}"
+            check_dag(dep)
+        visiting.remove(name)
+        visited.add(name)
+
+    for m in declared:
+        check_dag(m)
+
+    mods = _collect_modules()
+    edges = _build_import_graph(mods)
+    violations: list[str] = []
+    for src, tgts in sorted(edges.items()):
+        if not src.startswith("modules/"):
+            continue
+        src_parts = src.split("/")
+        if len(src_parts) < 2:
+            continue
+        src_domain = src_parts[1]
+        for tgt in sorted(tgts):
+            if not tgt.startswith("modules/"):
+                continue
+            tgt_parts = tgt.split("/")
+            if len(tgt_parts) < 2:
+                continue
+            tgt_domain = tgt_parts[1]
+            if tgt_domain == src_domain:
+                continue
+            if tgt_domain not in declared[src_domain]:
+                violations.append(f"{src} -> {tgt}（{src_domain} 未声明依赖 {tgt_domain}）")
+            elif tgt != f"modules/{tgt_domain}/api":
+                violations.append(f"{src} -> {tgt}（跨模块必须经由 modules/{tgt_domain}/api.py，禁止穿透内部实现）")
+
+    assert not violations, "发现违反业务模块单向依赖或公共接口边界：\n" + "\n".join(violations)
+
+
+def test_table_write_ownership():
+    """校验 23 张独立表的写入归属：每张表只允许其归属模块（或平台底座）执行新增/删除/批量写操作。"""
+    import app.db.models as models_mod
+    from app.db import Base
+    from app.modules import ALL_MODULES
+
+    model_to_table = {cls.__name__: cls.__tablename__ for cls in Base.__subclasses__()}
+    assert set(model_to_table.values()) == set(Base.metadata.tables)
+
+    owners: dict[str, set[str]] = {t: set(v) for t, v in NON_MODULE_TABLE_OWNERS.items()}
+    for spec in ALL_MODULES:
+        for t in spec.owned_tables:
+            assert t not in owners, f"表 `{t}` 被多个归属方重复声明：{owners[t]} vs modules/{spec.name}"
+            owners[t] = {f"modules/{spec.name}"}
+
+    assert set(owners) == set(Base.metadata.tables), (
+        f"表归属清单未覆盖全部表：缺 {set(Base.metadata.tables) - set(owners)}，多 {set(owners) - set(Base.metadata.tables)}"
+    )
+
+    def _scope_of(rel: str) -> str:
+        parts = rel.split("/")
+        if parts[0] == "modules" and len(parts) >= 2:
+            return f"modules/{parts[1]}"
+        return parts[0]
+
+    violations: list[str] = []
+    for py in sorted(APP_ROOT.rglob("*.py")):
+        rel = py.relative_to(APP_ROOT).as_posix()
+        if rel == "db/models.py":
+            continue
+        scope = _scope_of(rel)
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            written_table = None
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id in model_to_table:
+                    written_table = model_to_table[node.func.id]
+                elif node.func.id in ("delete", "update", "insert", "sql_delete") and node.args:
+                    if isinstance(node.args[0], ast.Name) and node.args[0].id in model_to_table:
+                        written_table = model_to_table[node.args[0].id]
+            if written_table is None:
+                continue
+            if rel == "db/seed.py" and written_table in BOOTSTRAP_SEED_TABLES:
+                continue
+            if scope not in owners[written_table]:
+                violations.append(
+                    f"{rel}:{node.lineno} 越界写入表 `{written_table}`（归属：{sorted(owners[written_table])}，实际：{scope}）"
+                )
+
+    assert not violations, "发现违反表写入归属边界：\n" + "\n".join(violations)
 
 
 def test_consolidated_schema_table_count_and_no_legacy_columns():
     """校验数据表精简结果（23 张核心表）且已移除历史废弃列。"""
-    import app.models  # noqa: F401
+    import app.db.models  # noqa: F401
     from app.db import Base
 
     tables = set(Base.metadata.tables)
@@ -156,7 +258,6 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
     assert tables == expected
     assert len(tables) == 23
 
-    # 已废弃列不再存在
     assert not ({"must_change_pw", "failed_logins", "locked_until"} & set(Base.metadata.tables["users"].columns.keys()))
     assert "customer_code" not in Base.metadata.tables["project"].columns.keys()
     assert "customer_code" in Base.metadata.tables["requisition"].columns.keys()
@@ -165,3 +266,144 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
         {"urgent", "urgent_deadline", "urgent_resolved", "urgent_overdue"}
         & set(Base.metadata.tables["ledger_line"].columns.keys())
     )
+
+
+def test_no_foreign_keys_and_no_runtime_schema_alter():
+    """校验所有表均无数据库物理外键，后端不包含运行时 ALTER TABLE 补列，也不使用隐式单参 join。"""
+    from sqlalchemy import ForeignKeyConstraint
+    import app.db.models  # noqa: F401
+    from app.db import Base
+
+    fk_tables = {
+        t.name: [str(fk) for fk in t.foreign_keys]
+        for t in Base.metadata.tables.values()
+        if t.foreign_keys or any(isinstance(c, ForeignKeyConstraint) for c in t.constraints)
+    }
+    assert not fk_tables, f"严禁使用数据库物理外键：{fk_tables}"
+
+    for py in sorted(APP_ROOT.rglob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        docstring_nodes: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant):
+                    docstring_nodes.add(id(node.body[0].value))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "upgrade_schema":
+                raise AssertionError(f"{py} 不允许定义运行时补列函数 upgrade_schema")
+            if isinstance(node, ast.ImportFrom) and py.name == "models.py":
+                assert "ForeignKey" not in {a.name for a in node.names}, "models.py 不允许导入 ForeignKey"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_nodes:
+                assert "alter table" not in node.value.lower(), f"{py} 包含运行时 ALTER TABLE 语句：{node.value!r}"
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("join", "outerjoin")
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id[:1].isupper()
+            ):
+                raise AssertionError(
+                    f"{py}:{node.lineno} 无外键模式下禁止使用隐式 .{node.func.attr}({node.args[0].id})，请显式传入 ON 条件"
+                )
+
+
+def _norm_model_type(col) -> str:
+    from sqlalchemy.dialects import mysql
+
+    compiled = col.type.compile(dialect=mysql.dialect()).upper()
+    compiled = re.sub(r"\s+", " ", compiled).strip()
+    if compiled == "INTEGER":
+        return "INT"
+    if compiled == "BOOL":
+        return "TINYINT(1)"
+    compiled = re.sub(r"^NUMERIC\((\d+),\s*(\d+)\)$", r"DECIMAL(\1, \2)", compiled)
+    return compiled
+
+
+def test_standalone_schema_sql_matches_models():
+    """校验唯一建表脚本 app/db/migration/V1__init.sql 与 deploy/schema.sql 完全同步，
+    且无外键、无分表、无 ALTER 补列、与 models.py 严格一致。
+    """
+    from sqlalchemy import UniqueConstraint
+    import app.db.models  # noqa: F401
+    from app.db import Base
+    from app.db.schema import INIT_SQL_PATH
+
+    deploy_sql_path = REPO_ROOT / "deploy" / "schema.sql"
+    assert INIT_SQL_PATH.is_file(), f"缺少唯一建表脚本：{INIT_SQL_PATH}"
+    assert deploy_sql_path.is_file(), f"缺少部署建表脚本：{deploy_sql_path}"
+
+    raw_sql = INIT_SQL_PATH.read_text(encoding="utf-8")
+    assert deploy_sql_path.read_text(encoding="utf-8") == raw_sql, (
+        "deploy/schema.sql 与 backend/app/db/migration/V1__init.sql 内容不一致，请保持完全同步"
+    )
+
+    exec_sql = "\n".join(line for line in raw_sql.splitlines() if not line.lstrip().startswith("--"))
+
+    for forbidden in ("FOREIGN KEY", "REFERENCES", "ALTER TABLE", "PARTITION BY", "CREATE INDEX", "CREATE UNIQUE INDEX"):
+        assert re.search(rf"\b{forbidden}\b", exec_sql, re.IGNORECASE) is None, (
+            f"V1__init.sql 不允许包含 {forbidden}"
+        )
+
+    blocks = re.findall(
+        r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`([a-z0-9_]+)`\s*\((.*?)\)\s*ENGINE=InnoDB[^;]*;",
+        exec_sql,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    sql_tables = {name: body for name, body in blocks}
+    assert set(sql_tables) == set(Base.metadata.tables), (
+        f"V1__init.sql 表集合与 models.py 不一致："
+        f"缺少 {set(Base.metadata.tables) - set(sql_tables)}，多余 {set(sql_tables) - set(Base.metadata.tables)}"
+    )
+
+    for tbl_name, table in Base.metadata.tables.items():
+        body = sql_tables[tbl_name]
+        sql_cols: list[tuple[str, str, bool]] = []
+        sql_pk: tuple[str, ...] = ()
+        sql_uniques: set[tuple[str, ...]] = set()
+        sql_indexes: set[tuple[str, ...]] = set()
+
+        for raw_line in body.splitlines():
+            line = raw_line.strip().rstrip(",")
+            if not line:
+                continue
+            m_pk = re.match(r"^PRIMARY\s+KEY\s*\((.+)\)$", line, re.IGNORECASE)
+            if m_pk:
+                sql_pk = tuple(re.findall(r"`([a-z0-9_]+)`", m_pk.group(1)))
+                continue
+            m_uk = re.match(r"^UNIQUE\s+KEY\s+`[a-z0-9_]+`\s*\((.+)\)$", line, re.IGNORECASE)
+            if m_uk:
+                sql_uniques.add(tuple(re.findall(r"`([a-z0-9_]+)`", m_uk.group(1))))
+                continue
+            m_k = re.match(r"^KEY\s+`[a-z0-9_]+`\s*\((.+)\)$", line, re.IGNORECASE)
+            if m_k:
+                sql_indexes.add(tuple(re.findall(r"`([a-z0-9_]+)`", m_k.group(1))))
+                continue
+            m_col = re.match(
+                r"^`([a-z0-9_]+)`\s+([A-Z0-9]+(?:\(\d+(?:,\s*\d+)?\))?)\s+(NOT\s+NULL|NULL)\b",
+                line,
+                re.IGNORECASE,
+            )
+            assert m_col, f"{tbl_name} 无法解析列定义：{line}"
+            col_name = m_col.group(1)
+            col_type = re.sub(r"\s+", " ", m_col.group(2).upper()).replace(",", ", ").replace(",  ", ", ")
+            nullable = m_col.group(3).upper() == "NULL"
+            sql_cols.append((col_name, col_type, nullable))
+
+        model_cols = [(c.name, _norm_model_type(c), bool(c.nullable)) for c in table.columns]
+        assert sql_cols == model_cols, f"表 {tbl_name} 列定义不一致：\nSQL:   {sql_cols}\nModel: {model_cols}"
+
+        model_pk = tuple(c.name for c in table.primary_key.columns)
+        assert sql_pk == model_pk, f"表 {tbl_name} 主键不一致：SQL={sql_pk} Model={model_pk}"
+
+        model_uniques = (
+            {(c.name,) for c in table.columns if c.unique}
+            | {tuple(c.name for c in idx.columns) for idx in table.indexes if idx.unique}
+            | {tuple(c.name for c in cons.columns) for cons in table.constraints if isinstance(cons, UniqueConstraint)}
+        )
+        assert sql_uniques == model_uniques, f"表 {tbl_name} 唯一索引不一致：SQL={sql_uniques} Model={model_uniques}"
+
+        model_indexes = {tuple(c.name for c in idx.columns) for idx in table.indexes if not idx.unique}
+        assert sql_indexes == model_indexes, f"表 {tbl_name} 普通索引不一致：SQL={sql_indexes} Model={model_indexes}"

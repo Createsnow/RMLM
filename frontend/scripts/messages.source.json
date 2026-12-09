@@ -1,0 +1,312 @@
+{
+  "app.brand": {
+    "zh-CN": "研发物料管家",
+    "en-US": "R&D Material Lifecycle",
+    "vi-VN": "Quản lý Vật tư R&D"
+  },
+  "app.backHome": {
+    "zh-CN": "回到首页",
+    "en-US": "Back to Home",
+    "vi-VN": "Về trang chủ"
+  },
+  "app.searchPlaceholder": {
+    "zh-CN": "扫码或输入 物料码 / 申请号 / 单据号",
+    "en-US": "Scan or enter barcode / req no. / ERP doc no.",
+    "vi-VN": "Quét hoặc nhập mã vật tư / số yêu cầu / số chứng từ"
+  },
+  "app.frozenTag": {
+    "zh-CN": "新领用已冻结",
+    "en-US": "Issuance Frozen",
+    "vi-VN": "Tạm khóa cấp phát mới"
+  },
+  "app.language": {
+    "zh-CN": "语言",
+    "en-US": "Language",
+    "vi-VN": "Ngôn ngữ"
+  },
+  "mod.work.title": {
+    "zh-CN": "工作台",
+    "en-US": "Workspace",
+    "vi-VN": "Bàn làm việc"
+  },
+  "mod.work.desc": {
+    "zh-CN": "今天要做的事与常用入口",
+    "en-US": "Daily tasks and quick entries",
+    "vi-VN": "Việc cần làm hôm nay và lối tắt"
+  },
+  "mod.use.title": {
+    "zh-CN": "领用管理",
+    "en-US": "Requisition & Ledger",
+    "vi-VN": "Quản lý Lĩnh vật tư"
+  },
+  "mod.use.desc": {
+    "zh-CN": "申请、审核与领用台账",
+    "en-US": "Requests, approvals, and ledger",
+    "vi-VN": "Yêu cầu, phê duyệt và sổ theo dõi"
+  },
+  "mod.wh.title": {
+    "zh-CN": "仓库作业",
+    "en-US": "Warehouse Ops",
+    "vi-VN": "Nghiệp vụ Kho"
+  },
+  "mod.wh.desc": {
+    "zh-CN": "开单、ERP 单据、退库与报废",
+    "en-US": "Issuing, ERP docs, returns, and scrap",
+    "vi-VN": "Xuất kho, chứng từ ERP, trả kho và phế phẩm"
+  },
+  "mod.fin.title": {
+    "zh-CN": "对账与报表",
+    "en-US": "Recon & Reports",
+    "vi-VN": "Đối soát & Báo cáo"
+  },
+  "mod.fin.desc": {
+    "zh-CN": "对账、冲销、关账与报表",
+    "en-US": "Reconciliation, reversals, closing, and reports",
+    "vi-VN": "Đối soát, hủy bút toán, khóa sổ và báo cáo"
+  },
+  "mod.base.title": {
+    "zh-CN": "基础数据",
+    "en-US": "Master Data",
+    "vi-VN": "Dữ liệu Cơ sở"
+  },
+  "mod.base.desc": {
+    "zh-CN": "资料、字典与历史台账",
+    "en-US": "Master records, dictionaries, and baseline",
+    "vi-VN": "Danh mục gốc, từ điển và dữ liệu lịch sử"
+  },
+  "mod.sys.title": {
+    "zh-CN": "系统管理",
+    "en-US": "Administration",
+    "vi-VN": "Quản trị Hệ thống"
+  },
+  "mod.sys.desc": {
+    "zh-CN": "账号、推送与操作留痕",
+    "en-US": "Accounts, notifications, and audit log",
+    "vi-VN": "Tài khoản, thông báo và nhật ký kiểm toán"
+  },
+  "menu.home.name": {
+    "zh-CN": "首页",
+    "en-US": "Home",
+    "vi-VN": "Trang chủ"
+  },
+  "menu.home.desc": {
+    "zh-CN": "待办、常用功能、业务流程",
+    "en-US": "Todos, quick actions, and workflow",
+    "vi-VN": "Việc cần xử lý, lối tắt và quy trình"
+  },
+  "menu.todos.name": {
+    "zh-CN": "我的待办",
+    "en-US": "My Todos",
+    "vi-VN": "Việc của tôi"
+  },
+  "menu.todos.desc": {
+    "zh-CN": "待处理事项与通知",
+    "en-US": "Pending actions and notices",
+    "vi-VN": "Hạng mục chờ xử lý và thông báo"
+  },
+  "menu.scan.name": {
+    "zh-CN": "扫码",
+    "en-US": "Scan",
+    "vi-VN": "Quét mã"
+  },
+  "menu.scan.desc": {
+    "zh-CN": "签收、使用、暂存、转交",
+    "en-US": "Sign, consume, hold, and transfer",
+    "vi-VN": "Ký nhận, sử dụng, lưu tạm và bàn giao"
+  },
+  "menu.reqs.name": {
+    "zh-CN": "领料申请",
+    "en-US": "Requisitions",
+    "vi-VN": "Yêu cầu Lĩnh vật tư"
+  },
+  "menu.reqs.desc": {
+    "zh-CN": "提交申请、修改重提、查看进度",
+    "en-US": "Submit, revise, and track requests",
+    "vi-VN": "Tạo yêu cầu, chỉnh sửa gửi lại và theo dõi"
+  },
+  "menu.approve.name": {
+    "zh-CN": "待我审核",
+    "en-US": "Approvals",
+    "vi-VN": "Chờ tôi duyệt"
+  },
+  "menu.approve.desc": {
+    "zh-CN": "审核申请与延期",
+    "en-US": "Approve requests and renewals",
+    "vi-VN": "Phê duyệt yêu cầu và gia hạn"
+  },
+  "menu.ledger.name": {
+    "zh-CN": "领用台账",
+    "en-US": "Material Ledger",
+    "vi-VN": "Sổ Vật tư"
+  },
+  "menu.ledger.desc": {
+    "zh-CN": "每份物料的结存与流水",
+    "en-US": "Balances and movement history",
+    "vi-VN": "Tồn kho và lịch sử biến động từng lô"
+  },
+  "menu.team.name": {
+    "zh-CN": "我的团队",
+    "en-US": "My Team",
+    "vi-VN": "Nhóm của tôi"
+  },
+  "menu.team.desc": {
+    "zh-CN": "团队结存、冻结与解冻",
+    "en-US": "Team balances, freeze, and unfreeze",
+    "vi-VN": "Tồn vật tư nhóm, khóa và mở khóa"
+  },
+  "menu.issue.name": {
+    "zh-CN": "出库开单",
+    "en-US": "Issue & Bind",
+    "vi-VN": "Xuất kho & Gắn đơn"
+  },
+  "menu.issue.desc": {
+    "zh-CN": "接单绑定、退单打回与错绑撤绑",
+    "en-US": "Claim, bind, return, and unbind ERP lines",
+    "vi-VN": "Nhận đơn, gắn phiếu, trả lại và hủy gắn"
+  },
+  "menu.erp.name": {
+    "zh-CN": "ERP 单据",
+    "en-US": "ERP Docs",
+    "vi-VN": "Chứng từ ERP"
+  },
+  "menu.erp.desc": {
+    "zh-CN": "金蝶单据同步、审核与实物确认",
+    "en-US": "Kingdee sync, review, and receipt",
+    "vi-VN": "Đồng bộ Kingdee, duyệt và xác nhận thực tế"
+  },
+  "menu.dispose.name": {
+    "zh-CN": "退库与报废",
+    "en-US": "Returns & Scrap",
+    "vi-VN": "Trả kho & Báo phế"
+  },
+  "menu.dispose.desc": {
+    "zh-CN": "退料分摊、报废批次核销",
+    "en-US": "Return allocation and scrap batches",
+    "vi-VN": "Phân bổ trả kho và lô báo phế"
+  },
+  "menu.recon.name": {
+    "zh-CN": "对账与关账",
+    "en-US": "Reconciliation",
+    "vi-VN": "Đối soát & Khóa sổ"
+  },
+  "menu.recon.desc": {
+    "zh-CN": "对账差异、冲销、月末关账",
+    "en-US": "Discrepancies, reversals, and closing",
+    "vi-VN": "Chênh lệch, hủy bút toán và khóa sổ tháng"
+  },
+  "menu.reports.name": {
+    "zh-CN": "统计报表",
+    "en-US": "Reports",
+    "vi-VN": "Báo cáo Thống kê"
+  },
+  "menu.reports.desc": {
+    "zh-CN": "挂账、项目、损耗、验收",
+    "en-US": "Overdue, project, loss, and KPIs",
+    "vi-VN": "Quá hạn, dự án, hao hụt và chỉ số KPI"
+  },
+  "menu.master.name": {
+    "zh-CN": "基础资料",
+    "en-US": "Master Data",
+    "vi-VN": "Dữ liệu Gốc"
+  },
+  "menu.master.desc": {
+    "zh-CN": "项目、物料、库位与箱",
+    "en-US": "Projects, materials, locations, and boxes",
+    "vi-VN": "Dự án, vật tư, vị trí kho và thùng phế"
+  },
+  "menu.dicts.name": {
+    "zh-CN": "数据字典",
+    "en-US": "Dictionaries",
+    "vi-VN": "Từ điển Dữ liệu"
+  },
+  "menu.dicts.desc": {
+    "zh-CN": "原因、去向等可选项",
+    "en-US": "Reason and destination code tables",
+    "vi-VN": "Danh mục lý do và mục đích sử dụng"
+  },
+  "menu.history.name": {
+    "zh-CN": "历史台账",
+    "en-US": "History Baseline",
+    "vi-VN": "Dữ liệu Lịch sử"
+  },
+  "menu.history.desc": {
+    "zh-CN": "旧台账导入与总量核对",
+    "en-US": "Legacy ledger import and totals check",
+    "vi-VN": "Nhập sổ cũ và đối chiếu tổng lượng"
+  },
+  "menu.users.name": {
+    "zh-CN": "用户管理",
+    "en-US": "Users",
+    "vi-VN": "Quản lý Người dùng"
+  },
+  "menu.users.desc": {
+    "zh-CN": "账号、岗位分配与直属上级",
+    "en-US": "Accounts, roles, and reporting line",
+    "vi-VN": "Tài khoản, vai trò và cấp trên trực tiếp"
+  },
+  "menu.reconPush.name": {
+    "zh-CN": "消息卡",
+    "en-US": "WeCom Cards",
+    "vi-VN": "Thẻ Thông báo"
+  },
+  "menu.reconPush.desc": {
+    "zh-CN": "对账差异企微推送开关与时间",
+    "en-US": "WeCom push switches and schedule",
+    "vi-VN": "Cấu hình bật/tắt và lịch gửi WeCom"
+  },
+  "menu.audit.name": {
+    "zh-CN": "审计日志",
+    "en-US": "Audit Log",
+    "vi-VN": "Nhật ký Kiểm toán"
+  },
+  "menu.audit.desc": {
+    "zh-CN": "所有写操作留痕",
+    "en-US": "Full trace of write operations",
+    "vi-VN": "Lưu vết toàn bộ thao tác ghi dữ liệu"
+  },
+  "personal.password": {
+    "zh-CN": "修改密码",
+    "en-US": "Change Password",
+    "vi-VN": "Đổi mật khẩu"
+  },
+  "personal.delegates": {
+    "zh-CN": "代理审核设置",
+    "en-US": "Approval Delegates",
+    "vi-VN": "Ủy quyền Phê duyệt"
+  },
+  "common.confirm": {
+    "zh-CN": "确认",
+    "en-US": "Confirm",
+    "vi-VN": "Xác nhận"
+  },
+  "common.cancel": {
+    "zh-CN": "取消",
+    "en-US": "Cancel",
+    "vi-VN": "Hủy"
+  },
+  "common.save": {
+    "zh-CN": "保存",
+    "en-US": "Save",
+    "vi-VN": "Lưu"
+  },
+  "common.search": {
+    "zh-CN": "查询",
+    "en-US": "Search",
+    "vi-VN": "Tìm kiếm"
+  },
+  "common.reset": {
+    "zh-CN": "重置",
+    "en-US": "Reset",
+    "vi-VN": "Đặt lại"
+  },
+  "common.export": {
+    "zh-CN": "导出",
+    "en-US": "Export",
+    "vi-VN": "Xuất dữ liệu"
+  },
+  "common.submit": {
+    "zh-CN": "提交",
+    "en-US": "Submit",
+    "vi-VN": "Gửi"
+  }
+}

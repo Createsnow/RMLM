@@ -1,75 +1,19 @@
 /**
- * 电脑版导航的唯一来源（顶栏模块、左侧功能栏、工作台常用功能与业务流程都从这里取）。
+ * 电脑版导航入口（复用 src/modules/ 模块声明并结合 i18n 多语言与实时待办数）。
  *
  * 按岗定责：菜单可见性与工作台环节统一依据后端下发的原子权限点（user.perms），
  * 仅在动态汇报关系（直属上级、代理审核人）处补充组织关系判定。
  */
+import { isApprover, localizedModules } from './modules'
 import { hasPerm, hasRole, store } from './store'
 
-const approver = () => !!(hasPerm('req:approve') || store.user?.is_manager || (store.user?.delegated_by || []).length)
-const manager = () => !!(hasPerm('team:unfreeze') || store.user?.is_manager)
 const perms = (...p) => () => hasPerm(...p)
+
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
 export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'FINANCE', 'MANAGER', 'ADMIN')
 
-/**
- * 功能项：path 菜单地址；desc 一句话说明（侧栏第二行、工作台卡片）；show 是否可见（默认全部）；
- * kinds 该功能对应的待办类型（侧栏数字）；quick 是否放进工作台「常用功能」（默认否）。
- */
-export const MODULES = [
-  {
-    key: 'work', title: '工作台', icon: 'Monitor', desc: '今天要做的事与常用入口',
-    items: [
-      { path: '/', name: '首页', icon: 'HomeFilled', desc: '待办、常用功能、业务流程' },
-      { path: '/todos', name: '我的待办', icon: 'Bell', desc: '待处理事项与通知', kinds: 'ALL' },
-      { path: '/scan', name: '扫码', icon: 'Camera', desc: '签收、使用、暂存、转交' }
-    ]
-  },
-  {
-    key: 'use', title: '领用管理', icon: 'Document', desc: '申请、审核与领用台账',
-    items: [
-      { path: '/reqs', name: '领料申请', icon: 'EditPen', desc: '提交申请、修改重提、查看进度', quick: true },
-      { path: '/approve', name: '待我审核', icon: 'Stamp', desc: '审核申请与延期', show: approver, kinds: ['APPROVE', 'LINE_APPROVE'], quick: true },
-      { path: '/ledger', name: '领用台账', icon: 'Tickets', desc: '每份物料的结存与流水', quick: true },
-      { path: '/team', name: '我的团队', icon: 'User', desc: '团队结存、冻结与解冻', show: manager, kinds: ['UNFREEZE'], quick: true }
-    ]
-  },
-  {
-    key: 'wh', title: '仓库作业', icon: 'Box', desc: '开单、ERP 单据、退库与报废',
-    items: [
-      { path: '/issue', name: '出库开单', icon: 'Sell', desc: '接单绑定、退单打回与错绑撤绑', show: perms('issue:view'),
-        kinds: ['ISSUE', 'ERP_UNBOUND', 'TRANSFER_ASSIGN'], quick: true },
-      { path: '/erp', name: 'ERP 单据', icon: 'Files', desc: '金蝶单据同步、审核与实物确认', show: perms('erp:view'),
-        kinds: ['ERP_UNPOSTED'], quick: true },
-      { path: '/dispose', name: '退库与报废', icon: 'Van', desc: '退料分摊、报废批次核销', show: perms('disposal:view'),
-        kinds: ['RETURN_DOC'], quick: true }
-    ]
-  },
-  {
-    key: 'fin', title: '对账与报表', icon: 'Money', desc: '对账、冲销、关账与报表',
-    items: [
-      { path: '/recon', name: '对账与关账', icon: 'Finished', desc: '对账差异、冲销、月末关账', show: perms('recon:view'),
-        kinds: ['RECON_CLAIM', 'RECON_RESOLVE', 'REVERSAL_REVIEW', 'CLOSE_REMIND'], quick: true },
-      { path: '/reports', name: '统计报表', icon: 'DataAnalysis', desc: '挂账、项目、损耗、验收', quick: isOps }
-    ]
-  },
-  {
-    key: 'base', title: '基础数据', icon: 'Coin', desc: '资料、字典与历史台账',
-    items: [
-      { path: '/master', name: '基础资料', icon: 'Collection', desc: '项目、物料、库位与箱', show: perms('master:view') },
-      { path: '/dicts', name: '数据字典', icon: 'Notebook', desc: '原因、去向等可选项', kinds: ['DICT_APPROVE'] },
-      { path: '/history', name: '历史台账', icon: 'Clock', desc: '旧台账导入与总量核对', show: perms('history:view') }
-    ]
-  },
-  {
-    key: 'sys', title: '系统管理', icon: 'Setting', desc: '账号、推送与操作留痕',
-    items: [
-      { path: '/users', name: '用户管理', icon: 'UserFilled', desc: '账号、岗位分配与直属上级', show: perms('sys:users'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
-      { path: '/recon-push', name: '消息卡', icon: 'Message', desc: '对账差异企微推送开关与时间', show: perms('sys:sync_settings') },
-      { path: '/audit', name: '审计日志', icon: 'List', desc: '所有写操作留痕', show: perms('sys:audit') }
-    ]
-  }
-]
+/** 默认静态快照（向后兼容旧导入）；响应式导航请使用 visibleModules() */
+export const MODULES = localizedModules()
 
 /** 不在菜单里的页面：高亮其所属的功能 */
 const MENU_OF = { '/req/:id': '/reqs', '/apply': '/reqs', '/line/:id': '/ledger', '/reversals': '/recon' }
@@ -88,11 +32,10 @@ export function badgeOf(it) {
   return (it.kinds || []).reduce((n, k) => n + ((c.by_kind || {})[k] || 0), 0)
 }
 
-/** 当前用户可见的模块（只含可见功能，带数字）。在 computed 里调用以随登录用户、待办数更新。 */
+/** 当前用户可见的模块（只含可见功能，带数字与当前语言词条）。在 computed 里调用以随登录用户、语言、待办数更新。 */
 export function visibleModules() {
-  return MODULES.map(m => {
+  return localizedModules().map(m => {
     const items = m.items.filter(visible).map(it => ({ ...it, badge: badgeOf(it) }))
-    // 模块上的提醒点只算本模块功能自己的待办（不含「我的待办」总数，避免与铃铛重复）
     const badge = items.reduce((n, it) => n + (it.kinds === 'ALL' ? 0 : it.badge), 0)
     return { ...m, items, badge }
   }).filter(m => m.items.length)
@@ -117,11 +60,10 @@ export function quickEntries(mods = visibleModules()) {
 
 /**
  * 工作台「业务流程」：一份物料从申请到关账的七个环节。
- * mine = 当前用户在该环节要动手；paths 按顺序取第一个能打开的地址作为链接。
  */
 export const FLOW = [
   { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
-  { name: '审核把关', who: '直属上级 / 审核员', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: approver },
+  { name: '审核把关', who: '直属上级 / 审核员', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
   { name: '出库开单', who: '领料专员', hint: '接单开单、绑定或退单打回', paths: ['/issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },

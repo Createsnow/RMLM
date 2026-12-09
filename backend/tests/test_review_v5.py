@@ -3,12 +3,13 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import check_jwt_secret, settings
-from app.models import Todo, User
-from app.security import make_token
-from app.services import erp, jobs
+from app.core.config import check_jwt_secret, settings
+from app.db.models import Todo, User
+from app.core.security import make_token
+from app.modules.erp import api as erp
+from app.modules.ops.services import jobs
 
 from .conftest import PW
 from .helpers import erp_doc, issue, make_req
@@ -116,8 +117,8 @@ def test_tick_step_failure_does_not_roll_back_other_steps(org, ref, monkeypatch)
 
         fails = list(db.scalars(select(Todo).where(Todo.kind == "JOB_FAIL")))
         assert fails and "自动生成领用行" in fails[0].title
-        from app.models import Requisition
-        from app.services.common import get_job
+        from app.db.models import Requisition
+        from app.platform.common import get_job
 
         assert get_job(db, "daily").last_key == clock.today().isoformat()
         assert db.get(Requisition, req["id"]).escalation == 1

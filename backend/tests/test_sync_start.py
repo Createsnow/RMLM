@@ -3,11 +3,11 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from app import clock
+from app.core import clock
 from app import db as dbmod
-from app.config import settings
-from app.errors import BizError
-from app.services import doc_sync
+from app.core.config import settings
+from app.core.errors import BizError
+from app.modules.erp.services import doc_sync
 
 
 class Reader:

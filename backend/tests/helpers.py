@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from app import clock
+from app.core import clock
 
 _doc_seq = [0]
 
