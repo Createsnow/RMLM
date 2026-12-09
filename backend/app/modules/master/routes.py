@@ -4,15 +4,16 @@ from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ...api.deps import current_user, get_db
+from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
 from ...core import clock
 from ...core.errors import BizError, not_found
-from ...db.models import DictItem, Location, Material, Project, User
+from ...db.models import DictItem, LedgerLine, Location, Material, Project, Requisition, User
 from ...platform.common import add_todo, close_todos, kv_set, users_with_role
 from ...platform.k3cloud import K3Error
 from ...platform.policies import require_perm
 from ...platform.queries import DICT_CHANGES_KEY, dict_changes_store
+from ...schemas import BatchIdsIn
 from .services import master_sync
 from .services.master_import import import_master_xlsx
 
@@ -36,14 +37,66 @@ class ProjectIn(BaseModel):
     closed: bool = False
 
 
+def _project_biz_refs(db: Session, pid: int) -> list[str]:
+    checks = [
+        ("领料申请", select(Requisition.id).where(Requisition.project_id == pid)),
+        ("领用台账", select(LedgerLine.id).where(LedgerLine.project_id == pid)),
+    ]
+    return [label for label, stmt in checks if db.scalar(stmt.limit(1)) is not None]
+
+
 @router.post("/projects")
 def save_project(body: ProjectIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_perm(user, "master:edit")
-    p = db.scalar(select(Project).where(Project.code == body.code.strip())) or Project(code=body.code.strip())
-    p.name, p.closed = body.name, body.closed
+    code = body.code.strip()
+    name = body.name.strip()
+    if not code:
+        raise BizError("请填写项目编码")
+    if len(code) > 64:
+        raise BizError("项目编码不能超过 64 个字符")
+    if not name:
+        raise BizError("请填写项目名称")
+    if len(name) > 255:
+        raise BizError("项目名称不能超过 255 个字符")
+    p = db.scalar(select(Project).where(Project.code == code)) or Project(code=code)
+    p.name, p.closed = name, body.closed
     db.add(p)
     db.flush()
     return {"id": p.id}
+
+
+@router.delete("/projects/{pid}")
+def delete_project(pid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_perm(user, "master:edit")
+    p = get_or_404(db, Project, pid, "项目")
+    refs = _project_biz_refs(db, p.id)
+    if refs:
+        raise BizError(f"该项目已有业务记录（{'、'.join(refs)}），无法删除，请改用「已结项」")
+    db.delete(p)
+    db.flush()
+    return {"ok": True}
+
+
+@router.post("/projects/batch-delete")
+def batch_delete_projects(body: BatchIdsIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_perm(user, "master:edit")
+    pids = list(dict.fromkeys(body.ids))
+    if not pids:
+        raise BizError("请先选择要删除的项目")
+    deleted = 0
+    skipped: list[dict] = []
+    for pid in pids:
+        p = db.get(Project, pid)
+        if not p:
+            continue
+        refs = _project_biz_refs(db, p.id)
+        if refs:
+            skipped.append({"id": p.id, "code": p.code, "name": p.name, "reason": f"已有业务记录（{'、'.join(refs)}）"})
+            continue
+        db.delete(p)
+        deleted += 1
+    db.flush()
+    return {"deleted": deleted, "skipped": skipped}
 
 
 @router.get("/materials")
