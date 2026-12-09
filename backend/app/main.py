@@ -196,9 +196,10 @@ async def audit(request: Request, call_next):
 
 FIELD_LABELS = {
     "project_id": "项目",
+    "customer_code": "客户代码",
     "material_id": "物料",
     "reason_code": "领料原因",
-    "remark": "明细备注",
+    "remark": "领料原因明细备注",
     "expected_return": "预计归还日",
     "long_cycle_months": "长周期月数",
     "qty": "数量",

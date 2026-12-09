@@ -5,7 +5,7 @@
       <h3>领料申请（{{ reqs.length }}）</h3>
       <div v-for="r in reqs" :key="r.id" class="row" @click="$router.push(`${p}/req/${r.id}`)">
         <div class="grow">
-          <b>{{ r.user }}</b> · {{ r.project }} · {{ dictName('REASON', r.reason_code) }}
+          <b>{{ r.user }}</b> · {{ r.project }}<span v-if="r.customer_code"> · 客户 {{ r.customer_code }}</span> · {{ dictName('REASON', r.reason_code) }}
           <el-tag v-if="r.long_cycle" size="small">长周期 {{ r.long_cycle_months }} 月</el-tag>
           <el-tag v-if="r.escalated_to" type="warning" size="small">升级</el-tag>
           <div class="muted">{{ r.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，') }} · {{ r.remark }}</div>

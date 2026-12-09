@@ -133,8 +133,8 @@ def org(api):
         mk("admin", "管理员", "USER,ADMIN")
         mk("admin2", "管理员二", "USER,ADMIN")
         db.add_all([
-            Project(code="PDJ001", name="测试项目一", customer_code="1195"),
-            Project(code="PDJ999", name="已结项项目", customer_code="0001", closed=True),
+            Project(code="PDJ001", name="测试项目一"),
+            Project(code="PDJ999", name="已结项项目", closed=True),
             Material(code="M-CABLE", name="室内光缆", spec="12芯", unit="米", unit_price=2.5),
             Material(code="M-MPO", name="MPO 散件", spec="母头", unit="套", unit_price=30),
             Location(code="LOC-A3", name="A栋3楼工具柜3", kind="STOCK"),

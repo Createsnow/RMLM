@@ -22,11 +22,11 @@
       :label="label(fallbackOption)"
     >
       <span>{{ label(fallbackOption) }}</span>
-      <span class="muted" style="margin-left: 8px">{{ hint(fallbackOption) }}</span>
+      <span v-if="hint(fallbackOption)" class="muted" style="margin-left: 8px">{{ hint(fallbackOption) }}</span>
     </el-option>
     <el-option v-for="o in options" :key="o.id" :value="o.id" :label="label(o)">
       <span>{{ label(o) }}</span>
-      <span class="muted" style="margin-left: 8px">{{ hint(o) }}</span>
+      <span v-if="hint(o)" class="muted" style="margin-left: 8px">{{ hint(o) }}</span>
     </el-option>
   </el-select>
 </template>
@@ -72,7 +72,7 @@ const placeholderText = computed(() => props.placeholder || defaultPlaceholders[
 const emptyText = computed(() => emptyTexts[props.kind] || '暂无数据')
 
 const label = o => props.kind === 'user' ? o.name : `${o.code} ${o.name}`
-const hint = o => props.kind === 'project' ? (o.customer_code ? `客户 ${o.customer_code}` : '')
+const hint = o => props.kind === 'project' ? ''
   : props.kind === 'material' ? `${o.spec || ''} / ${o.unit}` : (o.title || o.username)
 
 async function search(q = '') {

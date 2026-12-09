@@ -47,10 +47,10 @@ def main() -> None:
     mk("demo_approver", "演示-审核员", "项目管理工程师", "USER,APPROVER", head)
 
     db.add_all([
-        Project(code="PDJ20251101", name="1195 客户 3456F 返修方案验证", customer_code="1195"),
-        Project(code="RD202519", name="实验室测试线 MPO/APC", customer_code="0832"),
-        Project(code="PRC20251209", name="B 栋 4F shuffle 开新线", customer_code=None),
-        Project(code="试制-1300", name="1300 项目试制（ERP 虚拟项目）", customer_code="1300"),
+        Project(code="PDJ20251101", name="1195 客户 3456F 返修方案验证"),
+        Project(code="RD202519", name="实验室测试线 MPO/APC"),
+        Project(code="PRC20251209", name="B 栋 4F shuffle 开新线"),
+        Project(code="试制-1300", name="1300 项目试制（ERP 虚拟项目）"),
         Material(code="1231346", name="MPO 散件+插芯", spec="MPO 3.0 SM 公头 黄色外框", unit="套", unit_price=38.5),
         Material(code="1220987", name="空管", spec="SX 2.2 PVC 内 1.5 hytrel", unit="米", unit_price=1.2),
         Material(code="1000454", name="室内光缆", spec="SM G657A1 带纤 12 芯", unit="米", unit_price=4.8),
@@ -84,17 +84,17 @@ def main() -> None:
     def photo(u):
         return [save_photo(db, u, _img()).id]
 
-    _, l1 = flow(eng1, lead, "PDJ20251101", "1220987", 20)
+    _, l1 = flow(eng1, lead, "PDJ20251101", "1220987", 20, customer_code="1195")
     lineops.consume(db, l1, eng1, 5, "D02", False, None, "3456F 返修验证", photo(eng1))
     lineops.consume(db, l1, eng1, 1.5, None, True, "L1", "裁剪损耗", photo(eng1))
-    _, l2 = flow(eng1, lead, "PDJ20251101", "1231346", 6)
+    _, l2 = flow(eng1, lead, "PDJ20251101", "1231346", 6, customer_code="1195")
     lineops.transfer_request(db, l2, eng1, tester.id, "交实验室做可靠性测试")
-    _, l3 = flow(eng2, lead, "RD202519", "1000454", 45, days=1)
+    _, l3 = flow(eng2, lead, "RD202519", "1000454", 45, days=1, customer_code="0832")
     lineops.consume(db, l3, eng2, 20, "D01", False, None, "12PCS 测试线制作完成", photo(eng2), ship_no="XSCK-2601-0032")
     flow(eng2, lead, "PRC20251209", "F9132074", 2, sign=False)
-    flow(eng1, lead, "RD202519", "1000454", 10, approve=False, remark="待审核的演示申请")
+    flow(eng1, lead, "RD202519", "1000454", 10, approve=False, customer_code="0832", remark="待审核的演示申请")
     flow(tester, lab, "试制-1300", "1231346", 4, long_cycle=True, long_cycle_months=6, days=150, reason="R03",
-         remark="长周期可靠性老化测试")
+         customer_code="1300", remark="长周期可靠性老化测试")
     db.commit()
     print("演示数据已写入。演示账号（密码 Demo@1234）：")
     for u in db.scalars(select(User).where(User.username.like("demo_%"))):

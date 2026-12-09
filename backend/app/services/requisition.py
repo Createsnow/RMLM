@@ -84,12 +84,16 @@ def _validate_fields(db: Session, user: User, data: dict):
         raise BizError("请从项目档案中选择项目")
     if project.closed:
         raise BizError("该项目已结项，不能再领料")
+    raw_cc = data.get("customer_code")
+    customer_code = (str(raw_cc).strip() if raw_cc is not None else "") or None
+    if customer_code and len(customer_code) > 32:
+        raise BizError("客户代码不能超过 32 个字符")
     reason = data.get("reason_code")
     if reason not in dict_codes(db, "REASON"):
         raise BizError("请选择领料原因")
     remark = (data.get("remark") or "").strip()
     if not remark:
-        raise BizError("明细备注必填（R01 请写明实际做的验证明细）")
+        raise BizError("领料原因明细备注必填（R01 请写明实际做的验证明细）")
     raw_expected = data.get("expected_return")
     if not raw_expected:
         raise BizError("请选择预计归还日")
@@ -126,7 +130,7 @@ def _validate_fields(db: Session, user: User, data: dict):
         if q <= 0:
             raise BizError("数量必须大于 0")
         parsed_items.append((m, q))
-    return project, reason, remark, expected, long_cycle, months, parsed_items
+    return project, customer_code, reason, remark, expected, long_cycle, months, parsed_items
 
 
 def create(db: Session, op: User, data: dict) -> Requisition:
@@ -137,14 +141,14 @@ def create(db: Session, op: User, data: dict) -> Requisition:
         if not user or not user.active:
             raise BizError("使用人不存在")
         proxy_check(db, op, user)
-    project, reason, remark, expected, long_cycle, months, parsed_items = _validate_fields(db, user, data)
+    project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = _validate_fields(db, user, data)
     approver = default_approver(db, user)
     req = Requisition(
         no=new_no(db, "REQ"),
         user_id=user.id,
         created_by=op.id,
         project_id=project.id,
-        customer_code=project.customer_code,
+        customer_code=customer_code,
         reason_code=reason,
         remark=remark,
         expected_return=expected,
@@ -163,7 +167,11 @@ def create(db: Session, op: User, data: dict) -> Requisition:
         "CREATE",
         op,
         note=log_note,
-        snapshot={"project": project.code, "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items]},
+        snapshot={
+            "project": project.code,
+            "customer_code": customer_code,
+            "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items],
+        },
     )
     _push_approval(db, req, approver.id)
     if op.id != user.id:
@@ -355,12 +363,12 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
     user = db.get(User, req.user_id)
     if not user or not user.active:
         raise BizError("使用人不存在或已停用")
-    project, reason, remark, expected, long_cycle, months, parsed_items = _validate_fields(db, user, data)
+    project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = _validate_fields(db, user, data)
     prev_status, prev_approver_id, prev_long_cycle = req.status, req.approver_id, req.long_cycle
     prev_note = req.return_note if prev_status == "RETURNED" else req.decision_note
 
     req.project_id = project.id
-    req.customer_code = project.customer_code
+    req.customer_code = customer_code
     req.reason_code = reason
     req.remark = remark
     req.expected_return = expected
@@ -372,7 +380,11 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
         req.items.append(ReqItem(material_id=m.id, qty=q))
 
     approver = default_approver(db, user)
-    snap = {"project": project.code, "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items]}
+    snap = {
+        "project": project.code,
+        "customer_code": customer_code,
+        "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items],
+    }
     if prev_status != "PENDING":
         # 已通过（未开单）/ 已驳回 / 已退单 / 已撤回：修改后重置审核状态并重新计时，不能绕过审核
         close_todos(db, "req", req.id, ("APPROVE", "ISSUE"))

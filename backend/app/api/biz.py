@@ -32,6 +32,7 @@ class ReqItemIn(BaseModel):
 
 class ReqIn(BaseModel):
     project_id: int | None = None
+    customer_code: str | None = None
     reason_code: str | None = None
     remark: str | None = None
     expected_return: date | str | None = None
@@ -82,6 +83,7 @@ def list_reqs(scope: str = "mine", status: str = "", q: str = "", user: User = D
         user_ids = select(User.id).where(or_(User.name.like(like), User.username.like(like)))
         stmt = stmt.where(or_(
             Requisition.no.like(like),
+            Requisition.customer_code.like(like),
             Requisition.remark.like(like),
             Requisition.project_id.in_(proj_ids),
             Requisition.user_id.in_(user_ids),

@@ -250,3 +250,81 @@ def test_batch_delete_and_list_search(org, ref):
     assert len(res_admin["skipped"]) == 1 and res_admin["skipped"][0]["id"] == r2["id"]
     assert org.get("admin", f"/api/requisitions/{r3['id']}").status_code == 404
     assert org.get("admin", f"/api/requisitions/{r2['id']}").status_code == 200
+
+
+def test_customer_code_filled_by_applicant_not_project(org, ref):
+    """客户代码不在基础资料项目维护，改为由申请人在提交/修改申请时填写，并在台账与列表检索中生效。"""
+    import io
+    from openpyxl import Workbook
+
+    # 1. 基础资料项目创建、列表与导入均不再包含客户代码
+    org.ok(org.post("keeper", "/api/projects", {"code": "PDJ-NEW", "name": "无客户代码项目", "closed": False}))
+    projs = org.ok(org.get("a1", "/api/projects?include_closed=true"))
+    proj_row = next(p for p in projs if p["code"] == "PDJ-NEW")
+    assert "customer_code" not in proj_row and proj_row["closed"] is False
+
+    # Excel 导入支持新版 3 列（编码|名称|已结项）与历史 4 列（编码|名称|客户代码|已结项）
+    wb_new = Workbook()
+    ws = wb_new.active
+    ws.append(["编码", "名称", "已结项(是/否)"])
+    ws.append(["PDJ-IMP1", "导入项目一", "否"])
+    ws.append(["PDJ-IMP2", "导入项目二", "是"])
+    buf_new = io.BytesIO()
+    wb_new.save(buf_new)
+    res_imp = org.ok(org.c.post(
+        "/api/master/import/project",
+        headers=org._h("keeper"),
+        files={"file": ("projects.xlsx", buf_new.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    ))
+    assert res_imp["count"] == 2
+
+    wb_old = Workbook()
+    ws_old = wb_old.active
+    ws_old.append(["编码", "名称", "客户代码", "已结项(是/否)"])
+    ws_old.append(["PDJ-IMP3", "旧模板导入", "9999", "是"])
+    buf_old = io.BytesIO()
+    wb_old.save(buf_old)
+    res_old = org.ok(org.c.post(
+        "/api/master/import/project",
+        headers=org._h("keeper"),
+        files={"file": ("projects_old.xlsx", buf_old.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    ))
+    assert res_old["count"] == 1
+    by_code = {p["code"]: p for p in org.ok(org.get("a1", "/api/projects?include_closed=true"))}
+    assert by_code["PDJ-IMP1"]["closed"] is False
+    assert by_code["PDJ-IMP2"]["closed"] is True
+    assert by_code["PDJ-IMP3"]["closed"] is True and "customer_code" not in by_code["PDJ-IMP3"]
+
+    # 2. 申请人提交申请：可留空、可手填（自动去空格）、超 32 字符拦截
+    r_blank = make_req(org, ref, who="a1", customer_code="   ")
+    assert r_blank["customer_code"] is None
+
+    r_too_long = org.post("a1", "/api/requisitions", _edit_body(ref, customer_code="C" * 33))
+    assert r_too_long.status_code == 400 and "32" in r_too_long.json()["detail"]
+
+    r_cust = make_req(org, ref, who="a1", customer_code="  1195  ")
+    assert r_cust["customer_code"] == "1195"
+
+    # 3. 列表支持按客户代码搜索
+    hits = org.ok(org.get("a1", "/api/requisitions?scope=mine&q=1195"))
+    assert [r["id"] for r in hits] == [r_cust["id"]]
+
+    # 4. 修改申请可更新或清空客户代码
+    updated = org.ok(org.put("a1", f"/api/requisitions/{r_cust['id']}", _edit_body(ref, customer_code="  2088 ")))
+    assert updated["customer_code"] == "2088"
+    cleared = org.ok(org.put("a1", f"/api/requisitions/{r_blank['id']}", _edit_body(ref, customer_code="")))
+    assert cleared["customer_code"] is None
+
+    # 5. 开单生成领用行后，台账列表与详情均返回申请中填写的客户代码
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_cust['id']}/decide", {"approve": True}))
+    doc = erp_doc(org, "LL", [{"material_code": "M-MPO", "qty": 4}], remark=r_cust["no"])
+    line = org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": updated["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+    }))
+    assert line["customer_code"] == "2088"
+    line_detail = org.ok(org.get("a1", f"/api/lines/{line['id']}"))
+    assert line_detail["customer_code"] == "2088"
+    all_lines = org.ok(org.get("a1", "/api/lines?scope=mine"))
+    assert next(x for x in all_lines if x["id"] == line["id"])["customer_code"] == "2088"

@@ -26,7 +26,7 @@
       <span class="grow" />
       <el-input
         v-model="q"
-        placeholder="申请号 / 项目 / 使用人 / 备注"
+        placeholder="申请号 / 项目 / 客户代码 / 使用人 / 备注"
         clearable
         :style="{ width: mobile ? '100%' : '240px' }"
         @change="load"
@@ -70,6 +70,9 @@
             <div v-if="row.project_name" class="muted">{{ row.project_name }}</div>
           </template>
         </el-table-column>
+        <el-table-column label="客户代码" width="95" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.customer_code || '—' }}</template>
+        </el-table-column>
         <el-table-column label="原因" width="110" show-overflow-tooltip>
           <template #default="{ row }">{{ dictName('REASON', row.reason_code) }}</template>
         </el-table-column>
@@ -104,7 +107,7 @@
           <el-tag v-if="row.has_lines" size="small" type="info" effect="plain">已开单</el-tag>
         </div>
         <div class="m-line">
-          <b>{{ row.user }}</b> · {{ row.project }} · {{ dictName('REASON', row.reason_code) }}
+          <b>{{ row.user }}</b> · {{ row.project }}<span v-if="row.customer_code"> · 客户 {{ row.customer_code }}</span> · {{ dictName('REASON', row.reason_code) }}
         </div>
         <div class="muted">{{ row.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，') }}</div>
         <div class="muted">{{ row.remark }}</div>

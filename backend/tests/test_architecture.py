@@ -158,6 +158,8 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
 
     # 已废弃列不再存在
     assert not ({"must_change_pw", "failed_logins", "locked_until"} & set(Base.metadata.tables["users"].columns.keys()))
+    assert "customer_code" not in Base.metadata.tables["project"].columns.keys()
+    assert "customer_code" in Base.metadata.tables["requisition"].columns.keys()
     assert not ({"urgent", "urgent_note"} & set(Base.metadata.tables["requisition"].columns.keys()))
     assert not (
         {"urgent", "urgent_deadline", "urgent_resolved", "urgent_overdue"}

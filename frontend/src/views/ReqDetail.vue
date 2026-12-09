@@ -1,7 +1,10 @@
 <template>
   <div v-if="r">
     <div class="page-head">
-      <h2>{{ r.no }}</h2>
+      <h2 class="mono">{{ r.no }}</h2>
+      <el-button link type="primary" size="small" class="copy-btn" @click="doCopy(r.no, '申请号')">
+        <el-icon><CopyDocument /></el-icon>复制单号
+      </el-button>
       <el-tag :type="REQ_STATUS[r.status]?.[1] || 'info'">{{ REQ_STATUS[r.status]?.[0] || r.status }}</el-tag>
       <el-tag v-if="r.long_cycle">长周期 {{ r.long_cycle_months }} 个月</el-tag>
       <el-tag v-if="r.issue_claimed_by && r.status === 'APPROVED'" type="warning" effect="plain">
@@ -37,14 +40,41 @@
     <div class="card">
       <el-descriptions :column="mobile ? 1 : 3" border size="small">
         <el-descriptions-item label="使用人">{{ r.user }}<span v-if="r.created_by !== r.user" class="muted">（{{ r.created_by }} 代申请）</span></el-descriptions-item>
-        <el-descriptions-item label="项目">{{ r.project }} {{ r.project_name }}</el-descriptions-item>
-        <el-descriptions-item label="客户代码">{{ r.customer_code || '—' }}</el-descriptions-item>
+        <el-descriptions-item label="项目编码">
+          <span class="copy-cell">
+            <span class="mono">{{ r.project || '—' }}</span>
+            <el-button v-if="r.project" link type="primary" size="small" class="copy-btn" @click="doCopy(r.project, '项目编码')">
+              <el-icon><CopyDocument /></el-icon>复制
+            </el-button>
+          </span>
+        </el-descriptions-item>
+        <el-descriptions-item label="项目名称">
+          <span class="copy-cell">
+            <span>{{ r.project_name || '—' }}</span>
+            <el-button v-if="r.project_name" link type="primary" size="small" class="copy-btn" @click="doCopy(r.project_name, '项目名称')">
+              <el-icon><CopyDocument /></el-icon>复制
+            </el-button>
+          </span>
+        </el-descriptions-item>
+        <el-descriptions-item label="客户代码">
+          <span class="copy-cell">
+            <span class="mono">{{ r.customer_code || '—' }}</span>
+            <el-button v-if="r.customer_code" link type="primary" size="small" class="copy-btn" @click="doCopy(r.customer_code, '客户代码')">
+              <el-icon><CopyDocument /></el-icon>复制
+            </el-button>
+          </span>
+        </el-descriptions-item>
         <el-descriptions-item label="领料原因">{{ dictName('REASON', r.reason_code) }}</el-descriptions-item>
         <el-descriptions-item label="预计归还日">{{ r.expected_return }}</el-descriptions-item>
+        <el-descriptions-item label="领料原因明细备注" :span="3">
+          <span>{{ r.remark || '—' }}</span>
+          <el-button v-if="r.remark" link type="primary" size="small" class="copy-btn copy-inline" @click="doCopy(r.remark, '领料原因明细备注')">
+            <el-icon><CopyDocument /></el-icon>复制
+          </el-button>
+        </el-descriptions-item>
         <el-descriptions-item label="提交时间">{{ r.created_at }}</el-descriptions-item>
-        <el-descriptions-item label="明细备注" :span="3">{{ r.remark }}</el-descriptions-item>
         <el-descriptions-item label="审核人">{{ r.approver }}<span v-if="r.escalated_to" class="muted">（已升级至 {{ r.escalated_to }}）</span></el-descriptions-item>
-        <el-descriptions-item label="审核结果" :span="2">
+        <el-descriptions-item label="审核结果">
           <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
           <span v-else class="muted">待审核</span>
         </el-descriptions-item>
@@ -59,10 +89,35 @@
 
     <div class="card">
       <h3>物料明细</h3>
-      <el-table :data="r.items" size="small">
-        <el-table-column label="物料"><template #default="{ row }">{{ row.material_code }} {{ row.material }}<div class="muted">{{ row.spec }}</div></template></el-table-column>
-        <el-table-column label="数量" width="110"><template #default="{ row }">{{ row.qty }} {{ row.unit }}</template></el-table-column>
-        <el-table-column label="领用行" min-width="200"><template #default="{ row }">
+      <el-table :data="r.items" size="small" border>
+        <el-table-column label="物料编码" width="160">
+          <template #default="{ row }">
+            <span class="copy-cell">
+              <span class="mono">{{ row.material_code }}</span>
+              <el-button v-if="row.material_code" link type="primary" size="small" class="copy-btn" @click="doCopy(row.material_code, '物料编码')">
+                <el-icon><CopyDocument /></el-icon>复制
+              </el-button>
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="物料名称" min-width="140">
+          <template #default="{ row }">
+            <span>{{ row.material }}</span>
+            <el-button v-if="row.material" link type="primary" size="small" class="copy-btn copy-inline" @click="doCopy(row.material, '物料名称')">
+              <el-icon><CopyDocument /></el-icon>复制
+            </el-button>
+          </template>
+        </el-table-column>
+        <el-table-column label="规格型号" min-width="220">
+          <template #default="{ row }">
+            <span>{{ row.spec || '—' }}</span>
+            <el-button v-if="row.spec" link type="primary" size="small" class="copy-btn copy-inline" @click="doCopy(row.spec, '规格型号')">
+              <el-icon><CopyDocument /></el-icon>复制
+            </el-button>
+          </template>
+        </el-table-column>
+        <el-table-column label="数量" width="100"><template #default="{ row }">{{ row.qty }} {{ row.unit }}</template></el-table-column>
+        <el-table-column label="领用行" min-width="160"><template #default="{ row }">
           <span v-for="l in row.lines" :key="l.id" style="display: inline-flex; align-items: center; gap: 4px; margin-right: 10px">
             <router-link :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono">{{ l.code }}</router-link>
             <el-tag v-if="l.signed" size="small" type="success" effect="plain">已签收</el-tag>
@@ -136,7 +191,7 @@ import {
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
 import { closeTab } from '../tabs'
-import { REQ_STATUS, dictName } from '../utils'
+import { REQ_STATUS, copyText, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
 import { createWeComTodoDraft, inWeCom, isWeComEnabled } from '../wecom'
 
@@ -274,5 +329,22 @@ async function remove() {
 function onEdited() {
   load()
 }
+
+async function doCopy(val, label) {
+  if (!val) return
+  const ok = await copyText(val)
+  if (ok) {
+    const s = String(val)
+    ElMessage.success(`已复制${label}：${s.length > 32 ? s.slice(0, 32) + '…' : s}`)
+  } else {
+    ElMessage.warning('复制失败，请手动选中复制')
+  }
+}
 useRefresh(load)
 </script>
+
+<style scoped>
+.copy-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.copy-btn { padding: 0 2px; height: auto; font-size: 12px; flex: none; vertical-align: baseline; }
+.copy-inline { margin-left: 6px; }
+</style>

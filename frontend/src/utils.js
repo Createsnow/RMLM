@@ -68,6 +68,29 @@ export const today = (offsetDays = 0) => {
 
 export const isMobile = () => window.innerWidth < 820
 
+export async function copyText(text) {
+  const val = String(text ?? '')
+  if (!val) return false
+  if (navigator.clipboard?.writeText && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(val)
+      return true
+    } catch { /* fallback below */ }
+  }
+  const ta = document.createElement('textarea')
+  ta.value = val
+  ta.setAttribute('readonly', '')
+  ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0'
+  document.body.appendChild(ta)
+  ta.focus()
+  ta.select()
+  ta.setSelectionRange(0, val.length)
+  let ok = false
+  try { ok = document.execCommand('copy') } catch { ok = false }
+  document.body.removeChild(ta)
+  return ok
+}
+
 // 结存构成条的各段宽度（耗用 / 损耗 / 退库 / 报废 / 结存；拆出计入耗用段）
 export function barParts(l) {
   const u = +l.consumed + +(l.split_out || 0), lo = +l.loss, r = +l.returned, s = +l.scrapped, b = Math.max(+l.balance, 0)

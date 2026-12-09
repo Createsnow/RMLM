@@ -8,11 +8,10 @@
     <div class="card">
       <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="store.user?.frozen">
         <el-row :gutter="14">
-          <el-col :md="12" :xs="24">
+          <el-col :md="10" :xs="24">
             <el-form-item label="项目（只能从 ERP 项目档案选择）" prop="project_id" required>
               <RemoteSelect v-model="f.project_id" kind="project" :initial-option="project" @picked="p => (project = p)" @loaded="onProjectLoaded" />
-              <div v-if="project" class="muted">客户代码：{{ project.customer_code || '—' }}</div>
-              <div v-else-if="projectEmpty" class="empty-tip">
+              <div v-if="!project && projectEmpty" class="empty-tip">
                 当前项目档案暂无未结项项目，
                 <template v-if="hasPerm('master:edit')">
                   请先前往 <el-link type="primary" :underline="false" @click="router.push('/master')">基础资料 → 项目</el-link> 新增或导入。
@@ -21,7 +20,12 @@
               </div>
             </el-form-item>
           </el-col>
-          <el-col :md="12" :xs="24">
+          <el-col :md="6" :xs="24">
+            <el-form-item label="客户代码" prop="customer_code">
+              <el-input v-model="f.customer_code" maxlength="32" clearable placeholder="选填，如 1195" />
+            </el-form-item>
+          </el-col>
+          <el-col :md="8" :xs="24">
             <el-form-item label="领料原因" prop="reason_code" required>
               <el-select v-model="f.reason_code" style="width: 100%">
                 <el-option v-for="d in dictOptions('REASON')" :key="d.code" :value="d.code" :label="`${d.code} ${d.name}`" />
@@ -29,7 +33,7 @@
             </el-form-item>
           </el-col>
         </el-row>
-        <el-form-item label="明细备注（必填）" prop="remark" required>
+        <el-form-item label="领料原因明细备注（必填）" prop="remark" required>
           <el-input v-model="f.remark" type="textarea" :rows="2" :placeholder="f.reason_code === 'R01' ? '请写明实际做的验证明细' : '写清用途和明细'" />
         </el-form-item>
         <el-row :gutter="14">
@@ -87,6 +91,7 @@ const nextKey = () => ++seq
 
 const f = reactive({
   project_id: null,
+  customer_code: '',
   reason_code: 'R01',
   remark: '',
   expected_return: today(30),
@@ -110,8 +115,9 @@ async function loadCopy(copyId) {
     copiedFrom.value = src.no
     f.project_id = src.project_id ?? null
     project.value = src.project_id
-      ? { id: src.project_id, code: src.project, name: src.project_name, customer_code: src.customer_code }
+      ? { id: src.project_id, code: src.project, name: src.project_name }
       : null
+    f.customer_code = src.customer_code || ''
     f.reason_code = src.reason_code || 'R01'
     f.remark = src.remark || ''
     f.expected_return = src.expected_return && src.expected_return >= today() ? src.expected_return : today(30)
@@ -136,7 +142,7 @@ const rules = {
   project_id: [{ required: true, message: '请从项目档案中选择项目', trigger: 'change' }],
   reason_code: [{ required: true, message: '请选择领料原因', trigger: 'change' }],
   remark: [{
-    validator: (_rule, val, cb) => (val || '').trim() ? cb() : cb(new Error('明细备注必填（R01 请写明实际做的验证明细）')),
+    validator: (_rule, val, cb) => (val || '').trim() ? cb() : cb(new Error('领料原因明细备注必填（R01 请写明实际做的验证明细）')),
     trigger: 'blur'
   }],
   expected_return: [{ required: true, message: '请选择预计归还日', trigger: 'change' }],
@@ -167,7 +173,11 @@ async function submit() {
   }
   saving.value = true
   try {
-    const body = { ...f, items: f.items.filter(i => i.material_id).map(i => ({ material_id: i.material_id, qty: i.qty })) }
+    const body = {
+      ...f,
+      customer_code: (f.customer_code || '').trim() || null,
+      items: f.items.filter(i => i.material_id).map(i => ({ material_id: i.material_id, qty: i.qty }))
+    }
     if (!body.long_cycle) body.long_cycle_months = null
     const r = await api.post('/api/requisitions', body)
     ElMessage.success(`已提交 ${r.no}，审核人：${r.approver}`)

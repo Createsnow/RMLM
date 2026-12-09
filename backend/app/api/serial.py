@@ -131,6 +131,7 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
     st = ledger.status_of(line, c)
     m = db.get(Material, line.material_id)
     p = db.get(Project, line.project_id)
+    req = db.get(Requisition, line.requisition_id)
     holder = db.get(User, line.holder_id)
     price = D(line.unit_price or 0)
     loc = db.get(Location, line.location_id) if line.location_id else None
@@ -161,7 +162,7 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
     d = {
         "id": line.id, "code": line.code, "level": line.level, "parent_id": line.parent_id, "root_id": line.root_id,
         "material_id": m.id, "material_code": m.code, "material": m.name, "spec": m.spec, "unit": m.unit,
-        "project_id": p.id, "project": p.code, "project_name": p.name, "customer_code": p.customer_code,
+        "project_id": p.id, "project": p.code, "project_name": p.name, "customer_code": req.customer_code if req else None,
         "qty": s(D(line.qty)), "unit_price": s(line.unit_price), "user": db.get(User, line.user_id).name,
         "user_id": line.user_id, "holder": holder.name, "holder_id": holder.id,
         "location": loc.name if loc else line.location_text, "location_id": line.location_id,
@@ -181,7 +182,6 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
             d["erp_doc_no"], d["erp_line_no"], d["erp_posted"] = ln.doc.no, ln.line_no, ln.doc.posted
     if not full:
         return d
-    req = db.get(Requisition, line.requisition_id)
     d["requisition"] = {"id": req.id, "no": req.no, "reason_code": req.reason_code, "remark": req.remark,
                         "status": req.status}
     users = {}

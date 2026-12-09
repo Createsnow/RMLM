@@ -17,13 +17,12 @@
         <el-button link :disabled="!sync.configured || syncing" @click="doSync(true)">全量</el-button>
       </template>
       <el-checkbox v-if="tab === 'material'" v-model="inactive" @change="load">含已停用</el-checkbox>
-      <span class="muted">{{ tab === 'project' ? '列：编码 | 名称 | 客户代码 | 已结项(是/否)' : tab === 'material' ? syncText : '' }}</span>
+      <span class="muted">{{ tab === 'project' ? '列：编码 | 名称 | 已结项(是/否)' : tab === 'material' ? syncText : '' }}</span>
     </div>
     <div class="card" style="padding: 0">
       <el-table :data="rows" @row-click="edit">
         <el-table-column prop="code" label="编码" width="160" />
         <el-table-column prop="name" label="名称" />
-        <el-table-column v-if="tab === 'project'" prop="customer_code" label="客户代码" width="100" />
         <el-table-column v-if="tab === 'project'" label="结项" width="70"><template #default="{ row }">{{ row.closed ? '是' : '' }}</template></el-table-column>
         <el-table-column v-if="tab === 'material'" prop="spec" label="规格" />
         <el-table-column v-if="tab === 'material'" prop="unit" label="单位" width="70" />
@@ -40,7 +39,6 @@
         <el-form-item label="编码"><el-input v-model="f.code" :disabled="!!f.id" /></el-form-item>
         <el-form-item label="名称"><el-input v-model="f.name" /></el-form-item>
         <template v-if="tab === 'project'">
-          <el-form-item label="客户代码"><el-input v-model="f.customer_code" /></el-form-item>
           <el-form-item label="已结项"><el-switch v-model="f.closed" /></el-form-item>
         </template>
         <template v-if="tab === 'material'">

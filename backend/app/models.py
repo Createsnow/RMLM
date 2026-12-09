@@ -82,7 +82,6 @@ class Project(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     code: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(255))
-    customer_code: Mapped[str | None] = mapped_column(String(32))
     closed: Mapped[bool] = mapped_column(Boolean, default=False)  # ERP 结项状态
     source: Mapped[str] = mapped_column(String(16), default="ERP")  # ERP / LOCAL
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)

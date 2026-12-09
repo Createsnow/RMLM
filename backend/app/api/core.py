@@ -468,14 +468,13 @@ def projects(q: str = "", include_closed: bool = False, user: User = Depends(cur
         stmt = stmt.where(or_(Project.code.like(f"%{q}%"), Project.name.like(f"%{q}%")))
     if not include_closed:
         stmt = stmt.where(Project.closed.is_(False))
-    return [{"id": p.id, "code": p.code, "name": p.name, "customer_code": p.customer_code, "closed": p.closed,
+    return [{"id": p.id, "code": p.code, "name": p.name, "closed": p.closed,
              "source": p.source} for p in db.scalars(stmt.limit(200))]
 
 
 class ProjectIn(BaseModel):
     code: str
     name: str
-    customer_code: str | None = None
     closed: bool = False
 
 
@@ -484,7 +483,7 @@ def save_project(body: ProjectIn, user: User = Depends(current_user), db: Sessio
     """ERP 项目档案镜像（只读同步 / 导入 / 手工维护）。"""
     require_perm(user, "master:edit")
     p = db.scalar(select(Project).where(Project.code == body.code.strip())) or Project(code=body.code.strip())
-    p.name, p.customer_code, p.closed = body.name, body.customer_code, body.closed
+    p.name, p.closed = body.name, body.closed
     db.add(p)
     db.flush()
     return {"id": p.id}

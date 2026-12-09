@@ -31,20 +31,36 @@
 
     <div class="card">
       <h3>待开单的申请（已审核）</h3>
-      <el-table :data="items" size="small" empty-text="当前没有待开单的申请">
-        <el-table-column label="申请" width="200"><template #default="{ row }">
-          <router-link :to="`/req/${row.req.id}`" class="mono">{{ row.req.no }}</router-link>
-          <div class="muted">{{ row.req.user }} · {{ row.req.project }}</div>
+      <el-table :data="items" size="small" border empty-text="当前没有待开单的申请">
+        <el-table-column label="申请" width="210"><template #default="{ row }">
+          <span class="copy-cell">
+            <router-link :to="`/req/${row.req.id}`" class="mono">{{ row.req.no }}</router-link>
+            <el-button link type="primary" size="small" class="copy-btn" @click="doCopy(row.req.no, '申请号')"><el-icon><CopyDocument /></el-icon></el-button>
+          </span>
+          <div class="muted copy-cell">
+            <span>{{ row.req.user }} ·</span>
+            <span class="mono">{{ row.req.project }}</span>
+            <el-button v-if="row.req.project" link type="primary" size="small" class="copy-btn" title="复制项目编码" @click="doCopy(row.req.project, '项目编码')"><el-icon><CopyDocument /></el-icon></el-button>
+            <span v-if="row.req.customer_code">· 客户 {{ row.req.customer_code }}</span>
+          </div>
+          <div v-if="row.req.project_name" class="muted">{{ row.req.project_name }}</div>
         </template></el-table-column>
-        <el-table-column label="接单状态" width="135"><template #default="{ row }">
+        <el-table-column label="接单状态" width="115"><template #default="{ row }">
           <el-tag v-if="row.req.issue_claimed_by" :type="row.req.issue_claimed_by_id === store.user?.id ? 'success' : 'warning'" size="small">
             {{ row.req.issue_claimed_by }} 处理中
           </el-tag>
           <span v-else class="muted">待接单</span>
         </template></el-table-column>
-        <el-table-column label="物料"><template #default="{ row }">{{ row.it.material_code }} {{ row.it.material }}</template></el-table-column>
-        <el-table-column label="申请数量" width="100"><template #default="{ row }">{{ row.it.qty }} {{ row.it.unit }}</template></el-table-column>
-        <el-table-column label="操作" width="280"><template #default="{ row }">
+        <el-table-column label="物料编码" width="150"><template #default="{ row }">
+          <span class="copy-cell">
+            <span class="mono">{{ row.it.material_code }}</span>
+            <el-button v-if="row.it.material_code" link type="primary" size="small" class="copy-btn" title="复制物料编码" @click="doCopy(row.it.material_code, '物料编码')"><el-icon><CopyDocument /></el-icon>复制</el-button>
+          </span>
+        </template></el-table-column>
+        <el-table-column prop="it.material" label="物料名称" min-width="130" />
+        <el-table-column label="规格型号" min-width="180"><template #default="{ row }">{{ row.it.spec || '—' }}</template></el-table-column>
+        <el-table-column label="申请数量" width="95"><template #default="{ row }">{{ row.it.qty }} {{ row.it.unit }}</template></el-table-column>
+        <el-table-column label="操作" width="270"><template #default="{ row }">
           <el-button v-if="row.req.can_claim_issue" size="small" @click="doClaim(row.req)">接单</el-button>
           <el-button v-if="row.req.can_release_issue" size="small" type="warning" plain @click="doRelease(row.req)">释放</el-button>
           <el-button
@@ -64,7 +80,7 @@
       <el-table :data="unsignedBound" size="small">
         <el-table-column label="申请" width="180"><template #default="{ row }">
           <router-link :to="`/req/${row.req.id}`" class="mono">{{ row.req.no }}</router-link>
-          <div class="muted">{{ row.req.user }} · {{ row.req.project }}</div>
+          <div class="muted">{{ row.req.user }} · {{ row.req.project }}<span v-if="row.req.customer_code"> · 客户 {{ row.req.customer_code }}</span></div>
         </template></el-table-column>
         <el-table-column label="物料"><template #default="{ row }">{{ row.it.material_code }} {{ row.it.material }}</template></el-table-column>
         <el-table-column label="领用行" width="150"><template #default="{ row }">
@@ -101,6 +117,7 @@ import {
   unbindErpLine
 } from '../apis/requisitions'
 import { hasPerm, isAdmin, store } from '../store'
+import { copyText } from '../utils'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { useRefresh } from '../useRefresh'
 
@@ -184,5 +201,16 @@ async function doUnbind(line) {
   ElMessage.success(`已撤销 ${line.code} 的开单绑定`)
   load()
 }
+async function doCopy(val, label) {
+  if (!val) return
+  const ok = await copyText(val)
+  if (ok) ElMessage.success(`已复制${label}：${val}`)
+  else ElMessage.warning('复制失败，请手动选中复制')
+}
 useRefresh(load)
 </script>
+
+<style scoped>
+.copy-cell { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.copy-btn { padding: 0 2px; height: auto; font-size: 12px; flex: none; }
+</style>

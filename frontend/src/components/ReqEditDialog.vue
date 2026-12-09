@@ -2,7 +2,7 @@
   <el-dialog
     v-model="visible"
     :title="req ? `修改领料申请 · ${req.no}` : '修改领料申请'"
-    width="680px"
+    width="720px"
     style="max-width: 94vw"
     destroy-on-close
   >
@@ -28,7 +28,7 @@
 
     <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="selfFrozen">
       <el-row :gutter="14">
-        <el-col :md="12" :xs="24">
+        <el-col :md="10" :xs="24">
           <el-form-item label="项目（只能从 ERP 项目档案选择）" prop="project_id" required>
             <RemoteSelect
               v-model="f.project_id"
@@ -36,10 +36,14 @@
               :initial-option="project"
               @picked="p => (project = p)"
             />
-            <div v-if="project" class="muted">客户代码：{{ project.customer_code || '—' }}</div>
           </el-form-item>
         </el-col>
-        <el-col :md="12" :xs="24">
+        <el-col :md="6" :xs="24">
+          <el-form-item label="客户代码" prop="customer_code">
+            <el-input v-model="f.customer_code" maxlength="32" clearable placeholder="选填，如 1195" />
+          </el-form-item>
+        </el-col>
+        <el-col :md="8" :xs="24">
           <el-form-item label="领料原因" prop="reason_code" required>
             <el-select v-model="f.reason_code" style="width: 100%">
               <el-option v-for="d in dictOptions('REASON')" :key="d.code" :value="d.code" :label="`${d.code} ${d.name}`" />
@@ -48,7 +52,7 @@
         </el-col>
       </el-row>
 
-      <el-form-item label="明细备注（必填）" prop="remark" required>
+      <el-form-item label="领料原因明细备注（必填）" prop="remark" required>
         <el-input
           v-model="f.remark"
           type="textarea"
@@ -140,6 +144,7 @@ const nextKey = () => ++itemSeq
 
 const f = reactive({
   project_id: null,
+  customer_code: '',
   reason_code: 'R01',
   remark: '',
   expected_return: today(30),
@@ -196,8 +201,9 @@ function seedForm(r) {
   if (!r) return
   f.project_id = r.project_id ?? null
   project.value = r.project_id
-    ? { id: r.project_id, code: r.project, name: r.project_name, customer_code: r.customer_code }
+    ? { id: r.project_id, code: r.project, name: r.project_name }
     : null
+  f.customer_code = r.customer_code || ''
   f.reason_code = r.reason_code || 'R01'
   f.remark = r.remark || ''
   f.expected_return = r.expected_return || today(30)
@@ -226,7 +232,7 @@ const rules = {
   project_id: [{ required: true, message: '请从项目档案中选择项目', trigger: 'change' }],
   reason_code: [{ required: true, message: '请选择领料原因', trigger: 'change' }],
   remark: [{
-    validator: (_rule, val, cb) => (val || '').trim() ? cb() : cb(new Error('明细备注必填（R01 请写明实际做的验证明细）')),
+    validator: (_rule, val, cb) => (val || '').trim() ? cb() : cb(new Error('领料原因明细备注必填（R01 请写明实际做的验证明细）')),
     trigger: 'blur'
   }],
   expected_return: [{
@@ -268,6 +274,7 @@ async function submit() {
     const wasPending = props.req.status === 'PENDING'
     const body = {
       project_id: f.project_id,
+      customer_code: (f.customer_code || '').trim() || null,
       reason_code: f.reason_code,
       remark: f.remark,
       expected_return: f.expected_return,
