@@ -31,6 +31,14 @@
         <el-input v-model="form.password" placeholder="留空则按各人工号生成 adt#+工号（企微内打开免密登录）" />
       </el-form-item>
     </el-form>
+    <el-alert
+      v-if="members.length > 5 && form.roles.some(r => r !== 'USER')"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-top: 4px"
+      title="已勾选业务执行/管理岗位：批量授予多人后，待开单、审核、对账或关账待办会同时推送给该岗位下的全部成员。普通领料人员仅需保留默认的「申请人」，专员/管理员请开通后再单独授权。"
+    />
     <template #footer>
       <el-button @click="$emit('update:modelValue', false)">取消</el-button>
       <el-button type="primary" :loading="saving" @click="submit">确认开通（{{ members.length }} 人）</el-button>

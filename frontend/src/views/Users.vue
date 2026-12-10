@@ -4,6 +4,9 @@
       <h2>用户管理</h2><span class="sub">按岗定责：创建账号时勾选岗位角色，支持一人多岗；直属上级由汇报关系自动具备下属审核权限</span>
       <span class="grow" />
       <el-checkbox v-model="inactive" @change="load">含已停用</el-checkbox>
+      <el-select v-model="roleFilter" clearable placeholder="按角色筛选" style="width: 140px" @change="clearUserSelection">
+        <el-option v-for="r in roles" :key="r.code" :value="r.code" :label="r.name" />
+      </el-select>
       <el-input v-model="q" placeholder="姓名 / 账号 / 工号" clearable style="width: 170px" @change="load" />
       <el-dropdown v-if="wx.configured" split-button :disabled="syncing || syncingDepts" @click="syncContacts()" @command="onWxSyncCmd">
         {{ syncing ? '同步中…' : '同步企微通讯录' }}
@@ -27,11 +30,12 @@
       <span>已选择 <b>{{ selectedUsers.length }}</b> 个账号</span>
       <span class="grow" />
       <el-button size="small" @click="clearUserSelection">取消选择</el-button>
+      <el-button type="primary" size="small" @click="openBatchRoles">批量修改角色</el-button>
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemove">批量删除所选账号</el-button>
     </div>
 
     <div class="card" style="padding: 0">
-      <el-table ref="userTableRef" :data="rows" row-key="id" @row-click="onUserRowClick" @selection-change="onUserSelection">
+      <el-table ref="userTableRef" :data="filteredRows" row-key="id" @row-click="onUserRowClick" @selection-change="onUserSelection">
         <el-table-column type="selection" width="40" :selectable="row => row.id !== store.user?.id" />
         <el-table-column prop="username" label="账号" width="120" />
         <el-table-column prop="name" label="姓名" width="100" />
@@ -113,6 +117,40 @@
       @sync-depts="syncDeptsOnly(true)"
       @saved="onScopeSaved"
     />
+
+    <el-dialog v-model="batchRoleDlg" title="批量修改岗位角色" width="540px">
+      <div class="muted" style="margin-bottom: 10px">
+        将把已选择的 <b>{{ selectedUsers.length }}</b> 个账号的岗位角色统一替换为下方勾选项（普通研发人员仅需保留默认的「申请人」即可）。
+      </div>
+      <el-form label-width="96px">
+        <el-form-item label="统一岗位角色">
+          <el-checkbox-group v-model="batchRoleCodes">
+            <el-tooltip
+              v-for="r in roles"
+              :key="r.code"
+              :content="r.desc || r.name"
+              placement="top"
+              :disabled="!r.desc"
+            >
+              <el-checkbox :value="r.code" :disabled="r.code === 'USER'">{{ r.name }}</el-checkbox>
+            </el-tooltip>
+          </el-checkbox-group>
+        </el-form-item>
+      </el-form>
+      <el-alert
+        v-if="selectedUsers.length > 5 && batchRoleCodes.some(r => r !== 'USER')"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="已勾选业务执行/管理岗位：批量授予多人后，待开单、审核、对账或关账待办会同时推送给该岗位下的全部成员，请确认是否确需授予这么多账号。"
+      />
+      <template #footer>
+        <el-button @click="batchRoleDlg = false">取消</el-button>
+        <el-button type="primary" :loading="batchRoleSaving" @click="submitBatchRoles">
+          确认修改（{{ selectedUsers.length }} 人）
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -121,6 +159,7 @@ import { computed, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   batchDeleteUsers,
+  batchUpdateUserRoles,
   deleteUser,
   importUsers,
   listAllUsers,
@@ -145,10 +184,18 @@ const rows = ref([])
 const all = ref([])
 const roles = ref([])
 const q = ref('')
+const roleFilter = ref('')
 const inactive = ref(false)
 const userTableRef = ref(null)
 const selectedUsers = ref([])
 const batchDeleting = ref(false)
+const batchRoleDlg = ref(false)
+const batchRoleCodes = ref(['USER'])
+const batchRoleSaving = ref(false)
+
+const filteredRows = computed(() => (
+  roleFilter.value ? rows.value.filter(u => (u.roles || []).includes(roleFilter.value)) : rows.value
+))
 
 const dlg = ref(false)
 const formSeed = ref({})
@@ -285,6 +332,26 @@ async function remove(u) {
   ElMessage.success('已删除')
   if (dlg.value && formSeed.value?.id === u.id) dlg.value = false
   await afterUserChange()
+}
+
+function openBatchRoles() {
+  if (!selectedUsers.value.length) return
+  batchRoleCodes.value = ['USER']
+  batchRoleDlg.value = true
+}
+
+async function submitBatchRoles() {
+  if (!selectedUsers.value.length) return
+  batchRoleSaving.value = true
+  try {
+    const r = await batchUpdateUserRoles(selectedUsers.value.map(u => u.id), batchRoleCodes.value)
+    const skipMsg = r.skipped?.length ? `，跳过 ${r.skipped.length} 个` : ''
+    ElMessage.success(`已更新 ${r.updated} 个账号的岗位角色${skipMsg}`)
+    batchRoleDlg.value = false
+    await afterUserChange()
+  } finally {
+    batchRoleSaving.value = false
+  }
 }
 
 async function batchRemove() {

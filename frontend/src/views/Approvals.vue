@@ -12,8 +12,8 @@
           <div class="muted">{{ r.no }} · {{ r.created_at }}</div>
         </div>
         <div class="btns" @click.stop>
-          <el-button type="primary" size="small" @click="decide(r, true)">同意</el-button>
-          <el-button size="small" @click="$router.push(`${p}/req/${r.id}`)">详情</el-button>
+          <el-button type="primary" size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="decide(r, true)">同意</el-button>
+          <el-button size="small" :disabled="busyReqId === r.id" @click="$router.push(`${p}/req/${r.id}`)">详情</el-button>
         </div>
       </div>
       <el-empty v-if="!reqs.length" description="没有待审核的申请" :image-size="60" />
@@ -26,8 +26,8 @@
           <div class="muted"><router-link :to="`${p}/line/${e.line_id}`" class="mono">{{ e.code }}</router-link> · 原归还日 {{ e.due_date }} · {{ e.reason }}</div>
         </div>
         <div class="btns">
-          <el-button type="primary" size="small" @click="decideLine(e, true)">同意</el-button>
-          <el-button size="small" type="danger" plain @click="decideLine(e, false)">驳回</el-button>
+          <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
+          <el-button size="small" type="danger" plain :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, false)">驳回</el-button>
         </div>
       </div>
       <el-empty v-if="!lineReqs.length" description="暂无" :image-size="60" />
@@ -48,21 +48,35 @@ const mobile = computed(() => route.path.startsWith('/m'))
 const p = computed(() => mobile.value ? '/m' : '')
 const reqs = ref([])
 const lineReqs = ref([])
+const busyReqId = ref(null)
+const busyLineId = ref(null)
 async function load() {
   reqs.value = await api.get('/api/requisitions?scope=approve')
   lineReqs.value = await api.get('/api/line-requests')
 }
 async function decide(r, approve) {
-  await api.post(`/api/requisitions/${r.id}/decide`, { approve })
-  ElMessage.success('已同意')
-  load()
+  if (busyReqId.value !== null) return
+  busyReqId.value = r.id
+  try {
+    await api.post(`/api/requisitions/${r.id}/decide`, { approve })
+    ElMessage.success('已同意')
+    await load()
+  } finally {
+    busyReqId.value = null
+  }
 }
 async function decideLine(e, approve) {
+  if (busyLineId.value !== null) return
   let note = ''
   if (!approve) note = (await ElMessageBox.prompt('驳回原因', '驳回')).value
-  await api.post(`/api/line-requests/${e.id}/decide`, { approve, note })
-  ElMessage.success('已处理')
-  load()
+  busyLineId.value = e.id
+  try {
+    await api.post(`/api/line-requests/${e.id}/decide`, { approve, note })
+    ElMessage.success('已处理')
+    await load()
+  } finally {
+    busyLineId.value = null
+  }
 }
 useRefresh(load)
 </script>

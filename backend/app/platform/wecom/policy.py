@@ -121,6 +121,7 @@ DEFAULT_POLICY: dict = {
     "realtime_todos": {
         "enabled": True,
         "kinds": {k: True for k in REALTIME_TODO_KINDS},
+        "auto_native_todo_popup": False,
         "send_card_after_native_todo": True,
         "escalate_enabled": True,
     },
@@ -458,6 +459,8 @@ def normalize_policy(raw: dict | None, *, strict: bool = False) -> dict:
     if isinstance(rt, dict):
         if "enabled" in rt:
             cfg["realtime_todos"]["enabled"] = bool(rt["enabled"])
+        if "auto_native_todo_popup" in rt:
+            cfg["realtime_todos"]["auto_native_todo_popup"] = bool(rt["auto_native_todo_popup"])
         if "send_card_after_native_todo" in rt:
             cfg["realtime_todos"]["send_card_after_native_todo"] = bool(rt["send_card_after_native_todo"])
         if "escalate_enabled" in rt:
@@ -616,6 +619,13 @@ def todo_matches_managed_channel(cfg: dict, subkey: str, is_esc: bool) -> bool:
     if is_esc and not cfg.get("include_escalate", True):
         return False
     return subkey in set(cfg.get("kinds") or [])
+
+
+def auto_native_todo_popup_enabled(db: Session, *, policy: dict | None = None) -> bool:
+    """是否允许在企微客户端提交业务后自动唤起 ww.createTodo 确认弹窗（默认关闭，改走静默应用消息卡片）。"""
+    pol = policy if policy is not None else get_policy(db)
+    rt = pol.get("realtime_todos") or {}
+    return bool(rt.get("enabled", True) and rt.get("auto_native_todo_popup", False))
 
 
 def todo_card_action(
@@ -1331,7 +1341,7 @@ def _effective_mode_of(channel: str, code: str, pol: dict, rcfg: dict) -> str:
         rt = pol["realtime_todos"]
         if not rt.get("enabled") or not rt.get("kinds", {}).get(code, True):
             return "OFF"
-        return "NATIVE_TODO"
+        return "NATIVE_TODO" if rt.get("auto_native_todo_popup", False) else "INSTANT_CARD"
     if channel == "instant_notices":
         nt = pol["instant_notices"]
         if not nt.get("enabled") or not nt.get("subtypes", {}).get(code, True):

@@ -217,7 +217,8 @@ def test_realtime_todo_notice_switches_and_ops_folding(org, ref, wx_pol):
 
     st = org.ok(org.get("admin", "/api/wecom/card-policy"))
     pol = st["policy"]
-    # 1. 关闭「原生待办后补发直达卡片」、关闭 ISSUE 卡片、静音所有低打扰通知、设置运维告警单批上限 3
+    # 1. 开启原生待办自动弹窗并关闭「原生待办后补发直达卡片」、关闭 ISSUE 卡片、静音所有低打扰通知、设置运维告警单批上限 3
+    pol["realtime_todos"]["auto_native_todo_popup"] = True
     pol["realtime_todos"]["send_card_after_native_todo"] = False
     pol["realtime_todos"]["kinds"]["ISSUE"] = False
     pol["instant_notices"]["subtypes"]["PROXY_ACTION"] = False

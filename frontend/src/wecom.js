@@ -133,39 +133,47 @@ export async function viewWeComTodo(api, todoId) {
   }
 }
 
-/** 企微内唤起原生待办取消或失败时，兜底改发企微自建应用提醒卡片。 */
+/** 企微内唤起原生待办取消或失败时，兜底改发企微自建应用提醒卡片（按批发送，避免大量 ID 被截断）。 */
 async function fallbackWeComTodos(api, todoIds) {
   const ids = [...new Set((todoIds || []).map(Number).filter(n => Number.isInteger(n) && n > 0))]
   if (!ids.length) return 0
-  try {
-    const res = await api.post('/api/wecom/todos/fallback', { todo_ids: ids }, {
-      silent: true,
-      skipWeComTodo: true
-    })
-    return Number(res?.queued || 0)
-  } catch {
-    return 0
+  let total = 0
+  for (let i = 0; i < ids.length; i += 200) {
+    try {
+      const res = await api.post('/api/wecom/todos/fallback', { todo_ids: ids.slice(i, i + 200) }, {
+        silent: true,
+        skipWeComTodo: true
+      })
+      total += Number(res?.queued || 0)
+    } catch {
+      // 单批失败不阻塞后续批次
+    }
   }
+  return total
 }
 
-/** 拦截接口响应头 X-WeCom-Todos：在企微客户端内自动按草稿唤起原生待办创建面板；取消/失败自动兜底发企微消息卡片。 */
+/** 拦截接口响应头 X-WeCom-Todos：在企微客户端内自动按草稿唤起原生待办创建面板；取消/失败立即停止继续弹窗并兜底发企微消息卡片。 */
 export async function promptWeComTodosByIds(api, headerVal) {
   if (!headerVal || !inWeCom()) return
-  const ids = String(headerVal)
-    .split(',')
-    .map(s => s.trim())
-    .filter(s => /^\d+$/.test(s))
+  const ids = [...new Set(
+    String(headerVal)
+      .split(',')
+      .map(s => s.trim())
+      .filter(s => /^\d+$/.test(s))
+  )]
   if (!ids.length) return
   try {
-    const data = await api.get(`/api/wecom/todos/drafts?ids=${encodeURIComponent(ids.join(','))}`, {
+    const queryIds = ids.slice(0, 500)
+    const overflowQueryIds = ids.slice(500)
+    const data = await api.get(`/api/wecom/todos/drafts?ids=${encodeURIComponent(queryIds.join(','))}`, {
       silent: true,
       skipWeComTodo: true
     })
     const drafts = data?.drafts || []
-    if (!drafts.length) return
+    const fallbackIds = [...(data?.fallback_todo_ids || []), ...overflowQueryIds]
+    if (!drafts.length && !fallbackIds.length) return
     let created = 0
     let pushed = 0
-    const fallbackIds = []
     for (let i = 0; i < drafts.length; i += 1) {
       const draft = drafts[i]
       const r = await createWeComTodoDraft(api, draft)
@@ -173,13 +181,10 @@ export async function promptWeComTodosByIds(api, headerVal) {
         created += 1
         pushed += Number(r.pushed || 0)
       } else {
-        fallbackIds.push(...(draft.todo_ids || []))
-        if (r.status === 'no_permission') {
-          for (let j = i + 1; j < drafts.length; j += 1) {
-            fallbackIds.push(...(drafts[j].todo_ids || []))
-          }
-          break
+        for (let j = i; j < drafts.length; j += 1) {
+          fallbackIds.push(...(drafts[j].todo_ids || []))
         }
+        break
       }
     }
     const queued = fallbackIds.length ? await fallbackWeComTodos(api, fallbackIds) : 0

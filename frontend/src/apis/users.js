@@ -20,6 +20,8 @@ export const deleteUser = id => api.del(`/api/users/${id}`)
 
 export const batchDeleteUsers = ids => api.post('/api/users/batch-delete', { ids })
 
+export const batchUpdateUserRoles = (ids, roles) => api.post('/api/users/batch-roles', { ids, roles })
+
 export const getUserClearance = id => api.get(`/api/users/${id}/clearance`)
 
 export const importUsers = file => api.upload('/api/users/import', file)

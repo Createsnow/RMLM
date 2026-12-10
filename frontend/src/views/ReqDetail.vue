@@ -75,8 +75,12 @@
         <el-descriptions-item label="提交时间">{{ r.created_at }}</el-descriptions-item>
         <el-descriptions-item label="审核人">{{ r.approver }}<span v-if="r.escalated_to" class="muted">（已升级至 {{ r.escalated_to }}）</span></el-descriptions-item>
         <el-descriptions-item label="审核结果">
-          <template v-if="r.decided_by">{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }[r.decided_as] || '' }} · {{ r.decided_at }} {{ r.decision_note || '' }}</template>
-          <span v-else class="muted">待审核</span>
+          <template v-if="r.decided_by">
+            <el-tag :type="decisionResult.type" size="small" style="margin-right: 6px">{{ decisionResult.label }}</el-tag>
+            <span>{{ r.decided_by }}{{ { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }[r.decided_as] || '' }} · {{ r.decided_at }}</span>
+            <span v-if="r.decision_note" class="muted"> · {{ r.decision_note }}</span>
+          </template>
+          <span v-else class="muted">{{ r.status === 'CANCELLED' ? '已撤回' : '待审核' }}</span>
         </el-descriptions-item>
         <el-descriptions-item v-if="r.issue_claimed_by" label="开单接单人" :span="3">
           {{ r.issue_claimed_by }}<span v-if="r.issue_claimed_at" class="muted"> · {{ r.issue_claimed_at }}</span>
@@ -132,8 +136,8 @@
       <h3>审核</h3>
       <div class="muted" style="margin-bottom: 8px">只能同意或驳回；要改数量请驳回后由申请人修改重提。<template v-if="r.long_cycle">同意即确认为长周期物料。</template></div>
       <el-input v-model="note" placeholder="意见（驳回必填）" style="margin-bottom: 10px" />
-      <el-button type="primary" @click="decide(true)">同意</el-button>
-      <el-button type="danger" plain @click="decide(false)">驳回</el-button>
+      <el-button type="primary" :loading="deciding" :disabled="deciding" @click="decide(true)">同意</el-button>
+      <el-button type="danger" plain :loading="deciding" :disabled="deciding" @click="decide(false)">驳回</el-button>
     </div>
 
     <div class="actions-bar">
@@ -202,7 +206,14 @@ const r = ref(null)
 const note = ref('')
 const wxDrafts = ref([])
 const pushingTodo = ref(false)
+const deciding = ref(false)
 const editOpen = ref(false)
+
+const decisionResult = computed(() => {
+  if (!r.value?.decided_by) return { label: '待审核', type: 'info' }
+  if (r.value.status === 'REJECTED') return { label: '不同意', type: 'danger' }
+  return { label: '同意', type: 'success' }
+})
 
 function logType(action) {
   if (['APPROVE', 'BIND'].includes(action)) return 'success'
@@ -232,7 +243,7 @@ async function pushReqTodos() {
     for (const draft of wxDrafts.value) {
       const res = await createWeComTodoDraft(api, draft)
       if (res.status === 'created') created += 1
-      else if (res.status === 'no_permission') break
+      else break
     }
     if (created > 0) {
       ElMessage.success(`已同步 ${created} 条待办到企业微信「待办」`)
@@ -244,9 +255,15 @@ async function pushReqTodos() {
 }
 
 async function decide(approve) {
-  await decideRequisition(r.value.id, { approve, note: note.value })
-  ElMessage.success(approve ? '已同意' : '已驳回')
-  load()
+  if (deciding.value) return
+  deciding.value = true
+  try {
+    await decideRequisition(r.value.id, { approve, note: note.value })
+    ElMessage.success(approve ? '已同意' : '已驳回')
+    await load()
+  } finally {
+    deciding.value = false
+  }
 }
 
 function copyReq() {

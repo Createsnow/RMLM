@@ -313,6 +313,36 @@ def delete_user(uid: int, user: User = Depends(current_user), db: Session = Depe
     return {"ok": True}
 
 
+class BatchUserRolesIn(BaseModel):
+    ids: list[int]
+    roles: list[str] = ["USER"]
+
+
+@router.post("/users/batch-roles")
+def batch_update_user_roles(body: BatchUserRolesIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_perm(user, "sys:users")
+    uids = list(dict.fromkeys(body.ids))
+    if not uids:
+        raise BizError("请先选择要修改角色的账号")
+    bad = [r for r in body.roles if r not in ROLES]
+    if bad:
+        raise BizError(f"角色不存在：{bad}")
+    role_set = set(body.roles) | {"USER"}
+    role_str = ",".join(sorted(role_set))
+    updated = 0
+    skipped: list[dict] = []
+    for uid in uids:
+        u = db.get(User, uid)
+        if not u:
+            continue
+        if u.id == user.id and "ADMIN" not in role_set:
+            skipped.append({"id": u.id, "name": u.name, "reason": "不能取消当前登录账号的系统管理员角色"})
+            continue
+        u.roles = role_str
+        updated += 1
+    return {"updated": updated, "skipped": skipped, "roles": sorted(role_set)}
+
+
 @router.post("/users/batch-delete")
 def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_perm(user, "sys:users")

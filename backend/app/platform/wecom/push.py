@@ -128,8 +128,13 @@ def todo_content_of(t: Todo, *, title_override: str | None = None) -> str:
     return f"{head}（请在「研发物料管家」处理）"
 
 
-def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
-    """把一组未完成且未同步的非通知待办，按同一业务事项聚合为 ww.createTodo 预填草稿。"""
+def partition_todo_drafts(db: Session, todos: list[Todo]) -> tuple[list[dict], list[int]]:
+    """把一组未完成且未同步的非通知待办，按同一业务事项聚合为 ww.createTodo 预填草稿。
+
+    企微官方限制单条原生待办最多 20 位参与人：
+    - 参与人 ≤ 20 的事项：合并为 1 条原生待办草稿返回，由前端一次性调起 ww.createTodo；
+    - 参与人 > 20 的事项：不再拆成多轮弹窗打断操作人，放入 overflow_todo_ids 交由应用消息卡片兜底推送。
+    """
     groups: dict[tuple, list[tuple[Todo, User]]] = {}
     for t in todos:
         if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
@@ -142,8 +147,8 @@ def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
 
     now_ts = int(clock.now().timestamp())
     drafts: list[dict] = []
+    overflow_todo_ids: list[int] = []
     for (kind, _ref_type, _ref_id, _level), pairs in groups.items():
-        # 按参与人 userid 去重并遵循企微单条待办最多 20 位参与人的限制分批
         by_uid: list[tuple[str, str, list[Todo]]] = []
         uid_index: dict[str, int] = {}
         for t, u in pairs:
@@ -154,31 +159,39 @@ def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
             else:
                 by_uid[idx][2].append(t)
 
-        for start in range(0, len(by_uid), MAX_TODO_ATTENDEES):
-            chunk = by_uid[start : start + MAX_TODO_ATTENDEES]
-            chunk_todos = [t for _, _, ts in chunk for t in ts]
-            attendees = [uid for uid, _, _ in chunk]
-            attendee_names = [name for _, name, _ in chunk]
-            rep = next((t for t in chunk_todos if not (t.title or "").endswith("【代理】")), chunk_todos[0])
-            title = (rep.title or "").strip()
-            if len(attendees) > 1 and title.endswith("【代理】"):
-                title = title[: -len("【代理】")].strip()
-            dues = [t.due_at for t in chunk_todos if t.due_at is not None]
-            end_time: int | None = None
-            if dues:
-                ts = int(min(dues).timestamp())
-                if ts > now_ts:
-                    end_time = ts
-            drafts.append({
-                "todo_ids": [t.id for t in chunk_todos],
-                "kind": kind,
-                "kind_name": KIND_NAMES.get(kind, "待办"),
-                "title": title,
-                "content": todo_content_of(rep, title_override=title),
-                "attendees": attendees,
-                "attendee_names": attendee_names,
-                "end_time": end_time,
-            })
+        chunk_todos = [t for _, _, ts in by_uid for t in ts]
+        if len(by_uid) > MAX_TODO_ATTENDEES:
+            overflow_todo_ids.extend(t.id for t in chunk_todos if t.push_state is None)
+            continue
+
+        attendees = [uid for uid, _, _ in by_uid]
+        attendee_names = [name for _, name, _ in by_uid]
+        rep = next((t for t in chunk_todos if not (t.title or "").endswith("【代理】")), chunk_todos[0])
+        title = (rep.title or "").strip()
+        if len(attendees) > 1 and title.endswith("【代理】"):
+            title = title[: -len("【代理】")].strip()
+        dues = [t.due_at for t in chunk_todos if t.due_at is not None]
+        end_time: int | None = None
+        if dues:
+            ts = int(min(dues).timestamp())
+            if ts > now_ts:
+                end_time = ts
+        drafts.append({
+            "todo_ids": [t.id for t in chunk_todos],
+            "kind": kind,
+            "kind_name": KIND_NAMES.get(kind, "待办"),
+            "title": title,
+            "content": todo_content_of(rep, title_override=title),
+            "attendees": attendees,
+            "attendee_names": attendee_names,
+            "end_time": end_time,
+        })
+    return drafts, overflow_todo_ids
+
+
+def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
+    """把一组未完成且未同步的非通知待办，按同一业务事项聚合为 ww.createTodo 预填草稿（单事项超过 20 人自动跳过）。"""
+    drafts, _ = partition_todo_drafts(db, todos)
     return drafts
 
 
@@ -242,16 +255,15 @@ def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
 
 
 def mark_pending(db: Session, t: Todo) -> None:
-    """待办创建钩子（混合兜底）：
-    - 纯通知类（is_notice=True）：排入企微自建应用消息推送队列（textcard）；
-    - 需处理待办（is_notice=False）：
-      * 来自企微客户端（UA 含 wxwork）：记入 X-WeCom-Todos，交由前端调 ww.createTodo 创建原生待办；
-      * 来自普通浏览器或后台定时任务：自动兜底排入企微消息卡片队列，避免漏单。
-    - 对账差异待办的消息卡发送单独受网页配置（开关、实时/汇总模式、时段/星期等）控制。
+    """待办创建钩子：
+    - 纯通知类（is_notice=True）、普通浏览器/后台定时任务，或策略关闭了「企微原生待办自动弹窗」（默认关闭）：
+      直接按统一策略排入企微自建应用消息卡片推送队列（后台静默推送，零弹窗）；
+    - 当策略已开启 auto_native_todo_popup 且来自企微客户端（UA 含 wxwork）时：
+      记入 X-WeCom-Todos 交由前端调 ww.createTodo 创建原生待办（单事项超 20 人仍自动降级为消息卡片）。
     """
     if not settings.wecom_enabled:
         return
-    if t.is_notice or not is_wecom_request():
+    if t.is_notice or not is_wecom_request() or not policy.auto_native_todo_popup_enabled(db):
         _queue_card_push(db, t, db.info.setdefault("wecom_push", []))
         return
     u = db.get(User, t.user_id)
@@ -424,6 +436,53 @@ def close_pending_todos(
     return stats
 
 
+def _prepare_request_todos(session: Session) -> None:
+    """事务提交前分流企微客户端内产生的新待办：
+    同一业务事项去重参与人超过企微原生待办上限（20 人）时，自动降级为服务端应用消息卡片推送，
+    避免前端连续弹出多个阻塞式 ww.createTodo 面板或因截断漏推。
+    """
+    raw_ids = session.info.get("wecom_todo_created")
+    if not raw_ids or not settings.wecom_enabled:
+        return
+    ids = list(dict.fromkeys(raw_ids))
+    rows = list(session.scalars(select(Todo).where(Todo.id.in_(ids)).order_by(Todo.id)))
+    if not rows:
+        session.info["wecom_todo_created"] = []
+        return
+
+    groups: dict[tuple, list[tuple[Todo, str]]] = {}
+    for t in rows:
+        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
+            continue
+        u = session.get(User, t.user_id)
+        if not u or not u.active or not u.wecom_userid:
+            continue
+        key = (t.kind, t.ref_type, t.ref_id, t.level)
+        groups.setdefault(key, []).append((t, u.wecom_userid))
+
+    keep_ids: list[int] = []
+    downgraded: list[Todo] = []
+    for pairs in groups.values():
+        unique_uids = dict.fromkeys(uid for _, uid in pairs)
+        if len(unique_uids) > MAX_TODO_ATTENDEES:
+            downgraded.extend(t for t, _ in pairs)
+        else:
+            keep_ids.extend(t.id for t, _ in pairs)
+
+    if downgraded:
+        push_queue = session.info.setdefault("wecom_push", [])
+        for t in downgraded:
+            if t.push_state is None:
+                _queue_card_push(session, t, push_queue)
+        session.flush()
+        log.info(
+            "wecom native todo downgraded %d todos (>%d attendees) to app message card",
+            len(downgraded),
+            MAX_TODO_ATTENDEES,
+        )
+    session.info["wecom_todo_created"] = keep_ids
+
+
 def _collect_request_todos(session: Session) -> None:
     ids = session.info.pop("wecom_todo_created", None)
     if not ids or not settings.wecom_enabled:
@@ -479,6 +538,7 @@ def install_request_todo_hook() -> None:
         return
     from ...db import SessionLocal
 
+    event.listen(SessionLocal, "before_commit", _prepare_request_todos)
     event.listen(SessionLocal, "after_commit", _collect_request_todos)
     event.listen(SessionLocal, "after_soft_rollback", lambda s, _t: _drop_request_todos(s))
     _req_hook_installed = True

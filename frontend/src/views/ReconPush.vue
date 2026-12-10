@@ -455,13 +455,16 @@
           <div class="card">
             <div class="rcp-sec-head">
               <div>
-                <h3 style="margin: 0">一、实时业务待办（企微原生待办 + 兜底消息卡）</h3>
-                <div class="muted" style="margin-top: 2px">强时效单据任务：企微内操作拉起企微原生「待办」（办结自动销项），电脑浏览器或后台同步走即时消息卡兜底</div>
+                <h3 style="margin: 0">一、实时业务待办（企微应用消息卡 / 可选原生待办）</h3>
+                <div class="muted" style="margin-top: 2px">强时效单据任务：默认后台静默发可点击直达的企微应用消息卡（全程零弹窗）；如需同步写入企微原生「待办」，可勾选下方自动弹窗开关或在「我的待办」手动补推</div>
               </div>
               <el-switch v-model="realtimeForm.enabled" active-text="开启" inactive-text="关闭" />
             </div>
 
             <div class="rcp-sub-switches">
+              <el-checkbox v-model="realtimeForm.auto_native_todo_popup" :disabled="!realtimeForm.enabled">
+                在企微客户端提交/审核后，自动弹出企微原生「保存待办」确认框（默认关闭，关闭时全程零弹窗、直接静默发应用消息卡）
+              </el-checkbox>
               <el-checkbox v-model="realtimeForm.send_card_after_native_todo" :disabled="!realtimeForm.enabled">
                 企微原生「待办」绑定成功后，补发一条可点击直达系统页面的应用消息卡
               </el-checkbox>
@@ -745,6 +748,7 @@ const DEFAULT_LEDGER = () => ({
 
 const DEFAULT_REALTIME = () => ({
   enabled: true,
+  auto_native_todo_popup: false,
   send_card_after_native_todo: true,
   escalate_enabled: true,
   kinds: {
@@ -1020,6 +1024,7 @@ function policyPayload() {
   return {
     realtime_todos: {
       enabled: !!realtimeForm.enabled,
+      auto_native_todo_popup: !!realtimeForm.auto_native_todo_popup,
       send_card_after_native_todo: !!realtimeForm.send_card_after_native_todo,
       escalate_enabled: !!realtimeForm.escalate_enabled,
       kinds: { ...realtimeForm.kinds }

@@ -115,16 +115,16 @@ def wecom_todo_drafts(
     db: Session = Depends(get_db),
 ):
     if not settings.wecom_enabled:
-        return {"enabled": False, "drafts": []}
+        return {"enabled": False, "drafts": [], "fallback_todo_ids": []}
     if ids.strip():
         parsed: list[int] = []
         for part in ids.split(","):
             p = part.strip()
             if p.isdigit():
                 parsed.append(int(p))
-        parsed = list(dict.fromkeys(parsed))[:100]
+        parsed = list(dict.fromkeys(parsed))[:500]
         if not parsed:
-            return {"enabled": True, "drafts": []}
+            return {"enabled": True, "drafts": [], "fallback_todo_ids": []}
         rows = list(db.scalars(select(Todo).where(Todo.id.in_(parsed)).order_by(Todo.id)))
     elif ref_type.strip() and ref_id is not None:
         rows = list(
@@ -150,7 +150,8 @@ def wecom_todo_drafts(
             )
         )
     allowed = [t for t in rows if _can_sync_wecom_todo(db, user, t)]
-    return {"enabled": True, "drafts": wecom.build_todo_drafts(db, allowed)}
+    drafts, overflow_ids = wecom.partition_todo_drafts(db, allowed)
+    return {"enabled": True, "drafts": drafts, "fallback_todo_ids": overflow_ids}
 
 
 class WeComTodoBindIn(BaseModel):
@@ -160,7 +161,7 @@ class WeComTodoBindIn(BaseModel):
 
 @router.post("/wecom/todos/bind")
 def wecom_todo_bind(body: WeComTodoBindIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:100]
+    tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:500]
     if not tids:
         raise BizError("请指定要绑定的站内待办")
     rows = list(db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id)))
@@ -177,7 +178,7 @@ class WeComTodoFallbackIn(BaseModel):
 
 @router.post("/wecom/todos/fallback")
 def wecom_todo_fallback(body: WeComTodoFallbackIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:100]
+    tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:500]
     if not tids:
         return {"ok": True, "queued": 0}
     rows = list(db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id)))

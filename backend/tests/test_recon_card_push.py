@@ -225,7 +225,11 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
     assert not [c for c in wx_card.sent if "对账差异" in c[1] or "/recon" in c[3]]
     wx_card.sent.clear()
 
-    # 5. 关闭开关后，企微客户端内认领差异触发 bind / fallback 也不会发出对账差异消息卡
+    # 5. 关闭对账开关后（即使开启了企微原生待办自动弹窗），企微客户端内认领差异触发 bind / fallback 也不会发出对账差异消息卡
+    st_pol = org.ok(org.get("admin", "/api/wecom/card-policy"))
+    pol_cfg = st_pol["policy"]
+    pol_cfg["realtime_todos"]["auto_native_todo_popup"] = True
+    org.ok(org.put("admin", "/api/wecom/card-policy", {"recon": st_pol["recon"]["config"], "policy": pol_cfg}))
     org.ok(org.put("admin", "/api/recon/card-push/settings", {"enabled": False}))
     ll3 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 2}])
     diff3 = next(d for d in org.ok(org.get("fin", "/api/recon/diffs")) if d["erp_doc_no"] == ll3["no"])

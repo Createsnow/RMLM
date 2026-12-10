@@ -678,11 +678,51 @@ def test_wecom_push_outbox(org, ref, wx):
         assert (t2.push_state, t2.push_tries, t2.state) == ("FAIL", 3, "OPEN")
 
 
+def _enable_native_todo_popup(org) -> None:
+    st = org.ok(org.get("admin", "/api/wecom/card-policy"))
+    pol = st["policy"]
+    pol["realtime_todos"]["auto_native_todo_popup"] = True
+    org.ok(org.put("admin", "/api/wecom/card-policy", {"recon": st["recon"]["config"], "policy": pol}))
+
+
+def test_wecom_default_silent_card_without_popup(org, ref, wx):
+    """默认策略（auto_native_todo_popup=False）：在企微客户端提交与审核均不弹原生待办框，直接静默排入应用消息卡片队列。"""
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
+        db.get(User, ref.user("keeper")).wecom_userid = "chen.keeper"
+        db.commit()
+
+    wx_headers = lambda who: {**org._h(who), "User-Agent": "Mozilla/5.0 wxwork/5.0.9"}  # noqa: E731
+
+    # 1. 企微内提交申请：无 X-WeCom-Todos 响应头（不弹窗），直属上级待办直接进入消息卡片推送队列
+    resp = org.c.post("/api/requisitions", headers=wx_headers("a1"), json={
+        "project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "默认静默发卡",
+        "expected_return": "2026-11-30", "items": [{"material_id": ref.material("M-CABLE"), "qty": 3}],
+    })
+    req = org.ok(resp)
+    assert not resp.headers.get("X-WeCom-Todos")
+    with dbmod.SessionLocal() as db:
+        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
+        db.commit()
+    assert any(u == ["zhang.lead"] and f"/m/req/{req['id']}" in url for u, _, url in wx.sent)
+    wx.sent.clear()
+
+    # 2. 企微内审核通过：同样无 X-WeCom-Todos 响应头（零弹窗），领料专员直接收到可点击的应用消息卡片
+    dec = org.c.post(f"/api/requisitions/{req['id']}/decide", headers=wx_headers("lead_a"), json={"approve": True})
+    org.ok(dec)
+    assert not dec.headers.get("X-WeCom-Todos")
+    with dbmod.SessionLocal() as db:
+        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
+        db.commit()
+    assert any(u == ["chen.keeper"] and "待开单" in title for u, title, _ in wx.sent)
+
+
 def test_wecom_native_todo_lifecycle(org, ref, wx):
-    """企微客户端内完整闭环：UA 含 wxwork → 不发消息卡片、响应头透出待办 ID → 草稿聚合（含代理人） → 绑定 todoId → 审核办结自动调 todo/update 销项；取消/失败走 fallback 兜底发卡片。"""
+    """开启企微原生待办自动弹窗后完整闭环：UA 含 wxwork → 不发消息卡片、响应头透出待办 ID → 草稿聚合（含代理人） → 绑定 todoId → 审核办结自动调 todo/update 销项；取消/失败走 fallback 兜底发卡片。"""
     import hashlib
     from app.db.models import Delegate
 
+    _enable_native_todo_popup(org)
     with dbmod.SessionLocal() as db:
         db.get(User, ref.user("lead_a")).wecom_userid = "zhang.lead"
         db.get(User, ref.user("lead_b")).wecom_userid = "wang.lead"
@@ -884,3 +924,90 @@ def test_wecom_node_scoped_sync_and_large_scope_guard(org, ref, wx):
     one = org.ok(org.post("admin", "/api/admin/wecom/provision", {"userids": ["u_fin"], "roles": ["USER"]}))
     assert one["created"] == 1 and one["initial_password"] == "adt#FN01"
     assert org.c.post("/api/auth/login", json={"username": "FN01", "password": "adt#FN01"}).status_code == 200
+
+
+def test_wecom_native_todo_overflow_downgrades_to_card_push(org, ref, wx):
+    """开启原生待办弹窗时，若同一事项参与人超过企微原生待办上限（20 人），仍自动降级为应用消息卡片推送，不透出多轮原生弹窗也不截断漏发。"""
+    from app.core.security import hash_password
+
+    _enable_native_todo_popup(org)
+    with dbmod.SessionLocal() as db:
+        db.get(User, ref.user("lead_a")).wecom_userid = "lead.a"
+        db.get(User, ref.user("keeper")).wecom_userid = "keeper.0"
+        for i in range(1, 25):
+            db.add(User(
+                username=f"extra_keeper_{i}",
+                name=f"专员{i}",
+                roles="KEEPER,USER",
+                password_hash=hash_password("Passw0rd!"),
+                wecom_userid=f"keeper.{i}",
+                active=True,
+            ))
+        db.commit()
+
+    wx_headers = lambda who: {**org._h(who), "User-Agent": "Mozilla/5.0 wxwork/5.0.9"}  # noqa: E731
+
+    # 1. 提交领料申请：仅 1 位直属上级（≤ 20 人），正常透出 X-WeCom-Todos
+    create_resp = org.c.post("/api/requisitions", headers=wx_headers("a1"), json={
+        "project_id": ref.project("PDJ001"), "reason_code": "R01", "remark": "超限降级验证",
+        "expected_return": "2026-11-30", "items": [{"material_id": ref.material("M-CABLE"), "qty": 5}],
+    })
+    req = org.ok(create_resp)
+    assert len([x for x in create_resp.headers.get("X-WeCom-Todos", "").split(",") if x]) == 1
+
+    # 2. 直属上级在企微客户端点击「同意」：25 名领料专员超过 20 人上限，自动降级为消息卡片推送，响应头不再透出 X-WeCom-Todos
+    dec_resp = org.c.post(f"/api/requisitions/{req['id']}/decide", headers=wx_headers("lead_a"), json={"approve": True})
+    org.ok(dec_resp)
+    assert not dec_resp.headers.get("X-WeCom-Todos")
+
+    with dbmod.SessionLocal() as db:
+        issue_todos = list(db.scalars(
+            select(Todo).where(Todo.ref_type == "req", Todo.ref_id == req["id"], Todo.kind == "ISSUE").order_by(Todo.id)
+        ))
+        assert len(issue_todos) == 25
+        assert all(t.push_state == "PENDING" for t in issue_todos)
+        assert wecom.push_pending(db, [t.id for t in issue_todos]) == {"sent": 25, "failed": 0}
+        db.commit()
+        sent_issue_uids = {u[0] for u, title, _ in wx.sent if "待开单" in title}
+        assert len(sent_issue_uids) == 25
+
+    # 3. 单据详情拉取草稿：超 20 人的同事项不再拆分成多轮原生弹窗草稿；单个专员为自己补推仍可生成 1 条草稿
+    ref_drafts = org.ok(org.get("lead_a", f"/api/wecom/todos/drafts?ref_type=req&ref_id={req['id']}"))
+    assert ref_drafts["drafts"] == []
+    assert ref_drafts["fallback_todo_ids"] == []  # 已经推送过卡片，不再重复进入 fallback
+
+    single_id = issue_todos[0].id
+    one_draft = org.ok(org.get("keeper", f"/api/wecom/todos/drafts?ids={single_id}"))
+    assert len(one_draft["drafts"]) == 1 and one_draft["drafts"][0]["attendees"] == ["keeper.0"]
+
+    # 4. 若直接传 25 条未推过卡片的待办 ID 给 drafts 接口：drafts 为空，全部 25 条落入 fallback_todo_ids 不截断
+    with dbmod.SessionLocal() as db:
+        for t in db.scalars(select(Todo).where(Todo.id.in_([x.id for x in issue_todos]))):
+            t.push_state = None
+        db.commit()
+    ids_param = ",".join(str(t.id) for t in issue_todos)
+    over_res = org.ok(org.get("lead_a", f"/api/wecom/todos/drafts?ids={ids_param}"))
+    assert over_res["drafts"] == []
+    assert len(over_res["fallback_todo_ids"]) == 25
+
+
+def test_batch_update_user_roles_and_self_admin_guard(org, ref):
+    """批量修改岗位角色：可一次性收回误授的 KEEPER/RECON/FINANCE 角色，且保护当前管理员不被取消 ADMIN。"""
+    u1 = org.ok(org.post("admin", "/api/users", {
+        "username": "mis_role_1", "name": "误授角色1", "roles": ["USER", "KEEPER", "RECON", "FINANCE"],
+    }))
+    u2 = org.ok(org.post("admin", "/api/users", {
+        "username": "mis_role_2", "name": "误授角色2", "roles": ["USER", "KEEPER"],
+    }))
+    res = org.ok(org.post("admin", "/api/users/batch-roles", {
+        "ids": [ref.user("admin"), u1["id"], u2["id"]],
+        "roles": ["USER"],
+    }))
+    assert res["updated"] == 2
+    assert res["roles"] == ["USER"]
+    assert [x["id"] for x in res["skipped"]] == [ref.user("admin")]
+    with dbmod.SessionLocal() as db:
+        assert db.get(User, u1["id"]).role_set == {"USER"}
+        assert db.get(User, u2["id"]).role_set == {"USER"}
+        assert "ADMIN" in db.get(User, ref.user("admin")).role_set
+    assert org.post("admin", "/api/users/batch-roles", {"ids": [u1["id"]], "roles": ["NO_SUCH_ROLE"]}).status_code == 400
