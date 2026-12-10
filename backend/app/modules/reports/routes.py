@@ -13,8 +13,8 @@ router = APIRouter(prefix="/api")
 
 
 @router.get("/reports/dashboard")
-def dashboard(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return reports.dashboard(db, user)
+def dashboard(period: str = "year", user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return reports.dashboard(db, user, period=period)
 
 
 @router.get("/reports/weekly")

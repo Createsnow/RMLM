@@ -63,14 +63,17 @@ import { useRoute, useRouter } from 'vue-router'
 import { HOME } from '../tabList'
 import { tabs, findTab, closeTab, closeOthers, closeRight, closeAll, refreshTab, moveTab, tabKeyOf } from '../tabs'
 
-/** groupOf(key)：页签所在的侧栏分组名，悬停时显示「分组 / 页面」 */
-const props = defineProps({ groupOf: { type: Function, default: () => '' } })
+/** groupOf(key)：页签所在的侧栏分组名，悬停时显示「分组 / 页面」；titleOf(tab)：自定义多语言标题 */
+const props = defineProps({
+  groupOf: { type: Function, default: () => '' },
+  titleOf: { type: Function, default: null }
+})
 
 const route = useRoute()
 const router = useRouter()
 const current = computed(() => tabKeyOf(route))
 
-const title = tab => router.resolve(tab.fullPath).meta.title || tab.fullPath
+const title = tab => (props.titleOf && props.titleOf(tab)) || router.resolve(tab.fullPath).meta.title || tab.fullPath
 function fullTitle(tab) {
   const g = props.groupOf(tab.key)
   return g ? `${g} / ${title(tab)}` : title(tab)
@@ -203,28 +206,30 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.tabbar { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 2px; }
-.arrow { flex: none; width: 26px; height: 28px; border: 0; border-radius: 6px; background: none; color: var(--ink2);
+.tabbar { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 3px; }
+.arrow { flex: none; width: 24px; height: 28px; border: 0; border-radius: 6px; background: none; color: var(--ink2);
   cursor: pointer; display: grid; place-items: center; }
-.arrow:hover:not(:disabled) { background: #eef2f7; color: var(--ink); }
+.arrow:hover:not(:disabled) { background: #eef3f9; color: var(--ink); }
 .arrow:disabled { opacity: .35; cursor: default; }
 .strip { flex: 0 1 auto; min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
 .strip::-webkit-scrollbar { display: none; }
-.tab { flex: none; display: flex; align-items: center; gap: 6px; height: 30px; max-width: 180px; padding: 0 6px 0 10px;
-  border: 1px solid var(--line); border-radius: 6px; background: #fff; color: #475569; font-size: 13px;
-  cursor: pointer; user-select: none; transition: border-color .12s, color .12s, background .12s; }
-.tab:first-child { padding-right: 10px; }
-.tab:hover { border-color: #a9c8ec; color: var(--brand); }
+.tab { flex: none; display: flex; align-items: center; gap: 6px; height: 30px; max-width: 176px; padding: 0 7px 0 11px;
+  border: 1px solid #e4eaf2; border-radius: 6px; background: #fff; color: #475569; font-size: 12.5px;
+  cursor: pointer; user-select: none; transition: border-color .14s, color .14s, background .14s; }
+.tab:first-child { padding-right: 11px; }
+.tab:hover { border-color: #b5cef2; color: var(--brand); background: #f7faff; }
 .tab:focus-visible { outline: 2px solid #7fb0e6; outline-offset: 1px; }
-/* 当前页签：浅蓝底、蓝字，与左侧菜单高亮同色系 */
-.tab.on { background: #e8f1fb; border-color: #a9c8ec; color: var(--brand); font-weight: 600; }
+/* 当前页签：浅蓝底、蓝边框、蓝字，与参考图页签视觉统一 */
+.tab.on { background: #e8f1fc; border-color: #b7d2f7; color: var(--brand); font-weight: 600; }
 .tab.dragging { opacity: .45; }
 .tt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.x { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: none; color: #94a3b8; cursor: pointer;
-  display: grid; place-items: center; }
+.x { flex: none; width: 17px; height: 17px; padding: 0; border: 0; border-radius: 50%; background: none; color: #94a3b8; cursor: pointer;
+  display: grid; place-items: center; transition: background .12s, color .12s; }
 .x:hover { background: rgba(15, 23, 42, .08); color: var(--ink); }
-.tab.on .x { color: var(--brand); }
-.more { flex: none; width: 30px; height: 30px; padding: 0; color: #475569; }
+.tab.on .x { color: #4c83d8; }
+.tab.on .x:hover { background: rgba(27, 101, 212, .12); color: var(--brand); }
+.more { flex: none; width: 28px; height: 28px; padding: 0; color: #64748b; border-radius: 6px; }
+.more:hover { background: #eef3f9; color: var(--ink); }
 </style>
 
 <style>

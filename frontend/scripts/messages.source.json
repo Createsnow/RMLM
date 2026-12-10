@@ -24,6 +24,86 @@
     "en-US": "Language",
     "vi-VN": "Ngôn ngữ"
   },
+  "app.localeShort": {
+    "zh-CN": "中",
+    "en-US": "EN",
+    "vi-VN": "VI"
+  },
+  "app.subtitle": {
+    "zh-CN": "研发物料全生命周期管控",
+    "en-US": "R&D Material Lifecycle Control",
+    "vi-VN": "Kiểm soát Vòng đời Vật tư R&D"
+  },
+  "app.collapseMenu": {
+    "zh-CN": "收起菜单",
+    "en-US": "Collapse menu",
+    "vi-VN": "Thu gọn menu"
+  },
+  "app.expandMenu": {
+    "zh-CN": "展开菜单",
+    "en-US": "Expand menu",
+    "vi-VN": "Mở rộng menu"
+  },
+  "app.scanTip": {
+    "zh-CN": "打开扫码页（摄像头 / 扫码枪）",
+    "en-US": "Open scan page (camera / barcode scanner)",
+    "vi-VN": "Mở trang quét mã (camera / máy quét)"
+  },
+  "app.refresh": {
+    "zh-CN": "刷新",
+    "en-US": "Refresh",
+    "vi-VN": "Làm mới"
+  },
+  "dash.bannerTitle": {
+    "zh-CN": "研发物料管家 · 全生命周期管控平台",
+    "en-US": "RMLM · R&D Material Lifecycle Platform",
+    "vi-VN": "RMLM · Nền tảng Quản lý Vòng đời Vật tư R&D"
+  },
+  "dash.bannerDesc": {
+    "zh-CN": "面向研发领用、过程流转与财务核销全链路场景，构建统一的研发物料全生命周期台账体系，统筹项目领料申请、分级审核、出库签收、在制跟踪、退库报废与 ERP 对账关账，从源头规避账实不符与超期挂账风险，实现跨项目研发物料可追溯、可核销、可视化管控。",
+    "en-US": "Unified lifecycle ledger across R&D material requisition, approval, ERP issuance, receipt, in-process tracking, return/scrap disposal, and financial reconciliation—preventing discrepancies and overdue balances with full traceability.",
+    "vi-VN": "Hệ thống sổ theo dõi vòng đời vật tư R&D thống nhất từ yêu cầu lĩnh, phê duyệt, xuất kho ERP, ký nhận, theo dõi đang sử dụng, trả kho/báo phế đến đối soát và khóa sổ tài chính."
+  },
+  "dash.rankingTitle": {
+    "zh-CN": "项目领用与流向排行",
+    "en-US": "Project Requisition & Flow Ranking",
+    "vi-VN": "Bảng xếp hạng Dự án & Lưu chuyển"
+  },
+  "dash.todayOps": {
+    "zh-CN": "今日作业量",
+    "en-US": "Today's Operations",
+    "vi-VN": "Khối lượng tác nghiệp hôm nay"
+  },
+  "dash.quickEntries": {
+    "zh-CN": "快捷入口",
+    "en-US": "Quick Entries",
+    "vi-VN": "Lối tắt nhanh"
+  },
+  "dash.periodToday": {
+    "zh-CN": "今日",
+    "en-US": "Today",
+    "vi-VN": "Hôm nay"
+  },
+  "dash.periodWeek": {
+    "zh-CN": "本周",
+    "en-US": "Week",
+    "vi-VN": "Tuần này"
+  },
+  "dash.periodMonth": {
+    "zh-CN": "本月",
+    "en-US": "Month",
+    "vi-VN": "Tháng này"
+  },
+  "dash.periodYear": {
+    "zh-CN": "本年",
+    "en-US": "Year",
+    "vi-VN": "Năm nay"
+  },
+  "dash.periodAll": {
+    "zh-CN": "全部",
+    "en-US": "All",
+    "vi-VN": "Tất cả"
+  },
   "mod.work.title": {
     "zh-CN": "工作台",
     "en-US": "Workspace",

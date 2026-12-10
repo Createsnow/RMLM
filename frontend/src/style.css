@@ -1,9 +1,10 @@
 :root {
-  --brand: #0b5cb8;
-  --ink: #1f2d3d;
-  --ink2: #5a6b7d;
-  --line: #e4e9f0;
-  --bg: #f4f6f9;
+  --brand: #1b65d4;
+  --brand-dark: #0b192c;
+  --ink: #162438;
+  --ink2: #64748b;
+  --line: #e6ebf2;
+  --bg: #f3f6fa;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);

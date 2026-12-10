@@ -1,137 +1,190 @@
 <template>
   <!--
-    电脑版框架，按 ERP 通行的三级布局：
-    一级 顶栏 = 品牌 + 模块（工作台、领用管理…）+ 全局工具（扫码查找、待办）+ 右上角当前时间
-    二级 左侧栏 = 当前模块的功能，每项带一句话说明，可收起成图标栏（按钮在页签栏最左）；左下角为当前账号与个人菜单
-    三级 页面内页签；打开过的页面在内容区上方以页签保留，切换不丢内容
+    电脑版框架（参考溯码中台双栏结构）：
+    左侧：全高深藏青色通栏侧边栏（顶部品牌 + 置顶首页 + 折叠二级树形菜单 + 底部当前账号）
+    右侧：单行白色顶栏（折叠按钮 + 多页签 + 紧凑搜索/扫码 + 待办铃铛 + 语言切换）+ 主内容区
   -->
   <div class="pc" :class="{ folded: collapsed }">
-    <header class="hd">
-      <a class="brand" href="/" title="回到首页" @click.prevent="onMenu('/')">
-        <span class="logo">R</span>
-        <span class="brand-title">研发物料管家</span>
+    <aside class="side" :style="{ width: collapsed ? '64px' : '216px' }">
+      <a class="brand" href="/" :title="t('app.backHome')" @click.prevent="onMenu('/')">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+            <path d="M12 2.8L20 7.2v9.6L12 21.2 4 16.8V7.2L12 2.8z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <path d="M12 12l8-4.8M12 12v9.2M12 12L4 7.2" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+          </svg>
+        </span>
+        <span v-if="!collapsed" class="brand-text">
+          <span class="brand-title">{{ t('app.brand') }}</span>
+          <span class="brand-sub">{{ t('app.subtitle') }}</span>
+        </span>
       </a>
-      <nav class="mods" aria-label="功能模块">
-        <a v-for="m in modules" :key="m.key" class="mod" :class="{ on: m.key === sideModule?.key }" :href="m.items[0].path"
-          :aria-current="m.key === sideModule?.key ? 'page' : undefined" @click.prevent="openModule(m)">
-          <el-icon :size="16"><component :is="m.icon" /></el-icon>
-          <span>{{ m.title }}</span>
-          <i v-if="m.badge" class="mdot" :title="`${m.badge} 项待办`" />
-        </a>
-      </nav>
-      <div class="tools">
-        <el-input v-model="lookup" class="lookup" placeholder="扫码或输入 物料码 / 申请号 / 单据号" clearable @keyup.enter="doLookup">
-          <template #prefix><el-icon><Search /></el-icon></template>
-          <template #suffix>
-            <el-tooltip content="打开扫码页（摄像头 / 扫码枪）">
-              <el-icon class="cam" @click.stop="onMenu('/scan')"><Camera /></el-icon>
-            </el-tooltip>
-          </template>
-        </el-input>
-        <el-tag v-if="store.user?.frozen" type="danger" effect="dark" size="small">新领用已冻结</el-tag>
-        <el-tooltip content="我的待办">
-          <el-badge :value="todoCount" :hidden="!todoCount" :max="99" class="bell">
-            <button type="button" class="hbtn" aria-label="我的待办" @click="onMenu('/todos')"><el-icon :size="18"><Bell /></el-icon></button>
-          </el-badge>
-        </el-tooltip>
-        <div class="clock" :title="`${clock.date} ${clock.time}`">
-          <span class="ck-time">{{ clock.time }}</span>
-          <span class="ck-date">{{ clock.date }}</span>
-        </div>
-      </div>
-    </header>
 
-    <div class="frame">
-      <aside class="side" :style="{ width: collapsed ? '64px' : '216px' }">
-        <div v-if="sideModule" class="side-head">
-          <template v-if="!collapsed">
-            <div class="side-title">{{ sideModule.title }}</div>
-            <div class="side-desc">{{ sideModule.desc }}</div>
-          </template>
-          <el-tooltip v-else :content="sideModule.title" placement="right">
-            <el-icon :size="18" class="side-icon"><component :is="sideModule.icon" /></el-icon>
+      <el-scrollbar class="side-scroll">
+        <nav class="nav" aria-label="主导航">
+          <!-- 置顶：首页 -->
+          <el-tooltip :disabled="!collapsed" :content="homeLabel" placement="right">
+            <a class="nav-home" :class="{ on: activeMenu === '/' }" href="/" :aria-current="activeMenu === '/' ? 'page' : undefined"
+              @click.prevent="onMenu('/')">
+              <el-icon :size="17" class="nav-ic"><HomeFilled /></el-icon>
+              <span v-if="!collapsed" class="nav-txt">{{ homeLabel }}</span>
+            </a>
           </el-tooltip>
-        </div>
-        <el-scrollbar class="side-scroll">
-          <nav class="items" :aria-label="sideModule?.title">
-            <el-tooltip v-for="it in sideModule?.items || []" :key="it.path" :disabled="!collapsed" placement="right"
-              :content="it.badge ? `${it.name}（${it.badge}）` : it.name">
-              <a class="item" :class="{ on: it.path === activeMenu }" :href="it.path" :aria-current="it.path === activeMenu ? 'page' : undefined"
-                @click.prevent="onMenu(it.path)">
-                <span class="ic"><el-icon :size="18"><component :is="it.icon" /></el-icon><i v-if="collapsed && it.badge" class="idot" /></span>
-                <span v-if="!collapsed" class="txt">
-                  <span class="nm">{{ it.name }}</span>
-                  <span class="ds">{{ it.desc }}</span>
-                </span>
-                <span v-if="!collapsed && it.badge" class="badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
-              </a>
-            </el-tooltip>
-          </nav>
-        </el-scrollbar>
-        <!-- 左下角：当前账号，点开为个人菜单 -->
-        <el-dropdown trigger="click" :placement="collapsed ? 'right-end' : 'top-start'" class="me-wrap" @command="onCommand">
-          <button type="button" class="me" :class="{ mini: collapsed }" :title="`${store.user?.name || ''} · ${roleText}`">
-            <span class="avatar">{{ initial }}</span>
-            <span v-if="!collapsed" class="me-text">
-              <span class="me-name">{{ store.user?.name }}</span>
-              <span class="me-role">{{ roleText }}</span>
-            </span>
-            <el-icon v-if="!collapsed" class="caret"><MoreFilled /></el-icon>
-          </button>
-          <template #dropdown>
-            <div class="me-card">
-              <span class="avatar lg">{{ initial }}</span>
-              <div class="card-main">
-                <div class="card-name">{{ store.user?.name }}</div>
-                <div class="card-line">账号 {{ store.user?.username }}<template v-if="store.user?.manager_name"> · 直属上级 {{ store.user.manager_name }}</template></div>
-                <div class="card-tags">
-                  <el-tag v-for="r in store.user?.role_names || []" :key="r" size="small" effect="plain">{{ r }}</el-tag>
-                  <el-tag v-if="store.user?.frozen" size="small" type="danger">新领用已冻结</el-tag>
-                </div>
+
+          <!-- 展开态：二级折叠树形菜单 -->
+          <template v-if="!collapsed">
+            <div v-for="m in navGroups" :key="m.key" class="grp">
+              <button type="button" class="grp-hd" :class="{ open: isGroupOpen(m.key), 'has-on': isGroupActive(m) }"
+                :aria-expanded="isGroupOpen(m.key)" @click="toggleGroup(m.key)">
+                <el-icon :size="16" class="nav-ic"><component :is="m.icon" /></el-icon>
+                <span class="grp-title">{{ m.title }}</span>
+                <span v-if="m.badge && !isGroupOpen(m.key)" class="nav-badge">{{ m.badge > 99 ? '99+' : m.badge }}</span>
+                <el-icon :size="13" class="grp-arrow"><ArrowDown /></el-icon>
+              </button>
+              <div v-show="isGroupOpen(m.key)" class="grp-items">
+                <a v-for="it in m.items" :key="it.path" class="sub-item" :class="{ on: it.path === activeMenu }"
+                  :href="it.path" :title="it.desc || it.name" :aria-current="it.path === activeMenu ? 'page' : undefined"
+                  @click.prevent="onMenu(it.path)">
+                  <span class="sub-name">{{ it.name }}</span>
+                  <span v-if="it.badge" class="nav-badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
+                </a>
               </div>
             </div>
-            <el-dropdown-menu>
-              <el-dropdown-item command="password" divided :icon="Lock">修改密码</el-dropdown-item>
-              <el-dropdown-item command="delegates" :icon="Switch">代理审核设置</el-dropdown-item>
-              <el-dropdown-item command="mobile" :icon="Iphone">切换到手机版</el-dropdown-item>
-              <!-- 同一浏览器可同时登录多个账号：每个浏览器页签各用一个账号 -->
-              <el-dropdown-item command="switch" divided :icon="Avatar">切换账号</el-dropdown-item>
-              <el-dropdown-item command="newtab" :icon="CirclePlus">新页签登录其他账号</el-dropdown-item>
-              <el-dropdown-item command="logout" divided :icon="SwitchButton">退出登录</el-dropdown-item>
-            </el-dropdown-menu>
           </template>
-        </el-dropdown>
-      </aside>
 
-      <section class="content">
-        <div class="tabstrip">
-          <el-tooltip :content="collapsed ? '展开菜单' : '收起菜单'">
-            <button type="button" class="fold" :aria-label="collapsed ? '展开菜单' : '收起菜单'" @click="setCollapsed(!collapsed)">
-              <el-icon :size="18"><component :is="collapsed ? 'Expand' : 'Fold'" /></el-icon>
+          <!-- 收起态：图标 + 悬停弹出子菜单 -->
+          <template v-else>
+            <el-popover v-for="m in navGroups" :key="m.key" placement="right-start" trigger="hover"
+              :show-after="60" :hide-after="120" :offset="8" :width="208" popper-class="side-flyout">
+              <template #reference>
+                <button type="button" class="mini-grp" :class="{ 'has-on': isGroupActive(m) }"
+                  :aria-label="m.title" @click="onMenu(m.items[0].path)">
+                  <el-icon :size="18"><component :is="m.icon" /></el-icon>
+                  <i v-if="m.badge" class="mini-dot" />
+                </button>
+              </template>
+              <div class="fly-hd">{{ m.title }}</div>
+              <a v-for="it in m.items" :key="it.path" class="fly-item" :class="{ on: it.path === activeMenu }"
+                :href="it.path" @click.prevent="onMenu(it.path)">
+                <el-icon :size="15"><component :is="it.icon" /></el-icon>
+                <span class="fly-name">{{ it.name }}</span>
+                <span v-if="it.badge" class="fly-badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
+              </a>
+            </el-popover>
+          </template>
+        </nav>
+      </el-scrollbar>
+
+      <!-- 左下角：当前账号，点开为个人菜单 -->
+      <el-dropdown trigger="click" :placement="collapsed ? 'right-end' : 'top-start'" class="me-wrap" @command="onCommand">
+        <button type="button" class="me" :class="{ mini: collapsed }" :title="`${store.user?.name || ''} · ${roleText}`">
+          <span class="avatar">{{ initial }}</span>
+          <span v-if="!collapsed" class="me-text">
+            <span class="me-name">{{ store.user?.name }}</span>
+            <span class="me-role">{{ roleText }}</span>
+          </span>
+          <el-icon v-if="!collapsed" class="caret"><MoreFilled /></el-icon>
+        </button>
+        <template #dropdown>
+          <div class="me-card">
+            <span class="avatar lg">{{ initial }}</span>
+            <div class="card-main">
+              <div class="card-name">{{ store.user?.name }}</div>
+              <div class="card-line">账号 {{ store.user?.username }}<template v-if="store.user?.manager_name"> · 直属上级 {{ store.user.manager_name }}</template></div>
+              <div class="card-tags">
+                <el-tag v-for="r in store.user?.role_names || []" :key="r" size="small" effect="plain">{{ r }}</el-tag>
+                <el-tag v-if="store.user?.frozen" size="small" type="danger">{{ t('app.frozenTag') }}</el-tag>
+              </div>
+            </div>
+          </div>
+          <el-dropdown-menu>
+            <el-dropdown-item command="password" divided :icon="Lock">{{ t('personal.password') }}</el-dropdown-item>
+            <el-dropdown-item command="delegates" :icon="Switch">{{ t('personal.delegates') }}</el-dropdown-item>
+            <el-dropdown-item command="mobile" :icon="Iphone">切换到手机版</el-dropdown-item>
+            <!-- 同一浏览器可同时登录多个账号：每个浏览器页签各用一个账号 -->
+            <el-dropdown-item command="switch" divided :icon="Avatar">切换账号</el-dropdown-item>
+            <el-dropdown-item command="newtab" :icon="CirclePlus">新页签登录其他账号</el-dropdown-item>
+            <el-dropdown-item command="logout" divided :icon="SwitchButton">退出登录</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+    </aside>
+
+    <section class="content">
+      <header class="topbar">
+        <el-tooltip :content="collapsed ? t('app.expandMenu') : t('app.collapseMenu')">
+          <button type="button" class="fold" :aria-label="collapsed ? t('app.expandMenu') : t('app.collapseMenu')" @click="setCollapsed(!collapsed)">
+            <el-icon :size="17"><component :is="collapsed ? 'Expand' : 'Fold'" /></el-icon>
+          </button>
+        </el-tooltip>
+
+        <TabBar :group-of="groupOf" :title-of="tabTitleOf" />
+
+        <div class="top-tools">
+          <el-tag v-if="store.user?.frozen" type="danger" effect="dark" size="small" class="frozen-pill">{{ t('app.frozenTag') }}</el-tag>
+
+          <el-input v-model="lookup" class="top-lookup" size="small" :placeholder="t('app.searchPlaceholder')" clearable @keyup.enter="doLookup">
+            <template #prefix><el-icon><Search /></el-icon></template>
+            <template #suffix>
+              <el-tooltip :content="t('app.scanTip')">
+                <el-icon class="cam" @click.stop="onMenu('/scan')"><Camera /></el-icon>
+              </el-tooltip>
+            </template>
+          </el-input>
+
+          <el-tooltip :content="t('app.scanTip')">
+            <button type="button" class="top-btn scan-only" :aria-label="t('menu.scan.name')" @click="onMenu('/scan')">
+              <el-icon :size="17"><Camera /></el-icon>
             </button>
           </el-tooltip>
-          <TabBar :group-of="groupOf" />
+
+          <el-tooltip :content="t('menu.todos.name')">
+            <el-badge :value="todoCount" :hidden="!todoCount" :max="99" class="bell">
+              <button type="button" class="top-btn" :aria-label="t('menu.todos.name')" @click="onMenu('/todos')">
+                <el-icon :size="17"><Bell /></el-icon>
+              </button>
+            </el-badge>
+          </el-tooltip>
+
+          <el-dropdown trigger="click" placement="bottom-end" @command="setLocale">
+            <button type="button" class="lang-btn" :title="t('app.language')" :aria-label="t('app.language')">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <circle cx="12" cy="12" r="9.2" />
+                <path d="M2.8 12h18.4M12 2.8a14.5 14.5 0 0 1 0 18.4M12 2.8a14.5 14.5 0 0 0 0 18.4" />
+              </svg>
+              <span>{{ t('app.localeShort') }}</span>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="loc in SUPPORTED_LOCALES" :key="loc.code" :command="loc.code"
+                  :class="{ 'locale-active': locale === loc.code }">
+                  <span>{{ loc.label }}</span>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
-        <main class="main">
-          <!-- 页签缓存：切换页签不重新加载，页面内容保留；关闭或刷新页签时释放（见 pageOf） -->
-          <router-view v-slot="{ Component, route: r }">
-            <transition name="page" mode="out-in">
-              <keep-alive :include="cached">
-                <component :is="pageOf(Component, tabKeyOf(r))" :key="pageName(tabKeyOf(r))" />
-              </keep-alive>
-            </transition>
-          </router-view>
-        </main>
-      </section>
-    </div>
+      </header>
+
+      <main class="main">
+        <!-- 页签缓存：切换页签不重新加载，页面内容保留；关闭或刷新页签时释放（见 pageOf） -->
+        <router-view v-slot="{ Component, route: r }">
+          <transition name="page" mode="out-in">
+            <keep-alive :include="cached">
+              <component :is="pageOf(Component, tabKeyOf(r))" :key="pageName(tabKeyOf(r))" />
+            </keep-alive>
+          </transition>
+        </router-view>
+      </main>
+    </section>
   </div>
 </template>
 
 <script setup>
-import { computed, defineComponent, h, markRaw, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineComponent, h, markRaw, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Avatar, CirclePlus, Iphone, Lock, Switch, SwitchButton } from '@element-plus/icons-vue'
 import { api } from '../api'
+import { SUPPORTED_LOCALES, locale, setLocale, t } from '../i18n'
 import { store, setUser, logout } from '../store'
 import { loadDicts } from '../utils'
 import { PERSONAL, menuOf, moduleOf, visibleModules } from '../nav'
@@ -142,58 +195,74 @@ const route = useRoute()
 const router = useRouter()
 const todoCount = computed(() => (store.counts.tasks || 0) + (store.counts.notices || 0))
 
-// 本机偏好（收起菜单）：读写失败时按默认显示
+// 本机偏好（侧栏收起状态 + 展开的菜单分组）
 const PREF_KEY = 'rmlm_pc_nav'
 function readPref() { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {} } catch { return {} } }
-const collapsed = ref(!!readPref().collapsed)
+function writePref(patch) {
+  try { localStorage.setItem(PREF_KEY, JSON.stringify({ ...readPref(), ...patch })) } catch { /* ignore */ }
+}
+const pref = readPref()
+const collapsed = ref(!!pref.collapsed)
 function setCollapsed(v) {
   collapsed.value = v
-  try { localStorage.setItem(PREF_KEY, JSON.stringify({ collapsed: v })) } catch { /* ignore */ }
+  writePref({ collapsed: v })
 }
 
-// ================================================================ 模块与功能
+// ================================================================ 导航菜单（深色通栏二级树）
 
 const modules = computed(() => visibleModules())
 const currentKey = computed(() => tabKeyOf(route))
 const activeMenu = computed(() => menuOf(currentKey.value))
-/** 左侧栏显示的模块：当前页所属模块；个人设置等不属于模块的页面沿用上一个模块 */
-const lastModuleKey = ref('work')
-const routeModule = computed(() => moduleOf(currentKey.value, modules.value))
-watch(routeModule, m => { if (m) lastModuleKey.value = m.key }, { immediate: true })
-const sideModule = computed(() => routeModule.value
-  || modules.value.find(m => m.key === lastModuleKey.value) || modules.value[0] || null)
+const homeLabel = computed(() => t('menu.home.name'))
+
+/** 左侧分组菜单：首页单独置顶，其余子项按模块分组折叠展示 */
+const navGroups = computed(() => modules.value
+  .map(m => {
+    const items = m.items.filter(it => it.path !== '/')
+    const badge = items.reduce((n, it) => n + (it.kinds === 'ALL' ? 0 : (it.badge || 0)), 0)
+      || (m.key === 'work' ? items.reduce((n, it) => n + (it.badge || 0), 0) : 0)
+    return { ...m, items, badge }
+  })
+  .filter(m => m.items.length))
+
+const initialOpen = Array.isArray(pref.openGroups) ? pref.openGroups : ['work', 'use']
+const openGroups = reactive(Object.fromEntries(initialOpen.map(k => [k, true])))
+
+const isGroupOpen = key => !!openGroups[key]
+const isGroupActive = m => m.items.some(it => it.path === activeMenu.value)
+function toggleGroup(key) {
+  openGroups[key] = !openGroups[key]
+  writePref({ openGroups: Object.keys(openGroups).filter(k => openGroups[k]) })
+}
+
+/** 切换路由时自动展开所属分组（首页不强制展开其他分组） */
+watch([activeMenu, navGroups], () => {
+  if (activeMenu.value === '/') return
+  const g = navGroups.value.find(m => m.items.some(it => it.path === activeMenu.value))
+  if (g && !openGroups[g.key]) {
+    openGroups[g.key] = true
+    writePref({ openGroups: Object.keys(openGroups).filter(k => openGroups[k]) })
+  }
+}, { immediate: true })
+
+/** 路径 -> 多语言名称映射（供页签栏同步切换语言） */
+const menuTitleMap = computed(() => {
+  const m = { '/password': t('personal.password'), '/delegates': t('personal.delegates') }
+  for (const mod of modules.value) {
+    for (const it of mod.items) m[it.path] = it.name
+  }
+  return m
+})
+const tabTitleOf = tab => menuTitleMap.value[tab.key] || ''
 
 /** 页签悬停提示「模块 / 页面」 */
 const groupOf = key => moduleOf(key, modules.value)?.title || (PERSONAL[key] ? '个人设置' : '')
-
-/** 各模块最近一次打开的页面：点模块时回到那里（页签已关闭则打开模块的第一个功能） */
-const lastPathOf = {}
-watch(() => route.fullPath, () => {
-  const m = routeModule.value
-  if (m && route.matched[0]?.path === '/') lastPathOf[m.key] = currentKey.value
-})
-function openModule(m) {
-  const key = lastPathOf[m.key]
-  onMenu(key && findTab(key) ? key : m.items[0].path)
-}
 
 const roleText = computed(() => {
   const r = store.user?.role_names || []
   return r.length > 1 ? `${r[0]} 等 ${r.length} 个角色` : (r[0] || '')
 })
 const initial = computed(() => (store.user?.name || '?').trim().slice(-2))
-
-// ================================================================ 顶栏右上角时间（本机时间，每秒走）
-
-const now = ref(new Date())
-const pad = n => String(n).padStart(2, '0')
-const clock = computed(() => {
-  const d = now.value
-  return {
-    time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
-    date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 星期${'日一二三四五六'[d.getDay()]}`
-  }
-})
 
 // ================================================================ 扫码查找
 
@@ -266,7 +335,7 @@ function onCommand(cmd) {
   else if (cmd === 'logout') { resetTabs(); logout() }
 }
 
-let timer, clockTimer
+let timer
 async function refreshCounts() {
   try { store.counts = await api.get('/api/todos/count', { silent: true }) } catch { /* 401 已跳登录 */ }
 }
@@ -282,104 +351,126 @@ function onResize() { if (window.innerWidth < 1100) collapsed.value = true }
 onMounted(() => {
   sessionStorage.setItem('rmlm_pc', '1')
   loadDicts(); refresh(); timer = setInterval(refresh, 60000)
-  clockTimer = setInterval(() => { now.value = new Date() }, 1000)
   onResize(); window.addEventListener('resize', onResize)
 })
-onUnmounted(() => { clearInterval(timer); clearInterval(clockTimer); window.removeEventListener('resize', onResize) })
+onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', onResize) })
 </script>
 
 <style scoped>
-.pc { height: 100vh; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+.pc { height: 100vh; display: flex; flex-direction: row; overflow: hidden; background: var(--bg); }
 
-/* ---------------- 一级：顶栏 */
-.hd { flex: none; height: 56px; display: flex; align-items: center; gap: 8px; padding: 0 16px 0 0; background: #0f2741; color: #fff; }
-.brand { flex: none; width: 216px; height: 100%; display: flex; align-items: center; gap: 10px; padding: 0 18px; color: #fff; }
-.folded .brand { width: auto; }
-.logo { width: 30px; height: 30px; flex: none; border-radius: 8px; background: linear-gradient(135deg, #1f8fff, #0b5cb8);
-  display: grid; place-items: center; font-weight: 700; }
-.brand-title { font-weight: 700; font-size: 16px; white-space: nowrap; letter-spacing: .5px; }
-.mods { flex: 1; min-width: 0; height: 100%; display: flex; align-items: stretch; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-.mods::-webkit-scrollbar { display: none; }
-.mod { position: relative; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 14px; color: #b8c6d8; font-size: 14.5px;
-  white-space: nowrap; transition: color .15s, background .15s; }
-.mod:hover { color: #fff; background: rgba(255, 255, 255, .06); }
-.mod.on { color: #fff; font-weight: 600; background: rgba(31, 143, 255, .16); }
-.mod.on::after { content: ''; position: absolute; left: 12px; right: 12px; bottom: 0; height: 3px; border-radius: 3px 3px 0 0; background: #3b9bff; }
-.mdot { position: absolute; top: 14px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: #f56c6c; }
-.tools { flex: none; display: flex; align-items: center; gap: 8px; }
-.lookup { width: 290px; }
-.lookup :deep(.el-input__wrapper) { background: rgba(255, 255, 255, .1); box-shadow: none; border-radius: 16px; }
-.lookup :deep(.el-input__wrapper.is-focus) { background: #fff; }
-.lookup :deep(.el-input__inner) { color: #fff; }
-.lookup :deep(.is-focus .el-input__inner) { color: var(--ink); }
-.lookup :deep(.el-input__inner::placeholder) { color: #8ea2ba; }
-.cam { cursor: pointer; color: #8ea2ba; }
-.cam:hover { color: var(--brand); }
-.hbtn { width: 36px; height: 36px; border: 0; border-radius: 8px; background: none; color: #cfd8e3; cursor: pointer; display: grid; place-items: center; }
-.hbtn:hover { background: rgba(255, 255, 255, .1); color: #fff; }
-.bell :deep(.el-badge__content) { top: 6px; right: 8px; border: 0; }
-.clock { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; padding-left: 10px; margin-left: 2px;
-  border-left: 1px solid rgba(255, 255, 255, .14); white-space: nowrap; cursor: default; }
-.ck-time { font-size: 16px; font-weight: 600; color: #fff; font-variant-numeric: tabular-nums; letter-spacing: .5px; }
-.ck-date { font-size: 11.5px; color: #8ea2ba; margin-top: 2px; }
+/* ---------------- 左侧：深藏青色通栏导航 */
+.side { flex: none; height: 100%; display: flex; flex-direction: column; background: var(--brand-dark);
+  color: #b4c6dc; transition: width .2s ease; overflow: hidden; user-select: none; }
 
-/* 左下角：当前账号 */
-.me-wrap { display: block; flex: none; border-top: 1px solid var(--line); }
-.me { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 14px; border: 0; background: none; color: var(--ink);
-  cursor: pointer; font: inherit; text-align: left; transition: background .12s; }
-.me:hover { background: #f2f6fb; }
-.me.mini { justify-content: center; padding: 10px 0; }
-.avatar { flex: none; width: 32px; height: 32px; border-radius: 50%; background: #1f8fff; color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center; }
+.brand { flex: none; height: 60px; display: flex; align-items: center; gap: 11px; padding: 0 16px; color: #fff;
+  border-bottom: 1px solid rgba(255, 255, 255, .07); transition: background .15s; }
+.brand:hover { background: rgba(255, 255, 255, .03); }
+.folded .brand { justify-content: center; padding: 0; }
+.logo { width: 32px; height: 32px; flex: none; border-radius: 8px;
+  background: linear-gradient(135deg, #2d84ff 0%, #1558c4 100%);
+  box-shadow: 0 2px 8px rgba(21, 88, 196, .45); color: #fff;
+  display: grid; place-items: center; }
+.brand-text { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.brand-title { font-weight: 700; font-size: 15px; color: #fff; white-space: nowrap; letter-spacing: .4px; }
+.brand-sub { font-size: 10.5px; color: #7990ac; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.side-scroll { flex: 1; min-height: 0; }
+.nav { padding: 10px 0; display: flex; flex-direction: column; gap: 2px; }
+
+.nav-home { display: flex; align-items: center; gap: 10px; height: 42px; padding: 0 18px;
+  color: #b8c9de; font-size: 13.5px; font-weight: 500; transition: background .14s, color .14s; }
+.folded .nav-home { justify-content: center; padding: 0; }
+.nav-home:hover { color: #fff; background: rgba(255, 255, 255, .06); }
+.nav-home.on { background: #1a4f8b; color: #fff; font-weight: 600; }
+
+.nav-ic { flex: none; opacity: .9; }
+.nav-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 折叠分组 */
+.grp { display: flex; flex-direction: column; }
+.grp-hd { display: flex; align-items: center; gap: 10px; width: 100%; height: 40px; padding: 0 16px 0 18px;
+  border: 0; background: none; color: #a7bdd6; font: inherit; font-size: 13.5px; font-weight: 500;
+  cursor: pointer; text-align: left; transition: background .14s, color .14s; }
+.grp-hd:hover { color: #fff; background: rgba(255, 255, 255, .05); }
+.grp-hd.has-on { color: #eef5ff; }
+.grp-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grp-arrow { flex: none; color: #6e86a3; transition: transform .18s ease; }
+.grp-hd.open .grp-arrow { transform: rotate(180deg); color: #9cb3ce; }
+
+.grp-items { display: flex; flex-direction: column; padding: 2px 0 4px; }
+.sub-item { display: flex; align-items: center; gap: 8px; height: 37px; padding: 0 14px 0 44px;
+  color: #8ca3be; font-size: 13px; transition: background .14s, color .14s; }
+.sub-item:hover { color: #fff; background: rgba(255, 255, 255, .05); }
+.sub-item.on { background: #1a4f8b; color: #fff; font-weight: 600; }
+.sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.nav-badge { flex: none; background: #ef4444; color: #fff; font-size: 10.5px; font-weight: 600; line-height: 17px;
+  min-width: 17px; text-align: center; padding: 0 5px; border-radius: 9px; }
+
+/* 收起态图标按钮 */
+.mini-grp { position: relative; width: 100%; height: 42px; border: 0; background: none; color: #9ab0c9;
+  cursor: pointer; display: grid; place-items: center; transition: background .14s, color .14s; }
+.mini-grp:hover { background: rgba(255, 255, 255, .07); color: #fff; }
+.mini-grp.has-on { background: #1a4f8b; color: #fff; }
+.mini-dot { position: absolute; top: 9px; right: 16px; width: 7px; height: 7px; border-radius: 50%; background: #ef4444; }
+
+/* 左下角：当前账号（深色栏适配） */
+.me-wrap { display: block; flex: none; border-top: 1px solid rgba(255, 255, 255, .08); }
+.me { display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px 14px; border: 0; background: none; color: #e2ecf8;
+  cursor: pointer; font: inherit; text-align: left; transition: background .14s; }
+.me:hover { background: rgba(255, 255, 255, .06); }
+.me.mini { justify-content: center; padding: 11px 0; }
+.avatar { flex: none; width: 32px; height: 32px; border-radius: 50%; background: #2574e8; color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center; }
 .avatar.lg { width: 40px; height: 40px; font-size: 14px; }
 .me-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
-.me-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.me-role { font-size: 11.5px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.caret { flex: none; color: #94a3b8; }
+.me-name { font-size: 13px; font-weight: 600; color: #f1f6fc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.me-role { font-size: 11px; color: #7c93ae; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+.caret { flex: none; color: #7c93ae; }
 .me-card { display: flex; gap: 12px; padding: 14px 16px 10px; min-width: 260px; max-width: 340px; }
 .card-main { min-width: 0; }
 .card-name { font-weight: 600; font-size: 14px; color: var(--ink); }
 .card-line { font-size: 12px; color: var(--ink2); margin-top: 2px; }
 .card-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 
-/* ---------------- 二级：左侧功能栏 */
-.frame { flex: 1; min-height: 0; display: flex; }
-.side { flex: none; display: flex; flex-direction: column; background: #fff; border-right: 1px solid var(--line); transition: width .18s ease; overflow: hidden; }
-.side-head { flex: none; padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
-.folded .side-head { padding: 14px 0 12px; text-align: center; }
-.side-title { font-size: 15px; font-weight: 700; color: var(--ink); }
-.side-desc { font-size: 12px; color: var(--ink2); margin-top: 3px; line-height: 1.4; }
-.side-icon { color: var(--brand); }
-.side-scroll { flex: 1; min-height: 0; }
-.items { padding: 8px; display: flex; flex-direction: column; gap: 2px; }
-.item { position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; color: var(--ink); transition: background .12s, color .12s; }
-.folded .item { justify-content: center; padding: 10px 0; }
-.item:hover { background: #f2f6fb; }
-.item.on { background: #e8f1fb; color: var(--brand); }
-.item.on::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--brand); }
-.ic { position: relative; flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: #f2f5f9; color: #5a6b7d; }
-.item.on .ic { background: #d6e7fa; color: var(--brand); }
-.idot { position: absolute; top: -2px; right: -2px; width: 8px; height: 8px; border-radius: 50%; background: #f56c6c; border: 2px solid #fff; }
-.txt { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
-.nm { font-size: 14px; font-weight: 600; }
-.ds { font-size: 11.5px; color: var(--ink2); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.item.on .ds { color: #4f7fb5; }
-.badge { flex: none; background: #f56c6c; color: #fff; font-size: 11px; line-height: 18px; min-width: 18px; text-align: center; padding: 0 5px; border-radius: 9px; }
-
-/* ---------------- 内容区：页签 + 页面 */
+/* ---------------- 右侧：单行白色顶栏 + 内容区 */
 .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.tabstrip { flex: none; height: 42px; display: flex; align-items: center; gap: 6px; padding: 0 12px 0 8px; background: #fff; border-bottom: 1px solid var(--line); }
-.fold { flex: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--ink2); cursor: pointer;
-  display: grid; place-items: center; }
-.fold:hover { background: #eef2f7; color: var(--brand); }
-.main { flex: 1; min-height: 0; overflow: auto; padding: 20px; }
+.topbar { flex: none; height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 14px 0 8px;
+  background: #fff; border-bottom: 1px solid var(--line); }
+.fold { flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 6px; background: none; color: #52647a;
+  cursor: pointer; display: grid; place-items: center; transition: background .14s, color .14s; }
+.fold:hover { background: #eef3f9; color: var(--brand); }
 
-@media (max-width: 1360px) {
-  .lookup { width: 220px; }
+.top-tools { flex: none; display: flex; align-items: center; gap: 6px; margin-left: 4px; }
+.frozen-pill { flex: none; }
+.top-lookup { width: 214px; }
+.top-lookup :deep(.el-input__wrapper) { background: #f3f6fa; box-shadow: inset 0 0 0 1px transparent; border-radius: 16px; padding: 1px 10px; transition: background .15s, box-shadow .15s; }
+.top-lookup :deep(.el-input__wrapper:hover) { background: #edf2f8; }
+.top-lookup :deep(.el-input__wrapper.is-focus) { background: #fff; box-shadow: inset 0 0 0 1px var(--brand); }
+.top-lookup :deep(.el-input__inner) { font-size: 12.5px; color: var(--ink); }
+.top-lookup :deep(.el-input__inner::placeholder) { color: #8a9bb0; }
+.cam { cursor: pointer; color: #7d90a7; }
+.cam:hover { color: var(--brand); }
+
+.top-btn { width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: none; color: #4e6076;
+  cursor: pointer; display: grid; place-items: center; transition: background .14s, color .14s; }
+.top-btn:hover { background: #eef3f9; color: var(--brand); }
+.scan-only { display: none; }
+.bell :deep(.el-badge__content) { top: 4px; right: 6px; border: 0; }
+
+.lang-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid #e2e8f0;
+  border-radius: 15px; background: #fff; color: #334155; font: inherit; font-size: 12.5px; font-weight: 500;
+  cursor: pointer; transition: border-color .14s, color .14s, background .14s; }
+.lang-btn:hover { border-color: #b5cef2; color: var(--brand); background: #f5f9ff; }
+
+.main { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 24px; }
+
+@media (max-width: 1280px) {
+  .top-lookup { width: 168px; }
 }
-@media (max-width: 1180px) {
-  .brand { width: auto; }
-  .brand-title { display: none; }
-  .mod { padding: 0 10px; }
+@media (max-width: 1024px) {
+  .top-lookup { display: none; }
+  .scan-only { display: grid; }
 }
 </style>
 
@@ -388,4 +479,19 @@ onUnmounted(() => { clearInterval(timer); clearInterval(clockTimer); window.remo
 .page-enter-active, .page-leave-active { transition: opacity .15s ease, transform .15s ease; }
 .page-enter-from { opacity: 0; transform: translateY(6px); }
 .page-leave-to { opacity: 0; transform: translateY(-4px); }
+
+/* 收起态侧栏弹出菜单 */
+.side-flyout.el-popover.el-popper { padding: 6px !important; border-radius: 10px; background: #0f2138;
+  border: 1px solid rgba(255, 255, 255, .1); box-shadow: 0 12px 28px rgba(7, 17, 31, .35); }
+.side-flyout .fly-hd { padding: 6px 10px 8px; font-size: 12px; font-weight: 600; color: #7e96b3;
+  border-bottom: 1px solid rgba(255, 255, 255, .08); margin-bottom: 4px; }
+.side-flyout .fly-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 6px;
+  color: #b8cae0; font-size: 13px; text-decoration: none; transition: background .12s, color .12s; }
+.side-flyout .fly-item:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+.side-flyout .fly-item.on { background: #1a4f8b; color: #fff; font-weight: 600; }
+.side-flyout .fly-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-flyout .fly-badge { background: #ef4444; color: #fff; font-size: 10.5px; line-height: 16px; min-width: 16px;
+  text-align: center; padding: 0 5px; border-radius: 8px; }
+
+.locale-active { color: var(--brand) !important; font-weight: 600; }
 </style>

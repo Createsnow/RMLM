@@ -48,7 +48,189 @@ def scoped_lines(db: Session, user: User, include_void: bool = False) -> list[Le
     return list(db.scalars(q.order_by(LedgerLine.id.desc())))
 
 
-def dashboard(db: Session, user: User) -> dict:
+def _period_since(today: date, period: str) -> tuple[str, datetime | None]:
+    p = period if period in ("today", "week", "month", "year", "all") else "year"
+    if p == "today":
+        return p, datetime.combine(today, datetime.min.time())
+    if p == "week":
+        return p, datetime.combine(today - timedelta(days=today.weekday()), datetime.min.time())
+    if p == "month":
+        return p, datetime(today.year, today.month, 1)
+    if p == "year":
+        return p, datetime(today.year, 1, 1)
+    return p, None
+
+
+def _build_ranking(
+    lines: list[LedgerLine],
+    calcs: dict,
+    all_events: list[Event],
+    reversed_ids: set[int],
+    projects: dict,
+    mats: dict,
+    today: date,
+    period: str,
+) -> dict:
+    p_key, since = _period_since(today, period)
+    period_events = [
+        e for e in all_events
+        if e.id not in reversed_ids and (since is None or e.created_at >= since)
+    ]
+    ev_by_line: dict[int, list[Event]] = defaultdict(list)
+    for e in period_events:
+        ev_by_line[e.line_id].append(e)
+
+    period_lines = [l for l in lines if since is None or l.created_at >= since or l.id in ev_by_line]
+    total_lines = len(period_lines)
+    total_active = 0
+    total_amount = Decimal(0)
+    all_mat_ids: set[int] = set()
+    proj_agg: dict[int, dict] = {}
+    item_agg: dict[tuple[int, int], dict] = {}
+
+    for l in period_lines:
+        c = calcs[l.id]
+        is_active = bool(c.balance > 0 and l.signed)
+        line_amount = (c.balance * D(l.unit_price or 0)) if is_active else Decimal(0)
+        line_evs = ev_by_line.get(l.id, [])
+        latest = max([l.created_at, *(e.created_at for e in line_evs)])
+
+        if is_active:
+            total_active += 1
+            total_amount += line_amount
+        all_mat_ids.add(l.material_id)
+
+        proj = projects[l.project_id]
+        pa = proj_agg.setdefault(l.project_id, {
+            "project_id": l.project_id,
+            "project": proj.code,
+            "name": proj.name,
+            "lines": 0,
+            "active": 0,
+            "events": 0,
+            "materials_set": set(),
+            "balance_amount": Decimal(0),
+            "latest_at": None,
+        })
+        pa["lines"] += 1
+        if is_active:
+            pa["active"] += 1
+            pa["balance_amount"] += line_amount
+        pa["events"] += len(line_evs)
+        pa["materials_set"].add(l.material_id)
+        if pa["latest_at"] is None or latest > pa["latest_at"]:
+            pa["latest_at"] = latest
+
+        mat = mats[l.material_id]
+        ia = item_agg.setdefault((l.project_id, l.material_id), {
+            "project_id": l.project_id,
+            "project": proj.code,
+            "project_name": proj.name,
+            "material_id": l.material_id,
+            "material_code": mat.code,
+            "material": mat.name,
+            "unit": mat.unit,
+            "lines": 0,
+            "active": 0,
+            "events": 0,
+            "balance": Decimal(0),
+            "balance_amount": Decimal(0),
+            "latest_at": None,
+            "sample_line_id": l.id,
+        })
+        ia["lines"] += 1
+        if is_active:
+            ia["active"] += 1
+            ia["balance"] += c.balance
+            ia["balance_amount"] += line_amount
+        ia["events"] += len(line_evs)
+        if ia["latest_at"] is None or latest > ia["latest_at"]:
+            ia["latest_at"] = latest
+            ia["sample_line_id"] = l.id
+
+    proj_list = []
+    for pa in proj_agg.values():
+        proj_list.append({
+            "project_id": pa["project_id"],
+            "project": pa["project"],
+            "name": pa["name"],
+            "lines": pa["lines"],
+            "active": pa["active"],
+            "events": pa["events"],
+            "materials": len(pa["materials_set"]),
+            "balance_amount": str(pa["balance_amount"].quantize(Decimal("0.01"))),
+            "share": round(pa["lines"] / total_lines * 100, 1) if total_lines else 0.0,
+            "latest_at": pa["latest_at"].isoformat(sep=" ") if pa["latest_at"] else None,
+        })
+    proj_list.sort(key=lambda x: (-x["lines"], -x["events"], x["project"]))
+
+    raw_items = sorted(
+        item_agg.values(),
+        key=lambda x: (-x["lines"], -x["events"], -(x["latest_at"].timestamp() if x["latest_at"] else 0), x["material_code"]),
+    )
+    # 保留全局 Top 10 与每个项目的 Top 10，避免大数据量时响应膨胀
+    keep_keys: set[tuple[int, int]] = set()
+    per_proj: dict[int, int] = defaultdict(int)
+    for idx, ia in enumerate(raw_items):
+        pid = ia["project_id"]
+        if idx < 10 or per_proj[pid] < 10:
+            keep_keys.add((pid, ia["material_id"]))
+            per_proj[pid] += 1
+
+    item_list = []
+    for ia in raw_items:
+        if (ia["project_id"], ia["material_id"]) not in keep_keys:
+            continue
+        item_list.append({
+            "project_id": ia["project_id"],
+            "project": ia["project"],
+            "project_name": ia["project_name"],
+            "material_id": ia["material_id"],
+            "material_code": ia["material_code"],
+            "material": ia["material"],
+            "unit": ia["unit"],
+            "lines": ia["lines"],
+            "active": ia["active"],
+            "events": ia["events"],
+            "balance": qs(ia["balance"]),
+            "balance_amount": str(ia["balance_amount"].quantize(Decimal("0.01"))),
+            "latest_at": ia["latest_at"].isoformat(sep=" ") if ia["latest_at"] else None,
+            "sample_line_id": ia["sample_line_id"],
+        })
+
+    return {
+        "period": p_key,
+        "since": since.strftime("%Y-%m-%d %H:%M") if since else None,
+        "summary": {
+            "lines": total_lines,
+            "active": total_active,
+            "events": len(period_events),
+            "projects": len(proj_list),
+            "materials": len(all_mat_ids),
+            "balance_amount": str(total_amount.quantize(Decimal("0.01"))),
+        },
+        "projects": proj_list,
+        "items": item_list,
+    }
+
+
+def _today_ops(all_events: list[Event], reversed_ids: set[int], start_of_day: datetime) -> list[dict]:
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    for e in all_events:
+        if e.created_at < start_of_day or e.id in reversed_ids:
+            continue
+        if e.etype == "CONSUME" and e.is_loss:
+            key = ("LOSS", "损耗")
+        else:
+            key = (e.etype, ledger.etype_name(e.etype))
+        counts[key] += 1
+    return [
+        {"etype": etype, "label": label, "count": cnt}
+        for (etype, label), cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][0]))
+    ]
+
+
+def dashboard(db: Session, user: User, period: str = "year") -> dict:
     lines = scoped_lines(db, user)
     calcs = ledger.load(db, lines)
     today = clock.today()
@@ -66,10 +248,13 @@ def dashboard(db: Session, user: User) -> dict:
             overdue += 1
     line_ids = [l.id for l in lines]
     reversed_ids = _reversed_ids(db)
+    all_events = list(db.scalars(select(Event).where(
+        Event.line_id.in_(line_ids or [0]),
+        Event.status == "EFFECTIVE",
+        Event.etype.notin_(("SPLIT_IN", "REVERSAL")),
+    )))
     # 代登率：已被冲销的事件不算（误登已更正）
-    events = [e for e in db.scalars(select(Event).where(Event.line_id.in_(line_ids or [0]), Event.status == "EFFECTIVE",
-                                                        Event.etype.notin_(("SIGN", "SPLIT_IN", "REVERSAL"))))
-              if e.id not in reversed_ids]
+    events = [e for e in all_events if e.etype != "SIGN" and e.id not in reversed_ids]
     projects = {p.id: p for p in db.scalars(select(Project))}
     roots = [l for l in lines if l.level == 1]
     gate = {
@@ -116,6 +301,8 @@ def dashboard(db: Session, user: User) -> dict:
         "gate": gate,
         "observe": observe(db, lines, calcs),
         "by_project": sorted(by_project.values(), key=lambda x: (-x["lines"], x["project"])),
+        "ranking": _build_ranking(lines, calcs, all_events, reversed_ids, projects, mats, today, period),
+        "today_ops": _today_ops(all_events, reversed_ids, start_of_day),
         "need_today": need_today[:20],
         "recent_events": recent_events(db, lines, users, mats),
         "todos": db.scalar(select(func.count()).select_from(Todo).where(Todo.user_id == user.id, Todo.state == "OPEN")),

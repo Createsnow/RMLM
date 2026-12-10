@@ -13,10 +13,24 @@ def test_reports_smoke(org, ref):
     p = org.photo("a1")
     org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {"qty": 2, "is_loss": True, "loss_reason": "L1", "photos": [p]}))
     org.ok(org.post("a1", f"/api/lines/{line['id']}/hold", {"location_id": ref.location("LOC-A3"), "photos": [p]}))
+    # 当天作业量与时间周期排行校验
+    d_today = org.ok(org.get("head", "/api/reports/dashboard?period=today"))
+    assert d_today["ranking"]["period"] == "today"
+    assert d_today["ranking"]["summary"]["lines"] == 1
+    assert d_today["ranking"]["projects"][0]["lines"] == 1
+    assert d_today["ranking"]["items"][0]["sample_line_id"] == line["id"]
+    today_labels = {x["etype"]: x["count"] for x in d_today["today_ops"]}
+    assert today_labels.get("SIGN") == 1 and today_labels.get("LOSS") == 1 and today_labels.get("HOLD") == 1
+
     clock.advance(timedelta(days=31))
     for who in ("head", "a1", "keeper"):
         d = org.ok(org.get(who, "/api/reports/dashboard"))
         assert "gate" in d and "observe" in d
+        assert d["ranking"]["period"] == "year" and d["ranking"]["summary"]["lines"] == 1
+    d_empty_today = org.ok(org.get("head", "/api/reports/dashboard?period=today"))
+    assert d_empty_today["ranking"]["summary"]["lines"] == 0 and d_empty_today["today_ops"] == []
+    d_all = org.ok(org.get("head", "/api/reports/dashboard?period=all"))
+    assert d_all["ranking"]["since"] is None and d_all["ranking"]["summary"]["lines"] == 1
     weekly = org.ok(org.get("head", "/api/reports/weekly"))
     assert len(weekly["overdue"]) == 1  # 超过预计归还日（30 天）
     proj = org.ok(org.get("head", "/api/reports/projects"))
