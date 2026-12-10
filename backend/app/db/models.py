@@ -53,7 +53,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(128))
     wecom_userid: Mapped[str | None] = mapped_column(String(64))  # 企业微信 UserID，用于免密登录、通讯录同步、消息推送
     # 改密码 / 重置密码时 token_version + 1，旧登录凭证随即失效
-    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    token_version: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     manager: Mapped["User | None"] = relationship(
@@ -98,7 +98,7 @@ class Material(Base):
     unit: Mapped[str] = mapped_column(String(16))
     unit_price: Mapped[Decimal | None] = mapped_column(Money)  # 从 ERP 同步
     category: Mapped[str | None] = mapped_column(String(64))  # 金蝶物料分组
-    active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")  # 金蝶已禁用的物料置 False：保留历史引用，不能再申请
+    active: Mapped[bool] = mapped_column(Boolean, default=True)  # 金蝶已禁用的物料置 False：保留历史引用，不能再申请
     erp_id: Mapped[int | None] = mapped_column(Integer)  # 金蝶物料内码 FMaterialId
     synced_at: Mapped[datetime | None] = mapped_column(DateTime)  # 最近一次从金蝶同步的时间
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
@@ -291,7 +291,7 @@ class MaterialCode(Base):
     code: Mapped[str] = mapped_column(String(64), unique=True)
     line_id: Mapped[int] = mapped_column(Integer, index=True)
     parent_code: Mapped[str | None] = mapped_column(String(64))
-    source: Mapped[str] = mapped_column(String(8), default="RM", server_default="RM")  # WMS 仓储条码 / RM 本系统临时码
+    source: Mapped[str] = mapped_column(String(8), default="RM")  # WMS 仓储条码 / RM 本系统临时码
     layer: Mapped[int] = mapped_column(Integer, default=1)  # 最多 3 层
     qty_init: Mapped[Decimal] = mapped_column(Qty)
     replaced: Mapped[bool] = mapped_column(Boolean, default=False)  # B4 已拆分替换
@@ -403,12 +403,12 @@ class Todo(Base):
     # 企业微信消息推送（仅纯通知类 is_notice=True 走企微自建应用消息通道）：
     # None 不推送（未启用、非通知待办或本人没有企微账号）/ PENDING 待发 / SENT 已发 / FAIL 多次失败放弃
     push_state: Mapped[str | None] = mapped_column(String(8), index=True)
-    push_tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    push_tries: Mapped[int] = mapped_column(Integer, default=0)
     # 企业微信原生「待办」（需处理待办 is_notice=False 走企微 JS-SDK createTodo + 服务端 todo/update 销项）：
     # wecom_todo_state: None 未创建 / OPEN 已创建进行中 / CLOSING 待同步完成 / CLOSED 已同步完成 / CLOSE_FAIL 多次失败放弃
     wecom_todo_id: Mapped[str | None] = mapped_column(String(128), index=True)
     wecom_todo_state: Mapped[str | None] = mapped_column(String(16), index=True)
-    wecom_todo_tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    wecom_todo_tries: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     done_at: Mapped[datetime | None] = mapped_column(DateTime)
 

@@ -39,11 +39,12 @@ def _schema():
     from sqlalchemy import inspect
 
     with dbmod.engine.begin() as conn:
-        if dbmod.engine.dialect.name == "mysql":
-            for name in inspect(conn).get_table_names():
+        insp = inspect(conn)
+        for vname in insp.get_view_names():
+            conn.execute(text(f"DROP VIEW IF EXISTS `{vname}`"))
+        for name in insp.get_table_names():
+            if not name.startswith("sqlite_"):
                 conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
-        else:
-            dbmod.Base.metadata.drop_all(conn)
     init_db()
     yield
 

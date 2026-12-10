@@ -1,14 +1,18 @@
 """启动时数据库表结构自动建表（单一 SQL 源 V1__init.sql）与严格校验。
 
 规则：
-1. 已存在的业务表必须逐项校验（字段增缺、类型与长度/精度、可空性、主键、禁止物理外键、唯一约束、普通索引），
-   发现任意问题立即抛出 RuntimeError 阻止服务启动，绝不在运行时执行 ALTER TABLE 补列或改列；
-2. 尚未创建的业务表由服务启动时直接执行 app/db/migration/V1__init.sql 中对应的完整建表语句一次性创建
-   （独立表、不分表、无物理外键）；
-3. 建表完成后全量复核全部 23 张模型定义表，确保库内结构与 models.py 完全一致。
+1. 库级干净与独立性校验：严禁存在模型未定义的多余表（残留旧表/临时表/分表）、数据库视图、
+   数据库触发器、水平分区表，MySQL 下每张业务表须使用 InnoDB + utf8mb4；
+2. 已存在的业务表必须逐项校验（禁止物理外键、字段增缺、字段顺序、类型与长度/精度、可空性、
+   默认值、主键、唯一约束、普通索引增缺），发现任意问题立即抛出 RuntimeError 阻止服务启动，
+   绝不在运行时执行 ALTER TABLE 补列或改列；
+3. 尚未创建的业务表由服务启动时直接执行 app/db/migration/V1__init.sql 中对应的完整建表语句一次性创建
+   （独立表、不分表、无物理外键、无后置补字段 SQL）；
+4. 建表完成后全量复核全部 23 张模型定义表，确保库内结构与 models.py / V1__init.sql 完全一致。
 """
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import logging
 import re
 from contextlib import contextmanager
@@ -25,6 +29,7 @@ log = logging.getLogger("rmlm")
 INIT_SQL_PATH = Path(__file__).resolve().parent / "migration" / "V1__init.sql"
 _SCHEMA_LOCK_NAME = "rmlm_schema_init"
 _SCHEMA_LOCK_TIMEOUT = 30
+_SQLITE_INTERNAL_PREFIX = "sqlite_"
 
 
 def load_init_table_ddls(sql_path: Path = INIT_SQL_PATH) -> dict[str, str]:
@@ -39,6 +44,58 @@ def load_init_table_ddls(sql_path: Path = INIT_SQL_PATH) -> dict[str, str]:
     ):
         ddls[m.group(2)] = m.group(1).strip()
     return ddls
+
+
+def _norm_default(val: object) -> str | None:
+    """将 V1__init.sql 或数据库反射的列默认值归一为可跨 MySQL 8 / SQLite 比对的标准表示。"""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.upper() == "NULL":
+        return None
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        s = s[1:-1].replace("''", "'")
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            return s
+        if d == 0:
+            return "0"
+        fixed = format(d, "f")
+        if "." in fixed:
+            fixed = fixed.rstrip("0").rstrip(".")
+        return fixed
+    return s
+
+
+def load_init_table_defaults(sql_path: Path = INIT_SQL_PATH) -> dict[str, dict[str, str | None]]:
+    """解析 V1__init.sql 中每张表各列的默认值定义，返回 {table_name: {col_name: norm_default}}。"""
+    ddls = load_init_table_ddls(sql_path)
+    out: dict[str, dict[str, str | None]] = {}
+    for tname, ddl in ddls.items():
+        col_defs: dict[str, str | None] = {}
+        for raw_line in ddl.splitlines()[1:]:
+            line = raw_line.strip().rstrip(",")
+            if not line or line.startswith(")"):
+                continue
+            m_col = re.match(
+                r"^`([a-z0-9_]+)`\s+[A-Z0-9]+(?:\(\d+(?:,\s*\d+)?\))?\s+(?:NOT\s+NULL|NULL)\b(.*)$",
+                line,
+                flags=re.IGNORECASE,
+            )
+            if not m_col:
+                continue
+            cname = m_col.group(1)
+            rest = re.sub(r"\bCOMMENT\s+'(?:''|[^'])*'", "", m_col.group(2), flags=re.IGNORECASE)
+            m_def = re.search(
+                r"\bDEFAULT\s+('(?:''|[^'])*'|-?\d+(?:\.\d+)?|NULL)(?=$|\s|,)",
+                rest,
+                flags=re.IGNORECASE,
+            )
+            col_defs[cname] = _norm_default(m_def.group(1)) if m_def else None
+        out[tname] = col_defs
+    return out
 
 
 def _mysql_ddl_to_sqlite_statements(tname: str, mysql_ddl: str) -> list[str]:
@@ -120,12 +177,74 @@ def _fmt_cols(cols: tuple[str, ...]) -> str:
     return "(" + ", ".join(f"`{c}`" for c in cols) + ")"
 
 
+def _inspect_mysql_hygiene(engine: Engine, expected_tables: set[str], existing_tables: set[str]) -> list[str]:
+    """MySQL 8 专属干净与独立性校验：禁止分区表、触发器，要求 InnoDB + utf8mb4。"""
+    issues: list[str] = []
+    with engine.connect() as conn:
+        parts = conn.execute(
+            text(
+                "SELECT TABLE_NAME, PARTITION_NAME FROM information_schema.PARTITIONS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND PARTITION_NAME IS NOT NULL "
+                "ORDER BY TABLE_NAME, PARTITION_NAME"
+            )
+        ).fetchall()
+        if parts:
+            by_tbl: dict[str, list[str]] = {}
+            for tname, pname in parts:
+                by_tbl.setdefault(str(tname), []).append(str(pname))
+            for tname, pnames in sorted(by_tbl.items()):
+                issues.append(f"表 `{tname}` 存在禁止的数据库分区（禁止分表/分区）：{', '.join(pnames)}")
+
+        triggers = conn.execute(
+            text(
+                "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS "
+                "WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME"
+            )
+        ).fetchall()
+        if triggers:
+            desc = ", ".join(f"`{t}`(on `{tbl}`)" for t, tbl in triggers)
+            issues.append(f"存在禁止的数据库触发器：{desc}")
+
+        tbl_rows = conn.execute(
+            text(
+                "SELECT TABLE_NAME, ENGINE, TABLE_COLLATION FROM information_schema.TABLES "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'"
+            )
+        ).fetchall()
+        for tname, eng_name, collation in tbl_rows:
+            tname_s = str(tname)
+            if tname_s not in expected_tables or tname_s not in existing_tables:
+                continue
+            if (eng_name or "").upper() != "INNODB":
+                issues.append(f"表 `{tname_s}` 存储引擎不匹配：库中为 {eng_name}，要求 InnoDB")
+            if not (collation or "").lower().startswith("utf8mb4_"):
+                issues.append(f"表 `{tname_s}` 字符集排序规则不匹配：库中为 {collation}，要求 utf8mb4")
+    return issues
+
+
 def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> list[str]:
-    """检查数据库表结构与 models.py 的一致性，返回全部问题列表（空列表表示完全通过）。"""
+    """检查数据库表结构与 models.py / V1__init.sql 的一致性，返回全部问题列表（空列表表示完全通过）。"""
     insp = inspect(engine)
-    existing = set(insp.get_table_names())
+    existing = {t for t in insp.get_table_names() if not t.startswith(_SQLITE_INTERNAL_PREFIX)}
+    expected = set(Base.metadata.tables.keys())
     dialect = engine.dialect
     issues: list[str] = []
+
+    extra_tables = sorted(existing - expected)
+    if extra_tables:
+        issues.append(
+            f"存在模型未定义的多余表（请保持库表干净独立，清理遗留表/临时表/分表）："
+            f"{', '.join(f'`{t}`' for t in extra_tables)}"
+        )
+
+    views = sorted(insp.get_view_names())
+    if views:
+        issues.append(f"存在未声明的数据库视图：{', '.join(f'`{v}`' for v in views)}")
+
+    if dialect.name == "mysql":
+        issues.extend(_inspect_mysql_hygiene(engine, expected, existing))
+
+    init_defaults = load_init_table_defaults()
 
     for table in Base.metadata.tables.values():
         tname = table.name
@@ -142,7 +261,8 @@ def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> lis
             )
             issues.append(f"表 `{tname}` 存在禁止的数据库物理外键：{fk_desc}")
 
-        db_cols = {c["name"]: c for c in insp.get_columns(tname)}
+        raw_db_cols = insp.get_columns(tname)
+        db_cols = {c["name"]: c for c in raw_db_cols}
         model_cols = {c.name: c for c in table.columns}
 
         missing_cols = [name for name in model_cols if name not in db_cols]
@@ -153,6 +273,16 @@ def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> lis
         if extra_cols:
             issues.append(f"表 `{tname}` 存在模型未定义的多余字段：{', '.join(f'`{c}`' for c in extra_cols)}")
 
+        if not missing_cols and not extra_cols:
+            db_order = [c["name"] for c in raw_db_cols]
+            model_order = list(model_cols.keys())
+            if db_order != model_order:
+                issues.append(
+                    f"表 `{tname}` 字段顺序与 V1__init.sql / models.py 不一致（疑似存在事后补列，请按唯一建表脚本完整建表）："
+                    f"库中为 {_fmt_cols(tuple(db_order))}，要求 {_fmt_cols(tuple(model_order))}"
+                )
+
+        sql_defaults = init_defaults.get(tname, {})
         for cname, mcol in model_cols.items():
             dcol = db_cols.get(cname)
             if dcol is None:
@@ -171,6 +301,14 @@ def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> lis
                     f"库中为 {'NULL' if have_null else 'NOT NULL'}，"
                     f"模型要求 {'NULL' if want_null else 'NOT NULL'}"
                 )
+            if cname in sql_defaults:
+                want_def = sql_defaults[cname]
+                have_def = _norm_default(dcol.get("default"))
+                if have_def != want_def:
+                    issues.append(
+                        f"表 `{tname}`.`{cname}` 默认值不匹配："
+                        f"库中为 {have_def!r}，V1__init.sql 要求 {want_def!r}"
+                    )
 
         want_pk = tuple(c.name for c in table.primary_key.columns)
         have_pk = tuple((insp.get_pk_constraint(tname) or {}).get("constrained_columns") or ())
@@ -199,6 +337,9 @@ def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> lis
         missing_indexes = sorted(want_indexes - have_indexes)
         if missing_indexes:
             issues.append(f"表 `{tname}` 缺少索引：{', '.join(_fmt_cols(i) for i in missing_indexes)}")
+        extra_indexes = sorted(have_indexes - want_indexes)
+        if extra_indexes:
+            issues.append(f"表 `{tname}` 存在模型未定义的多余索引：{', '.join(_fmt_cols(i) for i in extra_indexes)}")
 
     return issues
 

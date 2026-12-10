@@ -269,10 +269,11 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
 
 
 def test_no_foreign_keys_and_no_runtime_schema_alter():
-    """校验所有表均无数据库物理外键，后端不包含运行时 ALTER TABLE 补列，也不使用隐式单参 join。"""
-    from sqlalchemy import ForeignKeyConstraint
+    """校验所有表均无数据库物理外键、无跨模块 ORM 关联、无运行时/脚本 ALTER 补列或绕过 V1__init.sql 建表，也不使用隐式单参 join。"""
+    from sqlalchemy import ForeignKeyConstraint, inspect as sa_inspect
     import app.db.models  # noqa: F401
     from app.db import Base
+    from app.modules import ALL_MODULES
 
     fk_tables = {
         t.name: [str(fk) for fk in t.foreign_keys]
@@ -281,7 +282,29 @@ def test_no_foreign_keys_and_no_runtime_schema_alter():
     }
     assert not fk_tables, f"严禁使用数据库物理外键：{fk_tables}"
 
-    for py in sorted(APP_ROOT.rglob("*.py")):
+    # 校验 ORM relationship 仅允许在同一业务模块内部使用（且零物理外键），防止跨模块表耦合
+    table_owners: dict[str, set[str]] = {t: set(v) for t, v in NON_MODULE_TABLE_OWNERS.items()}
+    for spec in ALL_MODULES:
+        for t in spec.owned_tables:
+            table_owners[t] = {f"modules/{spec.name}"}
+    for cls in Base.__subclasses__():
+        src_tbl = cls.__tablename__
+        for rel in sa_inspect(cls).relationships:
+            tgt_tbl = rel.mapper.local_table.name
+            assert table_owners[src_tbl] == table_owners[tgt_tbl], (
+                f"模型 {cls.__name__}.{rel.key} 存在跨模块 ORM 关联：`{src_tbl}`({table_owners[src_tbl]})"
+                f" -> `{tgt_tbl}`({table_owners[tgt_tbl]})"
+            )
+
+    forbidden_ddl_pat = re.compile(
+        r"\b(?:alter\s+table|add\s+column|modify\s+column|change\s+column|drop\s+column)\b",
+        re.IGNORECASE,
+    )
+    scan_dirs = [APP_ROOT, REPO_ROOT / "backend" / "scripts", REPO_ROOT / "devtools"]
+    py_files = sorted(p for d in scan_dirs if d.is_dir() for p in d.rglob("*.py"))
+
+    for py in py_files:
+        is_app_file = APP_ROOT in py.parents
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         docstring_nodes: set[int] = set()
         for node in ast.walk(tree):
@@ -290,13 +313,31 @@ def test_no_foreign_keys_and_no_runtime_schema_alter():
                     docstring_nodes.add(id(node.body[0].value))
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "upgrade_schema":
                 raise AssertionError(f"{py} 不允许定义运行时补列函数 upgrade_schema")
-            if isinstance(node, ast.ImportFrom) and py.name == "models.py":
-                assert "ForeignKey" not in {a.name for a in node.names}, "models.py 不允许导入 ForeignKey"
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_nodes:
-                assert "alter table" not in node.value.lower(), f"{py} 包含运行时 ALTER TABLE 语句：{node.value!r}"
+            if isinstance(node, ast.ImportFrom):
+                if py.name == "models.py":
+                    assert not ({"ForeignKey", "ForeignKeyConstraint"} & {a.name for a in node.names}), (
+                        "models.py 不允许导入 ForeignKey / ForeignKeyConstraint"
+                    )
+                if node.module and node.module.split(".")[0] == "alembic":
+                    raise AssertionError(f"{py} 不允许引入增量迁移框架 alembic")
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "alembic":
+                        raise AssertionError(f"{py} 不允许引入增量迁移框架 alembic")
             if (
                 isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "create_all"
+            ):
+                raise AssertionError(f"{py}:{node.lineno} 禁止调用 create_all 绕过 V1__init.sql 建表")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_nodes:
+                assert forbidden_ddl_pat.search(node.value) is None, (
+                    f"{py} 包含禁止的后置改表/补列 DDL 语句：{node.value!r}"
+                )
+            if (
+                is_app_file
+                and isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr in ("join", "outerjoin")
                 and len(node.args) == 1
@@ -322,41 +363,96 @@ def _norm_model_type(col) -> str:
     return compiled
 
 
+def _norm_model_default(col) -> str | None:
+    from app.db.schema import _norm_default
+
+    if col.default is None or callable(col.default.arg):
+        return None
+    arg = col.default.arg
+    if isinstance(arg, bool):
+        return "1" if arg else "0"
+    return _norm_default(arg)
+
+
 def test_standalone_schema_sql_matches_models():
-    """校验唯一建表脚本 app/db/migration/V1__init.sql 与 deploy/schema.sql 完全同步，
-    且无外键、无分表、无 ALTER 补列、与 models.py 严格一致。
+    """校验全仓仅存在唯一建表脚本 V1__init.sql 与同步镜像 deploy/schema.sql（禁止任何补丁 SQL），
+    且 UTF-8 + LF 字节级一致、无外键、无分表、无后置补列、与 models.py 严格一致。
     """
     from sqlalchemy import UniqueConstraint
     import app.db.models  # noqa: F401
     from app.db import Base
-    from app.db.schema import INIT_SQL_PATH
+    from app.db.schema import INIT_SQL_PATH, load_init_table_defaults
+
+    # 1. 全仓 SQL 文件白名单守卫：杜绝 V2__*.sql / patch_*.sql / alter_*.sql 等增量补列脚本
+    skip_parts = {".git", ".venv", "node_modules", "dist", "data", ".pytest_cache", "__pycache__"}
+    found_sql = sorted(
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in REPO_ROOT.rglob("*.sql")
+        if not (set(p.relative_to(REPO_ROOT).parts) & skip_parts)
+    )
+    expected_sql = ["backend/app/db/migration/V1__init.sql", "deploy/schema.sql"]
+    assert found_sql == expected_sql, (
+        f"全仓仅允许存在唯一建表源及其部署镜像 {expected_sql}，禁止新增补丁/迁移 SQL 文件；实际发现：{found_sql}"
+    )
 
     deploy_sql_path = REPO_ROOT / "deploy" / "schema.sql"
     assert INIT_SQL_PATH.is_file(), f"缺少唯一建表脚本：{INIT_SQL_PATH}"
     assert deploy_sql_path.is_file(), f"缺少部署建表脚本：{deploy_sql_path}"
 
-    raw_sql = INIT_SQL_PATH.read_text(encoding="utf-8")
-    assert deploy_sql_path.read_text(encoding="utf-8") == raw_sql, (
-        "deploy/schema.sql 与 backend/app/db/migration/V1__init.sql 内容不一致，请保持完全同步"
+    raw_bytes = INIT_SQL_PATH.read_bytes()
+    assert b"\r" not in raw_bytes, "V1__init.sql 必须使用 LF 换行符（禁止 CRLF）"
+    assert deploy_sql_path.read_bytes() == raw_bytes, (
+        "deploy/schema.sql 与 backend/app/db/migration/V1__init.sql 字节不一致（含换行符），请运行 python devtools/sync_schema_sql.py"
     )
+    raw_sql = raw_bytes.decode("utf-8")
 
     exec_sql = "\n".join(line for line in raw_sql.splitlines() if not line.lstrip().startswith("--"))
 
-    for forbidden in ("FOREIGN KEY", "REFERENCES", "ALTER TABLE", "PARTITION BY", "CREATE INDEX", "CREATE UNIQUE INDEX"):
+    for forbidden in (
+        "FOREIGN KEY",
+        "REFERENCES",
+        "ALTER TABLE",
+        "ADD COLUMN",
+        "MODIFY COLUMN",
+        "CHANGE COLUMN",
+        "DROP COLUMN",
+        "PARTITION BY",
+        "CREATE INDEX",
+        "CREATE UNIQUE INDEX",
+        "CREATE VIEW",
+        "CREATE TRIGGER",
+        "CREATE PROCEDURE",
+        "CREATE FUNCTION",
+    ):
         assert re.search(rf"\b{forbidden}\b", exec_sql, re.IGNORECASE) is None, (
             f"V1__init.sql 不允许包含 {forbidden}"
         )
 
-    blocks = re.findall(
-        r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`([a-z0-9_]+)`\s*\((.*?)\)\s*ENGINE=InnoDB[^;]*;",
-        exec_sql,
+    # 2. 语句级白名单校验：每条可执行 SQL 只能是 SET NAMES utf8mb4 或完整的 CREATE TABLE IF NOT EXISTS ... ENGINE=InnoDB ...
+    create_stmt_pat = re.compile(
+        r"^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`([a-z0-9_]+)`\s*\((.*)\)\s*"
+        r"ENGINE=InnoDB\s+DEFAULT\s+CHARSET=utf8mb4\s+COLLATE=utf8mb4_0900_ai_ci\s+COMMENT='[^']+'$",
         flags=re.IGNORECASE | re.DOTALL,
     )
-    sql_tables = {name: body for name, body in blocks}
+    sql_tables: dict[str, str] = {}
+    for raw_stmt in exec_sql.split(";"):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        if re.fullmatch(r"SET\s+NAMES\s+utf8mb4", stmt, flags=re.IGNORECASE):
+            continue
+        m_tbl = create_stmt_pat.match(stmt)
+        assert m_tbl, f"V1__init.sql 包含非标准独立建表语句：{stmt[:120]!r}"
+        tname = m_tbl.group(1)
+        assert tname not in sql_tables, f"V1__init.sql 重复定义表 `{tname}`"
+        sql_tables[tname] = m_tbl.group(2)
+
     assert set(sql_tables) == set(Base.metadata.tables), (
         f"V1__init.sql 表集合与 models.py 不一致："
         f"缺少 {set(Base.metadata.tables) - set(sql_tables)}，多余 {set(sql_tables) - set(Base.metadata.tables)}"
     )
+
+    sql_table_defaults = load_init_table_defaults(INIT_SQL_PATH)
 
     for tbl_name, table in Base.metadata.tables.items():
         body = sql_tables[tbl_name]
@@ -394,6 +490,15 @@ def test_standalone_schema_sql_matches_models():
 
         model_cols = [(c.name, _norm_model_type(c), bool(c.nullable)) for c in table.columns]
         assert sql_cols == model_cols, f"表 {tbl_name} 列定义不一致：\nSQL:   {sql_cols}\nModel: {model_cols}"
+
+        # 3. 列默认值与 models.py 标量 default 严格一致
+        col_defaults = sql_table_defaults[tbl_name]
+        for c in table.columns:
+            want_def = _norm_model_default(c)
+            have_def = col_defaults.get(c.name)
+            assert have_def == want_def, (
+                f"表 {tbl_name}.{c.name} 默认值不一致：V1__init.sql={have_def!r} vs models.py={want_def!r}"
+            )
 
         model_pk = tuple(c.name for c in table.primary_key.columns)
         assert sql_pk == model_pk, f"表 {tbl_name} 主键不一致：SQL={sql_pk} Model={model_pk}"

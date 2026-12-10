@@ -11,7 +11,14 @@ from sqlalchemy.dialects import mysql
 
 from app import db as dbmod
 from app.main import app
-from app.db.schema import _norm_sql_type, ensure_schema, inspect_schema_issues, verify_schema
+from app.db.schema import (
+    _inspect_mysql_hygiene,
+    _norm_default,
+    _norm_sql_type,
+    ensure_schema,
+    inspect_schema_issues,
+    verify_schema,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -263,3 +270,147 @@ def test_app_lifespan_refuses_to_start_when_existing_table_is_invalid(tmp_path):
         dbmod.engine.dispose()
         dbmod.engine = orig_engine
         dbmod.SessionLocal.configure(bind=orig_engine)
+
+
+def test_extra_undeclared_table_blocks_startup_without_creating_missing_tables(tmp_path):
+    """库中残留模型未定义的旧表/临时表/分表时，必须拒绝启动且不继续建缺失表。"""
+    eng = _fresh_engine(tmp_path)
+    try:
+        ensure_schema(eng)
+        with eng.begin() as conn:
+            conn.execute(text("DROP TABLE `seq`"))
+            conn.execute(text("CREATE TABLE `job_run` (`id` INTEGER PRIMARY KEY, `name` VARCHAR(32))"))
+        with pytest.raises(RuntimeError, match=r"多余表.*job_run"):
+            ensure_schema(eng)
+        assert "seq" not in inspect(eng).get_table_names()
+    finally:
+        eng.dispose()
+
+
+def test_undeclared_view_blocks_startup(tmp_path):
+    """库中存在未声明的数据库视图时拒绝启动。"""
+    eng = _fresh_engine(tmp_path)
+    try:
+        ensure_schema(eng)
+        with eng.begin() as conn:
+            conn.execute(text("CREATE VIEW `v_users` AS SELECT `id`, `username` FROM `users`"))
+        with pytest.raises(RuntimeError, match=r"未声明的数据库视图.*v_users"):
+            ensure_schema(eng)
+    finally:
+        eng.dispose()
+
+
+def test_column_order_drift_from_post_hoc_add_column_blocks_startup(tmp_path):
+    """模拟事后执行 ALTER TABLE ADD COLUMN 追加列到表尾导致列顺序漂移，启动校验必须拦截。"""
+    eng = _fresh_engine(tmp_path)
+    try:
+        ensure_schema(eng)
+        with eng.begin() as conn:
+            conn.execute(text("DROP TABLE `project`"))
+            conn.execute(text("""
+                CREATE TABLE `project` (
+                    `id` INTEGER NOT NULL PRIMARY KEY,
+                    `code` VARCHAR(64) NOT NULL UNIQUE,
+                    `name` VARCHAR(255) NOT NULL,
+                    `closed` BOOLEAN NOT NULL DEFAULT 0,
+                    `updated_at` DATETIME NOT NULL
+                )
+            """))
+            conn.execute(text("ALTER TABLE `project` ADD COLUMN `source` VARCHAR(16) NOT NULL DEFAULT 'ERP'"))
+        with pytest.raises(RuntimeError, match=r"project.*字段顺序.*不一致"):
+            ensure_schema(eng)
+    finally:
+        eng.dispose()
+
+
+def test_extra_non_unique_index_blocks_startup(tmp_path):
+    """表上存在模型未定义的残留普通索引时拒绝启动。"""
+    eng = _fresh_engine(tmp_path)
+    try:
+        ensure_schema(eng)
+        with eng.begin() as conn:
+            conn.execute(text("CREATE INDEX `ix_project_legacy_name` ON `project` (`name`)"))
+        with pytest.raises(RuntimeError, match=r"project.*多余索引.*name"):
+            ensure_schema(eng)
+    finally:
+        eng.dispose()
+
+
+def test_column_default_mismatch_blocks_startup(tmp_path):
+    """列默认值与唯一建表脚本 V1__init.sql 不一致时拒绝启动。"""
+    eng = _fresh_engine(tmp_path)
+    try:
+        ensure_schema(eng)
+        with eng.begin() as conn:
+            conn.execute(text("DROP TABLE `project`"))
+            conn.execute(text("""
+                CREATE TABLE `project` (
+                    `id` INTEGER NOT NULL PRIMARY KEY,
+                    `code` VARCHAR(64) NOT NULL UNIQUE,
+                    `name` VARCHAR(255) NOT NULL,
+                    `closed` BOOLEAN NOT NULL DEFAULT 1,
+                    `source` VARCHAR(16) NOT NULL,
+                    `updated_at` DATETIME NOT NULL
+                )
+            """))
+        issues = inspect_schema_issues(eng, only_existing=True)
+        joined = "\n".join(issues)
+        assert "project`.`closed" in joined and "默认值不匹配" in joined
+        assert "project`.`source" in joined and "默认值不匹配" in joined
+        with pytest.raises(RuntimeError, match="拒绝启动"):
+            ensure_schema(eng)
+    finally:
+        eng.dispose()
+
+
+def test_default_normalization_across_mysql_and_sqlite():
+    assert _norm_default(None) is None
+    assert _norm_default("NULL") is None
+    assert _norm_default("'USER'") == "USER"
+    assert _norm_default("0") == "0"
+    assert _norm_default("'0'") == "0"
+    assert _norm_default("0.000") == "0"
+    assert _norm_default("'0.000'") == "0"
+    assert _norm_default("'1'") == "1"
+
+
+def test_mysql_hygiene_detects_partitions_triggers_engine_and_collation():
+    """验证 MySQL 专属巡检可拦截分区表、触发器、非 InnoDB 引擎与非 utf8mb4 排序规则。"""
+    class _Res:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, stmt):
+            sql = str(stmt)
+            if "information_schema.PARTITIONS" in sql:
+                return _Res([("event", "p2026")])
+            if "information_schema.TRIGGERS" in sql:
+                return _Res([("trg_event_audit", "event")])
+            if "information_schema.TABLES" in sql:
+                return _Res([
+                    ("users", "MyISAM", "utf8mb4_0900_ai_ci"),
+                    ("project", "InnoDB", "latin1_swedish_ci"),
+                    ("event", "InnoDB", "utf8mb4_0900_ai_ci"),
+                ])
+            return _Res([])
+
+    class _Engine:
+        def connect(self):
+            return _Conn()
+
+    issues = _inspect_mysql_hygiene(_Engine(), {"users", "project", "event"}, {"users", "project", "event"})
+    joined = "\n".join(issues)
+    assert "event" in joined and "禁止的数据库分区" in joined and "p2026" in joined
+    assert "禁止的数据库触发器" in joined and "trg_event_audit" in joined
+    assert "users" in joined and "存储引擎不匹配" in joined and "MyISAM" in joined
+    assert "project" in joined and "字符集排序规则不匹配" in joined and "latin1_swedish_ci" in joined

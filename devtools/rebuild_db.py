@@ -33,9 +33,12 @@ def main() -> int:
         return 2
 
     with dbmod.engine.begin() as conn:
-        existing = inspect(conn).get_table_names()
-        for name in existing:
-            conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
+        insp = inspect(conn)
+        for vname in insp.get_view_names():
+            conn.execute(text(f"DROP VIEW IF EXISTS `{vname}`"))
+        for name in insp.get_table_names():
+            if not name.startswith("sqlite_"):
+                conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
     ensure_schema(dbmod.engine)
     if args.seed:
         seed_initial_data()
