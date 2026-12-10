@@ -56,10 +56,15 @@
         <el-table-column label="申请号" width="165">
           <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
         </el-table-column>
-        <el-table-column label="状态" width="120">
+        <el-table-column label="状态" width="145">
           <template #default="{ row }">
             <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[row.status]?.[0] || row.status }}</el-tag>
-            <div v-if="row.has_lines" class="muted" style="margin-top: 2px">已开单</div>
+            <div v-if="row.has_lines && row.issue_done" class="muted" style="margin-top: 2px">
+              已开单<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }} 单</template>
+            </div>
+            <div v-else-if="row.has_lines && !row.issue_done" class="partial-tip" style="margin-top: 2px">
+              部分已开 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items.length }}<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }} 单</template>
+            </div>
             <div v-else-if="row.issue_claimed_by && row.status === 'APPROVED'" class="muted" style="margin-top: 2px">{{ row.issue_claimed_by }} 开单中</div>
           </template>
         </el-table-column>
@@ -104,7 +109,12 @@
           <span class="mono">{{ row.no }}</span>
           <el-tag :type="REQ_STATUS[row.status][1]" size="small">{{ REQ_STATUS[row.status][0] }}</el-tag>
           <el-tag v-if="row.long_cycle" size="small">长周期</el-tag>
-          <el-tag v-if="row.has_lines" size="small" type="info" effect="plain">已开单</el-tag>
+          <el-tag v-if="row.has_lines && row.issue_done" size="small" type="info" effect="plain">
+            已开单{{ row.bound_docs?.length ? ` · ${row.bound_docs.length}单` : '' }}
+          </el-tag>
+          <el-tag v-else-if="row.has_lines && !row.issue_done" size="small" type="warning" effect="plain">
+            部分已开 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items.length }}
+          </el-tag>
         </div>
         <div class="m-line">
           <b>{{ row.user }}</b> · {{ row.project }}<span v-if="row.customer_code"> · 客户 {{ row.customer_code }}</span> · {{ dictName('REASON', row.reason_code) }}
@@ -341,4 +351,5 @@ useRefresh(load)
   border-top: 1px solid var(--line);
 }
 .m-ops { display: flex; gap: 4px; flex: none; }
+.partial-tip { font-size: 12px; color: #b46a00; font-weight: 600; }
 </style>

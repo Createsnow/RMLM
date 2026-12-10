@@ -139,7 +139,7 @@ def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
     page_fields = {x["field"]: x for x in flt0["page_query"]["fields"]}
     assert page_fields["doc_type"]["options"] == ["LL", "AB", "TL", "BF", "TZ"]
     assert page_fields["erp_doc_status"]["options"] == ["Z", "A", "B", "C", "D"]
-    assert page_fields["posted"]["options"] == ["1", "0"]
+    assert "posted" not in page_fields
     assert page_fields["q"]["targets"] == ["no", "remark"]
 
     # 同步一次产生水位后：FModifyDate 自动切换为增量水位回退 10 分钟

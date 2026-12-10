@@ -125,7 +125,7 @@ def test_erp_unbound_todo_closes_when_doc_unposted(org, ref):
     clock.set_now(datetime(2026, 11, 3, 10, 0))
     _job(org, "quarter_hour")
     assert _todos(org, "keeper", "ERP_UNBOUND")
-    org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/posted?posted=false"))
+    org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/erp-status", {"erp_doc_status": "D", "erp_cancel_status": "A"}))
     _job(org, "quarter_hour")
     assert not _todos(org, "keeper", "ERP_UNBOUND"), "单据已反审核，不再需要补登"
 

@@ -194,6 +194,18 @@ def close_period(db: Session, op: User, period: str) -> dict:
                                                                          ReconDiff.diff != 0))
     if open_cnt:
         raise BizError(f"{period} 及之前还有 {open_cnt} 条差额不为 0 的差异，账不平不能关账")
+    unposted = [
+        d for d in db.scalars(
+            select(ErpDoc).where(ErpDoc.doc_type != "TZ", ErpDoc.posted.is_(False)).order_by(ErpDoc.doc_date, ErpDoc.id)
+        )
+        if d.erp_approved and period_of(d.doc_date) <= period
+    ]
+    if unposted:
+        sample = "、".join(d.no for d in unposted[:3])
+        more = f" 等 {len(unposted)} 张" if len(unposted) > 3 else ""
+        raise BizError(
+            f"{period} 及之前还有 {len(unposted)} 张已审核 ERP 单据未确认过账（{sample}{more}），请由对账专员确认过账后再关账"
+        )
     pc = set_period_close(db, period, closed=True, closed_by=op.id, closed_at=clock.now())
     close_todos(db, "period", int(period.replace("-", "")))
     return pc
@@ -211,6 +223,9 @@ def summary(db: Session, period: str = "") -> dict:
     diff_docs = {d.erp_doc_no for d in open_diffs if d.erp_doc_no in nos}
     no_doc = sum(1 for d in open_diffs if not d.erp_doc_no)
     total = len(nos)
+    posted_docs = sum(1 for d in docs if d.posted)
+    unposted_docs = total - posted_docs
     return {"period": period or None, "docs": total, "balanced": total - len(diff_docs), "diff_docs": len(diff_docs),
+            "posted_docs": posted_docs, "unposted_docs": unposted_docs,
             "no_doc_diffs": no_doc, "open_diffs": len(open_diffs),
             "diff_rate": round(len(diff_docs) / total * 100, 1) if total else None, "target": 2}

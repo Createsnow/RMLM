@@ -42,7 +42,10 @@ export const TODO_KINDS = {
 
 export function todoLink(t, mobile = false) {
   const p = mobile ? '/m' : ''
-  if (t.ref_type === 'req') return `${p}/req/${t.ref_id}`
+  if (t.ref_type === 'req') {
+    if (t.kind === 'ISSUE' && !mobile) return `/issue?req=${t.ref_id}`
+    return `${p}/req/${t.ref_id}`
+  }
   if (t.ref_type === 'line') return `${p}/line/${t.ref_id}`
   if (t.ref_type === 'event') {
     if (t.kind === 'TRANSFER_CONFIRM') return `${p}/todos?transfer=${t.ref_id}`

@@ -2,7 +2,7 @@
   <div>
     <div class="page-head">
       <h2>ERP 单据</h2>
-      <span class="sub">金蝶只读镜像：同步保留全部单据状态，可任意绑定；仅金蝶已审核且未作废单据参与对账，是否过账由对账专员核对后手动确认</span>
+      <span class="sub">金蝶只读镜像：完整保留同步与录入的单据及金蝶审核/作废状态，供开单绑定与实物收货确认；单据过账确认与已过账查询请前往「对账与关账」</span>
       <span class="grow" />
       <el-select v-model="type" clearable placeholder="全部类型" style="width: 125px" @change="load">
         <el-option v-for="(n, k) in DOC_TYPES" :key="k" :value="k" :label="n" />
@@ -10,11 +10,10 @@
       <el-select v-model="erpStatus" clearable placeholder="金蝶状态" style="width: 115px" @change="load">
         <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
       </el-select>
-      <el-select v-model="postedFilter" clearable placeholder="对账过账" style="width: 110px" @change="load">
-        <el-option value="1" label="已过账" />
-        <el-option value="0" label="未过账" />
-      </el-select>
       <el-input v-model="q" placeholder="单据号 / 备注" clearable style="width: 165px" @change="load" />
+      <el-button v-if="hasPerm('recon:view')" @click="router.push('/recon?tab=unposted')">
+        <el-icon><Finished /></el-icon>单据过账
+      </el-button>
       <template v-if="hasPerm('erp:manage')">
         <el-dropdown split-button :disabled="syncing" @click="syncK3(false)" @command="syncK3(true)">
           {{ syncing ? '同步中…' : '从金蝶同步领料单' }}
@@ -60,10 +59,6 @@
             <span class="fchip">
               <span class="mono fkey">erp_doc_status</span>（金蝶状态）：
               <b>{{ erpStatus ? `${erpStatus} ${ERP_STATUS_NAMES[erpStatus] || ''}` : '全部' }}</b>
-            </span>
-            <span class="fchip">
-              <span class="mono fkey">posted</span>（对账过账）：
-              <b>{{ postedFilter === '1' ? '已过账' : postedFilter === '0' ? '未过账' : '全部' }}</b>
             </span>
             <span class="fchip">
               <span class="mono fkey">q</span>（关键字 · 匹配 <span class="mono">no</span> 单据号 / <span class="mono">remark</span> 备注）：
@@ -144,47 +139,45 @@
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="对账过账" width="85">
-          <template #default="{ row }">
-            <el-tag :type="row.posted ? 'success' : 'info'" size="small">{{ row.posted ? '已过账' : '未过账' }}</el-tag>
-          </template>
-        </el-table-column>
         <el-table-column label="金蝶修改时间" width="155">
           <template #default="{ row }"><span class="muted">{{ row.erp_modified_at || '—' }}</span></template>
         </el-table-column>
         <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
         <el-table-column label="原单" width="130"><template #default="{ row }">{{ row.ref_doc_no || '' }}</template></el-table-column>
-        <el-table-column label="状态 / 操作" width="230" fixed="right"><template #default="{ row }">
-          <el-tooltip
-            v-if="hasPerm('erp:post')"
-            :disabled="row.posted || canConfirmPost(row)"
-            content="金蝶尚未审核或已作废，不能确认过账"
-            placement="top"
+        <el-table-column label="状态 / 操作" width="210" fixed="right"><template #default="{ row }">
+          <el-dropdown
+            v-if="row.source !== 'API' && !row.period_closed && hasPerm('erp:manage')"
+            trigger="click"
+            style="margin-right: 6px"
+            @command="cmd => changeErpStatus(row, cmd)"
           >
-            <span>
-              <el-button
-                size="small"
-                text
-                :type="row.posted ? 'warning' : 'primary'"
-                :disabled="!row.posted && !canConfirmPost(row)"
-                @click="togglePosted(row)"
-              >{{ row.posted ? '改为未过账' : '确认过账' }}</el-button>
-            </span>
-          </el-tooltip>
+            <el-button size="small" text type="primary">改金蝶状态</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :command="{ s: k, c: 'A' }">
+                  {{ k }} {{ n }}（未作废）
+                </el-dropdown-item>
+                <el-dropdown-item divided :command="{ s: row.erp_doc_status || 'C', c: 'B' }">
+                  标记已作废
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <template v-if="row.doc_type === 'TZ'">
             <el-tag v-if="row.finance_approved" type="success" size="small">复核已审</el-tag>
             <el-button v-else-if="hasPerm('erp:finance_approve')" size="small" type="primary" @click="finApprove(row)">调整单复核</el-button>
             <span v-else class="muted">待复核</span>
           </template>
-          <template v-if="['TL','BF'].includes(row.doc_type)">
+          <template v-else-if="['TL','BF'].includes(row.doc_type)">
             <el-tag v-if="row.received" type="success" size="small">实物已接收</el-tag>
             <el-button v-else-if="hasPerm('wh:receive')" size="small" type="primary" :disabled="!row.erp_approved" @click="receive(row)">确认实物</el-button>
             <span v-else class="muted">待实物确认</span>
           </template>
+          <span v-else-if="row.source === 'API' || row.period_closed || !hasPerm('erp:manage')" class="muted">—</span>
         </template></el-table-column>
       </el-table>
     </div>
-    <div class="muted">Excel 列：单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 已过账(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号（每行一条明细，同单据号自动合并）</div>
+    <div class="muted">Excel 列：单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号（每行一条明细，同单据号自动合并；导入后过账状态由对账专员在「对账与关账」确认）</div>
 
     <el-dialog v-model="dlg" title="录入金蝶单据" width="720px">
       <el-form label-width="90px">
@@ -199,7 +192,6 @@
               <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
             </el-select>
           </el-form-item></el-col>
-          <el-col v-if="hasPerm('erp:post')" :span="12"><el-form-item label="对账过账"><el-switch v-model="f.posted" /></el-form-item></el-col>
           <el-col :span="24"><el-form-item label="备注"><el-input v-model="f.remark" placeholder="领料单请填中台申请号，如 REQ-20261102-0001" /></el-form-item></el-col>
           <el-col v-if="f.doc_type === 'TZ'" :span="24"><el-form-item label="被调整原单" required><el-input v-model="f.ref_doc_no" /></el-form-item></el-col>
         </el-row>
@@ -234,17 +226,18 @@
 
 <script setup>
 import { computed, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { hasPerm } from '../store'
 import { DOC_TYPES, copyText, today } from '../utils'
 import { useRefresh } from '../useRefresh'
 
+const router = useRouter()
 const ERP_STATUS_NAMES = { Z: '暂存', A: '创建', B: '审核中', C: '已审核', D: '重新审核' }
 const rows = ref([])
 const type = ref('')
 const erpStatus = ref('')
-const postedFilter = ref('')
 const q = ref('')
 const dlg = ref(false)
 const f = reactive({})
@@ -260,10 +253,6 @@ function erpStatusTag(code) {
   if (code === 'C') return 'success'
   if (code === 'B' || code === 'D') return 'warning'
   return 'info'
-}
-function canConfirmPost(row) {
-  if (row.erp_doc_status || row.erp_cancel_status || row.source === 'API') return !!row.erp_approved
-  return true
 }
 function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
 async function loadSync() { sync.value = await api.get('/api/erp/docs/sync/status') }
@@ -295,13 +284,12 @@ async function load() {
   const params = new URLSearchParams()
   if (type.value) params.set('doc_type', type.value)
   if (erpStatus.value) params.set('erp_doc_status', erpStatus.value)
-  if (postedFilter.value) params.set('posted', postedFilter.value)
   if (q.value) params.set('q', q.value)
   rows.value = await api.get(`/api/erp/docs?${params.toString()}`)
 }
 function openNew() {
   Object.assign(f, {
-    no: '', doc_type: 'LL', doc_date: today(), posted: false,
+    no: '', doc_type: 'LL', doc_date: today(),
     erp_doc_status: 'C', erp_cancel_status: 'A',
     remark: '', ref_doc_no: '', lines: [{ material_code: '', qty: '' }]
   })
@@ -317,7 +305,11 @@ async function save() {
   load()
 }
 async function doImport({ file }) { const r = await api.upload('/api/erp/docs/import', file); ElMessage.success(`已导入 ${r.count} 张单据`); load() }
-async function togglePosted(row) { await api.post(`/api/erp/docs/${row.id}/posted?posted=${!row.posted}`); load() }
+async function changeErpStatus(row, { s, c }) {
+  await api.post(`/api/erp/docs/${row.id}/erp-status`, { erp_doc_status: s, erp_cancel_status: c })
+  ElMessage.success('已更新金蝶状态')
+  load()
+}
 async function finApprove(row) { await api.post(`/api/erp/docs/${row.id}/finance-approve`); ElMessage.success('已审核'); load() }
 async function receive(row) { await api.post(`/api/erp/docs/${row.id}/receive`); ElMessage.success('已确认'); load() }
 useRefresh(() => { load(); loadSync() })

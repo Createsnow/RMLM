@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from ...api.deps import current_user, get_db, get_or_404
 from ...core import clock
 from ...core.errors import BizError, forbid
-from ...db.models import Delegate, Project, Requisition, User
+from ...db.models import Delegate, LedgerLine, Project, Requisition, Todo, User
 from ...platform.policies import admin_bypasses_sod, has_perm, is_admin, require_perm, visible_user_ids
 from ...schemas import BatchIdsIn, DecideIn
 from .serializers import req_out
@@ -60,7 +60,7 @@ def list_reqs(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Requisition).order_by(Requisition.id.desc()).limit(300)
+    stmt = select(Requisition)
     if scope == "mine":
         stmt = stmt.where(or_(Requisition.user_id == user.id, Requisition.created_by == user.id))
     elif scope == "approve":
@@ -97,7 +97,31 @@ def list_reqs(
                 Requisition.user_id.in_(user_ids),
             )
         )
-    return [req_out(db, r, viewer=user) for r in db.scalars(stmt)]
+    if scope == "issue":
+        recent = list(db.scalars(stmt.order_by(Requisition.id.desc()).limit(300)))
+        recent_ids = {r.id for r in recent}
+        open_issue_ids = select(Todo.ref_id).where(
+            Todo.ref_type == "req", Todo.kind == "ISSUE", Todo.state == "OPEN", Todo.ref_id.is_not(None)
+        )
+        unsigned_ids = select(LedgerLine.requisition_id).where(
+            LedgerLine.level == 1, LedgerLine.signed.is_(False), LedgerLine.voided.is_(False)
+        )
+        any_line_ids = select(LedgerLine.requisition_id)
+        active_stmt = stmt.where(
+            or_(
+                Requisition.id.in_(open_issue_ids),
+                Requisition.id.in_(unsigned_ids),
+                Requisition.id.not_in(any_line_ids),
+                Requisition.issue_claimed_by.is_not(None),
+            )
+        )
+        if recent_ids:
+            active_stmt = active_stmt.where(Requisition.id.not_in(recent_ids))
+        extra = list(db.scalars(active_stmt.order_by(Requisition.id.desc())))
+        rows = sorted([*recent, *extra], key=lambda r: r.id, reverse=True)
+    else:
+        rows = list(db.scalars(stmt.order_by(Requisition.id.desc()).limit(300)))
+    return [req_out(db, r, viewer=user) for r in rows]
 
 
 @router.post("/requisitions/batch-delete")

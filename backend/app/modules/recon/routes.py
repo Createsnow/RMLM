@@ -7,8 +7,9 @@ from sqlalchemy.orm import Session
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
 from ...core import clock
-from ...db.models import Material, ReconDiff, User
+from ...db.models import ErpDoc, Material, ReconDiff, User
 from ...platform import wecom
+from ...platform.common import period_of
 from ...platform.policies import require_perm
 from ...platform.queries import list_period_closes
 from .services import recon
@@ -76,8 +77,18 @@ def recon_summary(period: str = "", user: User = Depends(current_user), db: Sess
 def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
     rows = list_period_closes(db)
     diff_periods = set(db.scalars(select(ReconDiff.period).distinct()))
+    unposted_by_period: dict[str, int] = {}
+    posted_by_period: dict[str, int] = {}
+    for doc in db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ")):
+        if not doc.erp_approved:
+            continue
+        dp = period_of(doc.doc_date)
+        if doc.posted:
+            posted_by_period[dp] = posted_by_period.get(dp, 0) + 1
+        else:
+            unposted_by_period[dp] = unposted_by_period.get(dp, 0) + 1
     cur = clock.today()
-    months = set(diff_periods) | set(rows)
+    months = set(diff_periods) | set(rows) | set(unposted_by_period) | set(posted_by_period)
     for i in range(1, 4):
         y, m = cur.year, cur.month - i
         while m <= 0:
@@ -90,6 +101,8 @@ def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
         out.append({
             "period": p, "closed": bool(pc and pc.get("closed")),
             "closed_at": pc.get("closed_at") if pc else None, "open_diffs": open_cnt,
+            "unposted_docs": unposted_by_period.get(p, 0),
+            "posted_docs": posted_by_period.get(p, 0),
         })
     return out
 

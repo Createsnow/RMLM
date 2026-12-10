@@ -72,9 +72,9 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
         "QTCK-ADT-26110001", "QTCK-ADT-26110002", "QTCK-ADT-26110003", "QTCK-ADT-26110004"
     ]
     d1 = docs[0]
-    # 拉取时绝不自动标记 posted=True，原样保留金蝶单据状态/作废状态/单据类型/修改时间
-    assert (d1["doc_type"], d1["doc_date"], d1["posted"], d1["remark"]) == ("LL", date(2026, 11, 13), False,
-                                                                          "REQ-20261102-0001")
+    # 金蝶拉取结果只含金蝶原始字段，不含本系统对账过账字段 posted
+    assert "posted" not in d1
+    assert (d1["doc_type"], d1["doc_date"], d1["remark"]) == ("LL", date(2026, 11, 13), "REQ-20261102-0001")
     assert d1["erp_doc_status"] == "C" and d1["erp_cancel_status"] == "A"
     assert d1["erp_bill_type"] == "研发测试其他出库单"
     assert d1["erp_modified_at"] == datetime(2026, 11, 20, 10, 0, 0, 123000)
@@ -84,7 +84,7 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
          "ref_line_no": None},
         {"line_no": 2, "material_code": "M-MPO", "qty": 5.0, "unit_price": None, "project_code": "PDJ002",
          "ref_line_no": None}]
-    assert all(d["posted"] is False for d in docs)
+    assert all("posted" not in d for d in docs)
     assert docs[1]["erp_doc_status"] == "A"
     assert docs[2]["erp_doc_status"] == "D"
     assert docs[3]["erp_doc_status"] == "C" and docs[3]["erp_cancel_status"] == "B"
@@ -98,8 +98,9 @@ def test_fetch_doc_by_number_picks_form_by_prefix():
     assert seen[0]["FormId"] == "STK_MISCELLANEOUS" and "FBillNo='QTRK2611000001'" in seen[0]["FilterString"]
     assert "FDocumentStatus" not in seen[0]["FilterString"]
     assert "FBillTypeID" not in seen[0]["FilterString"]  # 退料 / 报废单不限单据类型
-    assert (d["doc_type"], d["posted"], d["erp_doc_status"], d["erp_cancel_status"], d["lines"][0]["qty"]) == (
-        "TL", False, "C", "A", 4.0
+    assert "posted" not in d
+    assert (d["doc_type"], d["erp_doc_status"], d["erp_cancel_status"], d["lines"][0]["qty"]) == (
+        "TL", "C", "A", 4.0
     )
     assert d["erp_bill_type"] == "标准其他入库单"
     # 单号认不出前缀：两张表单都查；退货方向的负数量取绝对值
@@ -129,7 +130,7 @@ def k3(monkeypatch):
 
 
 def _tl(no, qty, erp_doc_status="C", erp_cancel_status="A"):
-    return {"no": no, "doc_date": clock.today(), "posted": False,
+    return {"no": no, "doc_date": clock.today(),
             "erp_doc_status": erp_doc_status, "erp_cancel_status": erp_cancel_status,
             "erp_bill_type": "标准其他入库单", "remark": "研发退料", "ref_doc_no": None,
             "modified_at": None, "lines": [{"line_no": 1, "material_code": "M-CABLE", "qty": qty,
@@ -357,4 +358,148 @@ def test_bind_any_status_recon_only_approved_and_recon_confirms_posted(org, ref)
         doc_sync.sync_docs(db, reader=reader3)
         db.commit()
     d_after = next(d for d in org.ok(org.get("r_pure", "/api/erp/docs")) if d["no"] == "QTCK-NEW-A")
-    assert d_after["posted"] is True and "备注补充" in d_after["remark"]
+    assert d_after["posted"] is True and d_after["posted_by"] == "纯对账员" and d_after["posted_at"]
+    assert "备注补充" in d_after["remark"]
+
+
+def test_recon_posting_tabs_batch_post_and_month_close_gate(org, ref):
+    """验证单据过账专页查询、批量原子过账、留痕（posted_by/posted_at）、纯领料员禁直设过账、导入默认未过账及月末关账强校验。"""
+    import io
+    from openpyxl import Workbook
+
+    from app import db as dbmod
+    from app.core.security import hash_password
+    from app.db.models import User
+    from .conftest import PW
+
+    with dbmod.SessionLocal() as db:
+        db.add_all([
+            User(username="k_pure", name="纯领料员", roles="USER,KEEPER", password_hash=hash_password(PW)),
+            User(username="r_pure", name="纯对账员", roles="USER,RECON", password_hash=hash_password(PW)),
+        ])
+        db.commit()
+
+    # 1. 准备 10 月与 11 月两笔已审核领料单（均由同步拉入，初始未过账），以及一张 11 月未审核单据（不阻断关账）
+    clock.set_now(datetime(2026, 10, 15, 9, 0))
+    req_oct = make_req(org, ref, qty=5)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_oct['id']}/decide", {"approve": True}))
+    clock.set_now(datetime(2026, 11, 5, 9, 0))
+    req_nov = make_req(org, ref, qty=8)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_nov['id']}/decide", {"approve": True}))
+
+    seen = []
+    rows = [
+        ["QTCK-OCT-01", "2026-10-15T00:00:00", "C", "A", req_oct["no"], " ", "2026-10-15T10:00:00", "研发测试其他出库单",
+         1001, 1, "M-CABLE", 5.0, 2.5, "PDJ001"],
+        ["QTCK-NOV-01", "2026-11-05T00:00:00", "C", "A", req_nov["no"], " ", "2026-11-05T10:00:00", "研发测试其他出库单",
+         1002, 1, "M-CABLE", 8.0, 2.5, "PDJ001"],
+        ["QTCK-NOV-DRAFT", "2026-11-06T00:00:00", "A", "A", "", " ", "2026-11-06T10:00:00", "研发测试其他出库单",
+         1003, 1, "M-CABLE", 2.0, 2.5, "PDJ001"],
+    ]
+    reader = _reader({"STK_MisDelivery": rows}, seen)
+    with dbmod.SessionLocal() as db:
+        st = doc_sync.sync_docs(db, reader=reader)
+        db.commit()
+    assert (st["created"], st["auto_bound"]) == (3, 2)
+
+    # 签收两笔已审核领料单，使账目完全平账
+    for ln in org.ok(org.get("a1", "/api/lines")):
+        org.ok(org.post("a1", f"/api/lines/{ln['id']}/sign", {"photos": [org.photo("a1")]}))
+    org.ok(org.post("r_pure", "/api/recon/run"))
+
+    # 无论谁手工录入（哪怕管理员）且传入任意扩展字段，新建单据一律未过账；Excel 导入同样保持 posted=False
+    man_doc = org.ok(org.post("admin", "/api/erp/docs", {
+        "no": "AB-NOV-01", "doc_type": "AB", "doc_date": "2026-11-07", "posted": True,
+        "erp_doc_status": "C", "erp_cancel_status": "A",
+        "lines": [{"material_code": "M-CABLE", "qty": 3}],
+    }))
+    assert man_doc["posted"] is False and man_doc["posted_by"] is None and man_doc["erp_approved"] is True
+    # API 同步单据禁止手工改金蝶状态；手工单据可由领料专员改金蝶状态（纯对账员无权）
+    api_doc_id = next(d["id"] for d in org.ok(org.get("k_pure", "/api/erp/docs")) if d["no"] == "QTCK-NOV-01")
+    assert org.post("k_pure", f"/api/erp/docs/{api_doc_id}/erp-status", {"erp_doc_status": "D"}).status_code == 400
+    assert org.post("r_pure", f"/api/erp/docs/{man_doc['id']}/erp-status", {"erp_doc_status": "A"}).status_code == 403
+    # 开一张调整单平掉 AB-NOV-01 的无绑定差额，且 TZ 本身不卡过账
+    tz = org.ok(org.post("k_pure", "/api/erp/docs", {
+        "no": "TZ-NOV-01", "doc_type": "TZ", "doc_date": "2026-11-08",
+        "erp_doc_status": "C", "erp_cancel_status": "A", "ref_doc_no": "AB-NOV-01",
+        "lines": [{"material_code": "M-CABLE", "qty": -3, "ref_line_no": 1}],
+    }))
+    org.ok(org.post("fin", f"/api/erp/docs/{tz['id']}/finance-approve"))
+
+    # 验证 Excel 导入把第 4 列映射为金蝶审核态且默认未过账
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["单据号", "类型", "日期", "金蝶已审核", "备注", "原单号", "行号", "物料编码", "数量", "单价", "项目号", "原单行号"])
+    ws.append(["AB-IMP-DRAFT", "AB", "2026-11-09", "否", "", "", 1, "M-CABLE", 1, "", "", ""])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    imp_res = org.c.post(
+        "/api/erp/docs/import",
+        headers=org._h("k_pure"),
+        files={"file": ("docs.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert imp_res.status_code == 200 and imp_res.json()["count"] == 1
+    imp_doc = next(d for d in org.ok(org.get("k_pure", "/api/erp/docs")) if d["no"] == "AB-IMP-DRAFT")
+    assert imp_doc["erp_doc_status"] == "A" and imp_doc["erp_approved"] is False and imp_doc["posted"] is False
+
+    # 2. 对账页查询：待过账只出 erp_approved=1 & posted=0 & exclude_tz=true；管理员（MANAGER）只读可见
+    pending_all = org.ok(org.get("vp", "/api/erp/docs?erp_approved=1&posted=0&exclude_tz=true"))
+    assert {d["no"] for d in pending_all} == {"QTCK-OCT-01", "QTCK-NOV-01", "AB-NOV-01"}
+    pending_nov = org.ok(org.get("r_pure", "/api/erp/docs?erp_approved=1&posted=0&exclude_tz=true&period=2026-11"))
+    assert {d["no"] for d in pending_nov} == {"QTCK-NOV-01", "AB-NOV-01"}
+    assert org.ok(org.get("r_pure", "/api/erp/docs?posted=1&exclude_tz=true")) == []
+
+    # 汇总与各月统计准确体现待过账与已过账数
+    org.ok(org.post("r_pure", "/api/recon/run"))
+    sm = org.ok(org.get("r_pure", "/api/recon/summary"))
+    assert (sm["docs"], sm["posted_docs"], sm["unposted_docs"]) == (3, 0, 3)
+    periods_map = {p["period"]: p for p in org.ok(org.get("fin", "/api/recon/periods"))}
+    assert (periods_map["2026-10"]["unposted_docs"], periods_map["2026-10"]["posted_docs"]) == (1, 0)
+    assert (periods_map["2026-11"]["unposted_docs"], periods_map["2026-11"]["posted_docs"]) == (2, 0)
+
+    # 3. 批量过账原子性校验：包含未审核单据时整批回滚；纯领料员 403
+    by_no = {d["no"]: d for d in org.ok(org.get("r_pure", "/api/erp/docs"))}
+    assert org.post("k_pure", "/api/erp/docs/posted-batch", {"doc_ids": [by_no["QTCK-OCT-01"]["id"]], "posted": True}).status_code == 403
+    bad_batch = org.post("r_pure", "/api/erp/docs/posted-batch", {
+        "doc_ids": [by_no["QTCK-OCT-01"]["id"], by_no["QTCK-NOV-DRAFT"]["id"]],
+        "posted": True,
+    })
+    assert bad_batch.status_code == 400 and "尚未审核" in bad_batch.json()["detail"]
+    # 整批回滚后 QTCK-OCT-01 仍为未过账
+    assert {d["no"] for d in org.ok(org.get("r_pure", "/api/erp/docs?erp_approved=1&posted=0&exclude_tz=true"))} == {
+        "QTCK-OCT-01", "QTCK-NOV-01", "AB-NOV-01"
+    }
+
+    # 4. 月末关账强校验：11 月已平账但仍有未过账单据（含更早 10 月未过账单），必须拦住
+    clock.set_now(datetime(2026, 12, 2, 10, 0))
+    # 先只确认 11 月两张，留 10 月未确认：关 11 月仍被 10 月未过账单拦住
+    res_nov = org.ok(org.post("r_pure", "/api/erp/docs/posted-batch", {
+        "doc_ids": [by_no["QTCK-NOV-01"]["id"], by_no["AB-NOV-01"]["id"]],
+        "posted": True,
+    }))
+    assert res_nov["count"] == 2
+    assert all(d["posted"] is True and d["posted_by"] == "纯对账员" and d["posted_at"] for d in res_nov["docs"])
+    assert {d["no"] for d in org.ok(org.get("r_pure", "/api/erp/docs?posted=1&exclude_tz=true"))} == {
+        "QTCK-NOV-01", "AB-NOV-01"
+    }
+    r_block = org.post("fin", "/api/recon/close/2026-11")
+    assert r_block.status_code == 400 and "未确认过账" in r_block.json()["detail"] and "QTCK-OCT-01" in r_block.json()["detail"]
+
+    # 未关账前支持撤回过账并清除 posted_by / posted_at
+    rev_doc = org.ok(org.post("r_pure", f"/api/erp/docs/{by_no['AB-NOV-01']['id']}/posted?posted=false"))
+    assert rev_doc["posted"] is False and rev_doc["posted_by"] is None and rev_doc["posted_at"] is None
+
+    # 全部确认过账后（未审核单据 QTCK-NOV-DRAFT、AB-IMP-DRAFT 与已复核 TZ 不阻断），11 月顺利关账
+    org.ok(org.post("r_pure", "/api/erp/docs/posted-batch", {
+        "doc_ids": [by_no["QTCK-OCT-01"]["id"], by_no["AB-NOV-01"]["id"]],
+        "posted": True,
+    }))
+    sm2 = org.ok(org.get("r_pure", "/api/recon/summary"))
+    assert (sm2["docs"], sm2["posted_docs"], sm2["unposted_docs"]) == (3, 3, 0)
+    org.ok(org.post("fin", "/api/recon/close/2026-11"))
+    # 关账后已过账单据标记 period_closed=True，不可再撤回过账，也不能修改手工单据的金蝶状态
+    posted_after = {d["no"]: d for d in org.ok(org.get("r_pure", "/api/erp/docs?posted=1&exclude_tz=true"))}
+    assert posted_after["QTCK-NOV-01"]["period_closed"] is True
+    assert org.post("r_pure", f"/api/erp/docs/{by_no['QTCK-NOV-01']['id']}/posted?posted=false").status_code == 400
+    assert org.post("k_pure", f"/api/erp/docs/{man_doc['id']}/erp-status", {"erp_doc_status": "D"}).status_code == 400

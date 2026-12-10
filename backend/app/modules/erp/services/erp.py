@@ -13,11 +13,13 @@ from openpyxl import load_workbook
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ....api.serial import s
 from ....core import clock
 from ....core.config import settings
 from ....core.errors import BizError
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, Project, ReqItem, Requisition, User
 from ....platform.common import D, add_todo, close_todos, dict_codes, notify, purge_todos
+from ....platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
 from ....platform.policies import is_admin, require_perm
 from ....platform.queries import issued_qty, period_closed
 from ...ledger import api as ledger_api
@@ -30,8 +32,9 @@ class ErpReader(Protocol):
     """金蝶只读接口约定。
 
     fetch_materials 每行：code, name, spec, unit, category, erp_id, forbidden(bool), modified_at(datetime|None)。
-    fetch_docs 每张单据：no, doc_type(LL/AB/TL/BF/TZ), doc_date, posted(bool), remark, ref_doc_no,
-        modified_at(datetime|None), lines=[{line_no, material_code, qty, unit_price, project_code, ref_line_no}]。
+    fetch_docs 每张单据：no, doc_type(LL/AB/TL/BF/TZ), doc_date, erp_doc_status, erp_cancel_status,
+        erp_bill_type, erp_modified_at, remark, ref_doc_no, modified_at(datetime|None),
+        lines=[{line_no, material_code, qty, unit_price, project_code, ref_line_no}]。
         since 为空表示全量；否则只要修改时间 >= since 的单据。只返回研发领料（LL）。
     fetch_doc 按单号取一张退料（TL）/ 报废（BF）单，格式同上；没有返回 None。
     """
@@ -56,8 +59,8 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
     ddate = date.fromisoformat(str(data.get("doc_date") or clock.today()))
     if period_closed(db, ddate):
         raise BizError(f"{ddate:%Y-%m} 已关账，不能再录入该月单据")
-    doc_status = (str(data.get("erp_doc_status") or "").strip().upper()) or None
-    cancel_status = (str(data.get("erp_cancel_status") or "").strip().upper()) or None
+    doc_status = (str(data.get("erp_doc_status") or "").strip().upper()) or ("C" if source != "API" else None)
+    cancel_status = (str(data.get("erp_cancel_status") or "").strip().upper()) or ("A" if source != "API" else None)
     bill_type = (str(data.get("erp_bill_type") or data.get("bill_type") or "").strip()) or None
     raw_mod = data.get("erp_modified_at") if data.get("erp_modified_at") is not None else data.get("modified_at")
     if isinstance(raw_mod, str) and raw_mod.strip():
@@ -69,9 +72,10 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
         erp_mod = raw_mod.replace(microsecond=0)
     else:
         erp_mod = None
-    # 金蝶 API 同步进来的单据绝不自动标记「已过账」，由本系统对账人员核对后手动确认
-    posted = False if source == "API" else bool(data.get("posted"))
-    doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate, posted=posted,
+    # 无论金蝶同步、手工录入还是 Excel 导入，新建单据一律未过账；
+    # 过账状态仅由本系统对账专员（RECON）或管理员在「对账与关账」核对后确认。
+    doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate, posted=False,
+                 posted_by=None, posted_at=None,
                  erp_doc_status=doc_status, erp_cancel_status=cancel_status,
                  erp_bill_type=bill_type, erp_modified_at=erp_mod,
                  remark=data.get("remark"), ref_doc_no=data.get("ref_doc_no"), source=source,
@@ -106,18 +110,64 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
     return doc
 
 
+def set_erp_status(
+    db: Session,
+    op: User,
+    doc: ErpDoc,
+    erp_doc_status: str,
+    erp_cancel_status: str = "A",
+) -> ErpDoc:
+    """更新手工/导入单据的金蝶单据状态与作废状态（仅领料专员/管理员；金蝶同步单据只读，通过同步更新）。"""
+    require_perm(op, "erp:manage")
+    if doc.source == "API":
+        raise BizError(f"单据 {doc.no} 来自金蝶同步，其状态以金蝶为准，请通过同步更新")
+    st = (erp_doc_status or "").strip().upper()
+    cancel = (erp_cancel_status or "A").strip().upper()
+    if st not in DOC_STATUS_NAMES:
+        raise BizError(f"金蝶单据状态不正确：{erp_doc_status}")
+    if cancel not in CANCEL_STATUS_NAMES:
+        raise BizError(f"金蝶作废状态不正确：{erp_cancel_status}")
+    if (doc.erp_doc_status != st or doc.erp_cancel_status != cancel) and period_closed(db, doc.doc_date):
+        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再修改该月单据的金蝶状态，请开具调整单")
+    doc.erp_doc_status = st
+    doc.erp_cancel_status = cancel
+    after_doc_change(db, doc)
+    return doc
+
+
 def set_posted(db: Session, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
-    """确认或取消本系统 ERP 单据过账状态（仅对账专员或系统管理员）。"""
+    """确认或撤回本系统 ERP 单据过账状态（仅对账专员或系统管理员）。"""
     require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
-    if posted and (doc.erp_doc_status is not None or doc.erp_cancel_status is not None or doc.source == "API"):
-        if not doc.erp_approved:
-            raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，不能确认过账")
+    if posted and not doc.erp_approved:
+        raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，不能确认过账")
     if doc.posted != posted and period_closed(db, doc.doc_date):
         # 关账后该月单据不能再变（同录入、金蝶同步的口径），否则已关账月份冒出新差异
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请开具调整单")
     doc.posted = posted
+    if posted:
+        doc.posted_by = op.id
+        doc.posted_at = clock.now()
+    else:
+        doc.posted_by = None
+        doc.posted_at = None
     after_doc_change(db, doc)
     return doc
+
+
+def set_posted_batch(db: Session, op: User, doc_ids: list[int], posted: bool) -> list[ErpDoc]:
+    """批量确认或撤回 ERP 单据过账状态（整批原子生效，任一单据不符合条件则全部回滚）。"""
+    require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
+    unique_ids = list(dict.fromkeys(int(i) for i in doc_ids))
+    if not unique_ids:
+        raise BizError("请至少选择一张单据")
+    updated: list[ErpDoc] = []
+    with db.begin_nested():
+        for did in unique_ids:
+            doc = db.get(ErpDoc, did)
+            if not doc:
+                raise BizError(f"单据 #{did} 不存在", 404)
+            updated.append(set_posted(db, op, doc, posted))
+    return updated
 
 
 def after_doc_change(db: Session, doc: ErpDoc) -> None:
@@ -153,25 +203,89 @@ REQ_NO = re.compile(r"REQ-\d{8}-\d{4}")
 def suggestions(db: Session) -> list[dict]:
     """自动匹配：领料专员开金蝶单时在备注里写中台申请号，系统按申请号 + 物料给出绑定建议。"""
     out = []
-    docs = db.scalars(select(ErpDoc).where(ErpDoc.doc_type.in_(("LL", "AB"))))
+    docs = db.scalars(select(ErpDoc).where(ErpDoc.doc_type.in_(("LL", "AB"))).order_by(ErpDoc.id.desc()))
+    user_cache: dict[int, str | None] = {}
+    proj_cache: dict[int, Project | None] = {}
+    mat_cache: dict[int, Material | None] = {}
+
+    def uname(uid: int | None) -> str | None:
+        if not uid:
+            return None
+        if uid not in user_cache:
+            u = db.get(User, uid)
+            user_cache[uid] = u.name if u else None
+        return user_cache[uid]
+
+    def proj(pid: int) -> Project | None:
+        if pid not in proj_cache:
+            proj_cache[pid] = db.get(Project, pid)
+        return proj_cache[pid]
+
+    def mat(mid: int) -> Material | None:
+        if mid not in mat_cache:
+            mat_cache[mid] = db.get(Material, mid)
+        return mat_cache[mid]
+
     for doc in docs:
         nos = REQ_NO.findall(doc.remark or "")
         if not nos:
             continue
         reqs = list(db.scalars(select(Requisition).where(Requisition.no.in_(nos))))
+        status_name = (
+            DOC_STATUS_NAMES.get(doc.erp_doc_status, doc.erp_doc_status)
+            if doc.erp_doc_status else None
+        )
+        cancel_name = (
+            CANCEL_STATUS_NAMES.get(doc.erp_cancel_status, doc.erp_cancel_status)
+            if doc.erp_cancel_status else None
+        )
         for ln in doc.lines:
+            if D(ln.qty) <= 0:
+                continue
             if db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)):
                 continue
+            m = mat(ln.material_id)
             for r in reqs:
                 if r.status != "APPROVED":
                     continue  # 待审核、已驳回、已退单、已撤回的申请不能开单，不作为建议
+                p = proj(r.project_id)
                 for it in r.items:
                     if it.material_id != ln.material_id:
                         continue
-                    if issued_qty(db, it) >= D(it.qty) or issued_qty(db, it) + D(ln.qty) > issue_limit(it):
+                    issued = issued_qty(db, it)
+                    if issued >= D(it.qty) or issued + D(ln.qty) > issue_limit(it):
                         continue  # 已开够或这张单会超出申请数量：不作为建议
-                    out.append({"erp_line_id": ln.id, "erp_doc_no": doc.no, "erp_line_no": ln.line_no,
-                                "req_item_id": it.id, "req_no": r.no, "qty": str(ln.qty)})
+                    rem = max(D(0), D(it.qty) - issued)
+                    out.append({
+                        "erp_line_id": ln.id,
+                        "erp_doc_id": doc.id,
+                        "erp_doc_no": doc.no,
+                        "erp_doc_type": doc.doc_type,
+                        "erp_doc_date": s(doc.doc_date),
+                        "erp_doc_status": doc.erp_doc_status,
+                        "erp_doc_status_name": status_name,
+                        "erp_cancel_status": doc.erp_cancel_status,
+                        "erp_cancel_status_name": cancel_name,
+                        "erp_approved": doc.erp_approved,
+                        "posted": doc.posted,
+                        "erp_remark": doc.remark,
+                        "erp_line_no": ln.line_no,
+                        "req_id": r.id,
+                        "req_item_id": it.id,
+                        "req_no": r.no,
+                        "req_user": uname(r.user_id),
+                        "req_project": p.code if p else None,
+                        "issue_claimed_by_id": r.issue_claimed_by,
+                        "issue_claimed_by": uname(r.issue_claimed_by),
+                        "material_code": m.code if m else None,
+                        "material": m.name if m else None,
+                        "spec": m.spec if m else None,
+                        "unit": m.unit if m else None,
+                        "req_qty": s(it.qty),
+                        "issued_qty": s(issued),
+                        "remaining_qty": s(rem),
+                        "qty": s(ln.qty),
+                    })
     return out
 
 
@@ -238,11 +352,30 @@ def bind(db: Session, op: User, req_item_id: int, erp_line_id: int) -> LedgerLin
     return _bind(db, op, item, erp)
 
 
+def bind_batch(db: Session, op: User, pairs: list[tuple[int, int]]) -> list[LedgerLine]:
+    """领料专员批量绑定（支持一次将多张 ERP 领料单的多个单据行绑定到一条或多条申请明细；整批原子生效）。"""
+    require_perm(op, "issue:bind")
+    if not pairs:
+        raise BizError("请至少选择一条要绑定的 ERP 单据行")
+    seen_erp: set[int] = set()
+    for _, erp_line_id in pairs:
+        if erp_line_id in seen_erp:
+            raise BizError("同一条 ERP 单据行不能重复绑定")
+        seen_erp.add(erp_line_id)
+    created: list[LedgerLine] = []
+    with db.begin_nested():
+        for req_item_id, erp_line_id in pairs:
+            created.append(bind(db, op, req_item_id, erp_line_id))
+    return created
+
+
 def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLine:
     """把审核通过的申请明细绑定到金蝶领料单行（一物一行），生成领用行。op 为空表示系统自动绑定。"""
     req = item.req
     if erp.doc.doc_type not in ("LL", "AB"):
         raise BizError("只能绑定领料出库单 / A 转 B 单")
+    if D(erp.qty) <= 0:
+        raise BizError("该 ERP 单据行数量为 0（可能已在金蝶删除），不能绑定")
     if erp.material_id != item.material_id:
         raise BizError("ERP 单据行的物料与申请不一致")
     if db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp.id)):
@@ -329,9 +462,22 @@ def unbind(db: Session, op: User, line_id: int, reason: str = "") -> dict:
     return {"ok": True, "line_code": line_code, "req_id": req.id if req else None, "doc_no": doc_no}
 
 
+def unbind_batch(db: Session, op: User, line_ids: list[int], reason: str = "") -> list[dict]:
+    """批量撤销尚未签收的一级领用行绑定（整批原子生效，任一行不符合条件则全部回滚）。"""
+    require_perm(op, "issue:unbind")
+    unique_ids = list(dict.fromkeys(int(i) for i in line_ids))
+    if not unique_ids:
+        raise BizError("请至少选择一条要撤销绑定的领用行")
+    results: list[dict] = []
+    with db.begin_nested():
+        for lid in unique_ids:
+            results.append(unbind(db, op, lid, reason))
+    return results
+
+
 # ------------------------------------------------------------------ Excel 导入
 def import_docs_xlsx(db: Session, op: User, fileobj) -> int:
-    """应急兜底（金蝶接口未通或故障时）。列：单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 已过账(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号"""
+    """应急兜底（金蝶接口未通或故障时）。列：单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号"""
     require_perm(op, "erp:manage")
     ws = load_workbook(fileobj, read_only=True, data_only=True).active
     docs: dict[str, dict] = {}
@@ -339,10 +485,12 @@ def import_docs_xlsx(db: Session, op: User, fileobj) -> int:
         if not row or not row[0]:
             continue
         no = str(row[0]).strip()
+        approved = str(row[3]).strip() in ("是", "1", "Y", "y", "True", "true")
         d = docs.setdefault(no, {
             "no": no, "doc_type": str(row[1]).strip(),
             "doc_date": (row[2].date().isoformat() if hasattr(row[2], "date") else str(row[2])),
-            "posted": str(row[3]).strip() in ("是", "1", "Y", "y", "True", "true"),
+            "erp_doc_status": "C" if approved else "A",
+            "erp_cancel_status": "A",
             "remark": row[4], "ref_doc_no": row[5], "lines": [],
         })
         d["lines"].append({"line_no": row[6], "material_code": row[7], "qty": row[8], "unit_price": row[9],

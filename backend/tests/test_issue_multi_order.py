@@ -1,0 +1,227 @@
+"""多物料申请绑定多张 ERP 订单、同物料分批跨单绑定、批量绑定/撤绑与开单队列查询测试。"""
+from datetime import timedelta
+
+from app import db as dbmod
+from app.core import clock
+from app.db.models import ErpLine
+
+from .helpers import erp_doc, make_req
+
+
+def _make_multi_req(org, ref, items, who="a1", approver="lead_a"):
+    req = make_req(
+        org,
+        ref,
+        who=who,
+        items=[{"material_id": ref.material(code), "qty": qty} for code, qty in items],
+    )
+    org.ok(org.post(approver, f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    return org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+
+
+def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, ref):
+    """一条多物料申请可绑定多张 ERP 领料单，且同一物料可跨多张 ERP 单分批补齐；
+    申请输出包含逐项已开/待开进度、领用行关联 ERP 单据信息与按单汇总 bound_docs。"""
+    req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])
+    it_cable, it_mpo = req["items"]
+    assert req["issue_done"] is False
+    assert (req["issued_item_count"], req["partial_item_count"], req["total_item_count"]) == (0, 0, 2)
+    assert req["bound_docs"] == []
+    assert (it_cable["issued_qty"], it_cable["remaining_qty"]) == ("0", "10")
+
+    # ERP 单 1：只开了一部分光缆（6/10）和全部 MPO（5/5）
+    doc1 = erp_doc(
+        org,
+        "LL",
+        [
+            {"material_code": "M-CABLE", "qty": 6, "unit_price": 2.5},
+            {"material_code": "M-MPO", "qty": 5, "unit_price": 30},
+        ],
+        remark=req["no"],
+    )
+    # ERP 单 2：补开剩余光缆（4/10）
+    doc2 = erp_doc(
+        org,
+        "LL",
+        [{"material_code": "M-CABLE", "qty": 4, "unit_price": 2.5}],
+        remark=req["no"],
+    )
+
+    # 先绑定单 1 的两行
+    res1 = org.ok(org.post("keeper", "/api/erp/bind-batch", {
+        "items": [
+            {"req_item_id": it_cable["id"], "erp_line_id": doc1["lines"][0]["id"]},
+            {"req_item_id": it_mpo["id"], "erp_line_id": doc1["lines"][1]["id"]},
+        ]
+    }))
+    assert res1["count"] == 2
+
+    mid = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+    assert mid["issue_done"] is False
+    assert (mid["issued_item_count"], mid["partial_item_count"], mid["unsigned_line_count"]) == (1, 1, 2)
+    mid_cable, mid_mpo = mid["items"]
+    assert (mid_cable["issued_qty"], mid_cable["remaining_qty"], mid_cable["issue_done"]) == ("6", "4", False)
+    assert (mid_mpo["issued_qty"], mid_mpo["remaining_qty"], mid_mpo["issue_done"]) == ("5", "0", True)
+    assert mid_cable["lines"][0]["erp_doc_no"] == doc1["no"]
+    assert mid_cable["lines"][0]["erp_line_no"] == 1
+    assert mid_cable["lines"][0]["qty"] == "6"
+    assert len(mid["bound_docs"]) == 1 and mid["bound_docs"][0]["no"] == doc1["no"]
+    assert mid["bound_docs"][0]["erp_line_count"] == 2
+    # 待开单待办尚未关闭
+    assert any(t["kind"] == "ISSUE" and t["ref_id"] == req["id"] for t in org.ok(org.get("keeper", "/api/todos")))
+
+    # 再绑定单 2 补齐剩余 4 米光缆
+    res2 = org.ok(org.post("keeper", "/api/erp/bind-batch", {
+        "items": [{"req_item_id": it_cable["id"], "erp_line_id": doc2["lines"][0]["id"]}]
+    }))
+    assert res2["count"] == 1
+
+    done = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+    assert done["issue_done"] is True
+    assert (done["issued_item_count"], done["partial_item_count"], done["unsigned_line_count"]) == (2, 0, 3)
+    assert [d["no"] for d in done["bound_docs"]] == [doc1["no"], doc2["no"]]
+    assert sorted((l["erp_doc_no"], l["qty"]) for l in done["items"][0]["lines"]) == [
+        (doc1["no"], "6"),
+        (doc2["no"], "4"),
+    ]
+    # 全部开齐后待开单待办自动关闭
+    assert not any(t["kind"] == "ISSUE" and t["ref_id"] == req["id"] for t in org.ok(org.get("keeper", "/api/todos")))
+
+
+def test_bind_batch_across_multiple_orders_in_one_call_and_atomic_rollback(org, ref):
+    """一次 bind-batch 可同时把多张 ERP 单的行绑到同一物料，且任一行越界或重复时整批原子回滚。"""
+    req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])
+    it_cable, it_mpo = req["items"]
+
+    d1 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
+    d2 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])  # 6 + 5 = 11 > 10
+    d3 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}, {"material_code": "M-MPO", "qty": 5}])
+
+    # 1. 空批次拒绝
+    assert org.post("keeper", "/api/erp/bind-batch", {"items": []}).status_code == 400
+
+    # 2. 重复 erp_line_id 拒绝
+    r_dup = org.post("keeper", "/api/erp/bind-batch", {
+        "items": [
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
+        ]
+    })
+    assert r_dup.status_code == 400 and "重复" in r_dup.json()["detail"]
+
+    # 3. 第二行超出剩余可开数量：整批回滚，第一行也不会残留绑定
+    r_over = org.post("keeper", "/api/erp/bind-batch", {
+        "items": [
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d2["lines"][0]["id"]},
+        ]
+    })
+    assert r_over.status_code == 400 and "超过" in r_over.json()["detail"]
+    after_fail = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+    assert after_fail["has_lines"] is False and after_fail["bound_docs"] == []
+
+    # 4. 一次绑定两张单（d1 6米 + d3 4米光缆 + d3 5套MPO）全部成功
+    ok_res = org.ok(org.post("keeper", "/api/erp/bind-batch", {
+        "items": [
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d3["lines"][0]["id"]},
+            {"req_item_id": it_mpo["id"], "erp_line_id": d3["lines"][1]["id"]},
+        ]
+    }))
+    assert ok_res["count"] == 3
+    done = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+    assert done["issue_done"] is True
+    assert [d["no"] for d in done["bound_docs"]] == [d1["no"], d3["no"]]
+
+
+def test_unbind_batch_restores_progress_and_rolls_back_on_signed_line(org, ref):
+    """批量撤绑支持整张单未签收行一次性撤绑并恢复待开进度；若包含已签收行则整批原子回滚。"""
+    req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])
+    it_cable, it_mpo = req["items"]
+    d1 = erp_doc(
+        org,
+        "LL",
+        [
+            {"material_code": "M-CABLE", "qty": 10},
+            {"material_code": "M-MPO", "qty": 5},
+        ],
+    )
+    bound = org.ok(org.post("keeper", "/api/erp/bind-batch", {
+        "items": [
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
+            {"req_item_id": it_mpo["id"], "erp_line_id": d1["lines"][1]["id"]},
+        ]
+    }))
+    l_cable, l_mpo = bound["lines"]
+
+    # 使用人签收其中一行后，批量撤绑包含该行应整批回滚，未签收行也不能被删掉
+    org.ok(org.post("a1", f"/api/lines/{l_cable['id']}/sign", {"photos": [org.photo("a1")]}))
+    r_fail = org.post("keeper", "/api/erp/unbind-batch", {
+        "line_ids": [l_mpo["id"], l_cable["id"]],
+        "reason": "整单重绑",
+    })
+    assert r_fail.status_code == 400 and "已签收" in r_fail.json()["detail"]
+    still = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+    assert still["issue_done"] is True and still["unsigned_line_count"] == 1
+
+    # 仅撤绑未签收行成功，申请重新变为未开齐并派回待开单待办
+    ok_u = org.ok(org.post("keeper", "/api/erp/unbind-batch", {
+        "line_ids": [l_mpo["id"]],
+        "reason": "单据行错绑",
+    }))
+    assert ok_u["count"] == 1
+    reopened = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
+    assert reopened["issue_done"] is False
+    assert reopened["items"][1]["remaining_qty"] == "5"
+    assert any(t["kind"] == "ISSUE" and t["ref_id"] == req["id"] for t in org.ok(org.get("keeper", "/api/todos")))
+
+
+def test_unbound_only_docs_filter_and_enriched_suggestions_and_zero_qty_guard(org, ref):
+    """unbound_only=true 仅返回仍有未绑定正数行的 ERP 单；建议列表包含完整物料/申请/单据字段并跳过 0 数量行。"""
+    req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])
+    it_cable, it_mpo = req["items"]
+
+    d_full = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}], remark=req["no"])
+    d_part = erp_doc(
+        org,
+        "LL",
+        [
+            {"material_code": "M-CABLE", "qty": 6},
+            {"material_code": "M-MPO", "qty": 5},
+        ],
+        remark=req["no"],
+    )
+
+    # 建议列表带完整上下文且支持多单
+    sugs = org.ok(org.get("keeper", "/api/erp/suggestions"))
+    assert len(sugs) == 3
+    s0 = next(x for x in sugs if x["erp_line_id"] == d_full["lines"][0]["id"])
+    assert s0["req_id"] == req["id"]
+    assert s0["material_code"] == "M-CABLE"
+    assert s0["req_qty"] == "10" and s0["remaining_qty"] == "10"
+    assert s0["erp_doc_no"] == d_full["no"] and s0["erp_approved"] is True
+
+    # 绑定 d_full 全部行 + d_part 第 1 行
+    org.ok(org.post("keeper", "/api/erp/bind-batch", {
+        "items": [
+            {"req_item_id": it_cable["id"], "erp_line_id": d_full["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d_part["lines"][0]["id"]},
+        ]
+    }))
+
+    # unbound_only=true：过滤掉已全部绑定的 d_full，保留仍有未绑行的 d_part
+    unbound_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true"))
+    assert [d["no"] for d in unbound_docs] == [d_part["no"]]
+    assert unbound_docs[0]["lines"][1]["spec"] == "母头"
+
+    # 模拟金蝶删除行（数量置 0）：建议列表自动跳过，手工绑定拒绝
+    zero_line_id = d_part["lines"][1]["id"]
+    with dbmod.SessionLocal() as db:
+        ln = db.get(ErpLine, zero_line_id)
+        ln.qty = 0
+        db.commit()
+
+    assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
+    assert org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true")) == []
+    r_zero = org.post("keeper", "/api/erp/bind", {"req_item_id": it_mpo["id"], "erp_line_id": zero_line_id})
+    assert r_zero.status_code == 400 and "数量为 0" in r_zero.json()["detail"]

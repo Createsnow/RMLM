@@ -63,10 +63,10 @@ def test_batch_sign_is_all_or_nothing(org, ref):
     _, ids3 = _issue_doc(org, ref, [r3])
     r = _batch(org, "a1", [ids[0], ids3[0]])
     assert r.status_code == 400 and "同一张" in r.json()["detail"]
-    # 未过账的单据不能签
+    # 金蝶未审核的单据不能签
     r4 = _req(org, ref, "a1", [("M-CABLE", 1), ("M-MPO", 1)])
     d4 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 1}, {"material_code": "M-MPO", "qty": 1}],
-                 posted=False, remark=r4["no"])
+                 erp_doc_status="A", remark=r4["no"])
     ids4 = [org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": it["id"], "erp_line_id": ln["id"]}))["id"]
             for it, ln in zip(r4["items"], d4["lines"])]
     r = _batch(org, "a1", ids4)

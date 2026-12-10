@@ -7,7 +7,7 @@ from app.core import clock
 from app import db as dbmod
 from app.db.models import LedgerLine
 
-from .helpers import erp_doc, issue, make_req
+from .helpers import erp_doc, issue, make_req, post_doc
 
 
 def _event(org, line_id, etype, who="a1"):
@@ -94,6 +94,7 @@ def test_cannot_toggle_posted_on_closed_period_doc(org, ref):
     """关账后该月单据不能再变：手工改过账状态同样要拦住（否则已关账月份冒出新差异）。"""
     l1 = issue(org, ref, qty=10)
     clock.set_now(datetime(2026, 12, 2, 9, 0))
+    post_doc(org, l1["_doc"]["id"])
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
     r = org.post("keeper", f"/api/erp/docs/{l1['_doc']['id']}/posted?posted=false")
     assert r.status_code == 400 and "已关账" in r.json()["detail"]

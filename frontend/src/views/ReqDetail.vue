@@ -87,6 +87,24 @@
         <el-descriptions-item v-if="r.issue_claimed_by" label="开单接单人" :span="3">
           {{ r.issue_claimed_by }}<span v-if="r.issue_claimed_at" class="muted"> · {{ r.issue_claimed_at }}</span>
         </el-descriptions-item>
+        <el-descriptions-item v-if="r.bound_docs?.length" label="已绑 ERP 订单" :span="3">
+          <div class="bound-docs-wrap">
+            <span v-for="doc in r.bound_docs" :key="doc.id" class="bound-doc-pill">
+              <span class="mono"><b>{{ doc.no }}</b></span>
+              <span class="muted">{{ doc.erp_line_count }}行</span>
+              <el-tag v-if="doc.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
+              <el-tag
+                v-else-if="doc.erp_doc_status_name"
+                size="small"
+                :type="doc.erp_doc_status === 'C' ? 'success' : 'warning'"
+                effect="plain"
+              >{{ doc.erp_doc_status_name }}</el-tag>
+              <el-button link type="primary" size="small" class="copy-btn" title="复制 ERP 单号" @click="doCopy(doc.no, 'ERP 单号')">
+                <el-icon><CopyDocument /></el-icon>
+              </el-button>
+            </span>
+          </div>
+        </el-descriptions-item>
         <el-descriptions-item v-if="r.returned_by" label="退单信息" :span="3">
           {{ r.returned_by }} · {{ r.returned_at }} · {{ r.return_note }}
         </el-descriptions-item>
@@ -94,7 +112,12 @@
     </div>
 
     <div class="card">
-      <h3>物料明细</h3>
+      <h3>
+        物料明细
+        <span v-if="r.status === 'APPROVED' || r.has_lines" class="muted" style="font-weight: 400; margin-left: 6px">
+          已开齐 {{ r.issued_item_count ?? 0 }}/{{ r.total_item_count ?? r.items.length }} 项<template v-if="r.bound_docs?.length"> · 已绑定 {{ r.bound_docs.length }} 张 ERP 单</template>
+        </span>
+      </h3>
       <el-table :data="r.items" size="small" border>
         <el-table-column label="物料编码" width="160">
           <template #default="{ row }">
@@ -114,7 +137,7 @@
             </el-button>
           </template>
         </el-table-column>
-        <el-table-column label="规格型号" min-width="220">
+        <el-table-column label="规格型号" min-width="200">
           <template #default="{ row }">
             <span>{{ row.spec || '—' }}</span>
             <el-button v-if="row.spec" link type="primary" size="small" class="copy-btn copy-inline" @click="doCopy(row.spec, '规格型号')">
@@ -122,14 +145,31 @@
             </el-button>
           </template>
         </el-table-column>
-        <el-table-column label="数量" width="100"><template #default="{ row }">{{ row.qty }} {{ row.unit }}</template></el-table-column>
-        <el-table-column label="领用行" min-width="160"><template #default="{ row }">
-          <span v-for="l in row.lines" :key="l.id" style="display: inline-flex; align-items: center; gap: 4px; margin-right: 10px">
-            <router-link :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono">{{ l.code }}</router-link>
-            <el-tag v-if="l.signed" size="small" type="success" effect="plain">已签收</el-tag>
-            <el-button v-if="l.can_unbind" size="small" link type="danger" @click="doUnbind(l)">撤销绑定</el-button>
-          </span>
-          <span v-if="!row.lines.length" class="muted">未开单</span>
+        <el-table-column label="已开 / 申请" width="150">
+          <template #default="{ row }">
+            <div class="num">
+              <b>{{ row.issued_qty ?? 0 }}</b> / {{ row.qty }} {{ row.unit }}
+            </div>
+            <el-tag v-if="row.issue_done" size="small" type="success" effect="plain">已开齐</el-tag>
+            <el-tag v-else-if="+(row.issued_qty || 0) > 0" size="small" type="warning" effect="plain">
+              待开 {{ row.remaining_qty }} {{ row.unit }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="绑定 ERP 单 / 领用行" min-width="240"><template #default="{ row }">
+          <div v-if="row.lines?.length" class="line-list">
+            <div v-for="l in row.lines" :key="l.id" class="line-item">
+              <span v-if="l.erp_doc_no" class="mono"><b>{{ l.erp_doc_no }}</b><template v-if="l.erp_line_no"> #{{ l.erp_line_no }}</template></span>
+              <span v-if="l.qty" class="muted num">{{ l.qty }} {{ row.unit }}</span>
+              <router-link :to="`${mobile ? '/m' : ''}/line/${l.id}`" class="mono">{{ l.code }}</router-link>
+              <el-tag v-if="l.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
+              <el-tag v-else-if="l.erp_approved === false" size="small" type="warning" effect="plain">{{ l.erp_doc_status_name || '未审核' }}</el-tag>
+              <el-tag v-if="l.signed" size="small" type="success" effect="plain">已签收</el-tag>
+              <el-tag v-else size="small" type="info" effect="plain">待签收</el-tag>
+              <el-button v-if="l.can_unbind" size="small" link type="danger" @click="doUnbind(l)">撤销绑定</el-button>
+            </div>
+          </div>
+          <span v-else class="muted">未开单</span>
         </template></el-table-column>
       </el-table>
     </div>
@@ -147,7 +187,12 @@
         {{ r.status === 'PENDING' ? '修改申请' : '修改并重提' }}
       </el-button>
       <el-button @click="copyReq">复制再来一单</el-button>
-      <el-button v-if="r.can_claim_issue" type="primary" @click="doClaimIssue">接单开单</el-button>
+      <el-button
+        v-if="!mobile && hasPerm('issue:view') && r.status === 'APPROVED' && !r.issue_done"
+        type="primary"
+        @click="router.push(`/issue?req=${r.id}`)"
+      >前往出库开单</el-button>
+      <el-button v-if="r.can_claim_issue" type="primary" plain @click="doClaimIssue">接单开单</el-button>
       <el-button v-if="r.can_release_issue" type="warning" plain @click="doReleaseIssue">释放接单</el-button>
       <el-button v-if="r.can_return_req" type="danger" plain @click="doReturnReq">退单打回</el-button>
       <el-button v-if="r.can_cancel" @click="cancel">
@@ -196,7 +241,7 @@ import {
   unbindErpLine
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
-import { isAdmin } from '../store'
+import { hasPerm, isAdmin } from '../store'
 import { closeTab } from '../tabs'
 import { REQ_STATUS, copyText, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
@@ -367,4 +412,17 @@ useRefresh(load)
 .copy-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .copy-btn { padding: 0 2px; height: auto; font-size: 12px; flex: none; vertical-align: baseline; }
 .copy-inline { margin-left: 6px; }
+.bound-docs-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.bound-doc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  background: #f5f9ff;
+  border: 1px solid #d7e5fb;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.line-list { display: flex; flex-direction: column; gap: 4px; }
+.line-item { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
 </style>

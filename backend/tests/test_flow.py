@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 from app.core import clock
 
-from .helpers import erp_doc, issue, make_req
+from .helpers import erp_doc, issue, make_req, post_doc
 
 
 # ------------------------------------------------------------------ 申请与审核
@@ -62,7 +62,7 @@ def test_delegate_rules(org, ref):
 
 def test_bind_requires_approval_and_sign_rules(org, ref):
     req = make_req(org, ref, who="a1")
-    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], posted=False, remark=req["no"])
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], erp_doc_status="A", remark=req["no"])
     bind = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}
     r = org.post("keeper", "/api/erp/bind", bind)
     assert r.status_code == 400 and "审核" in r.json()["detail"]
@@ -73,7 +73,7 @@ def test_bind_requires_approval_and_sign_rules(org, ref):
     assert line["status"] == "S0"
     # 未审核不能签收；代签不允许；必须拍照
     assert "审核" in org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}).json()["detail"]
-    org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/posted?posted=true"))
+    org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/erp-status", {"erp_doc_status": "C", "erp_cancel_status": "A"}))
     assert org.post("lead_a", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("lead_a")]}).status_code == 403
     assert org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": []}).status_code == 400
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
@@ -209,12 +209,14 @@ def test_close_requires_balanced_books(org, ref):
     assert r.status_code == 400 and "账不平" in r.json()["detail"]
     diffs = org.ok(org.get("fin", "/api/recon/diffs?period=2026-11"))
     assert diffs[0]["kind"] == "LL_UNBOUND"
-    # 补登后自动平账，才能关账
+    # 补登后自动平账，对账专员确认过账后才能关账
     docs = org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL"))
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": docs[0]["lines"][0]["id"]}))
+    post_doc(org, docs[0]["id"])
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
     # 已关账月份不能再录单
-    r = org.post("keeper", "/api/erp/docs", {"no": "LL-X", "doc_type": "LL", "doc_date": "2026-11-20", "posted": True,
+    r = org.post("keeper", "/api/erp/docs", {"no": "LL-X", "doc_type": "LL", "doc_date": "2026-11-20",
+                                             "erp_doc_status": "C", "erp_cancel_status": "A",
                                              "lines": [{"material_code": "M-CABLE", "qty": 1}]})
     assert "关账" in r.json()["detail"]
 

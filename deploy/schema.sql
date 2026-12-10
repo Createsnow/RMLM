@@ -176,6 +176,8 @@ CREATE TABLE IF NOT EXISTS `erp_doc` (
     `doc_type` VARCHAR(8) NOT NULL COMMENT '单据类型：LL 领料 / AB A转B / TL 退料 / BF 报废 / TZ 调整',
     `doc_date` DATE NOT NULL COMMENT '单据日期',
     `posted` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已过账（对账专员确认）',
+    `posted_by` INT NULL COMMENT '过账确认人 users.id',
+    `posted_at` DATETIME NULL COMMENT '过账确认时间',
     `erp_doc_status` VARCHAR(8) NULL COMMENT '金蝶单据状态 FDocumentStatus（Z暂存/A创建/B审核中/C已审核/D重新审核）',
     `erp_cancel_status` VARCHAR(8) NULL COMMENT '金蝶作废状态 FCancelStatus（A未作废/B已作废）',
     `erp_bill_type` VARCHAR(64) NULL COMMENT '金蝶单据类型名称 FBillTypeID.FName',

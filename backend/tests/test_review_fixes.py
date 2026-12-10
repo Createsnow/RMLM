@@ -10,7 +10,7 @@ from app.core.errors import BizError
 from app.db.models import Event, LedgerLine, User
 from app.modules.ledger.services import lineops
 
-from .helpers import erp_doc, issue
+from .helpers import erp_doc, issue, post_doc
 
 
 def _diffs(org):
@@ -37,6 +37,7 @@ def test_return_without_erp_diff_clears_after_reversal(org, ref):
     org.ok(org.post("keeper", "/api/recon/run"))
     assert all(d["diff"] == "0" for d in _diffs(org))
     clock.set_now(datetime(2026, 12, 2, 9, 0))
+    post_doc(org, l1["_doc"]["id"])
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
 
@@ -67,15 +68,15 @@ def test_reversing_allocated_return_surfaces_diff_and_frees_doc(org, ref):
 
 
 def test_unposted_doc_cannot_be_allocated(org, ref):
-    """未过账的退料单 / 报废单不能拿来核销，否则行会在金蝶还没过账时就结案。"""
+    """金蝶未审核的退料单 / 报废单不能拿来核销，否则行会在金蝶还没审核生效时就结案。"""
     l1 = issue(org, ref, qty=4)
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/return", {"qty": 4}))
     ev = _event(org, l1["id"], "RETURN")
-    t1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], posted=False)
+    t1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], erp_doc_status="A")
     r = org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev["id"]]})
     assert r.status_code == 400 and "审核" in r.json()["detail"]
     assert org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["status"] == "S6"
-    org.ok(org.post("keeper", f"/api/erp/docs/{t1['id']}/posted?posted=true"))
+    org.ok(org.post("keeper", f"/api/erp/docs/{t1['id']}/erp-status", {"erp_doc_status": "C", "erp_cancel_status": "A"}))
     org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev["id"]]}))
     assert org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["status"] == "S7"
 

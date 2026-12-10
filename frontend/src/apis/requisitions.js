@@ -1,4 +1,4 @@
-/** 领料申请、审核、专员接单/退单与错绑撤绑接口封装。 */
+/** 领料申请、审核、专员接单/退单与 ERP 多单绑定/撤绑接口封装。 */
 import { api } from '../api'
 
 export const listRequisitions = ({ scope = 'mine', status = '', q = '' } = {}) => {
@@ -28,4 +28,25 @@ export const releaseIssueRequisition = id => api.post(`/api/requisitions/${id}/i
 
 export const returnRequisition = (id, reason) => api.post(`/api/requisitions/${id}/return`, { reason })
 
+export const bindErpLine = (req_item_id, erp_line_id) => api.post('/api/erp/bind', { req_item_id, erp_line_id })
+
+export const bindErpBatch = items => api.post('/api/erp/bind-batch', { items })
+
 export const unbindErpLine = (lineId, reason = '') => api.post(`/api/erp/unbind/${lineId}`, { reason })
+
+export const unbindErpBatch = (line_ids, reason = '') => api.post('/api/erp/unbind-batch', { line_ids, reason })
+
+export const listErpSuggestions = () => api.get('/api/erp/suggestions')
+
+export const listErpDocs = ({ doc_type = '', unbound_only = false, q = '' } = {}) => {
+  const params = new URLSearchParams()
+  if (doc_type) params.set('doc_type', doc_type)
+  if (unbound_only) params.set('unbound_only', 'true')
+  if (q) params.set('q', q)
+  const qs = params.toString()
+  return api.get(`/api/erp/docs${qs ? `?${qs}` : ''}`)
+}
+
+export const getErpDocSyncStatus = () => api.get('/api/erp/docs/sync/status')
+
+export const syncErpDocs = (full = false) => api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)

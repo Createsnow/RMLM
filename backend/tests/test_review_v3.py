@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 
 from app.core import clock
 
-from .helpers import erp_doc, issue, make_req
+from .helpers import erp_doc, issue, make_req, post_doc
 
 
 def _events(org, line_id, etype, who="a1"):
@@ -35,6 +35,7 @@ def test_cannot_close_period_with_pending_reversal(org, ref):
     r = org.post("fin", "/api/recon/close/2026-11")
     assert r.status_code == 400 and "待复核的冲销" in r.json()["detail"]
     org.ok(org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True}))
+    post_doc(org, l1["_doc"]["id"])
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
 
@@ -87,7 +88,7 @@ def test_auto_bind_skips_doc_exceeding_requested_qty(org, ref):
 
     with dbmod.SessionLocal() as db:
         stats = doc_sync.apply_docs(db, [{"no": "QTCK-OVER-1", "doc_type": "LL", "doc_date": "2026-11-02",
-                                          "posted": True, "remark": req["no"], "lines": [
+                                          "erp_doc_status": "C", "erp_cancel_status": "A", "remark": req["no"], "lines": [
                                               {"line_no": 1, "material_code": "M-CABLE", "qty": 12}]}])
         from app.modules.erp.services import erp
 
@@ -146,7 +147,7 @@ def test_qconfirm_requires_balance_and_lapse_skips_cleared_lines(org, ref):
 
 # ------------------------------------------------------------------ 二 15：未过账单据不能确认实物
 def test_warehouse_cannot_receive_unposted_doc(org, ref):
-    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], posted=False)
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], erp_doc_status="A")
     r = org.post("keeper", f"/api/erp/docs/{tl['id']}/receive")
     assert r.status_code == 400 and "审核" in r.json()["detail"]
 

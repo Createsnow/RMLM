@@ -2,16 +2,17 @@
   <div>
     <div class="page-head">
       <h2>对账与关账</h2>
-      <span class="sub">锚点 = 单据号 + 行号 + 数量；差额必须为 0 才能关账（每月 3 日前完成上月关账）</span>
+      <span class="sub">锚点 = 单据号 + 行号 + 数量；差额为 0 且当月已审核单据全部确认过账后方可关账（每月 3 日前完成上月关账）</span>
       <span class="grow" />
       <el-button v-if="hasPerm('recon:run')" @click="run"><el-icon><Refresh /></el-icon>立即对账</el-button>
     </div>
     <div v-if="sum" class="kpis">
       <div class="kpi g"><div class="l">已平单据</div><div class="v">{{ sum.balanced }}</div><div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已审核单据）</div></div>
-      <div class="kpi" :class="{ bad: sum.diff_docs }"><div class="l">差异单据</div><div class="v">{{ sum.diff_docs }}</div><div class="s">需认领处理{{ sum.no_doc_diffs ? ` · 另有 ${sum.no_doc_diffs} 条无单差异` : '' }}</div></div>
+      <div class="kpi clickable" :class="{ bad: sum.diff_docs }" @click="tab = 'diffs'"><div class="l">差异单据</div><div class="v">{{ sum.diff_docs }}</div><div class="s">需认领处理{{ sum.no_doc_diffs ? ` · 另有 ${sum.no_doc_diffs} 条无单差异` : '' }}</div></div>
+      <div class="kpi clickable" :class="sum.unposted_docs ? 'bad' : 'ok'" @click="tab = 'unposted'"><div class="l">待过账单据</div><div class="v">{{ sum.unposted_docs ?? 0 }}</div><div class="s">已过账 {{ sum.posted_docs ?? 0 }} 张 · 关账前须全部确认</div></div>
       <div class="kpi" :class="sum.diff_rate == null ? '' : sum.diff_rate < sum.target ? 'ok' : 'bad'"><div class="l">差异率</div><div class="v">{{ sum.diff_rate ?? '—' }}{{ sum.diff_rate != null ? '%' : '' }}</div><div class="s">目标 &lt; {{ sum.target }}%</div></div>
     </div>
-    <!-- 三级：差异 → 冲销 → 关账，按月末处理的先后排列 -->
+    <!-- 按月末处理先后排列：差异 → 冲销 → 待过账单据 → 已过账单据 → 月末关账 -->
     <el-tabs v-model="tab" class="page-tabs">
       <el-tab-pane label="对账差异" name="diffs">
         <div class="card">
@@ -50,12 +51,45 @@
       <el-tab-pane v-if="hasPerm('reversal:view')" label="冲销" name="reversals">
         <Reversals embedded />
       </el-tab-pane>
+      <el-tab-pane :label="`待过账单据${sum?.unposted_docs ? ` (${sum.unposted_docs})` : ''}`" name="unposted">
+        <ReconPostingPane
+          mode="pending"
+          v-model:period="postingPeriod"
+          :refresh-key="postingRefreshKey"
+          @changed="onPostingChanged"
+          @open-diffs="tab = 'diffs'"
+        />
+      </el-tab-pane>
+      <el-tab-pane :label="`已过账单据${sum?.posted_docs ? ` (${sum.posted_docs})` : ''}`" name="posted">
+        <ReconPostingPane
+          mode="posted"
+          v-model:period="postedPeriod"
+          :refresh-key="postingRefreshKey"
+          @changed="onPostingChanged"
+          @open-diffs="tab = 'diffs'"
+        />
+      </el-tab-pane>
       <el-tab-pane label="月末关账" name="close">
         <div class="card">
-          <h3>月份 <span class="muted">关账后该月不能再录单、不能冲销；有待复核的冲销时不能关账</span></h3>
+          <h3>月份 <span class="muted">关账前须当月及之前差异全平、无待复核冲销、且已审核单据全部确认过账；关账后该月单据与过账状态硬锁</span></h3>
           <el-table :data="periods" size="small">
             <el-table-column prop="period" label="月份" width="100" />
-            <el-table-column label="差额不为 0 的差异" width="160"><template #default="{ row }"><b :style="{ color: row.open_diffs ? '#c0392b' : '#1c7f47' }">{{ row.open_diffs }}</b></template></el-table-column>
+            <el-table-column label="差额不为 0 的差异" width="150"><template #default="{ row }"><b :style="{ color: row.open_diffs ? '#c0392b' : '#1c7f47' }">{{ row.open_diffs }}</b></template></el-table-column>
+            <el-table-column label="待过账单据" width="140">
+              <template #default="{ row }">
+                <el-button
+                  v-if="row.unposted_docs"
+                  size="small"
+                  link
+                  type="danger"
+                  @click="jumpUnposted(row.period)"
+                ><b>{{ row.unposted_docs }}</b> 张（去确认）</el-button>
+                <b v-else style="color: #1c7f47">0</b>
+              </template>
+            </el-table-column>
+            <el-table-column label="已过账单据" width="110">
+              <template #default="{ row }"><span class="muted">{{ row.posted_docs ?? 0 }}</span></template>
+            </el-table-column>
             <el-table-column label="状态"><template #default="{ row }">
               <el-tag v-if="row.closed" type="success" size="small">已关账 {{ row.closed_at }}</el-tag>
               <el-button v-else-if="hasPerm('recon:close')" size="small" type="primary" @click="close(row.period)">关账</el-button>
@@ -86,18 +120,24 @@
 </template>
 
 <script setup>
-import { reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { adminBypassesSod, hasPerm, store } from '../store'
 import { dictName, dictOptions } from '../utils'
 import { useRefresh } from '../useRefresh'
+import ReconPostingPane from '../components/recon/ReconPostingPane.vue'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
-const TABS = ['diffs', 'reversals', 'close']
-const tab = ref(TABS.includes(route.query.tab) && (route.query.tab !== 'reversals' || hasPerm('reversal:view')) ? route.query.tab : 'diffs')
+const TABS = ['diffs', 'reversals', 'unposted', 'posted', 'close']
+function pickTab(raw) {
+  return TABS.includes(raw) && (raw !== 'reversals' || hasPerm('reversal:view')) ? raw : 'diffs'
+}
+const tab = ref(pickTab(route.query.tab))
+watch(() => route.query.tab, v => { if (v) tab.value = pickTab(v) })
+
 const METHODS = { REVERSAL: '冲销', ADJUST: '调整单', BIND: '补登', ALLOC: '重新分摊' }
 const periods = ref([])
 const sum = ref(null)
@@ -106,15 +146,33 @@ const state = ref('')
 const dlg = ref(false)
 const cur = ref(null)
 const rf = reactive({ reason_code: '', method: 'BIND', ref: '', note: '' })
+const postingPeriod = ref('')
+const postedPeriod = ref('')
+const postingRefreshKey = ref(0)
+
 async function load() {
   periods.value = await api.get('/api/recon/periods')
   diffs.value = await api.get(`/api/recon/diffs?state=${state.value}`)
   sum.value = await api.get('/api/recon/summary')
+  postingRefreshKey.value += 1
+}
+async function onPostingChanged() {
+  periods.value = await api.get('/api/recon/periods')
+  sum.value = await api.get('/api/recon/summary')
+  postingRefreshKey.value += 1
+}
+function jumpUnposted(period) {
+  postingPeriod.value = period
+  tab.value = 'unposted'
 }
 async function run() { const r = await api.post('/api/recon/run'); ElMessage.success(`已核对 ${r.checked} 项，新增差异 ${r.opened}`); load() }
 async function claim(row) { await api.post(`/api/recon/diffs/${row.id}/claim`); load() }
 function openResolve(row) { cur.value = row; Object.assign(rf, { reason_code: '', method: 'BIND', ref: '', note: '' }); dlg.value = true }
 async function resolve() { await api.post(`/api/recon/diffs/${cur.value.id}/resolve`, rf); ElMessage.success('已平'); dlg.value = false; load() }
-async function close(p) { await ElMessageBox.confirm(`确认关闭 ${p}？关账后该月不能再录单、不能冲销。`); await api.post(`/api/recon/close/${p}`); ElMessage.success('已关账'); load() }
+async function close(p) { await ElMessageBox.confirm(`确认关闭 ${p}？关账后该月不能再录单、不能改过账状态、不能冲销。`); await api.post(`/api/recon/close/${p}`); ElMessage.success('已关账'); load() }
 useRefresh(load)
 </script>
+
+<style scoped>
+.kpi.clickable { cursor: pointer; }
+</style>

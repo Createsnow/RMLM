@@ -13,12 +13,16 @@ from .services.doc_sync import (
 from .services.erp import (
     auto_bind,
     bind,
+    bind_batch,
     finance_approve,
     import_docs_xlsx,
     save_doc,
+    set_erp_status,
     set_posted,
+    set_posted_batch,
     suggestions,
     unbind,
+    unbind_batch,
     warehouse_receive,
 )
 
@@ -28,6 +32,7 @@ __all__ = [
     "auto_due",
     "auto_settings",
     "bind",
+    "bind_batch",
     "fetch_one",
     "finance_approve",
     "import_docs_xlsx",
@@ -35,10 +40,13 @@ __all__ = [
     "quarter_sync",
     "save_auto_settings",
     "save_doc",
+    "set_erp_status",
     "set_posted",
+    "set_posted_batch",
     "status",
     "suggestions",
     "sync_docs",
     "unbind",
+    "unbind_batch",
     "warehouse_receive",
 ]

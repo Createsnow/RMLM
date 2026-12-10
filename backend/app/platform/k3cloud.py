@@ -280,7 +280,7 @@ def _num(v):
 def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
     """全查是一行一条明细：所有页取完后按单据号合并成单（ErpReader.fetch_docs 的格式）。
     数量取基本单位数量（中台物料单位就是金蝶基本单位）；成本价为 0 视为没有单价；项目号先取行上的项目编号，
-    没有再取表头项目编码；本系统「是否过账」由对账人员人工确认，拉取时默认 False 并原样保留金蝶单据状态/作废状态/单据类型/修改时间。"""
+    没有再取表头项目编码；只返回金蝶原始字段（单据状态/作废状态/单据类型/修改时间），不含本系统对账过账状态。"""
     docs: dict[str, dict] = {}
     for r in rows:
         no = _text(r.get("FBillNo"))
@@ -295,7 +295,6 @@ def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
             bill_type = _text(r.get("FBillTypeID.FName")) or None
             d = docs[no] = {
                 "no": no, "doc_type": doc_type, "doc_date": dt.date() if dt else None,
-                "posted": False,
                 "erp_doc_status": status,
                 "erp_cancel_status": cancel,
                 "erp_bill_type": bill_type,

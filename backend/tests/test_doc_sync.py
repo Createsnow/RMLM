@@ -30,7 +30,7 @@ class FakeDocReader:
 
 def _ll(no, remark, lines, erp_doc_status="C", erp_cancel_status="A",
         modified=datetime(2026, 11, 2, 9, 30), doc_date=None):
-    return {"no": no, "doc_type": "LL", "doc_date": doc_date or clock.today(), "posted": False,
+    return {"no": no, "doc_type": "LL", "doc_date": doc_date or clock.today(),
             "erp_doc_status": erp_doc_status, "erp_cancel_status": erp_cancel_status,
             "erp_bill_type": "研发测试其他出库单", "erp_modified_at": modified,
             "remark": remark, "ref_doc_no": None, "modified_at": modified,
@@ -180,8 +180,13 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
     with dbmod.SessionLocal() as db:  # 让这张单据平账，好关 11 月
         ln = db.scalar(select(ErpLine).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpDoc.no == "QTCK-0008"))
         ln.qty = 0
+        doc_id = ln.doc_id
         db.commit()
     clock.set_now(datetime(2026, 12, 2, 10, 0))
+    # 账虽已平，但未确认过账前不能关账
+    r_unposted = org.post("fin", "/api/recon/close/2026-11")
+    assert r_unposted.status_code == 400 and "未确认过账" in r_unposted.json()["detail"]
+    org.ok(org.post("keeper", f"/api/erp/docs/{doc_id}/posted?posted=true"))
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
     reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))

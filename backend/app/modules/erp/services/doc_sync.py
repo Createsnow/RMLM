@@ -143,7 +143,7 @@ def _filter_summary(jr: JobState | None) -> dict:
                     "field": "FDocumentStatus",
                     "label": "单据状态",
                     "value": "ALL",
-                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与对账与过账确认）",
+                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与对账并在「对账与关账」确认过账）",
                 },
                 {
                     "field": "FStockOrgId.FNumber",
@@ -206,12 +206,6 @@ def _filter_summary(jr: JobState | None) -> dict:
                     "label": "金蝶状态",
                     "options": ["Z", "A", "B", "C", "D"],
                     "display": "全部 / Z 暂存 / A 创建 / B 审核中 / C 已审核 / D 重新审核",
-                },
-                {
-                    "field": "posted",
-                    "label": "对账过账",
-                    "options": ["1", "0"],
-                    "display": "全部 / 1 已过账 / 0 未过账（由对账专员核对后手动确认）",
                 },
                 {
                     "field": "q",

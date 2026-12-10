@@ -73,7 +73,7 @@
         <el-descriptions-item label="位置">{{ l.location || '—' }}</el-descriptions-item>
         <el-descriptions-item label="预计归还日"><span :style="{ color: l.overdue ? '#c0392b' : '' }">{{ l.due_date }}{{ l.overdue ? '（已超期）' : '' }}</span></el-descriptions-item>
         <el-descriptions-item v-if="l.long_cycle_max" label="长周期最长期限">{{ l.long_cycle_max }}</el-descriptions-item>
-        <el-descriptions-item label="ERP 单据">{{ l.erp_doc_no ? `${l.erp_doc_no} 第 ${l.erp_line_no} 行${l.erp_approved === false ? '（金蝶未审核/已作废）' : ''}${l.erp_posted ? ' · 已过账' : ' · 未过账'}` : '—' }}</el-descriptions-item>
+        <el-descriptions-item label="ERP 单据">{{ l.erp_doc_no ? `${l.erp_doc_no} 第 ${l.erp_line_no} 行${l.erp_approved === false ? '（金蝶未审核/已作废）' : ''}${l.erp_posted ? ' · 对账已过账' : ''}` : '—' }}</el-descriptions-item>
         <el-descriptions-item label="申请">
           <router-link :to="`${p}/req/${l.requisition.id}`">{{ l.requisition.no }}</router-link> · {{ dictName('REASON', l.requisition.reason_code) }}
         </el-descriptions-item>

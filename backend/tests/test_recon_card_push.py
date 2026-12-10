@@ -450,7 +450,8 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
         from app.db.models import ErpDoc, ErpLine, Material
 
         mat = db.scalar(select(Material).where(Material.code == "M-CABLE"))
-        doc = ErpDoc(no="QTCK-TICK-ORDER", doc_type="LL", doc_date=datetime(2026, 11, 11).date(), posted=True)
+        doc = ErpDoc(no="QTCK-TICK-ORDER", doc_type="LL", doc_date=datetime(2026, 11, 11).date(),
+                     erp_doc_status="C", erp_cancel_status="A")
         doc.lines.append(ErpLine(line_no=1, material_id=mat.id, qty=12))
         db.add(doc)
         db.commit()
