@@ -34,7 +34,9 @@
       show-icon
       :closable="false"
       style="margin-bottom: 12px"
-      :title="`领料专员 ${r.issue_claimed_by} 已接单开单中（${r.issue_claimed_at || ''}），当前已锁定修改与删除；如需改单请联系专员释放接单或退单。`"
+      :title="isAdmin()
+        ? `领料专员 ${r.issue_claimed_by} 已接单开单中（${r.issue_claimed_at || ''}）；作为系统管理员，您可直接释放接单、修改或删除该未开单申请。`
+        : `领料专员 ${r.issue_claimed_by} 已接单开单中（${r.issue_claimed_at || ''}），当前已锁定修改与删除；如需改单请联系专员释放接单或退单。`"
     />
 
     <div class="card">
@@ -194,6 +196,7 @@ import {
   unbindErpLine
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
+import { isAdmin } from '../store'
 import { closeTab } from '../tabs'
 import { REQ_STATUS, copyText, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'

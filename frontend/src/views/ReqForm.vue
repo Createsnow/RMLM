@@ -1,12 +1,18 @@
 <template>
   <div>
     <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">提交后推送给直属上级 / 审核岗审核；审核通过后领料专员才能在金蝶开单</span></div>
-    <el-alert v-if="store.user?.frozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
-              title="您因超期未处理已被冻结新领用，请先处理超期物料并联系直属上级解冻。" />
+    <el-alert v-if="targetFrozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
+              :title="frozenTip" />
     <el-alert v-if="copiedFrom" type="info" :closable="false" show-icon style="margin-bottom: 12px"
               :title="`已从申请 ${copiedFrom} 复制内容，请核对物料数量、项目与预计归还日后提交。`" />
     <div class="card">
-      <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="store.user?.frozen">
+      <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="targetFrozen && !canProxy">
+        <el-form-item v-if="canProxy" label="使用人（留空为本人，可代他人提交申请）">
+          <RemoteSelect v-model="f.user_id" kind="user" placeholder="默认当前登录账号；输入姓名/账号可代他人提交" @picked="u => (applicant = u)" />
+          <div v-if="f.user_id && f.user_id !== store.user?.id" class="muted" style="margin-top: 4px">
+            代申请将按「代录」留痕并自动通知使用人本人。
+          </div>
+        </el-form-item>
         <el-row :gutter="14">
           <el-col :md="10" :xs="24">
             <el-form-item label="项目（只能从 ERP 项目档案选择）" prop="project_id" required>
@@ -61,7 +67,7 @@
           </div>
           <el-button size="small" @click="addItem"><el-icon><Plus /></el-icon>添加物料</el-button>
         </el-form-item>
-        <el-button type="primary" size="large" :loading="saving" @click="submit">提交申请</el-button>
+        <el-button type="primary" size="large" :loading="saving" :disabled="targetFrozen" @click="submit">提交申请</el-button>
       </el-form>
     </div>
   </div>
@@ -83,13 +89,16 @@ const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
 const formRef = ref(null)
 const project = ref(null)
+const applicant = ref(null)
 const projectEmpty = ref(false)
 const copiedFrom = ref('')
 const saving = ref(false)
+const canProxy = computed(() => hasPerm('proxy:operate'))
 let seq = 1
 const nextKey = () => ++seq
 
 const f = reactive({
+  user_id: null,
   project_id: null,
   customer_code: '',
   reason_code: 'R01',
@@ -99,6 +108,16 @@ const f = reactive({
   long_cycle_months: 6,
   items: [{ _key: 1, material_id: null, qty: 1, m: null }]
 })
+
+const targetFrozen = computed(() => {
+  if (!f.user_id || f.user_id === store.user?.id) return !!store.user?.frozen
+  return !!applicant.value?.frozen
+})
+const frozenTip = computed(() => (
+  f.user_id && f.user_id !== store.user?.id
+    ? `所选使用人（${applicant.value?.name || ''}）因超期未处理已被冻结新领用，请先在「我的团队」解冻后再提交。`
+    : '您因超期未处理已被冻结新领用，请先处理超期物料并联系直属上级解冻。'
+))
 
 function addItem() {
   f.items.push({ _key: nextKey(), material_id: null, qty: 1, m: null })
@@ -175,6 +194,7 @@ async function submit() {
   try {
     const body = {
       ...f,
+      user_id: f.user_id || null,
       customer_code: (f.customer_code || '').trim() || null,
       items: f.items.filter(i => i.material_id).map(i => ({ material_id: i.material_id, qty: i.qty }))
     }

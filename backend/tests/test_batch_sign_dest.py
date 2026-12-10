@@ -70,7 +70,7 @@ def test_batch_sign_is_all_or_nothing(org, ref):
     ids4 = [org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": it["id"], "erp_line_id": ln["id"]}))["id"]
             for it, ln in zip(r4["items"], d4["lines"])]
     r = _batch(org, "a1", ids4)
-    assert r.status_code == 400 and "过账" in r.json()["detail"]
+    assert r.status_code == 400 and "审核" in r.json()["detail"]
     # 没拍照不能签
     r = org.post("a1", "/api/lines/batch-sign", {"line_ids": [ids[0], ids3[0]], "photos": []})
     assert r.status_code == 400

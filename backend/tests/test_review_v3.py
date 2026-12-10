@@ -148,7 +148,7 @@ def test_qconfirm_requires_balance_and_lapse_skips_cleared_lines(org, ref):
 def test_warehouse_cannot_receive_unposted_doc(org, ref):
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], posted=False)
     r = org.post("keeper", f"/api/erp/docs/{tl['id']}/receive")
-    assert r.status_code == 400 and "过账" in r.json()["detail"]
+    assert r.status_code == 400 and "审核" in r.json()["detail"]
 
 
 # ------------------------------------------------------------------ 二 17：代登率、字典使用率排除已冲销事件

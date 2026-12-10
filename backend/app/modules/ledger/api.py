@@ -41,6 +41,7 @@ from .services.lineops import (
     transfer_cancel,
     transfer_decide,
     transfer_request,
+    unlock_line,
 )
 
 __all__ = [
@@ -86,4 +87,5 @@ __all__ = [
     "transfer_cancel",
     "transfer_decide",
     "transfer_request",
+    "unlock_line",
 ]

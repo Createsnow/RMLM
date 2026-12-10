@@ -73,7 +73,7 @@ def test_unposted_doc_cannot_be_allocated(org, ref):
     ev = _event(org, l1["id"], "RETURN")
     t1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}], posted=False)
     r = org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev["id"]]})
-    assert r.status_code == 400 and "过账" in r.json()["detail"]
+    assert r.status_code == 400 and "审核" in r.json()["detail"]
     assert org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["status"] == "S6"
     org.ok(org.post("keeper", f"/api/erp/docs/{t1['id']}/posted?posted=true"))
     org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev["id"]]}))

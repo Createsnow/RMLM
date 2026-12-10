@@ -63,6 +63,7 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
         "location_text": line.location_text, "out_dest": out, "due_date": s(line.due_date),
         "long_cycle_max": s(line.long_cycle_max), "signed": line.signed, "status": st,
         "status_name": ledger.STATUS_NAMES[st], "flags": flags, "overdue": st == "S5", "locked": line.locked,
+        "lock_reason": line.lock_reason,
         "consumed": s(c.consumed), "loss": s(c.loss), "split_out": s(c.split_out), "returned": s(c.returned),
         "scrapped": s(c.scrapped), "balance": s(c.balance),
         "balance_amount": str((max(c.balance, D(0)) * price).quantize(Decimal("0.01"))),
@@ -75,6 +76,9 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
         if root and root.erp_line_id:
             ln = db.get(ErpLine, root.erp_line_id)
             d["erp_doc_no"], d["erp_line_no"], d["erp_posted"] = ln.doc.no, ln.line_no, ln.doc.posted
+            d["erp_approved"] = ln.doc.erp_approved
+            d["erp_doc_status"] = ln.doc.erp_doc_status
+            d["erp_cancel_status"] = ln.doc.erp_cancel_status
     if not full:
         return d
     d["requisition"] = {
@@ -148,5 +152,6 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
         "due_change": can and active,
         "reversal": has_perm(viewer, "reversal:request"),
         "unbind": bool(line.level == 1 and not line.signed and not line.voided and not c.events and has_perm(viewer, "issue:unbind")),
+        "unlock": bool(line.locked and not line.voided and is_admin(viewer)),
     }
     return d

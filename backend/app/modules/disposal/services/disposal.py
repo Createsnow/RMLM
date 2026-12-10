@@ -61,9 +61,9 @@ def allocate(db: Session, op: User, doc: ErpDoc, event_ids: list[int], kind: str
     expected = {"RET": ("TL", "RETURN"), "SCRAP": ("BF", "SCRAP")}[kind]
     if doc.doc_type != expected[0]:
         raise BizError("单据类型与分摊类型不一致")
-    if not doc.posted:
-        # 蓝图：未挂 ERP 单据的行不得结案——未过账的单据在金蝶里还不算数，不能拿来核销
-        raise BizError(f"单据 {doc.no} 在金蝶尚未过账，过账后才能分摊核销")
+    if not doc.erp_approved:
+        # 蓝图：未挂已审核 ERP 单据的行不得结案——金蝶尚未审核或已作废的单据不能拿来核销
+        raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后才能分摊核销")
     events = [db.get(Event, i) for i in event_ids]
     rev = _reversed_ids(db)
     if not events or any(e is None or e.etype != expected[1] or e.status != "EFFECTIVE" or e.id in rev

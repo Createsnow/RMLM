@@ -259,11 +259,11 @@ def can_manage(op: User, req: Requisition) -> bool:
 
 
 def can_edit(db: Session, op: User, req: Requisition) -> bool:
-    return can_manage(op, req) and not has_lines(db, req) and not req.issue_claimed_by
+    return can_manage(op, req) and not has_lines(db, req) and (not req.issue_claimed_by or is_admin(op))
 
 
 def can_delete(db: Session, op: User, req: Requisition) -> bool:
-    return can_manage(op, req) and not has_lines(db, req) and not req.issue_claimed_by
+    return can_manage(op, req) and not has_lines(db, req) and (not req.issue_claimed_by or is_admin(op))
 
 
 def can_claim_issue(db: Session, op: User, req: Requisition) -> bool:
@@ -353,8 +353,9 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
         raise forbid("无权修改该申请")
     if has_lines(db, req):
         raise BizError("该申请已生成领用行（已开单），不能修改")
-    if req.issue_claimed_by:
-        claimer = db.get(User, req.issue_claimed_by)
+    prev_claimer_id = req.issue_claimed_by
+    if prev_claimer_id and not is_admin(op):
+        claimer = db.get(User, prev_claimer_id)
         raise BizError(
             f"该申请已由领料专员 {claimer.name if claimer else ''} 接单开单中，如需修改请先联系其释放接单或退单"
         )
@@ -407,7 +408,11 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
         _push_approval(db, req, approver.id)
         if op.id != req.user_id:
             notify(db, req.user_id, f"{op.name} 修改并重新提交了领料申请 {req.no}", "req", req.id)
+        if prev_claimer_id and prev_claimer_id != op.id:
+            notify(db, prev_claimer_id, f"{op.name} 修改并重提了您接单中的领料申请 {req.no}，已自动释放接单", "req", req.id)
     else:
+        req.issue_claimed_by = None
+        req.issue_claimed_at = None
         add_log(db, req, "EDIT", op, note="修改待审核申请内容", snapshot=snap)
         if approver.id != prev_approver_id:
             close_todos(db, "req", req.id, ("APPROVE",))
@@ -433,20 +438,24 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
 
 
 def delete(db: Session, op: User, req: Requisition) -> None:
-    """删除未开单且未被接单锁定的领料申请，并清理关联待办、通知与流转记录。"""
+    """删除未开单的领料申请（普通用户需未被接单锁定；系统管理员可直接删除并通知原接单人），并清理关联待办、通知与流转记录。"""
     if not can_manage(op, req):
         raise forbid("无权删除该申请")
     if has_lines(db, req):
         raise BizError("该申请已生成领用行（已开单），不能删除")
-    if req.issue_claimed_by:
-        claimer = db.get(User, req.issue_claimed_by)
+    prev_claimer_id = req.issue_claimed_by
+    if prev_claimer_id and not is_admin(op):
+        claimer = db.get(User, prev_claimer_id)
         raise BizError(
             f"该申请已由领料专员 {claimer.name if claimer else ''} 接单开单中，如需删除请先联系其释放接单或退单"
         )
+    req_no = req.no
     close_todos(db, "req", req.id)
     purge_todos(db, "req", req.id)
     db.delete(req)
     db.flush()
+    if prev_claimer_id and prev_claimer_id != op.id:
+        notify(db, prev_claimer_id, f"{op.name} 已删除您接单中的领料申请 {req_no}")
 
 
 def can_cancel(db: Session, op: User, req: Requisition) -> bool:

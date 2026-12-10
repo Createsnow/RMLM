@@ -33,18 +33,34 @@ class ErpDocIn(BaseModel):
     no: str
     doc_type: str
     doc_date: date
-    posted: bool = True
+    posted: bool = False
+    erp_doc_status: str | None = None
+    erp_cancel_status: str | None = None
+    erp_bill_type: str | None = None
     remark: str | None = None
     ref_doc_no: str | None = None
     lines: list[ErpLineIn]
 
 
 @router.get("/erp/docs")
-def list_docs(doc_type: str = "", q: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
+def list_docs(
+    doc_type: str = "",
+    q: str = "",
+    erp_doc_status: str = "",
+    posted: str = "",
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
     require_perm(user, "erp:view")
     stmt = select(ErpDoc).order_by(ErpDoc.id.desc()).limit(300)
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
+    if erp_doc_status:
+        stmt = stmt.where(ErpDoc.erp_doc_status == erp_doc_status.strip().upper())
+    if posted in ("1", "true", "True"):
+        stmt = stmt.where(ErpDoc.posted.is_(True))
+    elif posted in ("0", "false", "False"):
+        stmt = stmt.where(ErpDoc.posted.is_(False))
     if q:
         stmt = stmt.where(or_(ErpDoc.no.like(f"%{q}%"), ErpDoc.remark.like(f"%{q}%")))
     return [erp_doc_out(db, d) for d in db.scalars(stmt)]

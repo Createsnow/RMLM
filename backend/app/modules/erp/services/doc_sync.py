@@ -27,6 +27,7 @@ from ....core.config import settings
 from ....core.errors import BizError
 from ....db.models import ErpDoc, ErpLine, Material, SysSetting
 from ....platform.common import D, JobState, add_todo, close_todos, get_job, put_job, setting_set, users_with_role
+from ....platform.k3cloud import MIS_IN, MIS_OUT, doc_filter
 from ....platform.queries import period_closed
 from ...master import api as master_sync
 from ...master.api import make_reader
@@ -96,6 +97,133 @@ def _next_run(jr: JobState | None, auto: dict) -> datetime | None:
     return jr.last_run_at + timedelta(minutes=auto["interval"])
 
 
+def _next_sync_since(jr: JobState | None) -> tuple[str, datetime | None]:
+    """计算下一次同步实际使用的 FModifyDate 下限，返回 (incremental|initial, since)。"""
+    if jr and jr.last_key:
+        try:
+            return "incremental", datetime.fromisoformat(jr.last_key) - OVERLAP
+        except ValueError:
+            pass
+    try:
+        return "initial", start_since()
+    except BizError:
+        return "initial", None
+
+
+def _filter_summary(jr: JobState | None) -> dict:
+    """汇总当前 ERP 单据筛选字段及生效值（供 ERP 单据页实时展示）。"""
+    mode, next_since = _next_sync_since(jr)
+    use_org = settings.k3_use_org
+    bill_types = list(settings.k3_ll_bill_types)
+    next_since_str = next_since.isoformat(sep=" ", timespec="seconds") if next_since else None
+    start_date_str = _start_date_text()
+    if settings.k3_sync_start_date:
+        start_rule = f"固定起始日期 K3_SYNC_START_DATE={settings.k3_sync_start_date}"
+    else:
+        start_rule = f"近 {max(settings.k3_sync_start_months, 0)} 个月（K3_SYNC_START_MONTHS={settings.k3_sync_start_months}，{start_date_str or '—'} 起）"
+
+    if mode == "incremental" and jr and jr.last_key and next_since_str:
+        modify_desc = f">= {next_since_str}（增量水位 {jr.last_key} 回退 10 分钟；全量按 {start_rule}）"
+    else:
+        modify_desc = f">= {next_since_str or '—'}（首次/全量：{start_rule}）"
+
+    return {
+        "k3_batch": {
+            "form_id": MIS_OUT,
+            "form_name": "其他出库单",
+            "doc_type": "LL",
+            "fields": [
+                {
+                    "field": "FormId",
+                    "label": "金蝶表单",
+                    "value": MIS_OUT,
+                    "display": f"{MIS_OUT}（其他出库单 → 映射为领料出库单 LL）",
+                },
+                {
+                    "field": "FDocumentStatus",
+                    "label": "单据状态",
+                    "value": "ALL",
+                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与对账与过账确认）",
+                },
+                {
+                    "field": "FStockOrgId.FNumber",
+                    "label": "库存组织",
+                    "value": use_org or None,
+                    "display": f"{use_org}（来自 K3_USE_ORG）" if use_org else "不限组织（K3_USE_ORG 为空）",
+                },
+                {
+                    "field": "FBillTypeID.FName / FBillTypeID.FNumber",
+                    "label": "单据类型",
+                    "value": bill_types,
+                    "display": "、".join(bill_types) if bill_types else "未配置（K3_LL_BILL_TYPES 为空，无法自动拉取）",
+                },
+                {
+                    "field": "FModifyDate",
+                    "label": "修改日期",
+                    "value": next_since_str,
+                    "mode": mode,
+                    "display": modify_desc,
+                },
+            ],
+            "filter_string": doc_filter(use_org, bill_types, next_since),
+        },
+        "k3_fetch_one": {
+            "forms": [MIS_IN, MIS_OUT],
+            "doc_types": ["TL", "BF"],
+            "fields": [
+                {
+                    "field": "FormId",
+                    "label": "金蝶表单",
+                    "value": [MIS_IN, MIS_OUT],
+                    "display": f"QTRK 开头查 {MIS_IN}（其他入库单）；QTCK 开头查 {MIS_OUT}（其他出库单）；其余依次查两表",
+                },
+                {
+                    "field": "FStockOrgId.FNumber",
+                    "label": "库存组织",
+                    "value": use_org or None,
+                    "display": f"{use_org}（来自 K3_USE_ORG）" if use_org else "不限组织",
+                },
+                {
+                    "field": "FBillNo",
+                    "label": "单据编号",
+                    "value": "精确匹配输入单号",
+                    "display": "按单号精确匹配（不限单据状态、单据类型与修改日期）",
+                },
+            ],
+        },
+        "page_query": {
+            "limit": 300,
+            "order": "id DESC",
+            "fields": [
+                {
+                    "field": "doc_type",
+                    "label": "单据类型",
+                    "options": ["LL", "AB", "TL", "BF", "TZ"],
+                    "display": "全部 / LL 领料出库单 / AB A 转 B 单 / TL 退料入库单 / BF 报废出库单 / TZ 调整单",
+                },
+                {
+                    "field": "erp_doc_status",
+                    "label": "金蝶状态",
+                    "options": ["Z", "A", "B", "C", "D"],
+                    "display": "全部 / Z 暂存 / A 创建 / B 审核中 / C 已审核 / D 重新审核",
+                },
+                {
+                    "field": "posted",
+                    "label": "对账过账",
+                    "options": ["1", "0"],
+                    "display": "全部 / 1 已过账 / 0 未过账（由对账专员核对后手动确认）",
+                },
+                {
+                    "field": "q",
+                    "label": "关键字",
+                    "targets": ["no", "remark"],
+                    "display": "模糊匹配单据号（no）或备注（remark）",
+                },
+            ],
+        },
+    }
+
+
 def status(db: Session) -> dict:
     jr = get_job(db, JOB)
     auto = auto_settings(db)
@@ -109,6 +237,7 @@ def status(db: Session) -> dict:
         "auto": {**auto, "options": list(INTERVALS),
                  "next_run_at": nxt.isoformat(sep=" ", timespec="minutes") if nxt else None},
         "start_date": _start_date_text(),
+        "filters": _filter_summary(jr),
     }
 
 
@@ -134,14 +263,41 @@ def _dec(v):
     return D(v) if v not in (None, "") else None
 
 
+def _norm_dt(v) -> datetime | None:
+    if isinstance(v, str) and v.strip():
+        try:
+            return datetime.fromisoformat(v.strip()).replace(microsecond=0)
+        except ValueError:
+            return None
+    if isinstance(v, datetime):
+        return v.replace(microsecond=0)
+    return None
+
+
 def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
-    """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。"""
+    """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。
+    绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注与明细行。"""
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
     have = {ln.line_no: ln for ln in doc.lines}
+    was_approved = doc.erp_approved
     changes: list[tuple] = []
-    posted = bool(row.get("posted"))
-    if posted != doc.posted:
-        changes.append(("posted", posted))
+    if "erp_doc_status" in row:
+        new_st = (str(row.get("erp_doc_status") or "").strip().upper()) or None
+        if new_st != doc.erp_doc_status:
+            changes.append(("erp_doc_status", new_st))
+    if "erp_cancel_status" in row:
+        new_cancel = (str(row.get("erp_cancel_status") or "").strip().upper()) or None
+        if new_cancel != doc.erp_cancel_status:
+            changes.append(("erp_cancel_status", new_cancel))
+    if "erp_bill_type" in row or "bill_type" in row:
+        new_bt = (str(row.get("erp_bill_type") or row.get("bill_type") or "").strip()) or None
+        if new_bt != doc.erp_bill_type:
+            changes.append(("erp_bill_type", new_bt))
+    if "erp_modified_at" in row or "modified_at" in row:
+        raw_mod = row.get("erp_modified_at") if "erp_modified_at" in row else row.get("modified_at")
+        new_mod = _norm_dt(raw_mod)
+        if new_mod != _norm_dt(doc.erp_modified_at):
+            changes.append(("erp_modified_at", new_mod))
     remark = row.get("remark")
     if (remark or None) != (doc.remark or None):
         changes.append(("remark", remark))
@@ -165,15 +321,14 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
     if period_closed(db, doc.doc_date):
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，请开具调整单")
     for c in changes:
-        if c[0] == "posted":
-            doc.posted = c[1]
-            if not c[1]:
-                # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
-                for u in users_with_role(db, "KEEPER"):
-                    add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
-                             "erpdoc", doc.id, due_hours=48, dedupe=True)
-            else:
-                close_todos(db, "erpdoc", doc.id, ("ERP_UNPOSTED",))
+        if c[0] == "erp_doc_status":
+            doc.erp_doc_status = c[1]
+        elif c[0] == "erp_cancel_status":
+            doc.erp_cancel_status = c[1]
+        elif c[0] == "erp_bill_type":
+            doc.erp_bill_type = c[1]
+        elif c[0] == "erp_modified_at":
+            doc.erp_modified_at = c[1]
         elif c[0] == "remark":
             doc.remark = c[1]
         elif c[0] == "add":
@@ -185,6 +340,14 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
             if m.id != cur.material_id and erp.line_bound(db, cur.id):
                 raise BizError(f"第 {cur.line_no} 行已生成领用行，金蝶里不能再换物料，请领料专员核对")
             cur.material_id, cur.qty, cur.unit_price, cur.project_code = m.id, qty, price, proj
+    now_approved = doc.erp_approved
+    if was_approved and not now_approved:
+        # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
+        for u in users_with_role(db, "KEEPER"):
+            add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
+                     "erpdoc", doc.id, due_hours=48, dedupe=True)
+    elif now_approved:
+        close_todos(db, "erpdoc", doc.id, ("ERP_UNPOSTED",))
     db.flush()
     erp.after_doc_change(db, doc)
     return True
@@ -334,7 +497,7 @@ def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
         if own and hasattr(reader, "close"):
             reader.close()
     if row is None:
-        raise BizError(f"金蝶里查不到单据 {no}（只取库存组织 {settings.k3_use_org} 已审核或重新审核的单据）")
+        raise BizError(f"金蝶里查不到单据 {no}（库存组织 {settings.k3_use_org or '不限'}）")
     if not row.get("lines"):
         raise BizError(f"金蝶单据 {no} 没有明细")
     data = {**row, "no": no, "doc_type": doc_type}

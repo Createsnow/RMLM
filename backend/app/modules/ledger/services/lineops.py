@@ -51,6 +51,7 @@ def etype_name(t: str) -> str:
         "MOVE": "更新位置", "TRANSFER_REQ": "发起转交", "TRANSFER_OK": "转交确认", "TRANSFER_REJ": "转交拒绝",
         "RETURN": "退库", "SCRAP": "报废", "REVERSAL": "冲销", "QCONFIRM": "季度在用确认",
         "RENEW": "续期申请", "DUE_CHANGE": "改归还日申请", "CONCLUSION": "回填实验结论",
+        "UNLOCK": "管理员解锁",
     }.get(t, t)
 
 
@@ -80,8 +81,8 @@ def _sign_precheck(db: Session, line: LedgerLine, op: User) -> ErpLine | None:
     if op.id != line.holder_id and not is_admin(op):
         raise forbid("签收必须由使用人本人操作，不允许代录")
     erp = db.get(ErpLine, line.erp_line_id) if line.erp_line_id else None
-    if not erp or not erp.doc.posted:
-        raise BizError("ERP 单据尚未过账，不能签收")
+    if not erp or not erp.doc.erp_approved:
+        raise BizError("金蝶单据尚未审核或已作废，审核生效后才能签收")
     return erp
 
 
@@ -188,7 +189,7 @@ def batch_sign(db: Session, line_ids: list[int], op: User, photos: list[int], co
         erps[l.id] = _sign_precheck(db, l, op)
     docs = {e.doc.no for e in erps.values() if e is not None}
     if len(docs) != 1 or any(e is None for e in erps.values()):
-        raise BizError("整单签收只能签同一张已过账 ERP 单据上的行")
+        raise BizError("整单签收只能签同一张已审核 ERP 单据上的行")
     doc_no = docs.pop()
     _require_photos(photos, "签收")
     assigned: dict[int, list] = {l.id: [] for l in lines}
@@ -793,6 +794,38 @@ def reversal_decide(db: Session, rev: Event, op: User, approve: bool, note: str 
             notify(db, line.holder_id, f"{line.code} 已通过冲销修正结存（{rev.reason}），解除锁定", "line", line.id)
     notify(db, rev.operator_id, f"冲销已{'通过' if approve else '驳回'}：{line.code}", "line", line.id)
     return rev
+
+
+def unlock_line(db: Session, line: LedgerLine, op: User, reason: str) -> Event:
+    """系统管理员解锁结存异常锁定的领用行（须结存已在正常区间 [0, qty]，留痕并关闭 LOCKED_LINE 待办）。"""
+    if not is_admin(op):
+        raise forbid("仅系统管理员可解锁异常领用行")
+    db.refresh(line, with_for_update=True)
+    if line.voided:
+        raise BizError("该行已作废")
+    if not line.locked:
+        raise BizError("该领用行未锁定")
+    note = (reason or "").strip()
+    if not note:
+        raise BizError("请填写解锁原因")
+    c = ledger.load_one(db, line, lock=True)
+    if c.balance < 0 or c.balance > D(line.qty):
+        raise BizError(f"当前结存仍异常（{c.balance}，领用数量 {D(line.qty)}），请先通过冲销修正事件流水后再解锁")
+    prev_reason = line.lock_reason
+    line.locked, line.lock_reason = False, None
+    close_todos(db, "line", line.id, ("LOCKED_LINE",))
+    ev = _event(
+        db,
+        line,
+        "UNLOCK",
+        op,
+        is_proxy=False,
+        reason=note,
+        extra={"prev_lock_reason": prev_reason} if prev_reason else None,
+    )
+    if line.holder_id != op.id:
+        notify(db, line.holder_id, f"{op.name} 已解锁领用行 {line.code}（{note}）", "line", line.id)
+    return ev
 
 
 register_manager_changed_hook(reassign_user_requests)

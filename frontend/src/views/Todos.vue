@@ -1,11 +1,23 @@
 <template>
   <div>
     <div class="page-head">
-      <h2 v-if="!mobile">我的待办</h2>
+      <h2 v-if="!mobile">{{ scope === 'all' ? '全员待办' : '我的待办' }}</h2>
+      <el-radio-group v-if="isAdmin()" v-model="scope" size="small" @change="onScopeChange">
+        <el-radio-button value="mine">我的待办</el-radio-button>
+        <el-radio-button value="all">全员待办</el-radio-button>
+      </el-radio-group>
       <el-radio-group v-model="state" size="small" @change="load">
         <el-radio-button value="OPEN">未完成</el-radio-button>
         <el-radio-button value="DONE">已完成</el-radio-button>
       </el-radio-group>
+      <RemoteSelect
+        v-if="isAdmin() && scope === 'all'"
+        v-model="filterUserId"
+        kind="user"
+        placeholder="按人员筛选（全部）"
+        style="width: 190px"
+        @update:model-value="load"
+      />
     </div>
     <!-- 按类型筛选：一眼看出各类事项有几件 -->
     <div v-if="kinds.length > 1 || kind" class="kinds">
@@ -23,27 +35,37 @@
     <div class="card" style="padding: 0">
       <div v-for="t in rows" :key="t.id" class="todo" @click="go(t)">
         <el-tag size="small" :type="t.is_notice ? 'info' : t.level > 1 ? 'danger' : 'primary'">{{ t.level > 1 ? `${t.level} 级` : '' }}{{ TODO_KINDS[t.kind] || t.kind }}</el-tag>
+        <el-tag v-if="scope === 'all' && t.user_name" size="small" type="info" effect="plain">{{ t.user_name }}</el-tag>
         <div class="tt">
           <div>{{ t.title }}</div>
           <div class="muted">{{ t.created_at }}<span v-if="t.due_at" :style="{ color: t.overdue ? '#c0392b' : '' }"> · 期限 {{ t.due_at }}</span></div>
         </div>
         <el-button v-if="t.is_notice && t.state === 'OPEN'" size="small" text @click.stop="read(t)">已读</el-button>
-        <el-tag
-          v-else-if="!t.is_notice && t.wecom_todo_id"
-          size="small"
-          type="success"
-          effect="plain"
-          :style="inWx ? 'cursor: pointer' : ''"
-          @click.stop="inWx && openWeComTodo(t)"
-        >企微待办</el-tag>
-        <el-button
-          v-else-if="!t.is_notice && t.state === 'OPEN' && wxTodoReady"
-          size="small"
-          type="primary"
-          plain
-          :loading="pushingId === t.id"
-          @click.stop="pushToWeCom(t)"
-        >推到企微待办</el-button>
+        <template v-else-if="!t.is_notice">
+          <el-tag
+            v-if="t.wecom_todo_id"
+            size="small"
+            type="success"
+            effect="plain"
+            :style="inWx ? 'cursor: pointer' : ''"
+            @click.stop="inWx && openWeComTodo(t)"
+          >企微待办</el-tag>
+          <el-button
+            v-else-if="t.state === 'OPEN' && wxTodoReady"
+            size="small"
+            type="primary"
+            plain
+            :loading="pushingId === t.id"
+            @click.stop="pushToWeCom(t)"
+          >推到企微待办</el-button>
+          <el-button
+            v-if="t.state === 'OPEN' && isAdmin()"
+            size="small"
+            text
+            type="danger"
+            @click.stop="forceClose(t)"
+          >关闭</el-button>
+        </template>
       </div>
       <el-empty v-if="!rows.length" description="暂无" />
     </div>
@@ -53,9 +75,10 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { store } from '../store'
+import RemoteSelect from '../components/RemoteSelect.vue'
+import { isAdmin, store } from '../store'
 import { TODO_KINDS, todoLink } from '../utils'
 import { useRefresh } from '../useRefresh'
 import { createWeComTodoDraft, inWeCom, isWeComEnabled, viewWeComTodo } from '../wecom'
@@ -63,6 +86,8 @@ import { createWeComTodoDraft, inWeCom, isWeComEnabled, viewWeComTodo } from '..
 const route = useRoute()
 const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
+const scope = ref(isAdmin() && route.query.scope === 'all' ? 'all' : 'mine')
+const filterUserId = ref(null)
 const state = ref('OPEN')
 const all = ref([])
 const kind = ref(typeof route.query.kind === 'string' ? route.query.kind : '')
@@ -77,11 +102,30 @@ const kinds = computed(() => {
 const rows = computed(() => kind.value ? all.value.filter(t => t.kind === kind.value) : all.value)
 const transferId = computed(() => route.query.transfer)
 
+function onScopeChange() {
+  if (scope.value !== 'all') filterUserId.value = null
+  load()
+}
 async function load() {
-  all.value = await api.get(`/api/todos?state=${state.value}`)
+  const params = new URLSearchParams({ state: state.value, scope: scope.value })
+  if (scope.value === 'all' && filterUserId.value) params.set('user_id', String(filterUserId.value))
+  all.value = await api.get(`/api/todos?${params.toString()}`)
   store.counts = await api.get('/api/todos/count')
 }
 async function read(t) { await api.post(`/api/todos/${t.id}/read`); load() }
+async function forceClose(t) {
+  const who = t.user_name ? `（归属：${t.user_name}）` : ''
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员直接关闭待办「${t.title}」${who}？如已绑定企微待办也将同步销项。`,
+      '关闭待办',
+      { type: 'warning', confirmButtonText: '确认关闭' }
+    )
+  } catch { return }
+  await api.post(`/api/todos/${t.id}/close`)
+  ElMessage.success('已关闭')
+  load()
+}
 async function pushToWeCom(t) {
   pushingId.value = t.id
   try {
@@ -105,7 +149,7 @@ function openWeComTodo(t) {
 }
 function go(t) {
   const link = todoLink(t, mobile.value)
-  if (t.is_notice && t.state === 'OPEN') api.post(`/api/todos/${t.id}/read`)
+  if (t.is_notice && t.state === 'OPEN' && (!t.user_id || t.user_id === store.user?.id)) api.post(`/api/todos/${t.id}/read`)
   if (link) router.push(link)
 }
 async function decideTransfer(accept) {

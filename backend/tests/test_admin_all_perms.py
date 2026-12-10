@@ -313,3 +313,180 @@ def test_admin_modify_disable_delete_other_accounts(org, ref):
     # 可删除其他管理员账号，删除不存在账号返回 404
     assert org.ok(org.c.delete(f"/api/users/{admin2_id}", headers=org._h("admin"))) == {"ok": True}
     assert org.c.delete(f"/api/users/{admin2_id}", headers=org._h("admin")).status_code == 404
+
+
+def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, ref):
+    """系统管理员可绕过领料专员接单锁，直接修改、删除及批量删除未开单申请，并通知原接单专员；普通用户仍受接单锁拦截。"""
+    req = make_req(org, ref, who="a1")
+    rid = req["id"]
+    org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
+
+    # 普通申请人被接单锁拦截，系统管理员可直接编辑/删除
+    a1_view = org.ok(org.get("a1", f"/api/requisitions/{rid}"))
+    assert a1_view["can_edit"] is False and a1_view["can_delete"] is False
+    admin_view = org.ok(org.get("admin", f"/api/requisitions/{rid}"))
+    assert admin_view["can_edit"] is True and admin_view["can_delete"] is True
+
+    edit_body = {
+        "project_id": ref.project("PDJ001"),
+        "reason_code": "R02",
+        "remark": "管理员直接修正已接单申请",
+        "expected_return": (clock.today() + timedelta(days=20)).isoformat(),
+        "items": [{"material_id": ref.material("M-CABLE"), "qty": 6}],
+    }
+    assert org.put("a1", f"/api/requisitions/{rid}", edit_body).status_code == 400
+    updated = org.ok(org.put("admin", f"/api/requisitions/{rid}", edit_body))
+    assert updated["status"] == "PENDING" and updated["issue_claimed_by"] is None
+    keeper_notices = [t["title"] for t in org.ok(org.get("keeper", "/api/todos")) if t["is_notice"]]
+    assert any(req["no"] in title and "接单" in title for title in keeper_notices)
+
+    # 重新审批并接单后，管理员可直接单个删除并通知原接单专员
+    org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
+    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("a1")).status_code == 400
+    assert org.ok(org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin"))) == {"ok": True}
+    assert org.get("admin", f"/api/requisitions/{rid}").status_code == 404
+    keeper_notices_after = [t["title"] for t in org.ok(org.get("keeper", "/api/todos")) if t["is_notice"]]
+    assert any(req["no"] in title and "已删除" in title for title in keeper_notices_after)
+
+    # 批量删除：普通用户跳过接单中的申请，系统管理员可直接批量删除
+    req2 = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req2['id']}/issue-claim"))
+    r_a1_batch = org.ok(org.post("a1", "/api/requisitions/batch-delete", {"ids": [req2["id"]]}))
+    assert r_a1_batch["deleted"] == 0 and len(r_a1_batch["skipped"]) == 1
+    r_adm_batch = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [req2["id"]]}))
+    assert r_adm_batch["deleted"] == 1 and r_adm_batch["skipped"] == []
+
+
+def test_admin_proxy_requisition_and_delegate_for_others(org, ref):
+    """系统管理员可代任意在职人员提交领料申请与设置代理审核；非管理员不可代他人设置代理。"""
+    # 1. 管理员代 b1 提交领料申请
+    proxy_req = make_req(org, ref, who="admin", user_id=ref.user("b1"), remark="管理员代提交")
+    assert proxy_req["user_id"] == ref.user("b1") and proxy_req["created_by_id"] == ref.user("admin")
+    b1_notices = [t["title"] for t in org.ok(org.get("b1", "/api/todos")) if t["is_notice"]]
+    assert any(proxy_req["no"] in title for title in b1_notices)
+
+    # 2. 管理员代 lead_a 设置 keeper 为代理审核人（跨同级/上级限制）
+    span = {"start_at": "2026-11-01T00:00:00", "end_at": "2026-11-10T00:00:00"}
+    assert org.post("a1", "/api/delegates", {
+        "principal_id": ref.user("lead_a"), "agent_id": ref.user("lead_b"), **span,
+    }).status_code == 403
+    assert org.post("admin", "/api/delegates", {
+        "principal_id": ref.user("lead_a"), "agent_id": ref.user("lead_a"), **span,
+    }).status_code == 400
+
+    d = org.ok(org.post("admin", "/api/delegates", {
+        "principal_id": ref.user("lead_a"), "agent_id": ref.user("keeper"), **span,
+    }))
+    rows = org.ok(org.get("admin", "/api/delegates"))
+    rec = next(x for x in rows if x["id"] == d["id"])
+    assert rec["principal_id"] == ref.user("lead_a") and rec["agent_id"] == ref.user("keeper")
+    assert any("代 组长甲" in t["title"] for t in org.ok(org.get("keeper", "/api/todos")) if t["is_notice"])
+    assert any("为您设置代理审核人" in t["title"] for t in org.ok(org.get("lead_a", "/api/todos")) if t["is_notice"])
+
+    # 代理生效：keeper 可以代理身份审核 a1 的申请
+    req_a1 = make_req(org, ref, who="a1")
+    decided = org.ok(org.post("keeper", f"/api/requisitions/{req_a1['id']}/decide", {"approve": True}))
+    assert decided["status"] == "APPROVED" and decided["decided_as"] == "DELEGATE"
+
+
+def test_admin_unlock_locked_line(org, ref):
+    """系统管理员可解锁结存已恢复正常的锁定领用行；结存仍异常时拦截；非管理员无权解锁。"""
+    from app.db.models import Event, LedgerLine, Todo
+
+    line = issue(org, ref, who="a1", qty=10)
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {
+        "qty": 6, "dest": "D02", "photos": [org.photo("a1")],
+    }))
+    # 模拟并发超扣导致巡检锁行（结存 -2）
+    with dbmod.SessionLocal() as db:
+        bad_ev = Event(
+            line_id=line["id"], code=line["code"], etype="CONSUME", qty=6, dest="D02",
+            operator_id=ref.user("a1"), holder_id=ref.user("a1"),
+        )
+        db.add(bad_ev)
+        db.commit()
+    org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
+
+    a1_detail = org.ok(org.get("a1", f"/api/lines/{line['id']}"))
+    adm_detail = org.ok(org.get("admin", f"/api/lines/{line['id']}"))
+    assert a1_detail["locked"] is True and a1_detail["actions"]["unlock"] is False
+    assert adm_detail["locked"] is True and adm_detail["actions"]["unlock"] is True
+    assert adm_detail["lock_reason"] and "-2" in adm_detail["lock_reason"]
+
+    # 非管理员无权解锁；结存仍异常时管理员也不能盲解
+    assert org.post("a1", f"/api/lines/{line['id']}/unlock", {"reason": "尝试越权"}).status_code == 403
+    assert org.post("keeper", f"/api/lines/{line['id']}/unlock", {"reason": "尝试越权"}).status_code == 403
+    r_bad = org.post("admin", f"/api/lines/{line['id']}/unlock", {"reason": "强解"})
+    assert r_bad.status_code == 400 and "仍异常" in r_bad.json()["detail"]
+
+    # 模拟异常锁定行结存已正常（例如运维修复或人工锁定），管理员填原因解锁
+    line2 = issue(org, ref, who="a1", qty=10)
+    with dbmod.SessionLocal() as db:
+        ln2 = db.get(LedgerLine, line2["id"])
+        ln2.locked = True
+        ln2.lock_reason = "人工排查暂锁"
+        db.add(Todo(user_id=ref.user("admin"), kind="LOCKED_LINE", title=f"锁行：{ln2.code}",
+                    ref_type="line", ref_id=ln2.id))
+        db.commit()
+
+    assert org.post("admin", f"/api/lines/{line2['id']}/unlock", {"reason": "   "}).status_code == 400
+    unlocked = org.ok(org.post("admin", f"/api/lines/{line2['id']}/unlock", {"reason": "已核查结存无误"}))
+    assert unlocked["locked"] is False and unlocked["lock_reason"] is None
+    assert unlocked["actions"]["unlock"] is False
+    assert any(e["etype"] == "UNLOCK" and e["etype_name"] == "管理员解锁" for e in unlocked["events"])
+    assert not any(t["kind"] == "LOCKED_LINE" and t["ref_id"] == line2["id"]
+                   for t in org.ok(org.get("admin", "/api/todos")))
+    assert any("已解锁领用行" in t["title"] for t in org.ok(org.get("a1", "/api/todos")) if t["is_notice"])
+    # 解锁后可正常继续操作
+    org.ok(org.post("a1", f"/api/lines/{line2['id']}/consume", {
+        "qty": 2, "dest": "D02", "photos": [org.photo("a1")],
+    }))
+
+
+def test_admin_global_todos_read_and_force_close(org, ref, monkeypatch):
+    """系统管理员可查看全员/指定人员待办、将他人通知标为已读并强制关闭任意待办（含企微待办销项状态）；非管理员仍受限。"""
+    from app.core.config import settings
+    from app.db.models import Todo
+
+    req = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+
+    # 非管理员不可看全员/他人待办
+    assert org.get("a1", "/api/todos?scope=all").status_code == 403
+    assert org.get("lead_a", f"/api/todos?user_id={ref.user('keeper')}").status_code == 403
+
+    # 管理员可看全员待办并按人员筛选，返回 user_id 与 user_name
+    all_todos = org.ok(org.get("admin", "/api/todos?scope=all"))
+    assert any(t["user_id"] == ref.user("keeper") and t["kind"] == "ISSUE" and t["user_name"] == "领料员" for t in all_todos)
+    assert any(t["user_id"] == ref.user("a1") and t["is_notice"] and t["user_name"] == "组员甲一" for t in all_todos)
+    only_keeper = org.ok(org.get("admin", f"/api/todos?scope=all&user_id={ref.user('keeper')}"))
+    assert only_keeper and all(t["user_id"] == ref.user("keeper") for t in only_keeper)
+
+    a1_notice = next(t for t in all_todos if t["user_id"] == ref.user("a1") and t["is_notice"])
+    keeper_issue = next(t for t in all_todos if t["user_id"] == ref.user("keeper") and t["kind"] == "ISSUE")
+
+    # 非管理员不可操作他人通知或强制关闭待办
+    assert org.post("b1", f"/api/todos/{a1_notice['id']}/read").status_code == 403
+    assert org.post("keeper", f"/api/todos/{keeper_issue['id']}/close").status_code == 403
+
+    # 管理员可将他人通知标为已读
+    assert org.ok(org.post("admin", f"/api/todos/{a1_notice['id']}/read")) == {"ok": True}
+    assert all(t["id"] != a1_notice["id"] for t in org.ok(org.get("a1", "/api/todos")))
+
+    # 管理员可强制关闭任意待办，已绑定企微原生待办时自动置为 CLOSING 以便后台销项
+    monkeypatch.setattr(settings, "wecom_corp_id", "ww_test")
+    monkeypatch.setattr(settings, "wecom_agent_id", 1000001)
+    monkeypatch.setattr(settings, "wecom_secret", "sec_test")
+    with dbmod.SessionLocal() as db:
+        t_row = db.get(Todo, keeper_issue["id"])
+        t_row.wecom_todo_id = "wx_todo_force_close_1"
+        t_row.wecom_todo_state = "OPEN"
+        db.commit()
+    assert org.ok(org.post("admin", f"/api/todos/{keeper_issue['id']}/close")) == {"ok": True}
+    with dbmod.SessionLocal() as db:
+        t_row = db.get(Todo, keeper_issue["id"])
+        assert t_row.state == "DONE"
+        assert t_row.wecom_todo_state == "CLOSING"

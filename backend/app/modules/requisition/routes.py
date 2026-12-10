@@ -10,7 +10,7 @@ from ...api.deps import current_user, get_db, get_or_404
 from ...core import clock
 from ...core.errors import BizError, forbid
 from ...db.models import Delegate, Project, Requisition, User
-from ...platform.policies import admin_bypasses_sod, has_perm, require_perm, visible_user_ids
+from ...platform.policies import admin_bypasses_sod, has_perm, is_admin, require_perm, visible_user_ids
 from ...schemas import BatchIdsIn, DecideIn
 from .serializers import req_out
 from .services import requisition as reqsvc
@@ -117,7 +117,7 @@ def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user), db: 
         if reqsvc.has_lines(db, r):
             skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
             continue
-        if r.issue_claimed_by:
+        if r.issue_claimed_by and not is_admin(user):
             skipped.append({"id": r.id, "no": r.no, "reason": "领料专员已接单开单中"})
             continue
         reqsvc.delete(db, user, r)

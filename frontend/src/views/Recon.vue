@@ -7,7 +7,7 @@
       <el-button v-if="hasPerm('recon:run')" @click="run"><el-icon><Refresh /></el-icon>立即对账</el-button>
     </div>
     <div v-if="sum" class="kpis">
-      <div class="kpi g"><div class="l">已平单据</div><div class="v">{{ sum.balanced }}</div><div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已过账单据）</div></div>
+      <div class="kpi g"><div class="l">已平单据</div><div class="v">{{ sum.balanced }}</div><div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已审核单据）</div></div>
       <div class="kpi" :class="{ bad: sum.diff_docs }"><div class="l">差异单据</div><div class="v">{{ sum.diff_docs }}</div><div class="s">需认领处理{{ sum.no_doc_diffs ? ` · 另有 ${sum.no_doc_diffs} 条无单差异` : '' }}</div></div>
       <div class="kpi" :class="sum.diff_rate == null ? '' : sum.diff_rate < sum.target ? 'ok' : 'bad'"><div class="l">差异率</div><div class="v">{{ sum.diff_rate ?? '—' }}{{ sum.diff_rate != null ? '%' : '' }}</div><div class="s">目标 &lt; {{ sum.target }}%</div></div>
     </div>

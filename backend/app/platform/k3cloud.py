@@ -235,8 +235,18 @@ DOC_FIELDS = {
     MIS_IN: ("FBillNo", "FDate", "FDocumentStatus", "FCANCELSTATUS", "FNOTE", "FModifyDate", "FBillTypeID.FName",
              "FEntity_FEntryId", "FEntity_FSeq", "FMATERIALID.FNumber", "FBaseQty", "FPrice", "FProjectNo"),
 }
-# 已审核 C 算过账；重新审核 D（反审核后在改）也要拉回来，用来把中台镜像置为未过账
-DOC_STATUSES = ("C", "D")
+# 金蝶单据状态（FDocumentStatus）与作废状态（FCancelStatus）字典
+DOC_STATUS_NAMES = {
+    "Z": "暂存",
+    "A": "创建",
+    "B": "审核中",
+    "C": "已审核",
+    "D": "重新审核",
+}
+CANCEL_STATUS_NAMES = {
+    "A": "未作废",
+    "B": "已作废",
+}
 
 
 def _quote(v: str) -> str:
@@ -244,7 +254,9 @@ def _quote(v: str) -> str:
 
 
 def doc_filter(org: str, bill_types: list[str], since: datetime | None, bill_no: str = "") -> str:
-    parts = ["FDocumentStatus IN ('C','D')"]
+    """金蝶单据查询过滤条件：不限单据状态（暂存/创建/审核中/已审核/重新审核及作废均拉取），
+    以便中台可绑定任意状态的单据；对账与审核生效校验依据落库的 FDocumentStatus / FCancelStatus。"""
+    parts: list[str] = []
     if org:
         parts.append(f"FStockOrgId.FNumber={_quote(org)}")
     if bill_types:
@@ -268,22 +280,28 @@ def _num(v):
 def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
     """全查是一行一条明细：所有页取完后按单据号合并成单（ErpReader.fetch_docs 的格式）。
     数量取基本单位数量（中台物料单位就是金蝶基本单位）；成本价为 0 视为没有单价；项目号先取行上的项目编号，
-    没有再取表头项目编码；作废的单据视为未过账。"""
+    没有再取表头项目编码；本系统「是否过账」由对账人员人工确认，拉取时默认 False 并原样保留金蝶单据状态/作废状态/单据类型/修改时间。"""
     docs: dict[str, dict] = {}
     for r in rows:
         no = _text(r.get("FBillNo"))
         if not no:
             continue
-        status = _text(r.get("FDocumentStatus"))
-        cancelled = _text(r.get("FCancelStatus") or r.get("FCANCELSTATUS")) == "B"
+        status = _text(r.get("FDocumentStatus")).upper() or None
+        cancel = _text(r.get("FCancelStatus") or r.get("FCANCELSTATUS")).upper() or None
         d = docs.get(no)
         if d is None:
             dt = _parse_dt(r.get("FDate"))
+            mod = _parse_dt(r.get("FModifyDate"))
+            bill_type = _text(r.get("FBillTypeID.FName")) or None
             d = docs[no] = {
                 "no": no, "doc_type": doc_type, "doc_date": dt.date() if dt else None,
-                "posted": status == "C" and not cancelled,
+                "posted": False,
+                "erp_doc_status": status,
+                "erp_cancel_status": cancel,
+                "erp_bill_type": bill_type,
+                "erp_modified_at": mod,
                 "remark": _text(r.get("FNote") or r.get("FNOTE")) or None, "ref_doc_no": None,
-                "modified_at": _parse_dt(r.get("FModifyDate")), "bill_type": _text(r.get("FBillTypeID.FName")),
+                "modified_at": mod, "bill_type": bill_type or "",
                 "lines": [],
             }
         seq = _text(r.get("FEntity_FSeq"))
@@ -348,7 +366,7 @@ class K3CloudReader:
         raise NotImplementedError("项目档案在金蝶中的表单尚未确认，暂用 Excel 导入")
 
     def fetch_docs(self, since: datetime | None = None) -> list[dict]:
-        """研发领料：其他出库单里单据类型为研发领料的（已审核 / 重新审核），按修改日期增量。"""
+        """研发领料：其他出库单里单据类型为研发领料的（全部状态），按修改日期增量。"""
         if not settings.k3_ll_bill_types:
             raise NotImplementedError("未配置研发领料的单据类型（K3_LL_BILL_TYPES），不能自动拉取领料单")
         rows = self.client.query(MIS_OUT, DOC_FIELDS[MIS_OUT],

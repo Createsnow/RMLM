@@ -98,9 +98,17 @@
         <el-table-column prop="doc_no" label="单据号" />
         <el-table-column prop="line_no" label="行" width="50" />
         <el-table-column prop="qty" label="数量" width="80" />
+        <el-table-column label="金蝶状态" width="110">
+          <template #default="{ row }">
+            <template v-if="row.erp_doc_status_name">
+              {{ row.erp_doc_status_name }}<span v-if="row.erp_cancel_status === 'B'" style="color: #c0392b">（已作废）</span>
+            </template>
+            <span v-else>{{ row.erp_approved ? '已审核' : '未审核' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="过账" width="60"><template #default="{ row }">{{ row.posted ? '是' : '否' }}</template></el-table-column>
       </el-table>
-      <div class="muted" style="margin-top: 8px">只列出同物料、未绑定的领料出库单 / A 转 B 单行。ERP 数量与申请不一致时以 ERP 为准，差异进对账。</div>
+      <div class="muted" style="margin-top: 8px">只列出同物料、未绑定的领料出库单 / A 转 B 单行（任何金蝶状态均可绑定，金蝶审核生效后使用人方可签收）。ERP 数量与申请不一致时以 ERP 为准，差异进对账。</div>
       <template #footer><el-button type="primary" :disabled="!pick" @click="bind(cur.it.id, pick.id); dlg = false">绑定</el-button></template>
     </el-dialog>
   </div>
@@ -139,7 +147,10 @@ const unsignedBound = computed(() =>
   )
 )
 const candidates = computed(() => !cur.value ? [] : docs.value.flatMap(d => d.lines.filter(l => !l.bound_line && l.material_code === cur.value.it.material_code)
-  .map(l => ({ ...l, doc_no: d.no, posted: d.posted }))))
+  .map(l => ({
+    ...l, doc_no: d.no, posted: d.posted, erp_approved: d.erp_approved,
+    erp_doc_status_name: d.erp_doc_status_name, erp_cancel_status: d.erp_cancel_status
+  }))))
 
 function lockedByOther(req) {
   return !!(req.issue_claimed_by_id && req.issue_claimed_by_id !== store.user?.id && !isAdmin())

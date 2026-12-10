@@ -18,7 +18,17 @@
       </div>
       <div style="margin: 10px 0 4px"><BalanceBar :line="l" legend /></div>
       <div class="muted num">领用 {{ l.qty }} · 耗用 {{ l.consumed }} · 损耗 {{ l.loss }} · 拆出 {{ l.split_out }} · 退库 {{ l.returned }} · 报废 {{ l.scrapped }}</div>
-      <el-alert v-if="l.locked" type="error" :closable="false" title="该行已锁定（结存异常），请联系 IT 处理" style="margin-top: 10px" />
+      <el-alert
+        v-if="l.locked"
+        type="error"
+        :closable="false"
+        :title="`${l.lock_reason ? `该行已锁定（${l.lock_reason}）` : '该行已锁定（结存异常）'}${l.actions.unlock ? '，系统管理员可在核查或冲销修正结存后解锁' : '，请联系 IT 处理'}`"
+        style="margin-top: 10px"
+      >
+        <div v-if="l.actions.unlock" style="margin-top: 6px">
+          <el-button size="small" type="danger" plain @click="unlockLine">管理员解锁</el-button>
+        </div>
+      </el-alert>
       <el-alert v-if="l.pending_transfer" :type="l.pending_transfer.external && !l.pending_transfer.to_user ? 'warning' : 'info'" :closable="false" style="margin-top: 10px"
                 :title="l.pending_transfer.to_user ? `已发起转交给 ${l.pending_transfer.to_user}${l.pending_transfer.external ? `（外部：${l.pending_transfer.external}）` : ''}，等待对方确认`
                   : `外部·待认领：${l.pending_transfer.external}。持有人不变，等待领料专员指派到系统账号`">
@@ -63,7 +73,7 @@
         <el-descriptions-item label="位置">{{ l.location || '—' }}</el-descriptions-item>
         <el-descriptions-item label="预计归还日"><span :style="{ color: l.overdue ? '#c0392b' : '' }">{{ l.due_date }}{{ l.overdue ? '（已超期）' : '' }}</span></el-descriptions-item>
         <el-descriptions-item v-if="l.long_cycle_max" label="长周期最长期限">{{ l.long_cycle_max }}</el-descriptions-item>
-        <el-descriptions-item label="ERP 单据">{{ l.erp_doc_no ? `${l.erp_doc_no} 第 ${l.erp_line_no} 行${l.erp_posted ? '' : '（未过账）'}` : '—' }}</el-descriptions-item>
+        <el-descriptions-item label="ERP 单据">{{ l.erp_doc_no ? `${l.erp_doc_no} 第 ${l.erp_line_no} 行${l.erp_approved === false ? '（金蝶未审核/已作废）' : ''}${l.erp_posted ? ' · 已过账' : ' · 未过账'}` : '—' }}</el-descriptions-item>
         <el-descriptions-item label="申请">
           <router-link :to="`${p}/req/${l.requisition.id}`">{{ l.requisition.no }}</router-link> · {{ dictName('REASON', l.requisition.reason_code) }}
         </el-descriptions-item>
@@ -189,7 +199,7 @@ async function submitConclusion() {
   cdlg.value = false
   ElMessage.success('已回填实验结论')
 }
-const evType = e => ({ RETURN: 'success', SCRAP: 'danger', TRANSFER_OK: 'primary', HOLD: 'info', MOVE: 'info', CONCLUSION: 'success' })[e.etype] || (e.is_loss ? 'warning' : '')
+const evType = e => ({ RETURN: 'success', SCRAP: 'danger', TRANSFER_OK: 'primary', HOLD: 'info', MOVE: 'info', CONCLUSION: 'success', UNLOCK: 'success' })[e.etype] || (e.is_loss ? 'warning' : '')
 const canReverse = e => ['CONSUME', 'RETURN', 'SCRAP', 'SPLIT_OUT'].includes(e.etype) && e.status === 'EFFECTIVE' && !e.reversed
 async function reverse(e) {
   const { value } = await ElMessageBox.prompt('冲销原因（提交后由 IT 复核生效）', `冲销 ${e.etype_name} ${e.qty}`)
@@ -210,6 +220,23 @@ async function unbindLine() {
   const out = await unbindErpLine(l.value.id, reason)
   ElMessage.success(`已撤销 ${l.value.code} 的开单绑定`)
   router.replace(out.req_id ? `${p.value}/req/${out.req_id}` : `${p.value}/ledger`)
+}
+async function unlockLine() {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `确认解锁领用行 ${l.value.code}？解锁前系统会校验结存已恢复在正常范围内，解锁记录将记入事件流水并通知持有人。`,
+      '管理员解锁',
+      {
+        confirmButtonText: '确认解锁',
+        inputPlaceholder: '必填：解锁原因（如已核查结存并完成修正）',
+        inputValidator: v => (v || '').trim() ? true : '请填写解锁原因'
+      }
+    )
+    reason = res.value
+  } catch { return }
+  l.value = await api.post(`/api/lines/${l.value.id}/unlock`, { reason })
+  ElMessage.success(`已解锁 ${l.value.code}`)
 }
 useRefresh(load, firstLoad)
 </script>

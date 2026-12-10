@@ -77,7 +77,7 @@ def sweep(db: Session) -> None:
     for ln, doc in (db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpLine.id.in_(erp_ids))).all()
                     if erp_ids else []):
         bound = db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id).limit(1)) is not None
-        if bound or not doc.posted or ln.qty <= 0:
+        if bound or not doc.erp_approved or ln.qty <= 0:
             close_todos(db, "erpline", ln.id, ("ERP_UNBOUND",))
     # 4. 离职清零：名下已清零、没有待他确认的转交、没有未开完单的申请（下次通讯录同步时停用账号）
     for uid in {t.ref_id for t in open_todos if t.kind == "OFFBOARD" and t.ref_type == "user"}:

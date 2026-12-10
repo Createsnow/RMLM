@@ -26,9 +26,11 @@ def reader(monkeypatch):
     return r
 
 
-def _ll(no, remark, qty, posted=True, modified=datetime(2026, 11, 2, 9, 30)):
-    return {"no": no, "doc_type": "LL", "doc_date": clock.today(), "posted": posted, "remark": remark,
-            "ref_doc_no": None, "modified_at": modified,
+def _ll(no, remark, qty, erp_doc_status="C", erp_cancel_status="A", modified=datetime(2026, 11, 2, 9, 30)):
+    return {"no": no, "doc_type": "LL", "doc_date": clock.today(), "posted": False,
+            "erp_doc_status": erp_doc_status, "erp_cancel_status": erp_cancel_status,
+            "erp_bill_type": "研发测试其他出库单", "erp_modified_at": modified,
+            "remark": remark, "ref_doc_no": None, "modified_at": modified,
             "lines": [{"line_no": 1, "material_code": "M-CABLE", "qty": qty, "unit_price": None,
                        "project_code": "PDJ001", "ref_line_no": None}]}
 
@@ -52,7 +54,7 @@ def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(o
     line = org.ok(org.get("a1", "/api/lines"))[0]
     org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
     # 金蝶反审核
-    reader.rows = [_ll("QTCK-1", req["no"], 10, posted=False, modified=datetime(2026, 11, 3, 9, 0))]
+    reader.rows = [_ll("QTCK-1", req["no"], 10, erp_doc_status="D", modified=datetime(2026, 11, 3, 9, 0))]
     _sync(reader)
     assert any(t["kind"] == "ERP_UNPOSTED" for t in org.ok(org.get("keeper", "/api/todos")))
     org.ok(org.post("keeper", "/api/recon/run"))

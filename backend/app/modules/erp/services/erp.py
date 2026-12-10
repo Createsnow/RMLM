@@ -56,7 +56,24 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
     ddate = date.fromisoformat(str(data.get("doc_date") or clock.today()))
     if period_closed(db, ddate):
         raise BizError(f"{ddate:%Y-%m} 已关账，不能再录入该月单据")
-    doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate, posted=bool(data.get("posted")),
+    doc_status = (str(data.get("erp_doc_status") or "").strip().upper()) or None
+    cancel_status = (str(data.get("erp_cancel_status") or "").strip().upper()) or None
+    bill_type = (str(data.get("erp_bill_type") or data.get("bill_type") or "").strip()) or None
+    raw_mod = data.get("erp_modified_at") if data.get("erp_modified_at") is not None else data.get("modified_at")
+    if isinstance(raw_mod, str) and raw_mod.strip():
+        try:
+            erp_mod = datetime.fromisoformat(raw_mod.strip()).replace(microsecond=0)
+        except ValueError:
+            erp_mod = None
+    elif isinstance(raw_mod, datetime):
+        erp_mod = raw_mod.replace(microsecond=0)
+    else:
+        erp_mod = None
+    # 金蝶 API 同步进来的单据绝不自动标记「已过账」，由本系统对账人员核对后手动确认
+    posted = False if source == "API" else bool(data.get("posted"))
+    doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate, posted=posted,
+                 erp_doc_status=doc_status, erp_cancel_status=cancel_status,
+                 erp_bill_type=bill_type, erp_modified_at=erp_mod,
                  remark=data.get("remark"), ref_doc_no=data.get("ref_doc_no"), source=source,
                  created_by=op.id if op else None)
     if dtype == "TZ":
@@ -90,7 +107,11 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
 
 
 def set_posted(db: Session, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
-    require_perm(op, "erp:manage")
+    """确认或取消本系统 ERP 单据过账状态（仅对账专员或系统管理员）。"""
+    require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
+    if posted and (doc.erp_doc_status is not None or doc.erp_cancel_status is not None or doc.source == "API"):
+        if not doc.erp_approved:
+            raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，不能确认过账")
     if doc.posted != posted and period_closed(db, doc.doc_date):
         # 关账后该月单据不能再变（同录入、金蝶同步的口径），否则已关账月份冒出新差异
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请开具调整单")
@@ -103,7 +124,7 @@ def after_doc_change(db: Session, doc: ErpDoc) -> None:
     if doc.doc_type in ("LL", "AB"):
         for ln in doc.lines:
             for line in list(db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1))):
-                if doc.posted and not line.signed:
+                if doc.erp_approved and not line.signed:
                     add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
 
 
@@ -120,8 +141,8 @@ def warehouse_receive(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
     require_perm(op, "wh:receive")
     if doc.doc_type not in ("TL", "BF"):
         raise BizError("只有退料单 / 报废单需要确认实物")
-    if not doc.posted:
-        raise BizError(f"单据 {doc.no} 在金蝶尚未过账，过账后再确认实物")
+    if not doc.erp_approved:
+        raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后再确认实物")
     doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()
     return doc
 
@@ -167,14 +188,14 @@ def line_bound(db: Session, erp_line_id: int) -> bool:
 
 
 def auto_bind(db: Session) -> int:
-    """自动生成领用行：金蝶拉来的（或导入的）已过账领料单，备注里写了申请号，
+    """自动生成领用行：金蝶拉来的（或导入的）领料单（不限金蝶审核状态），备注里写了申请号，
     且该单据行在这些申请里恰好对上一条同物料、审核通过、还没开单的明细，就直接绑定。
     对不上（没写申请号、申请未审核、同物料多条候选）的留给领料专员手工绑定，
-    超过 24 小时由每 15 分钟的巡检派"ERP 有单无明细"待办。返回本次绑定的行数。"""
+    超过 24 小时由每 15 分钟的巡检对已审核未绑定单据派"ERP 有单无明细"待办。返回本次绑定的行数。"""
     bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
     rows = db.execute(
         select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
-        .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.posted.is_(True), ErpDoc.source.in_(AUTO_SOURCES),
+        .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source.in_(AUTO_SOURCES),
                ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
         .order_by(ErpDoc.id, ErpLine.line_no)
     ).all()
@@ -252,7 +273,7 @@ def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLi
         note=f"{src_note} {erp.doc.no} 第 {erp.line_no} 行 → {line.code}（数量 {D(erp.qty)}）",
         snapshot={"doc_no": erp.doc.no, "line_no": erp.line_no, "line_code": line.code, "qty": str(D(erp.qty))},
     )
-    if erp.doc.posted:
+    if erp.doc.erp_approved:
         add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id)
     return line
 

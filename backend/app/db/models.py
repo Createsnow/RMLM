@@ -191,7 +191,11 @@ class ErpDoc(Base):
     no: Mapped[str] = mapped_column(String(64), unique=True)
     doc_type: Mapped[str] = mapped_column(String(8))  # LL 领料 / AB A转B / TL 退料 / BF 报废 / TZ 调整
     doc_date: Mapped[date] = mapped_column(Date)
-    posted: Mapped[bool] = mapped_column(Boolean, default=False)
+    posted: Mapped[bool] = mapped_column(Boolean, default=False)  # 本系统对账人员手动确认的过账状态
+    erp_doc_status: Mapped[str | None] = mapped_column(String(8))  # 金蝶单据状态 FDocumentStatus：Z暂存/A创建/B审核中/C已审核/D重新审核
+    erp_cancel_status: Mapped[str | None] = mapped_column(String(8))  # 金蝶作废状态 FCancelStatus：A未作废/B已作废
+    erp_bill_type: Mapped[str | None] = mapped_column(String(64))  # 金蝶单据类型 FBillTypeID.FName
+    erp_modified_at: Mapped[datetime | None] = mapped_column(DateTime)  # 金蝶修改时间 FModifyDate
     remark: Mapped[str | None] = mapped_column(String(255))
     ref_doc_no: Mapped[str | None] = mapped_column(String(64))  # 调整单所调整的原单
     finance_approved: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -202,6 +206,16 @@ class ErpDoc(Base):
     source: Mapped[str] = mapped_column(String(16), default="MANUAL")  # MANUAL / IMPORT / API
     created_by: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+    @property
+    def erp_approved(self) -> bool:
+        """金蝶审核有效状态（已审核 C 且未作废 B）：用于签收、分摊核销、实物确认、参与对账与确认过账前置校验。
+        手工录入 / Excel 导入且未填写金蝶状态字段时兼容沿用 posted 字段。"""
+        if self.erp_doc_status is not None or self.erp_cancel_status is not None:
+            return self.erp_doc_status == "C" and self.erp_cancel_status != "B"
+        if self.source == "API":
+            return False
+        return bool(self.posted)
 
     lines: Mapped[list["ErpLine"]] = relationship(
         primaryjoin="ErpDoc.id == foreign(ErpLine.doc_id)",

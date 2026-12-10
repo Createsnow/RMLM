@@ -449,6 +449,7 @@ def my_team(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 # ------------------------------------------------------------------ 代理审核
 class DelegateIn(BaseModel):
+    principal_id: int | None = None
     agent_id: int
     start_at: datetime
     end_at: datetime
@@ -463,7 +464,9 @@ def list_delegates(user: User = Depends(current_user), db: Session = Depends(get
     return [
         {
             "id": d.id,
+            "principal_id": d.principal_id,
             "principal": db.get(User, d.principal_id).name,
+            "agent_id": d.agent_id,
             "agent": db.get(User, d.agent_id).name,
             "start_at": s(d.start_at),
             "end_at": s(d.end_at),
@@ -475,14 +478,29 @@ def list_delegates(user: User = Depends(current_user), db: Session = Depends(get
 
 @router.post("/delegates")
 def add_delegate(body: DelegateIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if body.principal_id is not None and body.principal_id != user.id:
+        if not is_admin(user):
+            raise forbid("仅系统管理员可代他人设置代理审核")
+        principal = get_or_404(db, User, body.principal_id, "被代理人")
+        if not principal.active:
+            raise BizError("被代理人已停用")
+    else:
+        principal = user
     agent = get_or_404(db, User, body.agent_id, "代理人")
-    validate_delegate(db, user, agent)
+    if not agent.active:
+        raise BizError("代理人已停用")
+    validate_delegate(db, principal, agent, operator=user)
     if body.end_at <= body.start_at:
         raise BizError("结束时间须晚于开始时间")
-    d = Delegate(principal_id=user.id, agent_id=agent.id, start_at=body.start_at, end_at=body.end_at)
+    d = Delegate(principal_id=principal.id, agent_id=agent.id, start_at=body.start_at, end_at=body.end_at)
     db.add(d)
     db.flush()
-    notify(db, agent.id, f"{user.name} 设置您为代理审核人（{body.start_at:%m-%d %H:%M} 至 {body.end_at:%m-%d %H:%M}）")
+    span_txt = f"{body.start_at:%m-%d %H:%M} 至 {body.end_at:%m-%d %H:%M}"
+    if principal.id == user.id:
+        notify(db, agent.id, f"{principal.name} 设置您为代理审核人（{span_txt}）")
+    else:
+        notify(db, agent.id, f"{user.name} 代 {principal.name} 设置您为代理审核人（{span_txt}）")
+        notify(db, principal.id, f"{user.name} 已为您设置代理审核人 {agent.name}（{span_txt}）")
     return {"id": d.id}
 
 

@@ -28,9 +28,12 @@ class FakeDocReader:
         return self.rows
 
 
-def _ll(no, remark, lines, posted=True, modified=datetime(2026, 11, 2, 9, 30), doc_date=None):
-    return {"no": no, "doc_type": "LL", "doc_date": doc_date or clock.today(), "posted": posted, "remark": remark,
-            "ref_doc_no": None, "modified_at": modified,
+def _ll(no, remark, lines, erp_doc_status="C", erp_cancel_status="A",
+        modified=datetime(2026, 11, 2, 9, 30), doc_date=None):
+    return {"no": no, "doc_type": "LL", "doc_date": doc_date or clock.today(), "posted": False,
+            "erp_doc_status": erp_doc_status, "erp_cancel_status": erp_cancel_status,
+            "erp_bill_type": "研发测试其他出库单", "erp_modified_at": modified,
+            "remark": remark, "ref_doc_no": None, "modified_at": modified,
             "lines": [{"line_no": i + 1, "project_code": "PDJ001", "ref_line_no": None, **ln}
                       for i, ln in enumerate(lines)]}
 
@@ -86,27 +89,33 @@ def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
 
 def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     req = _approved_req(org, ref)
-    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 10, "unit_price": 2.5}],
-                       posted=False)]
+    # 任何状态均可自动绑定（创建 A 态也会自动绑定，但不派签收待办且不可签收）
+    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
+                       erp_doc_status="A")]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
-    assert (st["created"], st["auto_bound"]) == (1, 0)  # 未过账不生成领用行
-    assert _line_of(req["items"][0]["id"]) is None
-
-    # 金蝶审核过账，数量改成 8
-    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}])]
-    st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
-    assert (st["updated"], st["auto_bound"]) == (1, 1)
+    assert (st["created"], st["auto_bound"]) == (1, 1)
     line = _line_of(req["items"][0]["id"])
-    assert line.qty == Decimal("8")
+    assert line is not None and line.qty == Decimal("8")
+    assert not any(t["kind"] == "SIGN" for t in org.ok(org.get("a1", "/api/todos")))
+    assert org.post("a1", f"/api/lines/{line.id}/sign", {"photos": [org.photo("a1")]}).status_code == 400
+
+    # 金蝶审核通过：自动派签收待办，可签收；对账专员尚未点过账也不影响签收
+    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
+                       erp_doc_status="C", modified=datetime(2026, 11, 2, 9, 40))]
+    st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
+    assert (st["updated"], st["auto_bound"]) == (1, 0)
+    assert any(t["kind"] == "SIGN" for t in org.ok(org.get("a1", "/api/todos")))
+    org.ok(org.post("a1", f"/api/lines/{line.id}/sign", {"photos": [org.photo("a1")]}))
 
     # 生成领用行后金蝶又改数量：镜像跟着改，对账出差异
-    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 9, "unit_price": 2.5}])]
+    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 9, "unit_price": 2.5}],
+                       erp_doc_status="C", modified=datetime(2026, 11, 2, 9, 50))]
     org.ok(org.post("keeper", "/api/erp/docs/sync"))
     diffs = org.ok(org.get("fin", "/api/recon/diffs?period=2026-11"))
     assert [(d["kind"], d["diff"]) for d in diffs] == [("LL_MISMATCH", "1")]
 
     # 金蝶删掉这一行：镜像数量置 0，对账出差异
-    reader.rows = [_ll("QTCK-0002", req["no"], [])]
+    reader.rows = [_ll("QTCK-0002", req["no"], [], erp_doc_status="C", modified=datetime(2026, 11, 2, 10, 0))]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["updated"] == 1
     with dbmod.SessionLocal() as db:

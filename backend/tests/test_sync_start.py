@@ -110,3 +110,42 @@ def test_web_interval_and_switch(org, k3_on, monkeypatch):
     _tick(r, monkeypatch)
     assert len(r.calls) == 2
     assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["auto"]["next_run_at"] is None
+
+
+def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
+    """ERP 单据状态接口实时返回金蝶批量拉单、按单号取单及本页列表查询的全部筛选字段与当前值。"""
+    monkeypatch.setattr(settings, "k3_use_org", "100")
+    monkeypatch.setattr(settings, "k3_ll_bill_types", ["研发测试其他出库单", "客供领料其他出库单"])
+    monkeypatch.setattr(settings, "k3_sync_start_date", "2026-08-01")
+
+    # 首次同步前：FModifyDate 取起始日期
+    st0 = org.ok(org.get("fin", "/api/erp/docs/sync/status"))
+    flt0 = st0["filters"]
+    batch0 = {x["field"]: x for x in flt0["k3_batch"]["fields"]}
+    assert batch0["FormId"]["value"] == "STK_MisDelivery"
+    assert batch0["FDocumentStatus"]["value"] == "ALL"
+    assert batch0["FStockOrgId.FNumber"]["value"] == "100"
+    assert batch0["FBillTypeID.FName / FBillTypeID.FNumber"]["value"] == ["研发测试其他出库单", "客供领料其他出库单"]
+    assert batch0["FModifyDate"]["mode"] == "initial"
+    assert batch0["FModifyDate"]["value"] == "2026-08-01 00:00:00"
+    expr0 = flt0["k3_batch"]["filter_string"]
+    assert "FDocumentStatus" not in expr0
+    assert "FStockOrgId.FNumber='100'" in expr0
+    assert "'研发测试其他出库单','客供领料其他出库单'" in expr0
+    assert "FModifyDate>='2026-08-01 00:00:00'" in expr0
+
+    fetch_one_fields = {x["field"] for x in flt0["k3_fetch_one"]["fields"]}
+    assert fetch_one_fields == {"FormId", "FStockOrgId.FNumber", "FBillNo"}
+    page_fields = {x["field"]: x for x in flt0["page_query"]["fields"]}
+    assert page_fields["doc_type"]["options"] == ["LL", "AB", "TL", "BF", "TZ"]
+    assert page_fields["erp_doc_status"]["options"] == ["Z", "A", "B", "C", "D"]
+    assert page_fields["posted"]["options"] == ["1", "0"]
+    assert page_fields["q"]["targets"] == ["no", "remark"]
+
+    # 同步一次产生水位后：FModifyDate 自动切换为增量水位回退 10 分钟
+    _sync(Reader())
+    st1 = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
+    mod1 = next(x for x in st1["filters"]["k3_batch"]["fields"] if x["field"] == "FModifyDate")
+    assert mod1["mode"] == "incremental"
+    assert mod1["value"] == (clock.now() - doc_sync.OVERLAP).isoformat(sep=" ", timespec="seconds")
+    assert f"FModifyDate>='{mod1['value']}'" in st1["filters"]["k3_batch"]["filter_string"]

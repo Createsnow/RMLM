@@ -91,10 +91,13 @@ def _approvals(db: Session) -> dict:
 
 
 def _unbound(db: Session) -> int:
-    """ERP 有单无明细：24 小时内补登。"""
+    """ERP 有单无明细：金蝶已审核且未作废的领料单超 24 小时未绑定则提醒补登。"""
     now, n = clock.now(), 0
-    for ln, doc in db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpDoc.doc_type.in_(("LL", "AB")),
-                                                                          ErpDoc.posted.is_(True), ErpLine.qty > 0)):
+    for ln, doc in db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(
+        ErpDoc.doc_type.in_(("LL", "AB")), ErpLine.qty > 0
+    )):
+        if not doc.erp_approved:
+            continue
         if doc.created_at < now - timedelta(hours=24) and not db.scalar(
             select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)
         ):

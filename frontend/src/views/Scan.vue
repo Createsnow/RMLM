@@ -12,9 +12,9 @@
     <div v-if="res && res.kind === 'doc'" class="card">
       <h3>
         {{ DOC_TYPES[res.doc.doc_type] || res.doc.doc_type }} <span class="mono">{{ res.doc.no }}</span>
-        <el-tag :type="res.doc.posted ? 'success' : 'warning'" size="small" style="margin-left: 6px">{{ res.doc.posted ? '已过账' : '未过账，不能签收' }}</el-tag>
+        <el-tag :type="res.doc.erp_approved ? 'success' : 'warning'" size="small" style="margin-left: 6px">{{ res.doc.erp_approved ? '金蝶已审核' : '金蝶未审核/已作废，不能签收' }}</el-tag>
         <el-tag v-if="res.to_sign" type="primary" size="small" style="margin-left: 4px">待我签收 {{ res.to_sign }} 行</el-tag>
-        <el-button v-if="res.to_sign > 1 && res.doc.posted" type="primary" size="small" style="margin-left: 8px" @click="openBatch">整单签收（{{ res.to_sign }} 行）</el-button>
+        <el-button v-if="res.to_sign > 1 && res.doc.erp_approved" type="primary" size="small" style="margin-left: 8px" @click="openBatch">整单签收（{{ res.to_sign }} 行）</el-button>
       </h3>
       <div v-for="r in res.rows" :key="r.line_no" class="row">
         <div class="rh"><b>第 {{ r.line_no }} 行</b> {{ r.material_code }} {{ r.material }} · {{ r.qty }} {{ r.unit }}</div>
@@ -25,7 +25,7 @@
             <span class="muted"> · {{ l.holder }} · 结存 {{ l.balance }} {{ l.unit }}</span>
             <el-tag :type="STATUS_TYPE[l.status]" size="small" style="margin-left: 6px">{{ l.status_name }}</el-tag>
           </div>
-          <el-button v-if="l.can_sign" size="small" type="primary" :disabled="!res.doc.posted" @click="openSign(l)">确认签收此行</el-button>
+          <el-button v-if="l.can_sign" size="small" type="primary" :disabled="!res.doc.erp_approved" @click="openSign(l)">确认签收此行</el-button>
           <el-button v-else size="small" @click="$router.push(`${p}/line/${l.id}`)">详情</el-button>
         </div>
       </div>

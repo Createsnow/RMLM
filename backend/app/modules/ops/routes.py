@@ -12,6 +12,7 @@ from ...core.config import settings
 from ...core.errors import BizError, forbid, not_found
 from ...db.models import AuditLog, Event, LedgerLine, Photo, Requisition, Todo, User
 from ...platform import wecom
+from ...platform.common import close_todo
 from ...platform.photos import save_photo
 from ...platform.policies import can_view_line, has_perm, is_admin, require_perm, visible_user_ids
 from ...platform.queries import dict_changes_store
@@ -25,18 +26,38 @@ def _find_dict_change(db: Session, cid: int) -> dict | None:
 
 
 @router.get("/todos")
-def todos(state: str = "OPEN", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    stmt = select(Todo).where(Todo.user_id == user.id).order_by(Todo.id.desc()).limit(300)
+def todos(
+    state: str = "OPEN",
+    scope: str = "mine",
+    user_id: int | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if scope not in ("mine", "all"):
+        raise BizError("scope 参数不正确")
+    view_others = scope == "all" or (user_id is not None and user_id != user.id)
+    if view_others and not is_admin(user):
+        raise forbid("仅系统管理员可查看他人或全员待办")
+    stmt = select(Todo).order_by(Todo.id.desc()).limit(300)
+    if view_others:
+        if user_id is not None:
+            stmt = stmt.where(Todo.user_id == user_id)
+    else:
+        stmt = stmt.where(Todo.user_id == user.id)
     if state != "ALL":
         stmt = stmt.where(Todo.state == state)
+    rows = list(db.scalars(stmt))
+    uids = {t.user_id for t in rows}
+    names = {u.id: u.name for u in db.scalars(select(User).where(User.id.in_(uids)))} if uids else {}
     return [
         {
-            "id": t.id, "kind": t.kind, "title": t.title, "ref_type": t.ref_type, "ref_id": t.ref_id,
+            "id": t.id, "user_id": t.user_id, "user_name": names.get(t.user_id),
+            "kind": t.kind, "title": t.title, "ref_type": t.ref_type, "ref_id": t.ref_id,
             "level": t.level, "is_notice": t.is_notice, "due_at": s(t.due_at), "state": t.state,
             "created_at": s(t.created_at), "overdue": bool(t.due_at and t.due_at < clock.now()),
             "wecom_todo_id": t.wecom_todo_id, "wecom_todo_state": t.wecom_todo_state,
         }
-        for t in db.scalars(stmt)
+        for t in rows
     ]
 
 
@@ -57,11 +78,20 @@ def todo_count(user: User = Depends(current_user), db: Session = Depends(get_db)
 @router.post("/todos/{tid}/read")
 def read_notice(tid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     t = get_or_404(db, Todo, tid)
-    if t.user_id != user.id:
+    if t.user_id != user.id and not is_admin(user):
         raise forbid()
     if not t.is_notice:
         raise BizError("待办事项需完成对应操作后自动关闭")
-    t.state, t.done_at = "DONE", clock.now()
+    close_todo(db, t)
+    return {"ok": True}
+
+
+@router.post("/todos/{tid}/close")
+def close_any_todo(tid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not is_admin(user):
+        raise forbid("仅系统管理员可强制关闭待办事项")
+    t = get_or_404(db, Todo, tid, "待办")
+    close_todo(db, t)
     return {"ok": True}
 
 

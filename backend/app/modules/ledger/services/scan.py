@@ -111,7 +111,8 @@ def _doc(db: Session, viewer: User, doc: ErpDoc, format_line: LineFormatter | No
                      "unit": m.unit if m else None, "qty": qs(ln.qty), "lines": visible})
     return {"kind": "doc", "code": doc.no,
             "doc": {"id": doc.id, "no": doc.no, "doc_type": doc.doc_type, "doc_date": doc.doc_date.isoformat(),
-                    "posted": doc.posted},
+                    "posted": doc.posted, "erp_approved": doc.erp_approved,
+                    "erp_doc_status": doc.erp_doc_status, "erp_cancel_status": doc.erp_cancel_status},
             "rows": rows, "hidden": hidden, "sign_needs_codes": wms.enabled(),
             "to_sign": sum(1 for r in rows for l in r["lines"] if l["can_sign"])}
 

@@ -71,8 +71,8 @@ def test_bind_requires_approval_and_sign_rules(org, ref):
     assert sug and sug[0]["req_no"] == req["no"]
     line = org.ok(org.post("keeper", "/api/erp/bind", bind))
     assert line["status"] == "S0"
-    # 未过账不能签收；代签不允许；必须拍照
-    assert "过账" in org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}).json()["detail"]
+    # 未审核不能签收；代签不允许；必须拍照
+    assert "审核" in org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}).json()["detail"]
     org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/posted?posted=true"))
     assert org.post("lead_a", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("lead_a")]}).status_code == 403
     assert org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": []}).status_code == 400

@@ -62,7 +62,7 @@ async function fetchDoc() {
   fetching.value = true
   try {
     const d = await api.post('/api/erp/docs/fetch', { no: fetchNo.value.trim(), doc_type: 'BF' })
-    if (!d.posted) ElMessage.warning(`${d.no} 在金蝶尚未审核，审核后才能核销`)
+    if (!d.erp_approved) ElMessage.warning(`${d.no} 在金蝶尚未审核或已作废，审核生效后才能核销`)
     else ElMessage.success(`已取回 ${d.no}，请在批次里选择`)
     fetchNo.value = ''
     load()

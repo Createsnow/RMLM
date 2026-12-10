@@ -42,10 +42,10 @@ def active_delegates(db: Session, principal_id: int) -> list[int]:
     )
 
 
-def validate_delegate(db: Session, principal: User, agent: User) -> None:
+def validate_delegate(db: Session, principal: User, agent: User, *, operator: User | None = None) -> None:
     if principal.id == agent.id:
         raise BizError("代理人不能是本人")
-    if is_admin(principal):
+    if is_admin(principal) or (operator is not None and is_admin(operator)):
         return
     if same_group(principal, agent):
         return

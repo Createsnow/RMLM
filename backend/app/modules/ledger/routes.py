@@ -189,6 +189,10 @@ class ReversalIn(BaseModel):
     reason: str
 
 
+class UnlockIn(BaseModel):
+    reason: str
+
+
 @router.post("/lines/{lid}/sign")
 def sign(lid: int, body: SignIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     line = _line(db, user, lid)
@@ -350,6 +354,13 @@ def renew(lid: int, body: RenewIn, user: User = Depends(current_user), db: Sessi
 def due_change(lid: int, body: DueIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     line = _line(db, user, lid)
     lineops.due_change_request(db, line, user, body.new_date, body.reason)
+    return _done(db, user, line)
+
+
+@router.post("/lines/{lid}/unlock")
+def unlock(lid: int, body: UnlockIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    line = _line(db, user, lid)
+    lineops.unlock_line(db, line, user, body.reason)
     return _done(db, user, line)
 
 
