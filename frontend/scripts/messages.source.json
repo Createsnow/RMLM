@@ -250,9 +250,9 @@
     "vi-VN": "Chứng từ ERP"
   },
   "menu.erp.desc": {
-    "zh-CN": "金蝶单据同步、审核与实物确认",
-    "en-US": "Kingdee sync, review, and receipt",
-    "vi-VN": "Đồng bộ Kingdee, duyệt và xác nhận thực tế"
+    "zh-CN": "开单 / 退单 / 调整单数据镜像与同步",
+    "en-US": "Issue, return, and adjustment doc mirrors",
+    "vi-VN": "Đồng bộ chứng từ xuất, trả và điều chỉnh"
   },
   "menu.dispose.name": {
     "zh-CN": "退库与报废",
@@ -260,9 +260,9 @@
     "vi-VN": "Trả kho & Báo phế"
   },
   "menu.dispose.desc": {
-    "zh-CN": "退料分摊、报废批次核销",
-    "en-US": "Return allocation and scrap batches",
-    "vi-VN": "Phân bổ trả kho và lô báo phế"
+    "zh-CN": "退料分摊、报废核销与实物收货确认",
+    "en-US": "Return allocation, scrap batches, and receipt confirm",
+    "vi-VN": "Phân bổ trả kho, báo phế và xác nhận nhận hàng"
   },
   "menu.recon.name": {
     "zh-CN": "对账与关账",
@@ -270,9 +270,9 @@
     "vi-VN": "Đối soát & Khóa sổ"
   },
   "menu.recon.desc": {
-    "zh-CN": "对账差异、冲销、月末关账",
-    "en-US": "Discrepancies, reversals, and closing",
-    "vi-VN": "Chênh lệch, hủy bút toán và khóa sổ tháng"
+    "zh-CN": "对账差异、冲销、调整单复核与关账",
+    "en-US": "Discrepancies, reversals, TZ review, and closing",
+    "vi-VN": "Chênh lệch, hủy bút toán, duyệt điều chỉnh và khóa sổ"
   },
   "menu.reports.name": {
     "zh-CN": "统计报表",

@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 from collections.abc import Callable
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
 from ...core.config import settings
@@ -36,45 +35,47 @@ from .constants import (
 from .scope import sync_scope
 
 log = logging.getLogger("rmlm.wecom")
-_SYNC_LOCK = threading.Lock()
+_sync_busy = False
 
 
-def sync_depts(
-    db: Session,
+async def sync_depts(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
     """仅同步企微可见范围内的部门树（不拉取成员，秒级完成），供管理员在网页选择需要同步的节点。"""
-    if not _SYNC_LOCK.acquire(blocking=False):
+    global _sync_busy
+    if _sync_busy:
         raise BizError("企业微信通讯录正在同步中，请稍候再试", 409)
+    _sync_busy = True
     own = client is None
     try:
         client = client or client_factory()
         if settings.wecom_sync_depts or settings.wecom_sync_tags:
             scope_users, scope_depts, scope_tags = [], list(settings.wecom_sync_depts), list(settings.wecom_sync_tags)
         else:
-            scope_users, scope_depts, scope_tags = client.agent_scope()
-        scope_users, scope_depts = expand_tags(client, scope_users, scope_depts, scope_tags)
+            scope_users, scope_depts, scope_tags = await client.agent_scope()
+        scope_users, scope_depts = await expand_tags(client, scope_users, scope_depts, scope_tags)
         if not scope_depts and not scope_users:
             return {"depts": 0, "scope_empty": True}
-        dept_map = collect_depts(client, scope_depts, include_children=True)
+        dept_map = await collect_depts(client, scope_depts, include_children=True)
         for uid in scope_users:
-            flag, info = fetch_user(client, uid)
+            flag, info = await fetch_user(client, uid)
             if flag != "OK" or info is None:
                 continue
             for d in info.get("department") or []:
                 if str(d).isdigit() and int(d) not in dept_map:
-                    detail = client.get_department(int(d))
+                    detail = await client.get_department(int(d))
                     if detail:
                         dept_map[detail["id"]] = detail
         if dept_map:
-            save_depts_cache(db, dept_map, replace_depts=True, mark_members_synced=None)
+            await save_depts_cache(db, dept_map, replace_depts=True, mark_members_synced=None)
         return {"depts": len(dept_map), "scope_empty": False}
     finally:
         if own and client is not None:
-            client.close()
-        _SYNC_LOCK.release()
+            await client.close()
+        _sync_busy = False
 
 
 def _bind_unbound_from_infos(users: list[User], dir_infos: dict[str, dict], used_wx: set[str]) -> int:
@@ -118,8 +119,8 @@ def _is_gone(uid: str, info: dict | None, deleted_uids: set[str]) -> bool:
     return info is not None and int(info.get("status") or STATUS_ACTIVE) in (STATUS_DISABLED, STATUS_QUIT)
 
 
-def sync_contacts(
-    db: Session,
+async def sync_contacts(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     dept_ids: list[int] | None = None,
@@ -130,10 +131,12 @@ def sync_contacts(
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
     """同步企微通讯录目录缓存 + 核对已开通账号（绝不自动新建系统账号）。"""
-    if not _SYNC_LOCK.acquire(blocking=False):
+    global _sync_busy
+    if _sync_busy:
         raise BizError("企业微信通讯录正在同步中，请稍候再试", 409)
+    _sync_busy = True
     try:
-        return _sync_contacts_locked(
+        return await _sync_contacts_locked(
             db,
             client,
             dept_ids=dept_ids,
@@ -144,11 +147,11 @@ def sync_contacts(
             client_factory=client_factory,
         )
     finally:
-        _SYNC_LOCK.release()
+        _sync_busy = False
 
 
-def _sync_contacts_locked(
-    db: Session,
+async def _sync_contacts_locked(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     dept_ids: list[int] | None = None,
@@ -176,7 +179,7 @@ def _sync_contacts_locked(
         "skipped": 0,
         "out_of_scope": [],
     }
-    users = list(db.scalars(select(User)))
+    users = list((await db.scalars(select(User))).all())
     used_wx = {u.wecom_userid for u in users if u.wecom_userid}
     infos: dict[str, dict] = {}
     deleted_uids: set[str] = set()
@@ -192,17 +195,17 @@ def _sync_contacts_locked(
                 raise BizError("请至少选择一个有效的企微部门节点")
             inc = True if include_children is None else bool(include_children)
             stats["mode"] = "partial"
-            dept_map = collect_depts(client, clean_ids, include_children=inc)
-            dir_infos = collect_members(client, clean_ids, dept_map, [], include_children=inc)
+            dept_map = await collect_depts(client, clean_ids, include_children=inc)
+            dir_infos = await collect_members(client, clean_ids, dept_map, [], include_children=inc)
             synced_ids = set(dept_map) | set(clean_ids)
             if dept_map:
-                save_depts_cache(db, dept_map, replace_depts=False, mark_members_synced=synced_ids)
-            save_members_cache(db, dir_infos, replace_all=False, synced_dept_ids=synced_ids)
+                await save_depts_cache(db, dept_map, replace_depts=False, mark_members_synced=synced_ids)
+            await save_members_cache(db, dir_infos, replace_all=False, synced_dept_ids=synced_ids)
             stats["depts"] = len(synced_ids)
             stats["members"] = len(dir_infos)
             stats["synced_depts"] = sorted(synced_ids)
         else:
-            scope_cfg = sync_scope(db)
+            scope_cfg = await sync_scope(db)
             source = scope_cfg["effective_source"]
             if source == "web":
                 scope_users, scope_depts, scope_tags = [], list(scope_cfg["dept_ids"]), []
@@ -211,21 +214,21 @@ def _sync_contacts_locked(
                 scope_users, scope_depts, scope_tags = [], list(settings.wecom_sync_depts), list(settings.wecom_sync_tags)
                 inc = True if include_children is None else bool(include_children)
             else:
-                scope_users, scope_depts, scope_tags = client.agent_scope()
+                scope_users, scope_depts, scope_tags = await client.agent_scope()
                 inc = True if include_children is None else bool(include_children)
-            scope_users, scope_depts = expand_tags(client, scope_users, scope_depts, scope_tags)
+            scope_users, scope_depts = await expand_tags(client, scope_users, scope_depts, scope_tags)
 
             if not scope_depts and not scope_users:
                 stats["scope_empty"] = True
             else:
-                dept_map = collect_depts(client, scope_depts, include_children=inc)
+                dept_map = await collect_depts(client, scope_depts, include_children=inc)
                 too_large = (
                     source == "agent_scope"
                     and not force
                     and (len(dept_map) > LARGE_SCOPE_DEPT_LIMIT or (1 in scope_depts and len(dept_map) > 5))
                 )
                 if too_large:
-                    save_depts_cache(db, dept_map, replace_depts=True, mark_members_synced=None)
+                    await save_depts_cache(db, dept_map, replace_depts=True, mark_members_synced=None)
                     stats["depts"] = len(dept_map)
                     stats["needs_scope_selection"] = True
                     if not is_daily:
@@ -233,10 +236,10 @@ def _sync_contacts_locked(
                         return stats
                     stats["mode"] = "bound_only"
                 else:
-                    dir_infos = collect_members(client, scope_depts, dept_map, scope_users, include_children=inc)
+                    dir_infos = await collect_members(client, scope_depts, dept_map, scope_users, include_children=inc)
                     synced_ids = set(dept_map) | set(scope_depts)
-                    save_depts_cache(db, dept_map, replace_depts=(source != "web"), mark_members_synced=synced_ids)
-                    save_members_cache(db, dir_infos, replace_all=True)
+                    await save_depts_cache(db, dept_map, replace_depts=(source != "web"), mark_members_synced=synced_ids)
+                    await save_members_cache(db, dir_infos, replace_all=True)
                     stats["depts"] = len(dept_map)
                     stats["members"] = len(dir_infos)
                     stats["synced_depts"] = sorted(synced_ids)
@@ -255,14 +258,14 @@ def _sync_contacts_locked(
             if uid in infos:
                 flag, info = "OK", infos[uid]
             else:
-                flag, info = fetch_user(client, uid)
+                flag, info = await fetch_user(client, uid)
             if flag == "NO_PRIVILEGE":
                 stats["skipped"] += 1
                 no_priv.append(u)
                 continue
             if flag == "NOT_FOUND":
                 deleted_uids.add(uid)
-                cached = db.get(WeComMember, uid)
+                cached = await db.get(WeComMember, uid)
                 if cached:
                     cached.status, cached.in_scope = STATUS_QUIT, False
                 continue
@@ -283,7 +286,7 @@ def _sync_contacts_locked(
             stats["updated"] += int(changed)
     finally:
         if own:
-            client.close()
+            await client.close()
 
     # 直属上级：取企微 direct_leader 第一位，且仅当该上级也已在本系统白名单中启用、未离职、不会形成环路时更新
     by_wx_active = {u.wecom_userid: u for u in users if u.active and u.wecom_userid}
@@ -300,30 +303,30 @@ def _sync_contacts_locked(
         leader = by_wx_active.get(leader_uid)
         if not leader or _is_gone(leader_uid, infos.get(leader_uid), deleted_uids):
             continue
-        if leader.id != u.manager_id and leader.id not in descendants(db, u.id) | {u.id}:
+        if leader.id != u.manager_id and leader.id not in (await descendants(db, u.id)) | {u.id}:
             u.manager_id = leader.id
-            db.flush()
+            await db.flush()
             stats["manager_set"] += 1
             changed_mgr.append(u)
-    db.flush()
+    await db.flush()
     for u in changed_mgr:
-        emit_manager_changed(db, u)
+        await emit_manager_changed(db, u)
 
     # 离职 / 停用（仅 60111 已删除 或 status in (2, 5)；60011 无权查看不误停用）
     for u in targets:
         uid = u.wecom_userid
         if not _is_gone(uid, infos.get(uid), deleted_uids):
             continue
-        b = check_offboard_blockers(db, u.id)
+        b = await check_offboard_blockers(db, u.id)
         if not any(b.values()):
             u.active = False
             stats["deactivated"] += 1
             continue
         stats["blocked"] += 1
-        mgr = db.get(User, u.manager_id) if u.manager_id else None
-        todo_targets = [mgr.id] if (mgr and mgr.active) else [a.id for a in users_with_role(db, "ADMIN")]
+        mgr = await db.get(User, u.manager_id) if u.manager_id else None
+        todo_targets = [mgr.id] if (mgr and mgr.active) else [a.id for a in await users_with_role(db, "ADMIN")]
         for t in todo_targets:
-            add_todo(
+            await add_todo(
                 db,
                 t,
                 "OFFBOARD",
@@ -341,8 +344,8 @@ def _sync_contacts_locked(
             ", ".join(stats["out_of_scope"]),
         )
         names_txt = "、".join(u.name for u in no_priv[:5]) + ("等" if len(no_priv) > 5 else "")
-        for a in users_with_role(db, "ADMIN"):
-            add_todo(
+        for a in await users_with_role(db, "ADMIN"):
+            await add_todo(
                 db,
                 a.id,
                 "SYNC_FAIL",
@@ -352,14 +355,14 @@ def _sync_contacts_locked(
                 dedupe=True,
             )
     elif stats["mode"] != "partial":
-        close_todos(db, "job", 2, ("SYNC_FAIL",))
+        await close_todos(db, "job", 2, ("SYNC_FAIL",))
 
-    db.flush()
+    await db.flush()
     return stats
 
 
-def run_sync(
-    db: Session,
+async def run_sync(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     dept_ids: list[int] | None = None,
@@ -369,7 +372,7 @@ def run_sync(
     is_daily: bool = False,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
-    stats = sync_contacts(
+    stats = await sync_contacts(
         db,
         client,
         dept_ids=dept_ids,
@@ -380,22 +383,22 @@ def run_sync(
         client_factory=client_factory,
     )
     if not (stats.get("needs_scope_selection") and stats.get("mode") == "depts_only"):
-        save_job(db, JOB, last_run_at=clock.now(), last_result=json.dumps(stats, ensure_ascii=False))
+        await save_job(db, JOB, last_run_at=clock.now(), last_result=json.dumps(stats, ensure_ascii=False))
     return stats
 
 
-def daily_sync(
-    db: Session,
+async def daily_sync(
+    db: AsyncSession,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict | None:
     if not settings.wecom_enabled:
         return None
     try:
-        with db.begin_nested():
-            return run_sync(db, is_daily=True, client_factory=client_factory)
+        async with db.begin_nested():
+            return await run_sync(db, is_daily=True, client_factory=client_factory)
     except Exception as e:  # noqa: BLE001
         log.exception("wecom contact sync failed")
-        for a in users_with_role(db, "ADMIN"):
-            add_todo(db, a.id, "SYNC_FAIL", f"企业微信通讯录同步失败：{str(e)[:160]}", "job", 0, dedupe=True)
+        for a in await users_with_role(db, "ADMIN"):
+            await add_todo(db, a.id, "SYNC_FAIL", f"企业微信通讯录同步失败：{str(e)[:160]}", "job", 0, dedupe=True)
         return {"error": str(e)[:200]}

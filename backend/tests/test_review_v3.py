@@ -1,6 +1,7 @@
 """第三轮（2026-11-25 业务答复后）：有待复核冲销不能关账、转交后续期 / 改归还日改派审核人，以及代码小问题：
 损耗不记去向、手工绑定超申请数量、已撤回的转交挡住拆分冲销、过期的改归还日不能批准、重复续期 / 改归还日、
 结存为 0 的季度确认、未过账单据不能确认实物、代登率与字典使用率排除已冲销事件。"""
+import asyncio
 from datetime import date, datetime, timedelta
 
 from app.core import clock
@@ -86,14 +87,17 @@ def test_auto_bind_skips_doc_exceeding_requested_qty(org, ref):
     from app import db as dbmod
     from app.modules.erp.services import doc_sync
 
-    with dbmod.SessionLocal() as db:
-        stats = doc_sync.apply_docs(db, [{"no": "QTCK-OVER-1", "doc_type": "LL", "doc_date": "2026-11-02",
-                                          "erp_doc_status": "C", "erp_cancel_status": "A", "remark": req["no"], "lines": [
-                                              {"line_no": 1, "material_code": "M-CABLE", "qty": 12}]}])
-        from app.modules.erp.services import erp
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            stats = await doc_sync.apply_docs(db, [{"no": "QTCK-OVER-1", "doc_type": "LL", "doc_date": "2026-11-02",
+                                                    "erp_doc_status": "C", "erp_cancel_status": "A", "remark": req["no"], "lines": [
+                                                        {"line_no": 1, "material_code": "M-CABLE", "qty": 12}]}])
+            from app.modules.erp.services import erp
 
-        assert stats["created"] == 1 and erp.auto_bind(db) == 0
-        db.commit()
+            assert stats["created"] == 1 and await erp.auto_bind(db) == 0
+            await db.commit()
+
+    asyncio.run(_run())
 
 
 # ------------------------------------------------------------------ 二 12：已撤回的转交不算子行"发生过业务"

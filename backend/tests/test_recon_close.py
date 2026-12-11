@@ -1,4 +1,6 @@
 """关闭差异按蓝图表 3-7：领料专员第④步认领，财务 + IT 第⑤步关闭；认领人不能关闭自己认领的差异。"""
+import asyncio
+
 from sqlalchemy import select
 
 from app import db as dbmod
@@ -54,9 +56,13 @@ def test_keeper_claims_finance_or_it_closes(org):
 
 
 def test_claimer_cannot_close_own_diff(org):
-    with dbmod.SessionLocal() as db:  # 同时兼任领料专员、对账专员和财务
-        db.scalar(select(User).where(User.username == "keeper")).roles = "USER,KEEPER,RECON,FINANCE"
-        db.commit()
+    async def _set_roles():
+        async with dbmod.SessionLocal() as db:  # 同时兼任领料专员、对账专员和财务
+            u = await db.scalar(select(User).where(User.username == "keeper"))
+            u.roles = "USER,KEEPER,RECON,FINANCE"
+            await db.commit()
+
+    asyncio.run(_set_roles())
     ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}])
     d = _diff(org, ll["no"])
     org.ok(org.post("keeper", f"/api/recon/diffs/{d['id']}/claim"))

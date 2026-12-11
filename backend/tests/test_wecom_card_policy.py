@@ -1,4 +1,5 @@
 """企业微信消息卡统一推送总控台测试：ERP 异常默认止血、历史积压清理、汇总与折叠、实时待办/通知细粒度开关、运维告警防刷屏。"""
+import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -20,13 +21,13 @@ class FakePolicyWeCom:
         self.sent: list[tuple[list[str], str, str, str, str]] = []
         self.fail = False
 
-    def send_card(self, userids, title, desc, url, btntxt="查看"):
+    async def send_card(self, userids, title, desc, url, btntxt="查看"):
         if self.fail:
             raise wecom.WeComError("企业微信接口错误 81013：user invalid")
         self.sent.append((list(userids), title, desc, url, btntxt))
         return {"errcode": 0, "errmsg": "ok"}
 
-    def close(self):
+    async def close(self):
         pass
 
 
@@ -42,10 +43,15 @@ def wx_pol(monkeypatch):
 
 
 def _bind_wx(ref, mapping: dict[str, str]) -> None:
-    with dbmod.SessionLocal() as db:
-        for uname, wx_uid in mapping.items():
-            db.get(User, ref.user(uname)).wecom_userid = wx_uid
-        db.commit()
+    user_ids = {ref.user(uname): wx_uid for uname, wx_uid in mapping.items()}
+
+    async def _run() -> None:
+        async with dbmod.SessionLocal() as db:
+            for uid, wx_uid in user_ids.items():
+                (await db.get(User, uid)).wecom_userid = wx_uid
+            await db.commit()
+
+    asyncio.run(_run())
 
 
 def test_default_stops_erp_unbound_unposted_and_clears_backlog(org, ref, wx_pol):
@@ -61,40 +67,56 @@ def test_default_stops_erp_unbound_unposted_and_clears_backlog(org, ref, wx_pol)
     clock.set_now(datetime(2026, 11, 2, 9, 0, 0))
     ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
     clock.set_now(datetime(2026, 11, 3, 10, 0, 0))  # +25h
-    with dbmod.SessionLocal() as db:
-        jobs.quarter_hour(db)
-        db.commit()
-        erp_todos = list(db.scalars(select(Todo).where(Todo.kind == "ERP_UNBOUND")))
-        assert len(erp_todos) == 1
-        # 站内待办照常生成，但企微消息卡默认关闭，不进入推送队列
-        assert erp_todos[0].push_state is None
-        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
-        db.commit()
+
+    async def _step1() -> None:
+        async with dbmod.SessionLocal() as db:
+            await jobs.quarter_hour(db)
+            await db.commit()
+            erp_todos = list((await db.scalars(select(Todo).where(Todo.kind == "ERP_UNBOUND"))).all())
+            assert len(erp_todos) == 1
+            # 站内待办照常生成，但企微消息卡默认关闭，不进入推送队列
+            assert erp_todos[0].push_state is None
+            assert await wecom.push_pending(db) == {"sent": 0, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_step1())
     assert wx_pol.sent == []
 
     # 2. 48h 二级升级与 72h 三级挂账同样归属 erp_alerts，默认不发企微卡
     clock.set_now(datetime(2026, 11, 6, 12, 0, 0))  # +74h
-    with dbmod.SessionLocal() as db:
-        jobs.quarter_hour(db)
-        db.commit()
-        esc_l2 = list(db.scalars(select(Todo).where(Todo.kind == "ERP_UNBOUND", Todo.level == 2)))
-        esc_l3 = list(db.scalars(select(Todo).where(Todo.ref_type == "erpline", Todo.is_notice.is_(True))))
-        assert esc_l2 and esc_l3
-        assert all(t.push_state is None for t in esc_l2 + esc_l3)
+
+    async def _step2() -> None:
+        async with dbmod.SessionLocal() as db:
+            await jobs.quarter_hour(db)
+            await db.commit()
+            esc_l2 = list((await db.scalars(select(Todo).where(Todo.kind == "ERP_UNBOUND", Todo.level == 2))).all())
+            esc_l3 = list((await db.scalars(select(Todo).where(Todo.ref_type == "erpline", Todo.is_notice.is_(True)))).all())
+            assert esc_l2 and esc_l3
+            assert all(t.push_state is None for t in esc_l2 + esc_l3)
+
+    asyncio.run(_step2())
     assert wx_pol.sent == []
 
     # 3. ERP_UNPOSTED 与 CLOSE_REMIND 同样默认不发企微卡
-    with dbmod.SessionLocal() as db:
-        t_unp = add_todo(db, ref.user("keeper"), "ERP_UNPOSTED", f"金蝶单据 {ll['no']} 已反审核或作废", "erpdoc", 1)
-        t_cls = add_todo(db, ref.user("fin"), "CLOSE_REMIND", "请在 3 日前完成 2026-10 中台关账", "period", 202610)
-        assert t_unp.push_state is None and t_cls.push_state is None
-        db.commit()
+    keeper_id, fin_id = ref.user("keeper"), ref.user("fin")
+
+    async def _step3() -> None:
+        async with dbmod.SessionLocal() as db:
+            t_unp = await add_todo(db, keeper_id, "ERP_UNPOSTED", f"金蝶单据 {ll['no']} 已反审核或作废", "erpdoc", 1)
+            t_cls = await add_todo(db, fin_id, "CLOSE_REMIND", "请在 3 日前完成 2026-10 中台关账", "period", 202610)
+            assert t_unp.push_state is None and t_cls.push_state is None
+            await db.commit()
+
+    asyncio.run(_step3())
 
     # 4. 模拟升级前历史库里残留的 PENDING ERP_UNBOUND 记录：总控接口可见 suppressed_count，一键清理后归零且不发企微
-    with dbmod.SessionLocal() as db:
-        for t in db.scalars(select(Todo).where(Todo.kind.in_(("ERP_UNBOUND", "ERP_UNPOSTED")))):
-            t.push_state = "PENDING"
-        db.commit()
+    async def _step4() -> None:
+        async with dbmod.SessionLocal() as db:
+            for t in (await db.scalars(select(Todo).where(Todo.kind.in_(("ERP_UNBOUND", "ERP_UNPOSTED"))))).all():
+                t.push_state = "PENDING"
+            await db.commit()
+
+    asyncio.run(_step4())
 
     st = org.ok(org.get("admin", "/api/wecom/card-policy"))
     assert st["queue_summary"]["suppressed_count"] >= 3
@@ -106,9 +128,13 @@ def test_default_stops_erp_unbound_unposted_and_clears_backlog(org, ref, wx_pol)
 
     # 5. 普通实时业务待办（领料审核 APPROVE）不受影响，照常即时发送
     make_req(org, ref, who="a1")
-    with dbmod.SessionLocal() as db:
-        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
-        db.commit()
+
+    async def _step5() -> None:
+        async with dbmod.SessionLocal() as db:
+            assert await wecom.push_pending(db) == {"sent": 1, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_step5())
     assert len(wx_pol.sent) == 1 and wx_pol.sent[0][0] == ["wx.lead_a"]
 
 
@@ -117,12 +143,17 @@ def test_erp_alerts_digest_preview_send_now_and_realtime_fold(org, ref, wx_pol):
     _bind_wx(ref, {"keeper": "wx.keeper", "vp": "wx.vp", "fin": "wx.fin"})
     clock.set_now(datetime(2026, 11, 2, 8, 30, 0))  # 周一 08:30
 
-    with dbmod.SessionLocal() as db:
-        for i in range(1, 5):
-            add_todo(db, ref.user("keeper"), "ERP_UNBOUND", f"ERP 有单无明细：QTCK-{i} 第 1 行，请补登", "erpline", 100 + i)
-        add_todo(db, ref.user("keeper"), "ERP_UNPOSTED", "金蝶单据 QTCK-9 已反审核或作废", "erpdoc", 200)
-        add_todo(db, ref.user("fin"), "CLOSE_REMIND", "请在 3 日前完成 2026-10 中台关账", "period", 202610)
-        db.commit()
+    keeper_id, fin_id = ref.user("keeper"), ref.user("fin")
+
+    async def _seed_erp_alerts() -> None:
+        async with dbmod.SessionLocal() as db:
+            for i in range(1, 5):
+                await add_todo(db, keeper_id, "ERP_UNBOUND", f"ERP 有单无明细：QTCK-{i} 第 1 行，请补登", "erpline", 100 + i)
+            await add_todo(db, keeper_id, "ERP_UNPOSTED", "金蝶单据 QTCK-9 已反审核或作废", "erpdoc", 200)
+            await add_todo(db, fin_id, "CLOSE_REMIND", "请在 3 日前完成 2026-10 中台关账", "period", 202610)
+            await db.commit()
+
+    asyncio.run(_seed_erp_alerts())
 
     # 1. 开启 ERP 异常定时汇总（每日 09:00，额外抄送 vp，only_on_change=True）
     st = org.ok(org.get("admin", "/api/wecom/card-policy"))
@@ -174,13 +205,18 @@ def test_erp_alerts_digest_preview_send_now_and_realtime_fold(org, ref, wx_pol):
     org.ok(org.put("admin", "/api/wecom/card-policy", {"recon": st["recon"]["config"], "policy": pol}))
 
     clock.set_now(datetime(2026, 11, 2, 10, 0, 0))
-    with dbmod.SessionLocal() as db:
-        for i in range(1, 5):
-            add_todo(db, ref.user("keeper"), "ERP_UNBOUND", f"ERP 有单无明细：BATCH-{i} 第 1 行，请补登", "erpline", 300 + i)
-        db.commit()
-    with dbmod.SessionLocal() as db:
-        res = wecom.push_pending(db)
-        db.commit()
+
+    async def _batch_rt() -> dict:
+        async with dbmod.SessionLocal() as db:
+            for i in range(1, 5):
+                await add_todo(db, keeper_id, "ERP_UNBOUND", f"ERP 有单无明细：BATCH-{i} 第 1 行，请补登", "erpline", 300 + i)
+            await db.commit()
+        async with dbmod.SessionLocal() as db:
+            r = await wecom.push_pending(db)
+            await db.commit()
+            return r
+
+    res = asyncio.run(_batch_rt())
     assert res == {"sent": 2, "failed": 0}
     titles = [c[1] for c in wx_pol.sent if c[0] == ["wx.keeper"]]
     assert len(titles) == 2 and any("另有 3 条" in t for t in titles)
@@ -191,14 +227,19 @@ def test_ledger_alerts_default_daily_digest(org, ref, wx_pol):
     _bind_wx(ref, {"a1": "wx.a1", "lead_a": "wx.lead_a"})
     clock.set_now(datetime(2026, 11, 2, 8, 30, 0))  # 周一 08:30
 
-    with dbmod.SessionLocal() as db:
-        add_todo(db, ref.user("a1"), "OVERDUE", "RM000001 已超过预计归还日，请退库、报废或申请改归还日", "line", 1)
-        add_todo(db, ref.user("a1"), "PROJECT_CLOSED", "项目 PDJ999 已结项，RM000002 须清零", "line", 2)
-        add_todo(db, ref.user("a1"), "QCONFIRM", "长周期物料季度在用确认：RM000003", "line", 3)
-        add_todo(db, ref.user("lead_a"), "UNFREEZE", "组员甲一 已被冻结新领用，请处理后解冻", "user", ref.user("a1"))
-        db.commit()
-        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
-        db.commit()
+    a1_id, lead_a_id = ref.user("a1"), ref.user("lead_a")
+
+    async def _seed_ledger_alerts() -> None:
+        async with dbmod.SessionLocal() as db:
+            await add_todo(db, a1_id, "OVERDUE", "RM000001 已超过预计归还日，请退库、报废或申请改归还日", "line", 1)
+            await add_todo(db, a1_id, "PROJECT_CLOSED", "项目 PDJ999 已结项，RM000002 须清零", "line", 2)
+            await add_todo(db, a1_id, "QCONFIRM", "长周期物料季度在用确认：RM000003", "line", 3)
+            await add_todo(db, lead_a_id, "UNFREEZE", "组员甲一 已被冻结新领用，请处理后解冻", "user", a1_id)
+            await db.commit()
+            assert await wecom.push_pending(db) == {"sent": 0, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_seed_ledger_alerts())
     assert wx_pol.sent == []
 
     # 到达默认 09:00 汇总时间 → a1 收到 1 张包含 3 条预警的卡，lead_a 收到 1 张待解冻卡
@@ -241,14 +282,19 @@ def test_realtime_todo_notice_switches_and_ops_folding(org, ref, wx_pol):
 
     # 普通浏览器审核通过：REQ_DECIDE（重要通知）发给 a1，但 ISSUE（已关闭）不发给 keeper
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    with dbmod.SessionLocal() as db:
-        # 同时写入 1 条低打扰通知（代登记）和 1 条重要通知（退单）
-        notify(db, ref.user("a1"), "管理员 代您登记了「耗用」：RM000001", "line", 1)
-        notify(db, ref.user("a1"), "领料申请 REQ-999 已被领料专员退单（缺料），请修改后重提", "req", req["id"])
-        db.commit()
-    with dbmod.SessionLocal() as db:
-        wecom.push_pending(db)
-        db.commit()
+    a1_id, admin_id = ref.user("a1"), ref.user("admin")
+
+    async def _push_notices() -> None:
+        async with dbmod.SessionLocal() as db:
+            # 同时写入 1 条低打扰通知（代登记）和 1 条重要通知（退单）
+            await notify(db, a1_id, "管理员 代您登记了「耗用」：RM000001", "line", 1)
+            await notify(db, a1_id, "领料申请 REQ-999 已被领料专员退单（缺料），请修改后重提", "req", req["id"])
+            await db.commit()
+        async with dbmod.SessionLocal() as db:
+            await wecom.push_pending(db)
+            await db.commit()
+
+    asyncio.run(_push_notices())
 
     sent_titles = [(u[0], title) for u, title, _, _, _ in wx_pol.sent]
     assert any(u == "wx.a1" and "已通过" in t for u, t in sent_titles)
@@ -258,13 +304,17 @@ def test_realtime_todo_notice_switches_and_ops_folding(org, ref, wx_pol):
     wx_pol.sent.clear()
 
     # 2. 系统运维告警：单批产生 6 条 SYNC_FAIL/JOB_FAIL，上限 3 → admin 只收 3 张（2 条单卡 + 1 张折叠 4 条卡）
-    with dbmod.SessionLocal() as db:
-        for i in range(1, 7):
-            add_todo(db, ref.user("admin"), "SYNC_FAIL", f"金蝶同步失败 #{i}", "job", i)
-        db.commit()
-    with dbmod.SessionLocal() as db:
-        res = wecom.push_pending(db)
-        db.commit()
+    async def _push_ops() -> dict:
+        async with dbmod.SessionLocal() as db:
+            for i in range(1, 7):
+                await add_todo(db, admin_id, "SYNC_FAIL", f"金蝶同步失败 #{i}", "job", i)
+            await db.commit()
+        async with dbmod.SessionLocal() as db:
+            r = await wecom.push_pending(db)
+            await db.commit()
+            return r
+
+    res = asyncio.run(_push_ops())
     assert res == {"sent": 3, "failed": 0}
     admin_titles = [c[1] for c in wx_pol.sent if c[0] == ["wx.admin"]]
     assert len(admin_titles) == 3

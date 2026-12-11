@@ -2,14 +2,13 @@
   <div class="issue-page">
     <!-- 顶栏 -->
     <div class="page-head">
-      <div>
+      <div class="head-title">
         <h2>出库开单</h2>
-        <div class="sub">
+        <span class="sub">
           一条多物料申请可绑定多张 ERP 领料单（支持同物料分批跨单补齐）；接单锁定防撞车，支持按单批量绑定与错绑撤绑
-        </div>
+        </span>
       </div>
-      <span class="grow" />
-      <div class="head-ops">
+      <div class="head-actions">
         <el-tooltip
           v-if="hasPerm('erp:manage') && syncStatus.configured"
           :content="`最近同步：${syncStatus.last_run_at || '尚未同步'}`"
@@ -19,8 +18,8 @@
             <el-icon v-if="!syncing"><Download /></el-icon>同步金蝶领料单
           </el-button>
         </el-tooltip>
-        <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp')">
-          <el-icon><Document /></el-icon>ERP 单据
+        <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp?tab=issue')">
+          <el-icon><Document /></el-icon>ERP 开单数据
         </el-button>
         <el-button size="small" :loading="loading" @click="load">
           <el-icon v-if="!loading"><Refresh /></el-icon>刷新
@@ -73,18 +72,25 @@
         <span class="grow" />
         <el-button link size="small" type="primary">{{ extExpanded ? '收起' : '展开处理' }}</el-button>
       </div>
-      <el-table v-show="extExpanded" :data="ext" size="small" style="margin-top: 10px">
-        <el-table-column label="物料" min-width="170">
+      <el-table v-show="extExpanded" :data="ext" size="small" border style="margin-top: 10px">
+        <el-table-column label="物料码" width="135">
           <template #default="{ row }">
             <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
-            {{ row.line.material }}
-            <div class="muted">结存 {{ row.line.balance }} {{ row.line.unit }} · 持有人 {{ row.line.holder }}</div>
           </template>
         </el-table-column>
-        <el-table-column prop="external" label="外部受让人" width="150" />
-        <el-table-column prop="reason" label="原因" />
-        <el-table-column prop="created_at" label="登记时间" width="155" />
-        <el-table-column label="指派到账号" width="290">
+        <el-table-column label="物料名称" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.line.material }}</template>
+        </el-table-column>
+        <el-table-column label="当前结存" width="95" align="right">
+          <template #default="{ row }"><span class="num">{{ row.line.balance }} {{ row.line.unit }}</span></template>
+        </el-table-column>
+        <el-table-column label="持有人" width="84">
+          <template #default="{ row }">{{ row.line.holder }}</template>
+        </el-table-column>
+        <el-table-column prop="external" label="外部受让人" width="130" />
+        <el-table-column prop="reason" label="原因" min-width="120" show-overflow-tooltip />
+        <el-table-column prop="created_at" label="登记时间" width="145" />
+        <el-table-column label="指派到账号" width="275" fixed="right">
           <template #default="{ row }">
             <div style="display: flex; gap: 6px">
               <RemoteSelect v-model="assign[row.event_id]" kind="user" :exclude="[row.line.holder_id]" />
@@ -113,36 +119,56 @@
         </el-button>
       </div>
       <el-table v-show="sugExpanded" :data="sug" size="small" border style="margin-top: 10px" max-height="260">
-        <el-table-column label="领料申请" width="200">
+        <el-table-column label="申请号" width="165">
           <template #default="{ row }">
             <a href="#" class="mono req-link" @click.prevent="focusReq(row.req_id)">{{ row.req_no }}</a>
-            <div class="muted">{{ row.req_user || '' }}<template v-if="row.req_project"> · {{ row.req_project }}</template></div>
           </template>
         </el-table-column>
-        <el-table-column label="物料" min-width="180">
+        <el-table-column label="使用人 / 项目" width="145" show-overflow-tooltip>
           <template #default="{ row }">
-            <span class="mono">{{ row.material_code }}</span> {{ row.material }}
-            <div class="muted">申请 {{ row.req_qty }} · 待开 {{ row.remaining_qty }} {{ row.unit || '' }}</div>
+            <div class="cell-stack">
+              <span class="cell-main">{{ row.req_user || '—' }}</span>
+              <span class="cell-sub mono">{{ row.req_project || '—' }}</span>
+            </div>
           </template>
         </el-table-column>
-        <el-table-column label="ERP 单据" min-width="210">
+        <el-table-column label="物料" min-width="170" show-overflow-tooltip>
           <template #default="{ row }">
-            <span class="mono"><b>{{ row.erp_doc_no }}</b> #{{ row.erp_line_no }}</span>
-            <el-tag v-if="row.erp_cancel_status === 'B'" size="small" type="danger" style="margin-left: 6px">已作废</el-tag>
+            <div class="cell-stack">
+              <span class="cell-main">{{ row.material }}</span>
+              <span class="cell-sub mono">{{ row.material_code }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="申请 / 待开" width="105" align="right">
+          <template #default="{ row }">
+            <span class="num">{{ row.req_qty }} / <b>{{ row.remaining_qty }}</b></span>
+          </template>
+        </el-table-column>
+        <el-table-column label="ERP 单据" width="185">
+          <template #default="{ row }">
+            <div class="cell-stack">
+              <span class="mono cell-main">{{ row.erp_doc_no }} <span class="muted">#{{ row.erp_line_no }}</span></span>
+              <span v-if="row.erp_doc_date" class="cell-sub num">{{ row.erp_doc_date }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="金蝶状态" width="95">
+          <template #default="{ row }">
+            <el-tag v-if="row.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
             <el-tag
               v-else-if="row.erp_doc_status_name"
               size="small"
               :type="row.erp_doc_status === 'C' ? 'success' : 'warning'"
               effect="plain"
-              style="margin-left: 6px"
             >{{ row.erp_doc_status_name }}</el-tag>
-            <div v-if="row.erp_doc_date" class="muted">{{ row.erp_doc_date }}</div>
+            <span v-else class="muted">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="ERP 数量" width="105" align="right">
+        <el-table-column label="ERP 数量" width="95" align="right">
           <template #default="{ row }"><b class="num">{{ row.qty }}</b> {{ row.unit || '' }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="120" align="center">
+        <el-table-column label="操作" width="105" align="center" fixed="right">
           <template #default="{ row }">
             <el-button
               v-if="hasPerm('issue:bind')"
@@ -312,13 +338,6 @@
                 <el-button v-if="selectedReq.can_return_req" size="small" type="danger" plain @click="doReturn(selectedReq)">
                   退单打回
                 </el-button>
-                <el-button
-                  v-if="selectedReq.can_cancel && selectedReq.has_lines && !selectedReq.issue_done"
-                  size="small"
-                  type="warning"
-                  plain
-                  @click="doCancelRemaining(selectedReq)"
-                >撤回剩余未开</el-button>
               </div>
             </div>
 
@@ -622,7 +641,6 @@ import { api } from '../api'
 import {
   bindErpBatch,
   bindErpLine,
-  cancelRequisition,
   claimIssueRequisition,
   getErpDocSyncStatus,
   listErpDocs,
@@ -981,21 +999,6 @@ async function doReturn(req) {
   }
   await returnRequisition(req.id, reason)
   ElMessage.success(`已退单 ${req.no}`)
-  await load()
-}
-
-async function doCancelRemaining(req) {
-  try {
-    await ElMessageBox.confirm(
-      `确认撤回申请 ${req.no} 尚未开单的剩余物料？已绑定的 ERP 单据与领用行不受影响，后续不再继续开单。`,
-      '撤回剩余未开单部分',
-      { type: 'warning', confirmButtonText: '确认撤回' }
-    )
-  } catch {
-    return
-  }
-  await cancelRequisition(req.id)
-  ElMessage.success(`已撤回 ${req.no} 剩余未开单部分`)
   await load()
 }
 

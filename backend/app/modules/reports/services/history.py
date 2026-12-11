@@ -5,6 +5,7 @@
 - 去向 / 现状原文按转换规则归一到 D01–D07，位置与持有人分开；命中不了的保留原文、去向留空；
 - 基线不生成领用行、不进差异池、不计入任何验收指标。
 """
+import asyncio
 import secrets
 from collections import defaultdict
 from datetime import date, datetime
@@ -12,7 +13,7 @@ from decimal import Decimal
 
 from openpyxl import load_workbook
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....core.errors import BizError
@@ -90,26 +91,35 @@ def _date(v) -> date | None:
         return None
 
 
-def _backfill_project(db: Session, doc_no: str | None, material_code: str | None) -> str | None:
+async def _backfill_project(db: AsyncSession, doc_no: str | None, material_code: str | None) -> str | None:
     if not doc_no:
         return None
-    doc = db.scalar(select(ErpDoc).where(ErpDoc.no == doc_no))
+    doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == doc_no))
     if doc is None:
         return None
-    mat = db.scalar(select(Material.id).where(Material.code == material_code)) if material_code else None
-    lines = sorted(doc.lines, key=lambda x: (x.material_id != mat, x.line_no))
+    mat = await db.scalar(select(Material.id).where(Material.code == material_code)) if material_code else None
+    doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all())
+    lines = sorted(doc_lines, key=lambda x: (x.material_id != mat, x.line_no))
     for ln in lines:
         if ln.project_code:
             return ln.project_code
     return None
 
 
-def import_xlsx(db: Session, op: User, fileobj) -> dict:
+def _read_xlsx_rows(fileobj) -> list[tuple]:
+    wb = load_workbook(fileobj, read_only=True, data_only=True)
+    try:
+        return list(wb.active.iter_rows(min_row=2, values_only=True))
+    finally:
+        wb.close()
+
+
+async def import_xlsx(db: AsyncSession, op: User, fileobj) -> dict:
     require_perm(op, "history:import")
-    ws = load_workbook(fileobj, read_only=True, data_only=True).active
+    raw_rows = await asyncio.to_thread(_read_xlsx_rows, fileobj)
     batch = f"HB{clock.now().strftime('%Y%m%d%H%M')}{secrets.token_hex(2).upper()}"
     stats = {"batch": batch, "count": 0, "mapped": 0, "unmapped": 0, "backfilled": 0, "virtual": 0, "skipped": 0}
-    for idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+    for idx, row in enumerate(raw_rows, start=2):
         if not row or not any(v not in (None, "") for v in row):
             continue
         doc_no = str(_cell(row, 0)).strip() if _cell(row, 0) else None
@@ -128,7 +138,7 @@ def import_xlsx(db: Session, op: User, fileobj) -> dict:
         project = str(_cell(row, 2)).strip() if _cell(row, 2) else None
         source = "SHEET"
         if not project:
-            project = _backfill_project(db, doc_no, mat_code)
+            project = await _backfill_project(db, doc_no, mat_code)
             source = "ERP" if project else "VIRTUAL"
             project = project or VIRTUAL_PROJECT
             stats["backfilled" if source == "ERP" else "virtual"] += 1
@@ -149,7 +159,7 @@ def import_xlsx(db: Session, op: User, fileobj) -> dict:
         stats["count"] += 1
     if not stats["count"]:
         raise BizError("没有可导入的有效明细（每行至少要有领料单号或物料编码，以及领用数量）")
-    db.flush()
+    await db.flush()
     return stats
 
 
@@ -162,7 +172,7 @@ def out(h: HistoryLine) -> dict:
             "dest_raw": h.dest_raw, "dest_code": h.dest_code, "rule": h.rule, "remark": h.remark}
 
 
-def query(db: Session, q: str = "", project: str = "", dest: str = "", batch: str = "", limit: int = 500) -> dict:
+async def query(db: AsyncSession, q: str = "", project: str = "", dest: str = "", batch: str = "", limit: int = 500) -> dict:
     stmt = select(HistoryLine)
     if batch:
         stmt = stmt.where(HistoryLine.batch == batch)
@@ -176,31 +186,32 @@ def query(db: Session, q: str = "", project: str = "", dest: str = "", batch: st
         like = f"%{q}%"
         stmt = stmt.where(HistoryLine.doc_no.like(like) | HistoryLine.material_code.like(like)
                           | HistoryLine.material_name.like(like) | HistoryLine.user_name.like(like))
-    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = [out(h) for h in db.scalars(stmt.order_by(HistoryLine.id.desc()).limit(limit))]
+    total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
+    rows = [out(h) for h in (await db.scalars(stmt.order_by(HistoryLine.id.desc()).limit(limit))).all()]
     batches = [{"batch": b, "count": n, "imported_at": t.isoformat(sep=" ") if t else None}
-               for b, n, t in db.execute(select(HistoryLine.batch, func.count(), func.max(HistoryLine.imported_at))
-                                         .group_by(HistoryLine.batch).order_by(func.max(HistoryLine.imported_at).desc()))]
+               for b, n, t in (await db.execute(select(HistoryLine.batch, func.count(), func.max(HistoryLine.imported_at))
+                                                .group_by(HistoryLine.batch).order_by(func.max(HistoryLine.imported_at).desc()))).all()]
     return {"total": total, "rows": rows, "batches": batches}
 
 
-def check(db: Session, batch: str = "") -> dict:
+async def check(db: AsyncSession, batch: str = "") -> dict:
     """总量核对：按"单号 + 物料"汇总基线数量，与 ERP 单据镜像的数量比较。"""
     stmt = select(HistoryLine).where(HistoryLine.doc_no.is_not(None))
     if batch:
         stmt = stmt.where(HistoryLine.batch == batch)
     base: dict[tuple[str, str | None], Decimal] = defaultdict(Decimal)
-    for h in db.scalars(stmt):
+    for h in (await db.scalars(stmt)).all():
         base[(h.doc_no, h.material_code)] += D(h.qty)
-    mats = {m.id: m.code for m in db.scalars(select(Material))}
+    mats = {m.id: m.code for m in (await db.scalars(select(Material))).all()}
     rows = []
     for (doc_no, mcode), qty in sorted(base.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
-        doc = db.scalar(select(ErpDoc).where(ErpDoc.no == doc_no))
+        doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == doc_no))
         if doc is None:
             rows.append({"doc_no": doc_no, "material_code": mcode, "history_qty": qs(qty), "erp_qty": None,
                          "diff": None, "state": "NO_DOC"})
             continue
-        erp_qty = sum((D(ln.qty) for ln in doc.lines if mcode is None or mats.get(ln.material_id) == mcode), D(0))
+        doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all())
+        erp_qty = sum((D(ln.qty) for ln in doc_lines if mcode is None or mats.get(ln.material_id) == mcode), D(0))
         diff = qty - erp_qty
         rows.append({"doc_no": doc_no, "material_code": mcode, "history_qty": qs(qty), "erp_qty": qs(erp_qty),
                      "diff": qs(diff), "state": "OK" if diff == 0 else "DIFF"})

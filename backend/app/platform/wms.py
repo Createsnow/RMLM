@@ -49,18 +49,24 @@ class Barcode:
 
 class WmsClient:
     def __init__(self, base: str | None = None, token: str | None = None, timeout: int | None = None,
-                 transport: httpx.BaseTransport | None = None) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.base = (base or settings.wms_base_url).rstrip("/")
-        self.http = httpx.Client(timeout=timeout or settings.wms_timeout, transport=transport,
-                                 headers={"Authorization": f"Bearer {token or settings.wms_token}"})
+        self.http = httpx.AsyncClient(timeout=timeout or settings.wms_timeout, transport=transport,
+                                      headers={"Authorization": f"Bearer {token or settings.wms_token}"})
 
-    def close(self) -> None:
-        self.http.close()
+    async def close(self) -> None:
+        await self.http.aclose()
 
-    def _call(self, method: str, path: str, body: dict | None = None) -> dict | None:
+    async def __aenter__(self) -> "WmsClient":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.close()
+
+    async def _call(self, method: str, path: str, body: dict | None = None) -> dict | None:
         """返回 data；条码不存在返回 None；其他业务错误抛 BizError（message 原样给使用人看）。"""
         try:
-            resp = self.http.request(method, self.base + path, json=body)
+            resp = await self.http.request(method, self.base + path, json=body)
         except httpx.HTTPError as e:
             log.warning("wms %s %s failed: %s", method, path, e)
             raise BizError("仓储系统暂时连不上，请稍后重试")
@@ -81,15 +87,15 @@ class WmsClient:
             raise BizError(f"仓储系统：{payload.get('message') or '处理失败'}")
         return payload.get("data") or {}
 
-    def get_barcode(self, barcode: str) -> Barcode | None:
-        data = self._call("GET", f"/rmlm/v1/barcodes/{quote(barcode, safe='')}")
+    async def get_barcode(self, barcode: str) -> Barcode | None:
+        data = await self._call("GET", f"/rmlm/v1/barcodes/{quote(barcode, safe='')}")
         if data is None:
             return None
         return parse_barcode(data)
 
-    def split(self, request_id: str, parent_barcode: str, material_code: str, pieces: list[Decimal],
-              operator: str, project_code: str | None) -> list[str]:
-        data = self._call("POST", "/rmlm/v1/barcodes/split", {
+    async def split(self, request_id: str, parent_barcode: str, material_code: str, pieces: list[Decimal],
+                    operator: str, project_code: str | None) -> list[str]:
+        data = await self._call("POST", "/rmlm/v1/barcodes/split", {
             "request_id": request_id, "parent_barcode": parent_barcode, "material_code": material_code,
             "pieces": [float(p) for p in pieces], "operator": operator, "project_code": project_code,
         })
@@ -126,21 +132,21 @@ def make_client() -> WmsClient:
     return WmsClient()
 
 
-def lookup(barcode: str) -> Barcode | None:
+async def lookup(barcode: str) -> Barcode | None:
     client = make_client()
     try:
-        return client.get_barcode(barcode)
+        return await client.get_barcode(barcode)
     finally:
-        client.close()
+        await client.close()
 
 
-def request_split(parent_barcode: str, material_code: str, pieces: list[Decimal], operator: str,
-                  project_code: str | None) -> list[str]:
+async def request_split(parent_barcode: str, material_code: str, pieces: list[Decimal], operator: str,
+                        project_code: str | None) -> list[str]:
     """向仓储申请拆分新码。幂等键由原码 + 份数生成：同一次拆分重试拿到的是同一批码。"""
     sig = hashlib.sha1(",".join(str(D(p)) for p in pieces).encode()).hexdigest()[:8]
     client = make_client()
     try:
-        return client.split(f"RMLM-{parent_barcode}-{sig}", parent_barcode, material_code, pieces, operator,
-                            project_code)
+        return await client.split(f"RMLM-{parent_barcode}-{sig}", parent_barcode, material_code, pieces, operator,
+                                  project_code)
     finally:
-        client.close()
+        await client.close()

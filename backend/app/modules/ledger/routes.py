@@ -4,7 +4,7 @@ from datetime import date
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import check_photos, s
@@ -20,20 +20,20 @@ from .services import ledger, lineops, scan as scansvc
 router = APIRouter(prefix="/api")
 
 
-def _line(db: Session, user: User, lid: int) -> LedgerLine:
-    line = get_or_404(db, LedgerLine, lid, "领用行")
-    if not can_view_line(db, user, line):
+async def _line(db: AsyncSession, user: User, lid: int) -> LedgerLine:
+    line = await get_or_404(db, LedgerLine, lid, "领用行")
+    if not await can_view_line(db, user, line):
         raise forbid("无权查看该物料")
     return line
 
 
-def _pending_sign_by_barcode(db: Session, user: User, code: str) -> LedgerLine | None:
+async def _pending_sign_by_barcode(db: AsyncSession, user: User, code: str) -> LedgerLine | None:
     if not wms.enabled():
         return None
-    bc = wms.lookup(code)
+    bc = await wms.lookup(code)
     if bc is None:
         return None
-    mat = db.scalar(select(Material).where(Material.code == bc.material_code))
+    mat = await db.scalar(select(Material).where(Material.code == bc.material_code))
     if mat is None:
         return None
     q = select(LedgerLine).where(
@@ -43,10 +43,10 @@ def _pending_sign_by_barcode(db: Session, user: User, code: str) -> LedgerLine |
         q = q.order_by(LedgerLine.holder_id != user.id, LedgerLine.id)
     else:
         q = q.where(LedgerLine.holder_id == user.id).order_by(LedgerLine.id)
-    cands = list(db.scalars(q))
+    cands = list((await db.scalars(q)).all())
     if bc.out_doc_no:
         docs = {
-            l.id: db.scalar(
+            l.id: await db.scalar(
                 select(ErpDoc.no).join(ErpLine, ErpLine.doc_id == ErpDoc.id).where(ErpLine.id == l.erp_line_id)
             )
             for l in cands
@@ -58,35 +58,35 @@ def _pending_sign_by_barcode(db: Session, user: User, code: str) -> LedgerLine |
     return cands[0]
 
 
-def _done(db: Session, user: User, line: LedgerLine, extra: dict | None = None) -> dict:
-    db.flush()
-    db.refresh(line)
-    emit_line_changed(db, line)
-    d = line_out(db, line, user, full=True)
+async def _done(db: AsyncSession, user: User, line: LedgerLine, extra: dict | None = None) -> dict:
+    await db.flush()
+    await db.refresh(line)
+    await emit_line_changed(db, line)
+    d = await line_out(db, line, user, full=True)
     if extra:
         d["result"] = extra
     return d
 
 
 @router.get("/lines")
-def list_lines(
+async def list_lines(
     scope: str = "visible",
     status: str = "",
     q: str = "",
     project_id: int | None = None,
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    lines = ledger.scoped_lines(db, user)
+    lines = await ledger.scoped_lines(db, user)
     if scope == "mine":
         lines = [l for l in lines if l.holder_id == user.id]
     if project_id:
         lines = [l for l in lines if l.project_id == project_id]
     if q:
-        mats = {m.id: m for m in db.scalars(select(Material))}
+        mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
         lines = [l for l in lines if q in l.code or q in mats[l.material_id].name or q in mats[l.material_id].code]
-    calcs = ledger.load(db, lines)
-    out = [line_out(db, l, user, calcs[l.id]) for l in lines]
+    calcs = await ledger.load(db, lines)
+    out = [await line_out(db, l, user, calcs[l.id]) for l in lines]
     if status == "active":
         out = [o for o in out if o["status"] not in ("S6", "S7", "VOID")]
     elif status:
@@ -95,27 +95,27 @@ def list_lines(
 
 
 @router.get("/lines/by-code/{code}")
-def line_by_code(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def line_by_code(code: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     code = code.strip()
-    line = db.scalar(select(LedgerLine).where(LedgerLine.code == code))
-    mc = db.scalar(select(MaterialCode).where(MaterialCode.code == code))
+    line = await db.scalar(select(LedgerLine).where(LedgerLine.code == code))
+    mc = await db.scalar(select(MaterialCode).where(MaterialCode.code == code))
     if mc is not None and mc.replaced:
         raise BizError(f"物料码 {code} 已拆分替换（B4），不能再扫；请扫新码")
     if line is None:
-        pending = _pending_sign_by_barcode(db, user, code)
+        pending = await _pending_sign_by_barcode(db, user, code)
         if pending is not None:
-            d = line_out(db, pending, user, full=True)
+            d = await line_out(db, pending, user, full=True)
             d["sign_code"] = code
             return d
         raise BizError(f"未找到物料码 {code}")
-    if not can_view_line(db, user, line):
+    if not await can_view_line(db, user, line):
         raise forbid("无权查看该物料")
-    return line_out(db, line, user, full=True)
+    return await line_out(db, line, user, full=True)
 
 
 @router.get("/lines/{lid}")
-def get_line(lid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return line_out(db, _line(db, user, lid), user, full=True)
+async def get_line(lid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    return await line_out(db, await _line(db, user, lid), user, full=True)
 
 
 class PhotoIn(BaseModel):
@@ -194,10 +194,10 @@ class UnlockIn(BaseModel):
 
 
 @router.post("/lines/{lid}/sign")
-def sign(lid: int, body: SignIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lines = lineops.sign(db, line, user, check_photos(db, body.photos, user), body.codes, note=body.note)
-    return _done(
+async def sign(lid: int, body: SignIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    lines = await lineops.sign(db, line, user, await check_photos(db, body.photos, user), body.codes, note=body.note)
+    return await _done(
         db,
         user,
         line,
@@ -206,217 +206,222 @@ def sign(lid: int, body: SignIn, user: User = Depends(current_user), db: Session
 
 
 @router.post("/lines/batch-sign")
-def batch_sign(body: BatchSignIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def batch_sign(body: BatchSignIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     for lid in body.line_ids:
-        _line(db, user, lid)
-    lines = lineops.batch_sign(db, body.line_ids, user, check_photos(db, body.photos, user), body.codes, note=body.note)
-    db.flush()
+        await _line(db, user, lid)
+    lines = await lineops.batch_sign(db, body.line_ids, user, await check_photos(db, body.photos, user), body.codes, note=body.note)
+    await db.flush()
     return {"signed": len(lines), "lines": [{"id": l.id, "code": l.code, "qty": s(l.qty)} for l in lines]}
 
 
 @router.get("/wms/barcodes/{code}")
-def wms_barcode(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wms_barcode(code: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     if not wms.enabled():
         raise BizError("未配置仓储接口")
     code = code.strip()
-    bc = wms.lookup(code)
+    bc = await wms.lookup(code)
     if bc is None:
         raise BizError(f"仓储系统查不到条码 {code}")
     d = bc.as_dict()
-    d["used"] = db.scalar(select(MaterialCode.id).where(MaterialCode.code == code)) is not None
+    d["used"] = await db.scalar(select(MaterialCode.id).where(MaterialCode.code == code)) is not None
     return d
 
 
 @router.post("/lines/{lid}/consume")
-def consume(lid: int, body: ConsumeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.consume(
+async def consume(lid: int, body: ConsumeIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.consume(
         db, line, user, body.qty, body.dest, body.is_loss, body.loss_reason, body.note,
-        check_photos(db, body.photos, user), ship_no=body.ship_no, location_id=body.location_id,
+        await check_photos(db, body.photos, user), ship_no=body.ship_no, location_id=body.location_id,
     )
-    return _done(db, user, line)
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/split")
-def split(lid: int, body: SplitIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    res = lineops.split(
-        db, line, user, body.pieces, body.loss_qty, body.loss_reason, body.note, check_photos(db, body.photos, user)
+async def split(lid: int, body: SplitIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    res = await lineops.split(
+        db, line, user, body.pieces, body.loss_qty, body.loss_reason, body.note, await check_photos(db, body.photos, user)
     )
-    return _done(db, user, line, res)
+    return await _done(db, user, line, res)
 
 
 @router.post("/lines/{lid}/hold")
-def hold(lid: int, body: LocIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.hold(
-        db, line, user, body.location_id, body.note, check_photos(db, body.photos, user),
+async def hold(lid: int, body: LocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.hold(
+        db, line, user, body.location_id, body.note, await check_photos(db, body.photos, user),
         dest=body.dest, location_text=body.location_text,
     )
-    return _done(db, user, line)
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/move")
-def move(lid: int, body: LocIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.move(
-        db, line, user, body.location_id, body.note, check_photos(db, body.photos, user),
+async def move(lid: int, body: LocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.move(
+        db, line, user, body.location_id, body.note, await check_photos(db, body.photos, user),
         location_text=body.location_text,
     )
-    return _done(db, user, line)
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/transfer")
-def transfer(lid: int, body: TransferIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.transfer_request(db, line, user, body.to_user_id, body.reason, body.external_name)
-    return _done(db, user, line)
+async def transfer(lid: int, body: TransferIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.transfer_request(db, line, user, body.to_user_id, body.reason, body.external_name)
+    return await _done(db, user, line)
 
 
 @router.post("/transfers/{eid}/assign")
-def transfer_assign(eid: int, to_user_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = get_or_404(db, Event, eid, "转交")
-    lineops.transfer_assign(db, ev, user, to_user_id)
-    return _done(db, user, db.get(LedgerLine, ev.line_id))
+async def transfer_assign(eid: int, to_user_id: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await get_or_404(db, Event, eid, "转交")
+    await lineops.transfer_assign(db, ev, user, to_user_id)
+    return await _done(db, user, await db.get(LedgerLine, ev.line_id))
 
 
 @router.post("/transfers/{eid}/cancel")
-def transfer_cancel(eid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = get_or_404(db, Event, eid, "转交")
-    lineops.transfer_cancel(db, ev, user)
-    return _done(db, user, db.get(LedgerLine, ev.line_id))
+async def transfer_cancel(eid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await get_or_404(db, Event, eid, "转交")
+    await lineops.transfer_cancel(db, ev, user)
+    return await _done(db, user, await db.get(LedgerLine, ev.line_id))
 
 
 @router.get("/transfers/external")
-def external_transfers(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def external_transfers(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "transfer:assign")
     out = []
-    for e in db.scalars(
-        select(Event).where(Event.etype == "TRANSFER_REQ", Event.status == "PENDING", Event.to_user_id.is_(None)).order_by(Event.id)
-    ):
-        line = db.get(LedgerLine, e.line_id)
-        d = line_out(db, line, user)
+    for e in (
+        await db.scalars(
+            select(Event).where(Event.etype == "TRANSFER_REQ", Event.status == "PENDING", Event.to_user_id.is_(None)).order_by(Event.id)
+        )
+    ).all():
+        line = await db.get(LedgerLine, e.line_id)
+        d = await line_out(db, line, user)
         out.append({"event_id": e.id, "external": (e.extra or {}).get("external"), "reason": e.reason,
                     "created_at": s(e.created_at), "line": d})
     return out
 
 
 @router.post("/events/{eid}/conclusion")
-def conclusion(eid: int, body: ConclusionIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = get_or_404(db, Event, eid, "事件")
-    line = _line(db, user, ev.line_id)
-    lineops.conclusion(db, ev, user, body.text, check_photos(db, body.photos, user) if body.photos else None)
-    return _done(db, user, line)
+async def conclusion(eid: int, body: ConclusionIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await get_or_404(db, Event, eid, "事件")
+    line = await _line(db, user, ev.line_id)
+    await lineops.conclusion(db, ev, user, body.text, await check_photos(db, body.photos, user) if body.photos else None)
+    return await _done(db, user, line)
 
 
 @router.get("/scan/{code:path}")
-def scan(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return scansvc.resolve(db, user, code, format_line=line_out)
+async def scan(code: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    return await scansvc.resolve(db, user, code, format_line=line_out)
 
 
 @router.post("/transfers/{eid}/decide")
-def transfer_decide(eid: int, accept: bool, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = get_or_404(db, Event, eid, "转交")
-    lineops.transfer_decide(db, ev, user, accept)
-    line = db.get(LedgerLine, ev.line_id)
-    return _done(db, user, line)
+async def transfer_decide(eid: int, accept: bool, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await get_or_404(db, Event, eid, "转交")
+    await lineops.transfer_decide(db, ev, user, accept)
+    line = await db.get(LedgerLine, ev.line_id)
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/return")
-def return_(lid: int, body: QtyIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.return_(db, line, user, body.qty, body.note, check_photos(db, body.photos, user))
-    return _done(db, user, line)
+async def return_(lid: int, body: QtyIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.return_(db, line, user, body.qty, body.note, await check_photos(db, body.photos, user))
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/scrap")
-def scrap(lid: int, body: ScrapIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.scrap(db, line, user, body.mode, body.qty, body.reason, body.box, body.note, check_photos(db, body.photos, user))
-    return _done(db, user, line)
+async def scrap(lid: int, body: ScrapIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.scrap(db, line, user, body.mode, body.qty, body.reason, body.box, body.note, await check_photos(db, body.photos, user))
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/qconfirm")
-def qconfirm(lid: int, body: PhotoIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.quarter_confirm(db, line, user, body.note, check_photos(db, body.photos, user))
-    return _done(db, user, line)
+async def qconfirm(lid: int, body: PhotoIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.quarter_confirm(db, line, user, body.note, await check_photos(db, body.photos, user))
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/renew")
-def renew(lid: int, body: RenewIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.renew_request(db, line, user, body.months, body.reason)
-    return _done(db, user, line)
+async def renew(lid: int, body: RenewIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.renew_request(db, line, user, body.months, body.reason)
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/due-change")
-def due_change(lid: int, body: DueIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.due_change_request(db, line, user, body.new_date, body.reason)
-    return _done(db, user, line)
+async def due_change(lid: int, body: DueIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.due_change_request(db, line, user, body.new_date, body.reason)
+    return await _done(db, user, line)
 
 
 @router.post("/lines/{lid}/unlock")
-def unlock(lid: int, body: UnlockIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = _line(db, user, lid)
-    lineops.unlock_line(db, line, user, body.reason)
-    return _done(db, user, line)
+async def unlock(lid: int, body: UnlockIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await _line(db, user, lid)
+    await lineops.unlock_line(db, line, user, body.reason)
+    return await _done(db, user, line)
 
 
 @router.get("/line-requests")
-def line_requests(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def line_requests(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     out = []
-    for e in db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING")):
-        line = db.get(LedgerLine, e.line_id)
+    for e in (await db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING"))).all():
+        line = await db.get(LedgerLine, e.line_id)
         if not admin_bypasses_sod(user):
             if user.id in (e.operator_id, line.holder_id):
                 continue
             if not has_perm(user, "req:approve"):
-                approver = lineops._line_approver(db, line)
-                if user.id not in (approver.id, *active_delegates(db, approver.id)):
+                approver = await lineops._line_approver(db, line)
+                if user.id not in (approver.id, *await active_delegates(db, approver.id)):
                     continue
+        op_user = await db.get(User, e.operator_id)
         out.append({
             "id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,
-            "extra": e.extra, "operator": db.get(User, e.operator_id).name, "created_at": s(e.created_at),
+            "extra": e.extra, "operator": op_user.name, "created_at": s(e.created_at),
             "due_date": s(line.due_date),
         })
     return out
 
 
 @router.post("/line-requests/{eid}/decide")
-def line_request_decide(eid: int, body: DecideIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = lineops.line_request_decide(db, get_or_404(db, Event, eid, "申请"), user, body.approve, body.note)
-    db.flush()
-    emit_line_changed(db, db.get(LedgerLine, ev.line_id))
+async def line_request_decide(eid: int, body: DecideIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await lineops.line_request_decide(db, await get_or_404(db, Event, eid, "申请"), user, body.approve, body.note)
+    await db.flush()
+    await emit_line_changed(db, await db.get(LedgerLine, ev.line_id))
     return {"ok": True, "status": ev.status}
 
 
 @router.post("/reversals")
-def reversal_request(body: ReversalIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = lineops.reversal_request(db, get_or_404(db, Event, body.event_id, "事件"), user, body.reason)
+async def reversal_request(body: ReversalIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await lineops.reversal_request(db, await get_or_404(db, Event, body.event_id, "事件"), user, body.reason)
     return {"id": ev.id, "status": ev.status}
 
 
 @router.get("/reversals")
-def reversals(status: str = "PENDING", user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def reversals(status: str = "PENDING", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "reversal:view")
-    rows = db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == status).order_by(Event.id.desc()))
+    rows = (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == status).order_by(Event.id.desc()))).all()
     out = []
     for e in rows:
-        t = db.get(Event, e.reverses_id)
+        t = await db.get(Event, e.reverses_id)
+        ln = await db.get(LedgerLine, e.line_id)
+        op_user = await db.get(User, e.operator_id)
         out.append({
-            "id": e.id, "line_id": e.line_id, "code": db.get(LedgerLine, e.line_id).code, "reason": e.reason,
+            "id": e.id, "line_id": e.line_id, "code": ln.code, "reason": e.reason,
             "target": {"id": t.id, "etype": lineops.etype_name(t.etype), "qty": s(t.qty), "at": s(t.created_at)},
-            "operator": db.get(User, e.operator_id).name, "status": e.status, "created_at": s(e.created_at),
+            "operator": op_user.name, "status": e.status, "created_at": s(e.created_at),
         })
     return out
 
 
 @router.post("/reversals/{eid}/decide")
-def reversal_decide(eid: int, body: DecideIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ev = lineops.reversal_decide(db, get_or_404(db, Event, eid, "冲销"), user, body.approve, body.note)
-    emit_reversal_decided(db)
-    db.flush()
-    emit_line_changed(db, db.get(LedgerLine, ev.line_id))
+async def reversal_decide(eid: int, body: DecideIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await lineops.reversal_decide(db, await get_or_404(db, Event, eid, "冲销"), user, body.approve, body.note)
+    await emit_reversal_decided(db)
+    await db.flush()
+    await emit_line_changed(db, await db.get(LedgerLine, ev.line_id))
     return {"ok": True, "status": ev.status}

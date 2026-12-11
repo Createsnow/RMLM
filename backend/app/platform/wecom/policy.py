@@ -20,7 +20,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
 from ...core.config import settings
@@ -562,9 +562,9 @@ def normalize_policy(raw: dict | None, *, strict: bool = False) -> dict:
     return cfg
 
 
-def get_policy(db: Session) -> dict:
+async def get_policy(db: AsyncSession) -> dict:
     """读取全局消息卡推送策略；未配置时返回安全默认值（ERP 单据异常默认关闭、台账预警默认每日汇总）。"""
-    row = db.get(SysSetting, POLICY_KEY)
+    row = await db.get(SysSetting, POLICY_KEY)
     if row is None or not (row.value or "").strip():
         return copy.deepcopy(DEFAULT_POLICY)
     try:
@@ -574,42 +574,42 @@ def get_policy(db: Session) -> dict:
     return normalize_policy(loaded, strict=False)
 
 
-def save_policy(db: Session, user_id: int, raw: dict) -> dict:
+async def save_policy(db: AsyncSession, user_id: int, raw: dict) -> dict:
     """校验并保存全局消息卡策略到 sys_setting。"""
     cfg = normalize_policy(raw, strict=True)
     all_uids = sorted(
         set(cfg["erp_alerts"]["extra_user_ids"]) | set(cfg["ledger_alerts"]["extra_user_ids"])
     )
     if all_uids:
-        existing_ids = set(db.scalars(select(User.id).where(User.id.in_(all_uids))))
+        existing_ids = set((await db.scalars(select(User.id).where(User.id.in_(all_uids)))).all())
         missing = [i for i in all_uids if i not in existing_ids]
         if missing:
             raise BizError(f"指定的抄送人员不存在（ID：{', '.join(str(i) for i in missing)}）")
 
     payload = json.dumps(cfg, ensure_ascii=False)
-    row = db.get(SysSetting, POLICY_KEY)
+    row = await db.get(SysSetting, POLICY_KEY)
     if row is None:
         db.add(SysSetting(key=POLICY_KEY, value=payload, updated_by=user_id))
     else:
         row.value = payload
         row.updated_by = user_id
         row.updated_at = clock.now()
-    db.flush()
+    await db.flush()
     return cfg
 
 
 # ------------------------------------------------------------------ 单条待办动作判定
-def _user_can_receive_card(db: Session, user_id: int) -> bool:
-    u = db.get(User, user_id)
+async def _user_can_receive_card(db: AsyncSession, user_id: int) -> bool:
+    u = await db.get(User, user_id)
     return bool(u and u.active and u.wecom_userid)
 
 
-def _has_managed_recipient(db: Session, cfg: dict, t: Todo) -> bool:
-    if _user_can_receive_card(db, t.user_id):
+async def _has_managed_recipient(db: AsyncSession, cfg: dict, t: Todo) -> bool:
+    if await _user_can_receive_card(db, t.user_id):
         return True
     extra_ids = cfg.get("extra_user_ids") or []
     if extra_ids:
-        for u in db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True))):
+        for u in (await db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True)))).all():
             if u.wecom_userid:
                 return True
     return False
@@ -621,15 +621,15 @@ def todo_matches_managed_channel(cfg: dict, subkey: str, is_esc: bool) -> bool:
     return subkey in set(cfg.get("kinds") or [])
 
 
-def auto_native_todo_popup_enabled(db: Session, *, policy: dict | None = None) -> bool:
+async def auto_native_todo_popup_enabled(db: AsyncSession, *, policy: dict | None = None) -> bool:
     """是否允许在企微客户端提交业务后自动唤起 ww.createTodo 确认弹窗（默认关闭，改走静默应用消息卡片）。"""
-    pol = policy if policy is not None else get_policy(db)
+    pol = policy if policy is not None else await get_policy(db)
     rt = pol.get("realtime_todos") or {}
     return bool(rt.get("enabled", True) and rt.get("auto_native_todo_popup", False))
 
 
-def todo_card_action(
-    db: Session,
+async def todo_card_action(
+    db: AsyncSession,
     t: Todo,
     *,
     policy: dict | None = None,
@@ -640,9 +640,9 @@ def todo_card_action(
     """判定一条 Todo 对应的企微消息卡动作：SEND / WAIT / SKIP。"""
     ch, subkey, is_esc = classify_todo(t)
     if ch == "recon":
-        return recon_card.realtime_action(db, t, cfg=recon_cfg, now=now)
+        return await recon_card.realtime_action(db, t, cfg=recon_cfg, now=now)
 
-    pol = policy if policy is not None else get_policy(db)
+    pol = policy if policy is not None else await get_policy(db)
 
     if ch == "realtime_todos":
         rt = pol["realtime_todos"]
@@ -654,7 +654,7 @@ def todo_card_action(
             return "SKIP"
         if subkey in rt.get("kinds", {}) and not rt["kinds"][subkey]:
             return "SKIP"
-        return "SEND" if _user_can_receive_card(db, t.user_id) else "SKIP"
+        return "SEND" if await _user_can_receive_card(db, t.user_id) else "SKIP"
 
     if ch == "instant_notices":
         nt = pol["instant_notices"]
@@ -662,7 +662,7 @@ def todo_card_action(
             return "SKIP"
         if subkey in nt.get("subtypes", {}) and not nt["subtypes"][subkey]:
             return "SKIP"
-        return "SEND" if _user_can_receive_card(db, t.user_id) else "SKIP"
+        return "SEND" if await _user_can_receive_card(db, t.user_id) else "SKIP"
 
     if ch in ("erp_alerts", "ledger_alerts"):
         cc = pol[ch]
@@ -670,7 +670,7 @@ def todo_card_action(
             return "SKIP"
         if not todo_matches_managed_channel(cc, subkey, is_esc):
             return "SKIP"
-        if not _has_managed_recipient(db, cc, t):
+        if not await _has_managed_recipient(db, cc, t):
             return "SKIP"
         if recon_card.is_in_window(cc, now):
             return "SEND"
@@ -682,27 +682,27 @@ def todo_card_action(
             return "SKIP"
         if not todo_matches_managed_channel(oc, subkey, is_esc):
             return "SKIP"
-        if not _user_can_receive_card(db, t.user_id):
+        if not await _user_can_receive_card(db, t.user_id):
             return "SKIP"
         if recon_card.is_in_window(oc, now):
             return "SEND"
         return "WAIT" if oc.get("outside_window_policy") == "defer" else "SKIP"
 
-    return "SEND" if _user_can_receive_card(db, t.user_id) else "SKIP"
+    return "SEND" if await _user_can_receive_card(db, t.user_id) else "SKIP"
 
 
-def clear_suppressed_queue(db: Session) -> dict:
+async def clear_suppressed_queue(db: AsyncSession) -> dict:
     """清理已被关闭或切换为定时汇总模式的通道在 todo 表中积压的 PENDING / WAIT 队列。"""
-    pol = get_policy(db)
-    rcfg = recon_card.get_config(db)
+    pol = await get_policy(db)
+    rcfg = await recon_card.get_config(db)
     now = clock.now()
     cleared = 0
     deferred = 0
     by_channel: dict[str, int] = {}
-    rows = list(db.scalars(select(Todo).where(Todo.push_state.in_(("PENDING", "WAIT")))))
+    rows = list((await db.scalars(select(Todo).where(Todo.push_state.in_(("PENDING", "WAIT"))))).all())
     for t in rows:
         ch, _, _ = classify_todo(t)
-        act = todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now)
+        act = await todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now)
         if act == "SKIP":
             t.push_state = None
             cleared += 1
@@ -710,7 +710,7 @@ def clear_suppressed_queue(db: Session) -> dict:
         elif t.push_state == "PENDING" and act == "WAIT":
             t.push_state = "WAIT"
             deferred += 1
-    db.flush()
+    await db.flush()
     return {"cleared": cleared, "deferred": deferred, "by_channel": by_channel}
 
 
@@ -748,8 +748,8 @@ def _managed_realtime_card(cfg: dict, t: Todo, subkey: str, is_esc: bool) -> tup
     return recon_card.prefixed_title(cfg.get("title_prefix") or "", t.title), "\n".join(lines)[:250]
 
 
-def send_managed_realtime_todos(
-    db: Session,
+async def send_managed_realtime_todos(
+    db: AsyncSession,
     channel: str,
     todos: list[Todo],
     client: WeComClient | None = None,
@@ -760,7 +760,7 @@ def send_managed_realtime_todos(
     stats = {"sent": 0, "failed": 0}
     if not todos:
         return stats
-    pol = get_policy(db)
+    pol = await get_policy(db)
     cfg = pol[channel]
     now = clock.now()
 
@@ -768,7 +768,7 @@ def send_managed_realtime_todos(
     if not cfg.get("enabled") or (not is_ops and cfg.get("mode") != "realtime"):
         for t in todos:
             t.push_state = None
-        db.flush()
+        await db.flush()
         return stats
 
     eligible: list[tuple[Todo, str, bool]] = []
@@ -783,14 +783,14 @@ def send_managed_realtime_todos(
         eligible.append((t, subkey, is_esc))
 
     if not eligible:
-        db.flush()
+        await db.flush()
         return stats
 
     if not recon_card.is_in_window(cfg, now):
         pol_out = cfg.get("outside_window_policy") or "defer"
         for t, _, _ in eligible:
             t.push_state = "WAIT" if pol_out == "defer" else None
-        db.flush()
+        await db.flush()
         return stats
 
     extra_ids = list(cfg.get("extra_user_ids") or []) if not is_ops else []
@@ -798,7 +798,7 @@ def send_managed_realtime_todos(
     if extra_ids:
         extra_users = [
             u
-            for u in db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True)))
+            for u in (await db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True)))).all()
             if u.wecom_userid
         ]
 
@@ -818,7 +818,7 @@ def send_managed_realtime_todos(
     for subkey, is_esc, g_todos in groups:
         if not extra_users:
             for t in g_todos:
-                u = db.get(User, t.user_id)
+                u = await db.get(User, t.user_id)
                 if not u or not u.active or not u.wecom_userid:
                     t.push_state = None
                     continue
@@ -826,7 +826,7 @@ def send_managed_realtime_todos(
         else:
             targets: dict[str, User] = {}
             for t in g_todos:
-                u = db.get(User, t.user_id)
+                u = await db.get(User, t.user_id)
                 if u and u.active and u.wecom_userid:
                     targets[u.wecom_userid] = u
             for eu in extra_users:
@@ -840,7 +840,7 @@ def send_managed_realtime_todos(
                 by_wx.setdefault(wx_uid, []).append((rep, subkey, is_esc, g_todos))
 
     if not by_wx:
-        db.flush()
+        await db.flush()
         return stats
 
     btn = cfg.get("btn_text") or "查看"
@@ -872,7 +872,7 @@ def send_managed_realtime_todos(
                 for t in affected:
                     todo_touched.add(t.id)
                 try:
-                    recon_card.send_card_message(client, [wx_uid], title, desc, url, btntxt=btn)
+                    await recon_card.send_card_message(client, [wx_uid], title, desc, url, btntxt=btn)
                     stats["sent"] += 1
                 except WeComError as e:
                     stats["failed"] += 1
@@ -893,7 +893,7 @@ def send_managed_realtime_todos(
                 else:
                     lines.append("点击进入系统查看全部")
                 try:
-                    recon_card.send_card_message(
+                    await recon_card.send_card_message(
                         client,
                         [wx_uid],
                         fold_title,
@@ -909,7 +909,7 @@ def send_managed_realtime_todos(
                     log.warning("push folded %s todos to %s failed: %s", channel, wx_uid, e)
     finally:
         if own:
-            client.close()
+            await client.close()
 
     by_id = {t.id: t for t, _, _ in eligible}
     for tid in todo_touched:
@@ -919,21 +919,21 @@ def send_managed_realtime_todos(
             t.push_state = "FAIL" if t.push_tries >= MAX_TRIES else "PENDING"
         else:
             t.push_state = "SENT"
-    db.flush()
+    await db.flush()
     return stats
 
 
-def flush_deferred(
-    db: Session,
+async def flush_deferred(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
     """每 15 分钟巡检：补发 erp_alerts / ledger_alerts / ops_alerts 的时段外顺延（WAIT）消息卡。"""
-    pol = get_policy(db)
+    pol = await get_policy(db)
     now = clock.now()
     buckets: dict[str, list[Todo]] = {"erp_alerts": [], "ledger_alerts": [], "ops_alerts": []}
-    for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT").order_by(Todo.id).limit(500)):
+    for t in (await db.scalars(select(Todo).where(Todo.push_state == "WAIT").order_by(Todo.id).limit(500))).all():
         ch, _, _ = classify_todo(t)
         if ch in buckets:
             buckets[ch].append(t)
@@ -952,26 +952,26 @@ def flush_deferred(
         if not recon_card.is_in_window(cfg, now):
             total["deferred"] += len(rows)
             continue
-        res = send_managed_realtime_todos(db, ch, rows, client=client, client_factory=client_factory)
+        res = await send_managed_realtime_todos(db, ch, rows, client=client, client_factory=client_factory)
         total["sent"] += res["sent"]
         total["failed"] += res["failed"]
-    db.flush()
+    await db.flush()
     return total
 
 
 # ------------------------------------------------------------------ 定时汇总引擎（erp_alerts / ledger_alerts）
-def _job(db: Session, channel: str) -> JobState:
+async def _job(db: AsyncSession, channel: str) -> JobState:
     name = DIGEST_JOB_BY_CHANNEL[channel]
-    return get_job(db, name) or JobState(name=name)
+    return await get_job(db, name) or JobState(name=name)
 
 
-def _resolve_active_users(db: Session, user_ids: list[int]) -> list[User]:
+async def _resolve_active_users(db: AsyncSession, user_ids: list[int]) -> list[User]:
     if not user_ids:
         return []
-    return list(db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True)).order_by(User.id)))
+    return list((await db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True)).order_by(User.id))).all())
 
 
-def build_channel_digest_payload(db: Session, channel: str, cfg: dict) -> dict:
+async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict) -> dict:
     """聚合 erp_alerts 或 ledger_alerts 当前未处理待办，生成按人合并的汇总消息卡列表（纯只读）。"""
     if channel not in DIGEST_JOB_BY_CHANNEL:
         raise BizError(f"不支持汇总的通道：{channel}")
@@ -979,7 +979,7 @@ def build_channel_digest_payload(db: Session, channel: str, cfg: dict) -> dict:
     labels = ERP_ALERT_LABELS if channel == "erp_alerts" else LEDGER_ALERT_LABELS
 
     matched: list[tuple[Todo, str, bool]] = []
-    for t in db.scalars(select(Todo).where(Todo.state == "OPEN").order_by(Todo.id.desc())):
+    for t in (await db.scalars(select(Todo).where(Todo.state == "OPEN").order_by(Todo.id.desc()))).all():
         ch, subkey, is_esc = classify_todo(t)
         if ch != channel:
             continue
@@ -990,7 +990,7 @@ def build_channel_digest_payload(db: Session, channel: str, cfg: dict) -> dict:
     sig_obj = sorted((t.id, t.user_id, subkey, t.level, t.is_notice) for t, subkey, _ in matched)
     signature = hashlib.sha1(json.dumps(sig_obj, separators=(",", ":")).encode()).hexdigest()[:16]
 
-    extra_users = _resolve_active_users(db, list(cfg.get("extra_user_ids") or []))
+    extra_users = await _resolve_active_users(db, list(cfg.get("extra_user_ids") or []))
     user_cache: dict[int, User] = {u.id: u for u in extra_users}
     per_user: dict[int, list[tuple[Todo, str, bool]]] = {}
     per_user_seen_key: dict[int, set[tuple]] = {}
@@ -1017,7 +1017,7 @@ def build_channel_digest_payload(db: Session, channel: str, cfg: dict) -> dict:
             by_kind_counts[subkey] = by_kind_counts.get(subkey, 0) + 1
             if is_esc:
                 escalate_count += 1
-        u = user_cache.get(t.user_id) or db.get(User, t.user_id)
+        u = user_cache.get(t.user_id) or await db.get(User, t.user_id)
         if u and u.active:
             _add_item(u, item)
         for eu in extra_users:
@@ -1029,10 +1029,10 @@ def build_channel_digest_payload(db: Session, channel: str, cfg: dict) -> dict:
         if channel == "erp_alerts":
             kinds_set = set(cfg.get("kinds") or [])
             if kinds_set & {"ERP_UNBOUND", "ERP_UNPOSTED"}:
-                for u in users_with_role(db, "KEEPER"):
+                for u in await users_with_role(db, "KEEPER"):
                     fallback_users[u.id] = u
             if "CLOSE_REMIND" in kinds_set:
-                for u in users_with_role(db, "FINANCE"):
+                for u in await users_with_role(db, "FINANCE"):
                     fallback_users[u.id] = u
         for u in fallback_users.values():
             user_cache[u.id] = u
@@ -1111,10 +1111,10 @@ def build_channel_digest_payload(db: Session, channel: str, cfg: dict) -> dict:
     }
 
 
-def preview_channel_digest(db: Session, channel: str, draft_config: dict | None = None) -> dict:
+async def preview_channel_digest(db: AsyncSession, channel: str, draft_config: dict | None = None) -> dict:
     """预览 erp_alerts 或 ledger_alerts 的汇总卡片效果（不发企微、不落库）。"""
     if channel == "recon":
-        return recon_card.preview_digest(db, draft_config=draft_config)
+        return await recon_card.preview_digest(db, draft_config=draft_config)
     if channel not in DIGEST_JOB_BY_CHANNEL:
         raise BizError(f"不支持预览的通道：{channel}")
     if draft_config is not None:
@@ -1123,8 +1123,8 @@ def preview_channel_digest(db: Session, channel: str, draft_config: dict | None 
         label = "ERP 单据异常" if channel == "erp_alerts" else "台账周期预警"
         cfg = _normalize_digest_channel(draft_config, base, allowed_kinds=allowed, channel_label=label, strict=True)
     else:
-        cfg = get_policy(db)[channel]
-    payload = build_channel_digest_payload(db, channel, cfg)
+        cfg = (await get_policy(db))[channel]
+    payload = await build_channel_digest_payload(db, channel, cfg)
     skip_reason = None
     if payload["matched_items"] == 0 and cfg.get("skip_when_empty", True):
         skip_reason = "当前无符合条件的待处理事项（已开启「无事项跳过」）"
@@ -1143,8 +1143,8 @@ def preview_channel_digest(db: Session, channel: str, draft_config: dict | None 
     }
 
 
-def send_channel_digest(
-    db: Session,
+async def send_channel_digest(
+    db: AsyncSession,
     channel: str,
     *,
     force: bool = False,
@@ -1154,7 +1154,7 @@ def send_channel_digest(
 ) -> dict | None:
     """发送 erp_alerts / ledger_alerts 定时汇总消息卡（force=True 为手动立即发送一次）。"""
     if channel == "recon":
-        return recon_card.send_digest(db, force=force, draft_config=draft_config, client=client, client_factory=client_factory)
+        return await recon_card.send_digest(db, force=force, draft_config=draft_config, client=client, client_factory=client_factory)
     if channel not in DIGEST_JOB_BY_CHANNEL:
         raise BizError(f"不支持发送汇总的通道：{channel}")
     if not settings.wecom_enabled:
@@ -1168,9 +1168,9 @@ def send_channel_digest(
         label = "ERP 单据异常" if channel == "erp_alerts" else "台账周期预警"
         cfg = _normalize_digest_channel(draft_config, base, allowed_kinds=allowed, channel_label=label, strict=True)
     else:
-        cfg = get_policy(db)[channel]
+        cfg = (await get_policy(db))[channel]
 
-    jr = _job(db, channel)
+    jr = await _job(db, channel)
     now = clock.now()
 
     slot: str | None = None
@@ -1181,7 +1181,7 @@ def send_channel_digest(
         if slot is None:
             return {"skipped": "未到定时推送时间"}
 
-    payload = build_channel_digest_payload(db, channel, cfg)
+    payload = await build_channel_digest_payload(db, channel, cfg)
     prev_result = {}
     if jr.last_result:
         try:
@@ -1204,7 +1204,7 @@ def send_channel_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps(summary, ensure_ascii=False)
-            put_job(db, jr)
+            await put_job(db, jr)
         return summary
 
     if not force and cfg.get("only_on_change") and prev_result.get("signature") == payload["signature"]:
@@ -1221,7 +1221,7 @@ def send_channel_digest(
         jr.last_key = slot
         jr.last_run_at = now
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        put_job(db, jr)
+        await put_job(db, jr)
         return summary
 
     messages = payload["messages"]
@@ -1241,7 +1241,7 @@ def send_channel_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps({k: v for k, v in summary.items() if k != "unlinked_recipients"}, ensure_ascii=False)
-            put_job(db, jr)
+            await put_job(db, jr)
         return summary
 
     sent, failed = 0, 0
@@ -1251,7 +1251,7 @@ def send_channel_digest(
     try:
         for msg in messages:
             try:
-                recon_card.send_card_message(
+                await recon_card.send_card_message(
                     client,
                     [msg["wecom_userid"]],
                     msg["title"],
@@ -1266,7 +1266,7 @@ def send_channel_digest(
                 log.warning("send %s digest to %s failed: %s", channel, msg["wecom_userid"], e)
     finally:
         if own:
-            client.close()
+            await client.close()
 
     summary = {
         "sent": sent,
@@ -1282,15 +1282,15 @@ def send_channel_digest(
         if not force and slot:
             jr.last_key = slot
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        put_job(db, jr)
+        await put_job(db, jr)
     out = {**summary, "unlinked_recipients": payload["unlinked_recipients"]}
     if errors:
         out["errors"] = errors[:20]
     return out
 
 
-def run_scheduled_jobs(
-    db: Session,
+async def run_scheduled_jobs(
+    db: AsyncSession,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict | None:
@@ -1298,20 +1298,20 @@ def run_scheduled_jobs(
     if not settings.wecom_enabled:
         return None
     out: dict = {}
-    deferred = flush_deferred(db, client_factory=client_factory)
+    deferred = await flush_deferred(db, client_factory=client_factory)
     if deferred.get("sent") or deferred.get("failed") or deferred.get("cleared") or deferred.get("deferred"):
         out["deferred"] = deferred
-    pol = get_policy(db)
+    pol = await get_policy(db)
     for ch in ("erp_alerts", "ledger_alerts"):
         cfg = pol[ch]
         if cfg.get("enabled") and cfg.get("mode") == "digest":
-            out[ch] = send_channel_digest(db, ch, force=False, client_factory=client_factory)
+            out[ch] = await send_channel_digest(db, ch, force=False, client_factory=client_factory)
     return out or None
 
 
 # ------------------------------------------------------------------ 总控台聚合读写接口
-def _channel_runtime(db: Session, channel: str, cfg: dict, open_by_sub: dict[str, int], pending: int, wait: int) -> dict:
-    jr = get_job(db, DIGEST_JOB_BY_CHANNEL[channel]) if channel in DIGEST_JOB_BY_CHANNEL else None
+async def _channel_runtime(db: AsyncSession, channel: str, cfg: dict, open_by_sub: dict[str, int], pending: int, wait: int) -> dict:
+    jr = await get_job(db, DIGEST_JOB_BY_CHANNEL[channel]) if channel in DIGEST_JOB_BY_CHANNEL else None
     last_result = None
     if jr and jr.last_result:
         try:
@@ -1360,10 +1360,10 @@ def _effective_mode_of(channel: str, code: str, pol: dict, rcfg: dict) -> str:
     return "OFF"
 
 
-def full_status(db: Session) -> dict:
+async def full_status(db: AsyncSession) -> dict:
     """前端「系统管理 → 消息卡」总控台所需的全量配置、实时统计与事件映射总表。"""
-    pol = get_policy(db)
-    recon_st = recon_card.status(db)
+    pol = await get_policy(db)
+    recon_st = await recon_card.status(db)
     rcfg = recon_st["config"]
     now = clock.now()
 
@@ -1374,28 +1374,28 @@ def full_status(db: Session) -> dict:
     wait_by_sub: dict[tuple[str, str], int] = {}
     suppressed = 0
 
-    for t in db.scalars(select(Todo).where((Todo.state == "OPEN") | Todo.push_state.in_(("PENDING", "WAIT")))):
+    for t in (await db.scalars(select(Todo).where((Todo.state == "OPEN") | Todo.push_state.in_(("PENDING", "WAIT"))))).all():
         ch, subkey, _ = classify_todo(t)
         if t.state == "OPEN":
             open_counts[(ch, subkey)] = open_counts.get((ch, subkey), 0) + 1
         if t.push_state == "PENDING":
             pending_by_ch[ch] = pending_by_ch.get(ch, 0) + 1
             pending_by_sub[(ch, subkey)] = pending_by_sub.get((ch, subkey), 0) + 1
-            if todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now) == "SKIP":
+            if await todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now) == "SKIP":
                 suppressed += 1
         elif t.push_state == "WAIT":
             wait_by_ch[ch] = wait_by_ch.get(ch, 0) + 1
             wait_by_sub[(ch, subkey)] = wait_by_sub.get((ch, subkey), 0) + 1
-            if todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now) == "SKIP":
+            if await todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now) == "SKIP":
                 suppressed += 1
 
     def _sub_map(ch: str, codes: tuple[str, ...]) -> dict[str, int]:
         return {c: open_counts.get((ch, c), 0) for c in codes}
 
-    row = db.get(SysSetting, POLICY_KEY)
+    row = await db.get(SysSetting, POLICY_KEY)
     updated_by_name = None
     if row and row.updated_by:
-        u = db.get(User, row.updated_by)
+        u = await db.get(User, row.updated_by)
         updated_by_name = u.name if u else None
 
     catalog: list[dict] = []
@@ -1496,7 +1496,7 @@ def full_status(db: Session) -> dict:
             })
 
     channels_rt = {
-        "erp_alerts": _channel_runtime(
+        "erp_alerts": await _channel_runtime(
             db,
             "erp_alerts",
             pol["erp_alerts"],
@@ -1504,7 +1504,7 @@ def full_status(db: Session) -> dict:
             pending_by_ch.get("erp_alerts", 0),
             wait_by_ch.get("erp_alerts", 0),
         ),
-        "ledger_alerts": _channel_runtime(
+        "ledger_alerts": await _channel_runtime(
             db,
             "ledger_alerts",
             pol["ledger_alerts"],
@@ -1512,7 +1512,7 @@ def full_status(db: Session) -> dict:
             pending_by_ch.get("ledger_alerts", 0),
             wait_by_ch.get("ledger_alerts", 0),
         ),
-        "ops_alerts": _channel_runtime(
+        "ops_alerts": await _channel_runtime(
             db,
             "ops_alerts",
             pol["ops_alerts"],
@@ -1563,15 +1563,15 @@ def full_status(db: Session) -> dict:
     }
 
 
-def save_full_policy(db: Session, user_id: int, body: dict) -> dict:
+async def save_full_policy(db: AsyncSession, user_id: int, body: dict) -> dict:
     """原子保存完整企微消息卡策略（含 recon + 其余 4 大通道），并自动清理已被抑制的历史待发队列。"""
     if not isinstance(body, dict):
         raise BizError("配置内容格式不正确")
     if isinstance(body.get("recon"), dict):
-        recon_card.save_config(db, user_id, body["recon"])
+        await recon_card.save_config(db, user_id, body["recon"])
     pol_raw = body.get("policy") if isinstance(body.get("policy"), dict) else body
-    save_policy(db, user_id, pol_raw)
-    cleanup = clear_suppressed_queue(db)
-    st = full_status(db)
+    await save_policy(db, user_id, pol_raw)
+    cleanup = await clear_suppressed_queue(db)
+    st = await full_status(db)
     st["cleanup"] = cleanup
     return st

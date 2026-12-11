@@ -1,4 +1,5 @@
 """按岗定责权限体系（原子权限点、RECON/APPROVER 独立岗位、RMLM_STRICT_SOD 内控开关）与领料退单/接单/撤绑/流转历史测试。"""
+import asyncio
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -15,17 +16,20 @@ from .helpers import erp_doc, issue, make_req
 
 
 def _add_user(username: str, name: str, roles: str, manager_id: int | None = None) -> int:
-    with dbmod.SessionLocal() as db:
-        u = User(
-            username=username,
-            name=name,
-            roles=roles,
-            manager_id=manager_id,
-            password_hash=hash_password(PW),
-        )
-        db.add(u)
-        db.commit()
-        return u.id
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            u = User(
+                username=username,
+                name=name,
+                roles=roles,
+                manager_id=manager_id,
+                password_hash=hash_password(PW),
+            )
+            db.add(u)
+            await db.commit()
+            return u.id
+
+    return asyncio.run(_run())
 
 
 def test_rbac_roles_and_atomic_permissions(org, ref):
@@ -116,9 +120,14 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     assert any(x["line_id"] == line["id"] for x in lreqs)
     org.ok(org.post("ap_only", f"/api/line-requests/{lreqs[0]['id']}/decide", {"approve": True}))
 
-    with dbmod.SessionLocal() as db:
-        db.get(User, ref.user("a1")).frozen = True
-        db.commit()
+    a1_uid = ref.user("a1")
+
+    async def _freeze():
+        async with dbmod.SessionLocal() as db:
+            (await db.get(User, a1_uid)).frozen = True
+            await db.commit()
+
+    asyncio.run(_freeze())
     assert org.ok(org.post("ap_only", f"/api/users/{ref.user('a1')}/unfreeze"))["frozen"] is False
 
 
@@ -189,10 +198,11 @@ def test_keeper_issue_claim_lock_return_and_history_logs(org, ref):
     assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("a1")).status_code == 400
     assert org.post("keeper2", f"/api/requisitions/{rid}/issue-release").status_code == 403
 
-    # 2. keeper 释放接单后，keeper2 可接单并退单打回申请人
+    # 2. keeper 释放接单后，因申请已通过首个审核节点，申请人仍不可直接修改/删除/撤回；需由 keeper2 接单并退单打回申请人
     released = org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-release"))
     assert released["issue_claimed_by"] is None
-    assert org.ok(org.get("a1", f"/api/requisitions/{rid}"))["can_edit"] is True
+    a1_after_release = org.ok(org.get("a1", f"/api/requisitions/{rid}"))
+    assert a1_after_release["can_edit"] is False and a1_after_release["can_delete"] is False and a1_after_release["can_cancel"] is False
 
     org.ok(org.post("keeper2", f"/api/requisitions/{rid}/issue-claim"))
     assert org.post("keeper2", f"/api/requisitions/{rid}/return", {"reason": "  "}).status_code == 400
@@ -200,12 +210,17 @@ def test_keeper_issue_claim_lock_return_and_history_logs(org, ref):
     assert ret["status"] == "RETURNED"
     assert ret["returned_by"] == "领料员二" and "无库存" in ret["return_note"]
     assert ret["issue_claimed_by"] is None
+    assert org.ok(org.get("a1", f"/api/requisitions/{rid}"))["can_edit"] is True
+    assert org.ok(org.get("a1", f"/api/requisitions/{rid}"))["can_delete"] is False
 
     # 退单后待开单待办关闭，ERP 单不能绑定，申请人收到通知
-    with dbmod.SessionLocal() as db:
-        assert db.scalar(select(Todo.id).where(
-            Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "ISSUE", Todo.state == "OPEN"
-        )) is None
+    async def _check_no_issue_todo():
+        async with dbmod.SessionLocal() as db:
+            assert await db.scalar(select(Todo.id).where(
+                Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "ISSUE", Todo.state == "OPEN"
+            )) is None
+
+    asyncio.run(_check_no_issue_todo())
     assert org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
     }).status_code == 400
@@ -249,10 +264,13 @@ def test_keeper_unbind_unsigned_line_and_blocks_signed(org, ref):
     req_after = org.ok(org.get("keeper", f"/api/requisitions/{rid}"))
     assert req_after["has_lines"] is False
     assert [lg["action"] for lg in req_after["logs"]][-2:] == ["BIND", "UNBIND"]
-    with dbmod.SessionLocal() as db:
-        assert db.scalar(select(Todo.id).where(
-            Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "ISSUE", Todo.state == "OPEN"
-        )) is not None
+    async def _check_has_issue_todo():
+        async with dbmod.SessionLocal() as db:
+            assert await db.scalar(select(Todo.id).where(
+                Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "ISSUE", Todo.state == "OPEN"
+            )) is not None
+
+    asyncio.run(_check_has_issue_todo())
 
     # 重新绑定并签收后，禁止撤销绑定
     line2 = org.ok(org.post("keeper", "/api/erp/bind", {
@@ -266,45 +284,53 @@ def test_keeper_unbind_unsigned_line_and_blocks_signed(org, ref):
 def test_init_db_one_time_recon_migration(org):
     """一次性升级迁移：存量 KEEPER 账号自动补齐 RECON，但迁移标记生效后不覆盖管理员后续手工拆分。"""
     uid = _add_user("legacy_keeper", "存量领料专员", "USER,KEEPER")
-    with dbmod.SessionLocal() as db:
-        flag = db.get(SysSetting, "migrated_role_split_recon_v1")
-        if flag:
-            db.delete(flag)
-            db.commit()
-    init_db()
-    with dbmod.SessionLocal() as db:
-        u = db.get(User, uid)
-        assert {"USER", "KEEPER", "RECON"} <= u.role_set
-        # 管理员后续手工拆掉 RECON，再次 init_db 不应被回写
-        u.roles = "KEEPER,USER"
-        db.commit()
-    init_db()
-    with dbmod.SessionLocal() as db:
-        u = db.get(User, uid)
-        assert u.role_set == {"USER", "KEEPER"}
+
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            flag = await db.get(SysSetting, "migrated_role_split_recon_v1")
+            if flag:
+                await db.delete(flag)
+                await db.commit()
+        await init_db()
+        async with dbmod.SessionLocal() as db:
+            u = await db.get(User, uid)
+            assert {"USER", "KEEPER", "RECON"} <= u.role_set
+            # 管理员后续手工拆掉 RECON，再次 init_db 不应被回写
+            u.roles = "KEEPER,USER"
+            await db.commit()
+        await init_db()
+        async with dbmod.SessionLocal() as db:
+            u = await db.get(User, uid)
+            assert u.role_set == {"USER", "KEEPER"}
+
+    asyncio.run(_run())
 
 
 def test_init_db_one_time_warehouse_merge_migration(org):
     """一次性升级迁移：存量 WAREHOUSE 账号自动平滑合并为 KEEPER，且不残留已移除角色代码。"""
     uid1 = _add_user("legacy_wh_only", "存量纯仓管", "USER,WAREHOUSE")
     uid2 = _add_user("legacy_wh_mix", "存量兼职仓管", "USER,FINANCE,WAREHOUSE")
-    with dbmod.SessionLocal() as db:
-        flag = db.get(SysSetting, "migrated_role_merge_warehouse_v1")
-        if flag:
-            db.delete(flag)
-            db.commit()
-    init_db()
-    with dbmod.SessionLocal() as db:
-        u1 = db.get(User, uid1)
-        u2 = db.get(User, uid2)
-        assert u1.role_set == {"USER", "KEEPER"}
-        assert u2.role_set == {"USER", "FINANCE", "KEEPER"}
-        # 迁移标记生效后再次启动不再改写已有角色
-        u1.roles = "USER"
-        db.commit()
-    init_db()
-    with dbmod.SessionLocal() as db:
-        assert db.get(User, uid1).role_set == {"USER"}
+
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            flag = await db.get(SysSetting, "migrated_role_merge_warehouse_v1")
+            if flag:
+                await db.delete(flag)
+                await db.commit()
+        await init_db()
+        async with dbmod.SessionLocal() as db:
+            u1 = await db.get(User, uid1)
+            u2 = await db.get(User, uid2)
+            assert u1.role_set == {"USER", "KEEPER"}
+            assert u2.role_set == {"USER", "FINANCE", "KEEPER"}
+            # 迁移标记生效后再次启动不再改写已有角色
+            u1.roles = "USER"
+            await db.commit()
+        await init_db()
+        async with dbmod.SessionLocal() as db:
+            assert (await db.get(User, uid1)).role_set == {"USER"}
+
+    asyncio.run(_run())
 
 
 def test_init_db_one_time_simplify_manager_migration(org):
@@ -313,23 +339,27 @@ def test_init_db_one_time_simplify_manager_migration(org):
     u_head = _add_user("legacy_head", "存量部门负责人", "USER,DEPT_HEAD")
     u_pm = _add_user("legacy_pm", "存量项目视图", "USER,PROJECT_VIEW")
     u_mix = _add_user("legacy_mix", "存量兼职项目视图", "USER,KEEPER,PROJECT_VIEW")
-    with dbmod.SessionLocal() as db:
-        flag = db.get(SysSetting, "migrated_role_simplify_manager_v1")
-        if flag:
-            db.delete(flag)
-            db.commit()
-    init_db()
-    with dbmod.SessionLocal() as db:
-        assert db.get(User, u_vp).role_set == {"USER", "MANAGER"}
-        assert db.get(User, u_head).role_set == {"USER", "MANAGER"}
-        assert db.get(User, u_pm).role_set == {"USER"}
-        assert db.get(User, u_mix).role_set == {"USER", "KEEPER"}
-        # 迁移标记生效后再次启动不覆盖管理员后续手工调整
-        db.get(User, u_vp).roles = "USER"
-        db.commit()
-    init_db()
-    with dbmod.SessionLocal() as db:
-        assert db.get(User, u_vp).role_set == {"USER"}
+
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            flag = await db.get(SysSetting, "migrated_role_simplify_manager_v1")
+            if flag:
+                await db.delete(flag)
+                await db.commit()
+        await init_db()
+        async with dbmod.SessionLocal() as db:
+            assert (await db.get(User, u_vp)).role_set == {"USER", "MANAGER"}
+            assert (await db.get(User, u_head)).role_set == {"USER", "MANAGER"}
+            assert (await db.get(User, u_pm)).role_set == {"USER"}
+            assert (await db.get(User, u_mix)).role_set == {"USER", "KEEPER"}
+            # 迁移标记生效后再次启动不覆盖管理员后续手工调整
+            (await db.get(User, u_vp)).roles = "USER"
+            await db.commit()
+        await init_db()
+        async with dbmod.SessionLocal() as db:
+            assert (await db.get(User, u_vp)).role_set == {"USER"}
+
+    asyncio.run(_run())
 
 
 def test_top_level_manager_approval_fallback_skips_subordinate(org, ref):

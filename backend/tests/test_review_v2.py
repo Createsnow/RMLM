@@ -1,6 +1,7 @@
 """第二轮代码检查（2026-11-25）发现的问题的回归测试：
 报废批次含已冲销事件后无法挂单、关账后仍能复核通过冲销、
 锁定行上的转交无法拒绝、手工改已关账月份单据的过账状态、报废单据覆盖率把已冲销事件算进分母。"""
+import asyncio
 from datetime import datetime
 
 from app.core import clock
@@ -65,9 +66,12 @@ def test_pending_reversal_cannot_take_effect_after_period_closed(org, ref):
     clock.set_now(datetime(2026, 12, 2, 9, 0))
     from app.platform.queries import set_period_close
 
-    with dbmod.SessionLocal() as db:
-        set_period_close(db, "2026-11", closed=True)
-        db.commit()
+    async def _close():
+        async with dbmod.SessionLocal() as db:
+            await set_period_close(db, "2026-11", closed=True)
+            await db.commit()
+
+    asyncio.run(_close())
     r = org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True})
     assert r.status_code == 400 and "已关账" in r.json()["detail"]
     assert org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["balance"] == "8"
@@ -81,9 +85,12 @@ def test_receiver_can_reject_transfer_on_locked_line(org, ref):
     l1 = issue(org, ref, qty=10)
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/transfer", {"to_user_id": ref.user("a2"), "reason": "换人做"}))
     req = [e for e in _event(org, l1["id"], "TRANSFER_REQ")][0]
-    with dbmod.SessionLocal() as db:
-        db.get(LedgerLine, l1["id"]).locked = True
-        db.commit()
+    async def _lock():
+        async with dbmod.SessionLocal() as db:
+            (await db.get(LedgerLine, l1["id"])).locked = True
+            await db.commit()
+
+    asyncio.run(_lock())
     r = org.post("a2", f"/api/transfers/{req['id']}/decide?accept=true")
     assert r.status_code == 400 and "锁定" in r.json()["detail"]
     org.ok(org.post("a2", f"/api/transfers/{req['id']}/decide?accept=false"))

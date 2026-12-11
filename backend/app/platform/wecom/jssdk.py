@@ -28,7 +28,7 @@ def sign_ticket(
     return {"timestamp": ts, "nonceStr": nonce, "signature": sig}
 
 
-def jssdk_signature(
+async def jssdk_signature(
     url: str,
     *,
     kind: str = "both",
@@ -46,9 +46,9 @@ def jssdk_signature(
         agent_id: int | str = int(client.agent_id) if str(client.agent_id).isdigit() else client.agent_id
         out: dict = {"corp_id": client.corp_id, "agent_id": agent_id}
         if kind in ("both", "config"):
-            out["config"] = sign_ticket(client.jsapi_ticket("corp"), clean_url)
+            out["config"] = sign_ticket(await client.jsapi_ticket("corp"), clean_url)
         if kind in ("both", "agent"):
-            out["agent"] = sign_ticket(client.jsapi_ticket("agent"), clean_url)
+            out["agent"] = sign_ticket(await client.jsapi_ticket("agent"), clean_url)
         return out
     finally:
-        client.close()
+        await client.close()

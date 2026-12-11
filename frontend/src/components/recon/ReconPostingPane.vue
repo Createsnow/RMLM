@@ -1,41 +1,46 @@
 <template>
   <div class="posting-pane">
-    <div class="card toolbar">
+    <div class="filter-bar">
       <el-date-picker
         v-model="month"
         type="month"
         value-format="YYYY-MM"
         clearable
+        size="small"
         placeholder="全部月份"
         style="width: 135px"
         @change="onPeriodChange"
       />
-      <el-select v-model="docType" clearable placeholder="全部类型" style="width: 130px" @change="load">
+      <el-select v-model="docType" clearable size="small" placeholder="全部类型" style="width: 130px" @change="load">
         <el-option v-for="(n, k) in POSTING_DOC_TYPES" :key="k" :value="k" :label="n" />
       </el-select>
       <el-input
         v-model="q"
         clearable
+        size="small"
         placeholder="单据号 / 备注"
-        style="width: 180px"
+        style="width: 190px"
         @change="load"
-      />
-      <el-button :loading="loading" @click="load">
-        <el-icon><Refresh /></el-icon>刷新
+        @clear="load"
+      >
+        <template #prefix><el-icon><Search /></el-icon></template>
+      </el-input>
+      <el-button size="small" :loading="loading" @click="load">
+        <el-icon v-if="!loading"><Refresh /></el-icon>刷新
       </el-button>
       <span class="grow" />
-      <template v-if="mode === 'pending' && hasPerm('erp:post')">
-        <el-button
-          type="primary"
-          :disabled="!selectedIds.length"
-          :loading="batchBusy"
-          @click="confirmBatch"
-        >批量确认过账{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</el-button>
-      </template>
-      <span class="muted">共 {{ rows.length }} 张单据</span>
+      <el-button
+        v-if="mode === 'pending' && hasPerm('erp:post')"
+        size="small"
+        type="primary"
+        :disabled="!selectedIds.length"
+        :loading="batchBusy"
+        @click="confirmBatch"
+      >批量确认过账{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</el-button>
+      <span class="count-hint">共 <b>{{ rows.length }}</b> 张单据</span>
     </div>
 
-    <div class="muted pane-hint">
+    <div class="hint-foot" style="margin: 0 2px 10px">
       <template v-if="mode === 'pending'">
         仅展示金蝶已审核且未作废、尚未确认过账的业务单据；确认过账后将转入「已过账单据」页签展示，月末关账前须全部确认。
       </template>
@@ -44,7 +49,7 @@
       </template>
     </div>
 
-    <div class="card" style="padding: 0" v-loading="loading">
+    <div class="table-card" v-loading="loading">
       <el-table
         ref="tableRef"
         :data="rows"
@@ -55,57 +60,63 @@
       >
         <el-table-column type="expand">
           <template #default="{ row }">
-            <el-table :data="row.lines" size="small" style="margin: 0 20px">
-              <el-table-column prop="line_no" label="行" width="50" />
-              <el-table-column label="物料">
-                <template #default="{ row: l }">{{ l.material_code }} {{ l.material }}</template>
-              </el-table-column>
-              <el-table-column label="数量" width="100">
-                <template #default="{ row: l }">{{ l.qty }} {{ l.unit }}</template>
-              </el-table-column>
-              <el-table-column prop="unit_price" label="单价" width="90" />
-              <el-table-column prop="project_code" label="项目号" width="120" />
-              <el-table-column label="领用行" width="140">
-                <template #default="{ row: l }"><span class="mono">{{ l.bound_line || '' }}</span></template>
-              </el-table-column>
-            </el-table>
+            <div class="expand-wrap">
+              <div class="expand-title"><span>单据明细（{{ row.lines.length }} 行）</span></div>
+              <el-table :data="row.lines" size="small" border>
+                <el-table-column prop="line_no" label="行号" width="60" align="center" />
+                <el-table-column label="物料编码" width="145">
+                  <template #default="{ row: l }"><span class="mono">{{ l.material_code }}</span></template>
+                </el-table-column>
+                <el-table-column prop="material" label="物料名称" min-width="145" show-overflow-tooltip />
+                <el-table-column label="规格型号" min-width="140" show-overflow-tooltip>
+                  <template #default="{ row: l }"><span class="muted">{{ l.spec || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="数量" width="100" align="right">
+                  <template #default="{ row: l }"><b class="num">{{ l.qty }}</b> {{ l.unit }}</template>
+                </el-table-column>
+                <el-table-column label="单价" width="90" align="right">
+                  <template #default="{ row: l }"><span class="num">{{ l.unit_price ?? '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="项目号" width="115">
+                  <template #default="{ row: l }"><span class="mono">{{ l.project_code || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="绑定领用行" min-width="135">
+                  <template #default="{ row: l }">
+                    <span v-if="l.bound_line" class="mono">{{ l.bound_line }}</span>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
           </template>
         </el-table-column>
-        <el-table-column
-          v-if="mode === 'pending' && hasPerm('erp:post')"
-          type="selection"
-          width="44"
-        />
-        <el-table-column prop="no" label="单据号" width="175">
+        <el-table-column v-if="mode === 'pending' && hasPerm('erp:post')" type="selection" width="42" />
+        <el-table-column label="单据号" width="175">
           <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
         </el-table-column>
-        <el-table-column label="类型" width="95">
-          <template #default="{ row }">{{ DOC_TYPES[row.doc_type] || row.doc_type }}</template>
+        <el-table-column label="单据类型" width="105">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain" type="info">{{ DOC_TYPES[row.doc_type] || row.doc_type }}</el-tag>
+          </template>
         </el-table-column>
         <el-table-column label="金蝶单据类型" min-width="140" show-overflow-tooltip>
           <template #default="{ row }">{{ row.erp_bill_type || '—' }}</template>
         </el-table-column>
         <el-table-column prop="doc_date" label="单据日期" width="105" />
-        <el-table-column label="金蝶状态" width="115">
+        <el-table-column label="金蝶状态" width="100">
           <template #default="{ row }">
             <el-tag v-if="row.erp_cancel_status === 'B'" type="danger" size="small">已作废</el-tag>
-            <el-tag
-              v-else-if="row.erp_doc_status"
-              :type="row.erp_doc_status === 'C' ? 'success' : 'warning'"
-              size="small"
-            >{{ row.erp_doc_status_name || row.erp_doc_status }}</el-tag>
+            <el-tag v-else-if="row.erp_doc_status" :type="row.erp_doc_status === 'C' ? 'success' : 'warning'" size="small">
+              {{ row.erp_doc_status_name || row.erp_doc_status }}
+            </el-tag>
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
         <el-table-column label="对账状态" width="105">
           <template #default="{ row }">
-            <el-button
-              v-if="row.open_diff_count > 0"
-              size="small"
-              link
-              type="danger"
-              @click="emit('open-diffs')"
-            >有差异 ({{ row.open_diff_count }})</el-button>
+            <el-button v-if="row.open_diff_count > 0" size="small" link type="danger" @click="emit('open-diffs')">
+              有差异 ({{ row.open_diff_count }})
+            </el-button>
             <el-tag v-else type="success" size="small" effect="plain">已平</el-tag>
           </template>
         </el-table-column>
@@ -114,30 +125,20 @@
             <template #default="{ row }">{{ row.posted_by || '—' }}</template>
           </el-table-column>
           <el-table-column label="过账确认时间" width="155">
-            <template #default="{ row }"><span class="muted">{{ row.posted_at || '—' }}</span></template>
+            <template #default="{ row }"><span class="muted num">{{ row.posted_at || '—' }}</span></template>
           </el-table-column>
         </template>
-        <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
-        <el-table-column v-if="hasPerm('erp:post')" label="操作" width="120" fixed="right">
+        <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.remark || '—' }}</template>
+        </el-table-column>
+        <el-table-column v-if="hasPerm('erp:post')" label="操作" width="115" fixed="right" align="center">
           <template #default="{ row }">
             <template v-if="mode === 'pending'">
-              <el-button
-                size="small"
-                type="primary"
-                :loading="busyId === row.id"
-                @click="confirmOne(row)"
-              >确认过账</el-button>
+              <el-button size="small" type="primary" :loading="busyId === row.id" @click="confirmOne(row)">确认过账</el-button>
             </template>
             <template v-else>
-              <el-tag v-if="row.period_closed" type="info" size="small" effect="plain">已关账锁定</el-tag>
-              <el-button
-                v-else
-                size="small"
-                text
-                type="warning"
-                :loading="busyId === row.id"
-                @click="revertOne(row)"
-              >撤回过账</el-button>
+              <el-tag v-if="row.period_closed" type="info" size="small" effect="plain">已关账锁</el-tag>
+              <el-button v-else size="small" link type="warning" :loading="busyId === row.id" @click="revertOne(row)">撤回过账</el-button>
             </template>
           </template>
         </el-table-column>
@@ -154,7 +155,7 @@ import { hasPerm } from '../../store'
 import { DOC_TYPES } from '../../utils'
 
 const props = defineProps({
-  mode: { type: String, required: true }, // 'pending' | 'posted'
+  mode: { type: String, required: true },
   period: { type: String, default: '' },
   refreshKey: { type: Number, default: 0 }
 })
@@ -177,30 +178,20 @@ const month = ref(props.period || '')
 const docType = ref('')
 const q = ref('')
 
-watch(
-  () => props.period,
-  val => {
-    const next = val || ''
-    if (next !== month.value) {
-      month.value = next
-      load()
-    }
-  }
-)
-
-watch(
-  () => props.refreshKey,
-  () => {
+watch(() => props.period, val => {
+  const next = val || ''
+  if (next !== month.value) {
+    month.value = next
     load()
   }
-)
+})
+watch(() => props.refreshKey, () => { load() })
 
 function onPeriodChange(val) {
   const next = val || ''
   emit('update:period', next)
   load()
 }
-
 function onSelChange(sel) {
   selectedIds.value = (sel || []).map(r => r.id)
 }
@@ -234,9 +225,7 @@ async function confirmOne(row) {
     ElMessage.success(`单据 ${row.no} 已确认过账，已转入「已过账单据」`)
     await load()
     emit('changed')
-  } finally {
-    busyId.value = null
-  }
+  } finally { busyId.value = null }
 }
 
 async function confirmBatch() {
@@ -247,18 +236,14 @@ async function confirmBatch() {
       '批量确认过账',
       { type: 'info' }
     )
-  } catch {
-    return
-  }
+  } catch { return }
   batchBusy.value = true
   try {
     const r = await api.post('/api/erp/docs/posted-batch', { doc_ids: selectedIds.value, posted: true })
     ElMessage.success(`已批量确认过账 ${r.count} 张单据，已转入「已过账单据」`)
     await load()
     emit('changed')
-  } finally {
-    batchBusy.value = false
-  }
+  } finally { batchBusy.value = false }
 }
 
 async function revertOne(row) {
@@ -268,34 +253,15 @@ async function revertOne(row) {
       '撤回过账',
       { type: 'warning' }
     )
-  } catch {
-    return
-  }
+  } catch { return }
   busyId.value = row.id
   try {
     await api.post(`/api/erp/docs/${row.id}/posted?posted=false`)
     ElMessage.success(`单据 ${row.no} 已撤回过账，退回「待过账单据」`)
     await load()
     emit('changed')
-  } finally {
-    busyId.value = null
-  }
+  } finally { busyId.value = null }
 }
 
 onMounted(load)
 </script>
-
-<style scoped>
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-}
-.toolbar .grow { flex: 1; }
-.pane-hint {
-  margin: 0 2px 10px;
-  font-size: 12.5px;
-}
-</style>

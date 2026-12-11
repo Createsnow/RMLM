@@ -1,7 +1,6 @@
 """代码检查（2026-11）发现的问题的回归测试：对账差异卡死、冲销已分摊事件、未过账单据核销、
 报废批次部分核销、同一行并发扣料、锁行无法解锁。"""
-import threading
-import time
+import asyncio
 from datetime import datetime
 
 from app.core import clock
@@ -106,28 +105,28 @@ def test_concurrent_consume_cannot_overdraw(org, ref):
     """同一行两笔扣料同时提交：后到的一方要等前一方提交后再按新结存校验，不能把结存扣成负数。"""
     line = issue(org, ref, qty=10)
     photo = org.photo("a1")
+    uid = ref.user("a1")
     results: dict[str, str] = {}
 
-    def consume(tag: str, hold: float) -> None:
-        with dbmod.SessionLocal() as db:
-            op = db.get(User, ref.user("a1"))
-            ln = db.get(LedgerLine, line["id"])
+    async def consume(tag: str, start_delay: float, hold: float) -> None:
+        if start_delay:
+            await asyncio.sleep(start_delay)
+        async with dbmod.SessionLocal() as db:
+            op = await db.get(User, uid)
+            ln = await db.get(LedgerLine, line["id"])
             try:
-                lineops.consume(db, ln, op, 8, "D02", False, None, None, [photo])
-                time.sleep(hold)  # 持有行锁一段时间，让另一笔请求撞上
-                db.commit()
+                await lineops.consume(db, ln, op, 8, "D02", False, None, None, [photo])
+                await asyncio.sleep(hold)  # 持有行锁一段时间，让另一笔请求撞上
+                await db.commit()
                 results[tag] = "ok"
             except BizError as e:
-                db.rollback()
+                await db.rollback()
                 results[tag] = str(e)
 
-    t1 = threading.Thread(target=consume, args=("first", 1.0))
-    t1.start()
-    time.sleep(0.3)
-    t2 = threading.Thread(target=consume, args=("second", 0))
-    t2.start()
-    t1.join()
-    t2.join()
+    async def _run() -> None:
+        await asyncio.gather(consume("first", 0.0, 1.0), consume("second", 0.3, 0.0))
+
+    asyncio.run(_run())
     assert results["first"] == "ok"
     assert "超过当前结存" in results["second"]
     assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["balance"] == "2"
@@ -138,10 +137,15 @@ def test_locked_line_unlocks_after_reversal_fix(org, ref):
     line = issue(org, ref, qty=10)
     org.ok(org.post("a1", f"/api/lines/{line['id']}/consume",
                     {"qty": 6, "dest": "D02", "photos": [org.photo("a1")]}))
-    with dbmod.SessionLocal() as db:  # 模拟历史并发留下的超扣事件
-        db.add(Event(line_id=line["id"], code=line["code"], etype="CONSUME", qty=6, dest="D02",
-                     operator_id=ref.user("a1"), holder_id=ref.user("a1")))
-        db.commit()
+    uid = ref.user("a1")
+
+    async def _inject_overdraw() -> None:
+        async with dbmod.SessionLocal() as db:  # 模拟历史并发留下的超扣事件
+            db.add(Event(line_id=line["id"], code=line["code"], etype="CONSUME", qty=6, dest="D02",
+                         operator_id=uid, holder_id=uid))
+            await db.commit()
+
+    asyncio.run(_inject_overdraw())
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     out = org.ok(org.get("a1", f"/api/lines/{line['id']}"))
     assert out["locked"] and out["balance"] == "-2"

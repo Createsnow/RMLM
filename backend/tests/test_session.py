@@ -1,7 +1,9 @@
 """多页签登录：凭证滑动续期（响应头 X-New-Token）；同一浏览器多个页签同时登录不同账号。"""
+import asyncio
 import time
 
 import jwt
+from sqlalchemy import select
 
 from app import db as dbmod
 from app.core.config import settings
@@ -11,8 +13,11 @@ from tests.conftest import PW
 
 
 def _uid(name):
-    with dbmod.SessionLocal() as db:
-        return db.query(User).filter_by(username=name).one().id
+    async def _q():
+        async with dbmod.SessionLocal() as db:
+            return (await db.scalar(select(User).where(User.username == name))).id
+
+    return asyncio.run(_q())
 
 
 def _token(uid, age, method="pw", version=0, iat=True):
@@ -62,9 +67,12 @@ def test_expired_or_disabled_not_renewed(api, org):
     uid = _uid("a1")
     r = _me(api, _token(uid, settings.jwt_hours * 3600 + 5))
     assert r.status_code == 401 and RENEW_HEADER not in r.headers
-    with dbmod.SessionLocal() as db:
-        db.get(User, uid).active = False
-        db.commit()
+    async def _deactivate():
+        async with dbmod.SessionLocal() as db:
+            (await db.get(User, uid)).active = False
+            await db.commit()
+
+    asyncio.run(_deactivate())
     r = _me(api, _token(uid, RENEW_AFTER + 5))
     assert r.status_code == 401 and RENEW_HEADER not in r.headers
 

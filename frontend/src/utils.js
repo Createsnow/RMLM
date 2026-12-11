@@ -55,6 +55,7 @@ export function todoLink(t, mobile = false) {
     if (t.kind === 'TRANSFER_ASSIGN') return '/issue'
   }
   if (t.ref_type === 'diff') return '/recon'
+  if (t.ref_type === 'erpdoc') return '/erp'
   if (t.ref_type === 'erpline') return '/issue'
   if (t.ref_type === 'user') return '/team'
   if (t.ref_type === 'period') return '/recon?tab=close'

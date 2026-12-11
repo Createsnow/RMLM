@@ -1,4 +1,5 @@
 """对账差异企微消息卡网页配置：默认关闭、权限边界、参数校验、实时时段顺延/跳过/折叠、定时汇总与手动测试。"""
+import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -19,13 +20,13 @@ class FakeCardWeCom:
         self.sent: list[tuple[list[str], str, str, str, str]] = []
         self.fail = False
 
-    def send_card(self, userids, title, desc, url, btntxt="查看"):
+    async def send_card(self, userids, title, desc, url, btntxt="查看"):
         if self.fail:
             raise wecom.WeComError("企业微信接口错误 81013：user invalid")
         self.sent.append((list(userids), title, desc, url, btntxt))
         return {"errcode": 0, "errmsg": "ok"}
 
-    def close(self):
+    async def close(self):
         pass
 
 
@@ -41,10 +42,15 @@ def wx_card(monkeypatch):
 
 
 def _bind_wecom_users(ref, mapping: dict[str, str]) -> None:
-    with dbmod.SessionLocal() as db:
-        for uname, wx_uid in mapping.items():
-            db.get(User, ref.user(uname)).wecom_userid = wx_uid
-        db.commit()
+    user_ids = {ref.user(uname): wx_uid for uname, wx_uid in mapping.items()}
+
+    async def _run() -> None:
+        async with dbmod.SessionLocal() as db:
+            for uid, wx_uid in user_ids.items():
+                (await db.get(User, uid)).wecom_userid = wx_uid
+            await db.commit()
+
+    asyncio.run(_run())
 
 
 def test_default_disabled_keeps_todos_and_other_wecom_pushes(org, ref, wx_card):
@@ -74,20 +80,27 @@ def test_default_disabled_keeps_todos_and_other_wecom_pushes(org, ref, wx_card):
     org.ok(org.post("keeper", f"/api/recon/diffs/{diff['id']}/claim"))
     assert any(t["kind"] == "RECON_RESOLVE" and t["ref_id"] == diff["id"] for t in org.ok(org.get("fin", "/api/todos")))
 
-    with dbmod.SessionLocal() as db:
-        recon_todos = list(db.scalars(select(Todo).where(Todo.ref_type == "diff")))
-        assert recon_todos and all(t.push_state is None for t in recon_todos)
-        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
-        db.commit()
+    async def _check_recon_disabled() -> None:
+        async with dbmod.SessionLocal() as db:
+            recon_todos = list((await db.scalars(select(Todo).where(Todo.ref_type == "diff"))).all())
+            assert recon_todos and all(t.push_state is None for t in recon_todos)
+            assert await wecom.push_pending(db) == {"sent": 0, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_check_recon_disabled())
     assert wx_card.sent == []
 
     # 非对账业务（领料申请审核待办）企微推送完全不受影响
     req = make_req(org, ref, who="a1")
-    with dbmod.SessionLocal() as db:
-        t = db.scalar(select(Todo).where(Todo.kind == "APPROVE", Todo.ref_id == req["id"]))
-        assert t is not None and t.push_state == "PENDING"
-        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
-        db.commit()
+
+    async def _check_approve_push() -> None:
+        async with dbmod.SessionLocal() as db:
+            t = await db.scalar(select(Todo).where(Todo.kind == "APPROVE", Todo.ref_id == req["id"]))
+            assert t is not None and t.push_state == "PENDING"
+            assert await wecom.push_pending(db) == {"sent": 1, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_check_approve_push())
     assert len(wx_card.sent) == 1 and wx_card.sent[0][0] == ["wx.lead_a"]
 
 
@@ -136,18 +149,25 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
     # 周一 22:00（允许时段外）产生差异：进入 WAIT，不立刻发卡
     clock.set_now(datetime(2026, 11, 2, 22, 0, 0))
     ll1 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
-    with dbmod.SessionLocal() as db:
-        t = db.scalar(select(Todo).where(Todo.kind == "RECON_CLAIM", Todo.ref_type == "diff"))
-        assert t is not None and t.push_state == "WAIT"
-        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
-        db.commit()
+    async def _check_wait() -> None:
+        async with dbmod.SessionLocal() as db:
+            t = await db.scalar(select(Todo).where(Todo.kind == "RECON_CLAIM", Todo.ref_type == "diff"))
+            assert t is not None and t.push_state == "WAIT"
+            assert await wecom.push_pending(db) == {"sent": 0, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_check_wait())
     assert wx_card.sent == []
 
     # 同在 22:00 提交普通领料申请：不受对账差异 WAIT 影响，照常即时发卡
     make_req(org, ref, who="a1")
-    with dbmod.SessionLocal() as db:
-        assert wecom.push_pending(db) == {"sent": 1, "failed": 0}
-        db.commit()
+
+    async def _push_normal() -> None:
+        async with dbmod.SessionLocal() as db:
+            assert await wecom.push_pending(db) == {"sent": 1, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_push_normal())
     assert len(wx_card.sent) == 1 and wx_card.sent[0][0] == ["wx.lead_a"]
     wx_card.sent.clear()
 
@@ -198,11 +218,14 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
     # 3. 差异类型过滤：当前只允许 LL_MISMATCH，新产生 LL_UNBOUND 不进入推送队列也不发对账卡片
     ll_skip = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}])
     diff_skip = next(d for d in org.ok(org.get("fin", "/api/recon/diffs")) if d["erp_doc_no"] == ll_skip["no"])
-    with dbmod.SessionLocal() as db:
-        t_skip = db.scalar(select(Todo).where(Todo.ref_type == "diff", Todo.ref_id == diff_skip["id"]))
-        assert t_skip is not None and t_skip.push_state is None
-        wecom.push_pending(db)
-        db.commit()
+    async def _check_skip() -> None:
+        async with dbmod.SessionLocal() as db:
+            t_skip = await db.scalar(select(Todo).where(Todo.ref_type == "diff", Todo.ref_id == diff_skip["id"]))
+            assert t_skip is not None and t_skip.push_state is None
+            await wecom.push_pending(db)
+            await db.commit()
+
+    asyncio.run(_check_skip())
     assert not [c for c in wx_card.sent if "对账差异" in c[1] or "/recon" in c[3]]
     wx_card.sent.clear()
 
@@ -272,9 +295,13 @@ def test_realtime_custom_recipients_cc_and_antispam_fold(org, ref, wx_card):
     for i in range(5):
         erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": i + 1}])
 
-    with dbmod.SessionLocal() as db:
-        res = wecom.push_pending(db)
-        db.commit()
+    async def _push_batch() -> dict:
+        async with dbmod.SessionLocal() as db:
+            r = await wecom.push_pending(db)
+            await db.commit()
+            return r
+
+    res = asyncio.run(_push_batch())
 
     # 每位接收人（fin 和 vp）最多 3 张卡（前 2 张逐条 + 第 3 张折叠余下 3 条）；keeper 不在自定义名单内不发
     by_user: dict[str, list[str]] = {}
@@ -322,9 +349,12 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     org.ok(org.post("keeper", f"/api/recon/diffs/{first['id']}/claim"))
 
     # 定时汇总模式下，产生差异时不发实时卡片
-    with dbmod.SessionLocal() as db:
-        assert wecom.push_pending(db) == {"sent": 0, "failed": 0}
-        db.commit()
+    async def _check_no_rt() -> None:
+        async with dbmod.SessionLocal() as db:
+            assert await wecom.push_pending(db) == {"sent": 0, "failed": 0}
+            await db.commit()
+
+    asyncio.run(_check_no_rt())
     assert wx_card.sent == []
 
     # 2. 预览效果：不实际发卡，正确合并 admin（同时收到待认领 + 待关闭）为 1 张卡，并标出未绑企微的 admin2
@@ -412,11 +442,14 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     wx_card.sent.clear()
 
     # 8. 无未平差异时：skip_when_empty=False 发送"对账正常"卡片
-    with dbmod.SessionLocal() as db:
-        for d in db.scalars(select(ReconDiff)):
-            d.state = "RESOLVED"
-            d.diff = 0
-        db.commit()
+    async def _resolve_all() -> None:
+        async with dbmod.SessionLocal() as db:
+            for d in (await db.scalars(select(ReconDiff))).all():
+                d.state = "RESOLVED"
+                d.diff = 0
+            await db.commit()
+
+    asyncio.run(_resolve_all())
     org.ok(org.put("admin", "/api/recon/card-push/settings", {
         "enabled": True,
         "mode": "digest",
@@ -446,20 +479,28 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
         "diff_kinds": ["LL_UNBOUND"],
     }))
     # 直接插入一张未跑过 recon.run 的 ERP 单据，模拟当天首次 tick 在 09:05 运行
-    with dbmod.SessionLocal() as db:
-        from app.db.models import ErpDoc, ErpLine, Material
+    async def _insert_doc() -> None:
+        async with dbmod.SessionLocal() as db:
+            from app.db.models import ErpDoc, ErpLine, Material
 
-        mat = db.scalar(select(Material).where(Material.code == "M-CABLE"))
-        doc = ErpDoc(no="QTCK-TICK-ORDER", doc_type="LL", doc_date=datetime(2026, 11, 11).date(),
-                     erp_doc_status="C", erp_cancel_status="A")
-        doc.lines.append(ErpLine(line_no=1, material_id=mat.id, qty=12))
-        db.add(doc)
-        db.commit()
+            mat = await db.scalar(select(Material).where(Material.code == "M-CABLE"))
+            doc = ErpDoc(no="QTCK-TICK-ORDER", doc_type="LL", doc_date=datetime(2026, 11, 11).date(),
+                         erp_doc_status="C", erp_cancel_status="A")
+            doc.lines.append(ErpLine(line_no=1, material_id=mat.id, qty=12))
+            db.add(doc)
+            await db.commit()
+
+    asyncio.run(_insert_doc())
 
     clock.set_now(datetime(2026, 11, 11, 9, 5, 0))
-    with dbmod.SessionLocal() as db:
-        tk = jobs.tick(db)
-        db.commit()
+
+    async def _run_tick() -> dict:
+        async with dbmod.SessionLocal() as db:
+            r = await jobs.tick(db)
+            await db.commit()
+            return r
+
+    tk = asyncio.run(_run_tick())
     assert tk["daily"]["recon"]["opened"] >= 1
     assert tk["quarter_hour"]["recon_card"]["digest"]["sent"] == 1
     assert any("QTCK-TICK-ORDER" in desc for _, _, desc, _, _ in recon_cards())

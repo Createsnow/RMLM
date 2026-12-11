@@ -3,6 +3,7 @@
 二、周报"暂存超 30 天"被更新位置、季度确认、回填结论重新计时；
 三、超期挂账清理率：非全局视角的分母含看不到的行；
 四、关账月份格式未校验。"""
+import asyncio
 from datetime import datetime, timedelta
 
 from app.core import clock
@@ -72,9 +73,14 @@ def test_must_return_todo_closes_after_full_return(org, ref):
     from app.platform.common import add_todo
 
     line = issue(org, ref, qty=10)
-    with dbmod.SessionLocal() as db:
-        add_todo(db, ref.user("a1"), "MUST_RETURN", f"申请被驳回，{line['code']} 须全额退库", "line", line["id"])
-        db.commit()
+    uid = ref.user("a1")
+
+    async def _add():
+        async with dbmod.SessionLocal() as db:
+            await add_todo(db, uid, "MUST_RETURN", f"申请被驳回，{line['code']} 须全额退库", "line", line["id"])
+            await db.commit()
+
+    asyncio.run(_add())
     assert _todos(org, "a1", "MUST_RETURN")
     org.ok(org.post("a1", f"/api/lines/{line['id']}/return", {"qty": 10}))
     assert not _todos(org, "a1", "MUST_RETURN")
@@ -86,9 +92,14 @@ def test_project_closed_todo_closes_after_cleared(org, ref):
     from app.db.models import Project
 
     l1 = issue(org, ref, qty=10)
-    with dbmod.SessionLocal() as db:
-        db.get(Project, ref.project("PDJ001")).closed = True
-        db.commit()
+    pid = ref.project("PDJ001")
+
+    async def _close_proj():
+        async with dbmod.SessionLocal() as db:
+            (await db.get(Project, pid)).closed = True
+            await db.commit()
+
+    asyncio.run(_close_proj())
     _job(org, "daily")
     assert _todos(org, "a1", "PROJECT_CLOSED")
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/consume", {"qty": 10, "dest": "D02", "photos": _photo(org)}))
@@ -170,12 +181,17 @@ def _put_user(org, ref, username, **kw):
     from app import db as dbmod
     from app.db.models import User
 
-    with dbmod.SessionLocal() as db:
-        u = db.get(User, ref.user(username))
-        body = {"username": u.username, "name": u.name, "manager_id": u.manager_id,
-                "roles": sorted(u.role_set), "active": u.active}
+    uid = ref.user(username)
+
+    async def _load():
+        async with dbmod.SessionLocal() as db:
+            u = await db.get(User, uid)
+            return {"username": u.username, "name": u.name, "manager_id": u.manager_id,
+                    "roles": sorted(u.role_set), "active": u.active}
+
+    body = asyncio.run(_load())
     body.update(kw)
-    return org.c.put(f"/api/users/{ref.user(username)}", json=body, headers=org._h("admin"))
+    return org.c.put(f"/api/users/{uid}", json=body, headers=org._h("admin"))
 
 
 # ------------------------------------------------------------------ M：审核通过派"待开单"，开够即关
@@ -209,11 +225,12 @@ def test_clearance_checks_pending_transfer_and_open_requisitions(org, ref):
     assert not c["clear"] and len(c["transfers"]) == 1 and [r["no"] for r in c["reqs"]] == [req["no"]]
     r = _put_user(org, ref, "a1", active=False)
     assert r.status_code == 400 and "转交" in r.json()["detail"] and req["no"] in r.json()["detail"]
-    # 拒绝转交、撤回审核通过但还没开单的申请后可以停用
+    # 拒绝转交；已通过审核节点的申请不可直接撤回，须由领料专员退单打回后方可停用
     tr = _events(org, l1["id"], "TRANSFER_REQ", who="a2")[0]
     org.ok(org.post("a1", f"/api/transfers/{tr['id']}/decide?accept=false"))
-    assert org.ok(org.get("a1", f"/api/requisitions/{req['id']}"))["can_cancel"]
-    org.ok(org.post("a1", f"/api/requisitions/{req['id']}/cancel"))
+    assert org.ok(org.get("a1", f"/api/requisitions/{req['id']}"))["can_cancel"] is False
+    assert org.post("a1", f"/api/requisitions/{req['id']}/cancel").status_code == 400
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/return", {"reason": "人员离职退单清理"}))
     assert not _todos(org, "keeper", "ISSUE")
     assert org.ok(org.get("admin", f"/api/users/{ref.user('a1')}/clearance"))["clear"]
     assert _put_user(org, ref, "a1", active=False).status_code == 200
@@ -225,19 +242,18 @@ def test_cancel_partially_issued_requisition_stops_further_binding(org, ref):
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
     line = org.ok(org.post("keeper", "/api/erp/bind",
                            {"req_item_id": req["items"][0]["id"], "erp_line_id": part["lines"][0]["id"]}))
+    # 已通过首个审核节点（且已部分开单）：无权人员 403；申请人、领料专员、管理员均不可撤回（400）
     assert org.post("b1", f"/api/requisitions/{req['id']}/cancel").status_code == 403
-    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/cancel"))
-    more = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}], remark=req["no"])
-    r = org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": more["lines"][0]["id"]})
-    assert r.status_code == 400 and "已撤回" in r.json()["detail"]
-    assert not [x for x in org.ok(org.get("keeper", "/api/erp/suggestions")) if x["req_no"] == req["no"]]
+    for who in ("a1", "keeper", "admin"):
+        r_can = org.post(who, f"/api/requisitions/{req['id']}/cancel")
+        assert r_can.status_code == 400 and "通过审核节点" in r_can.json()["detail"]
     assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["qty"] == "6"  # 已开单的行照常
 
 
 def test_cannot_cancel_fully_issued(org, ref):
     l1 = issue(org, ref, qty=10)
     r = org.post("a1", f"/api/requisitions/{l1['_req']['id']}/cancel")
-    assert r.status_code == 400 and "已全部开单" in r.json()["detail"]
+    assert r.status_code == 400 and "通过审核节点" in r.json()["detail"]
 
 
 # ------------------------------------------------------------------ O：最上级不冻结
@@ -249,9 +265,15 @@ def test_top_level_holder_not_frozen(org, ref):
     issue(org, ref, who="a1", qty=10)
     clock.set_now(datetime(2026, 12, 20, 9, 0))  # 超期 18 天、18 天无动作
     _job(org, "daily")
-    with dbmod.SessionLocal() as db:
-        assert db.get(User, ref.user("vp")).frozen is False
-        assert db.get(User, ref.user("a1")).frozen is True
+    vp_id, a1_id = ref.user("vp"), ref.user("a1")
+
+    async def _check_frozen():
+        async with dbmod.SessionLocal() as db:
+            return (await db.get(User, vp_id)).frozen, (await db.get(User, a1_id)).frozen
+
+    vp_frozen, a1_frozen = asyncio.run(_check_frozen())
+    assert vp_frozen is False
+    assert a1_frozen is True
 
 
 # ------------------------------------------------------------------ P：改直属上级后改派续期 / 改归还日

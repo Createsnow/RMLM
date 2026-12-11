@@ -50,7 +50,7 @@ jobs:
       - name: Run pytest against MySQL 8
         working-directory: backend
         env:
-          RMLM_DATABASE_URL: mysql+pymysql://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4
+          RMLM_DATABASE_URL: mysql+asyncmy://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4
         run: pytest -q
 
   frontend:

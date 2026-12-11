@@ -158,12 +158,6 @@ const selfFrozen = computed(() => !!(props.req && props.req.user_id === store.us
 const statusTip = computed(() => {
   const r = props.req
   if (!r) return null
-  if (r.status === 'APPROVED') {
-    return {
-      type: 'warning',
-      text: '该申请已通过审核（尚未开单），修改保存后将重置为「待审核」，需重新经直属上级审核。'
-    }
-  }
   if (r.status === 'REJECTED') {
     const why = r.decision_note ? `（驳回原因：${r.decision_note}）` : ''
     return {

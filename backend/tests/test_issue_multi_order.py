@@ -1,4 +1,5 @@
 """多物料申请绑定多张 ERP 订单、同物料分批跨单绑定、批量绑定/撤绑与开单队列查询测试。"""
+import asyncio
 from datetime import timedelta
 
 from app import db as dbmod
@@ -216,10 +217,13 @@ def test_unbound_only_docs_filter_and_enriched_suggestions_and_zero_qty_guard(or
 
     # 模拟金蝶删除行（数量置 0）：建议列表自动跳过，手工绑定拒绝
     zero_line_id = d_part["lines"][1]["id"]
-    with dbmod.SessionLocal() as db:
-        ln = db.get(ErpLine, zero_line_id)
-        ln.qty = 0
-        db.commit()
+    async def _zero_line():
+        async with dbmod.SessionLocal() as db:
+            ln = await db.get(ErpLine, zero_line_id)
+            ln.qty = 0
+            await db.commit()
+
+    asyncio.run(_zero_line())
 
     assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
     assert org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true")) == []

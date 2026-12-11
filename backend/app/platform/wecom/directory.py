@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
 from ...db.models import User, WeComMember
@@ -16,10 +16,10 @@ from .cache import CachedDept, load_depts_cache
 from .constants import ACTIVE_STATUSES, JOB
 from .scope import sync_scope
 
-UserFormatter = Callable[[User, Session], dict]
+UserFormatter = Callable[[User, AsyncSession], dict]
 
 
-def _default_user_dict(u: User, _db: Session) -> dict:
+def _default_user_dict(u: User, _db: AsyncSession) -> dict:
     return {
         "id": u.id,
         "username": u.username,
@@ -49,33 +49,35 @@ def suggest_username(emp_no: str | None, userid: str, taken: set[str]) -> str:
         i += 1
 
 
-def link_subordinates(db: Session, leader: User) -> int:
+async def link_subordinates(db: AsyncSession, leader: User) -> int:
     """当某位上级新开通（或新绑定企微账号）时，自动回连此前已开通但尚未设置直属上级的企微下属。"""
     if not leader.active or not leader.wecom_userid:
         return 0
-    sub_wx = list(db.scalars(select(WeComMember.userid).where(WeComMember.direct_leader == leader.wecom_userid)))
+    sub_wx = list((await db.scalars(select(WeComMember.userid).where(WeComMember.direct_leader == leader.wecom_userid))).all())
     if not sub_wx:
         return 0
     subs = list(
-        db.scalars(
-            select(User).where(
-                User.active.is_(True),
-                User.manager_id.is_(None),
-                User.wecom_userid.in_(sub_wx),
-                User.id != leader.id,
+        (
+            await db.scalars(
+                select(User).where(
+                    User.active.is_(True),
+                    User.manager_id.is_(None),
+                    User.wecom_userid.in_(sub_wx),
+                    User.id != leader.id,
+                )
             )
-        )
+        ).all()
     )
     if not subs:
         return 0
 
     linked = 0
     for sub in subs:
-        if leader.id in descendants(db, sub.id) | {sub.id}:
+        if leader.id in (await descendants(db, sub.id)) | {sub.id}:
             continue
         sub.manager_id = leader.id
-        db.flush()
-        emit_manager_changed(db, sub)
+        await db.flush()
+        await emit_manager_changed(db, sub)
         linked += 1
     return linked
 
@@ -103,8 +105,8 @@ def _dept_descendants(depts: list[CachedDept]) -> dict[int, set[int]]:
     return memo
 
 
-def directory(
-    db: Session,
+async def directory(
+    db: AsyncSession,
     dept_id: int | None = None,
     include_children: bool = True,
     q: str = "",
@@ -112,15 +114,15 @@ def directory(
     include_inactive: bool = False,
 ) -> dict:
     """读取缓存的企微部门树与成员列表，并标注每个成员在 RMLM 的开通状态与直属上级匹配结果。"""
-    depts = load_depts_cache(db)
+    depts = await load_depts_cache(db)
     dept_by_id = {d.id: d for d in depts}
     sub_depts = _dept_descendants(depts)
 
-    all_cached = list(db.scalars(select(WeComMember).order_by(WeComMember.name.asc(), WeComMember.userid.asc())))
+    all_cached = list((await db.scalars(select(WeComMember).order_by(WeComMember.name.asc(), WeComMember.userid.asc()))).all())
     member_by_uid = {m.userid: m for m in all_cached}
     in_scope_members = [m for m in all_cached if m.in_scope]
 
-    users = list(db.scalars(select(User)))
+    users = list((await db.scalars(select(User))).all())
     user_by_wx = {u.wecom_userid: u for u in users if u.wecom_userid}
     taken_usernames = {u.username for u in users}
 
@@ -132,7 +134,7 @@ def directory(
             ds = [m.main_dept_id]
         return ds
 
-    scope_cfg = sync_scope(db)
+    scope_cfg = await sync_scope(db)
     configured_dept_ids: set[int] = set()
     if scope_cfg["effective_source"] in ("web", "env"):
         inc_cfg = scope_cfg["include_children"] if scope_cfg["effective_source"] == "web" else True
@@ -225,7 +227,7 @@ def directory(
             "suggested_username": u.username if u else suggest_username(m.emp_no, m.userid, taken_usernames),
         })
 
-    jr = get_job(db, JOB)
+    jr = await get_job(db, JOB)
     bound_total = sum(1 for m in active_scope if m.userid in user_by_wx)
     return {
         "depts": dept_out,
@@ -238,22 +240,24 @@ def directory(
     }
 
 
-def status(db: Session) -> dict:
-    jr = get_job(db, JOB)
-    depts = load_depts_cache(db)
+async def status(db: AsyncSession) -> dict:
+    jr = await get_job(db, JOB)
+    depts = await load_depts_cache(db)
     dept_count = len(depts)
     synced_dept_count = sum(1 for d in depts if d.members_synced_at is not None)
     in_scope_active = list(
-        db.scalars(
-            select(WeComMember.userid).where(
-                WeComMember.in_scope.is_(True),
-                WeComMember.status.in_(ACTIVE_STATUSES),
+        (
+            await db.scalars(
+                select(WeComMember.userid).where(
+                    WeComMember.in_scope.is_(True),
+                    WeComMember.status.in_(ACTIVE_STATUSES),
+                )
             )
-        )
+        ).all()
     )
-    bound_wx = {x for x in db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None)))}
+    bound_wx = set((await db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None)))).all())
     unbound_count = sum(1 for uid in in_scope_active if uid not in bound_wx)
-    scope_cfg = sync_scope(db)
+    scope_cfg = await sync_scope(db)
     return {
         "configured": settings.wecom_enabled,
         "sync_depts": scope_cfg["effective_dept_ids"],

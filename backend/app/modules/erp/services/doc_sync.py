@@ -15,12 +15,13 @@
 from __future__ import annotations
 
 import calendar
+import inspect
 import json
 import logging
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....core.config import settings
@@ -65,13 +66,17 @@ def start_since() -> datetime:
     return datetime.combine(_months_ago(clock.today(), max(settings.k3_sync_start_months, 0)), datetime.min.time())
 
 
-def _job(db: Session) -> JobState:
-    return get_job(db, JOB) or JobState(name=JOB)
+async def _maybe(val):
+    return await val if inspect.isawaitable(val) else val
 
 
-def auto_settings(db: Session) -> dict:
+async def _job(db: AsyncSession) -> JobState:
+    return await get_job(db, JOB) or JobState(name=JOB)
+
+
+async def auto_settings(db: AsyncSession) -> dict:
     """自动同步设置：{"enabled": bool, "interval": 分钟}。没设置过时取默认（开启、15 分钟）。"""
-    rows = {r.key: r.value for r in db.scalars(select(SysSetting).where(SysSetting.key.in_((AUTO_KEY, INTERVAL_KEY))))}
+    rows = {r.key: r.value for r in (await db.scalars(select(SysSetting).where(SysSetting.key.in_((AUTO_KEY, INTERVAL_KEY))))).all()}
     try:
         interval = int(rows.get(INTERVAL_KEY) or DEFAULT_INTERVAL)
     except ValueError:
@@ -80,12 +85,12 @@ def auto_settings(db: Session) -> dict:
             "interval": interval if interval in INTERVALS else DEFAULT_INTERVAL}
 
 
-def save_auto_settings(db: Session, user_id: int, enabled: bool, interval: int) -> dict:
+async def save_auto_settings(db: AsyncSession, user_id: int, enabled: bool, interval: int) -> dict:
     if interval not in INTERVALS:
         raise BizError(f"同步间隔只能选 {'、'.join(str(i) for i in INTERVALS)} 分钟")
     for key, value in ((AUTO_KEY, "1" if enabled else "0"), (INTERVAL_KEY, str(interval))):
-        setting_set(db, key, value, updated_by=user_id)
-    return auto_settings(db)
+        await setting_set(db, key, value, updated_by=user_id)
+    return await auto_settings(db)
 
 
 def _next_run(jr: JobState | None, auto: dict) -> datetime | None:
@@ -218,9 +223,9 @@ def _filter_summary(jr: JobState | None) -> dict:
     }
 
 
-def status(db: Session) -> dict:
-    jr = get_job(db, JOB)
-    auto = auto_settings(db)
+async def status(db: AsyncSession) -> dict:
+    jr = await get_job(db, JOB)
+    auto = await auto_settings(db)
     nxt = _next_run(jr, auto)
     return {
         "configured": settings.k3_enabled,
@@ -242,12 +247,12 @@ def _start_date_text() -> str | None:
         return None
 
 
-def auto_due(db: Session) -> bool:
+async def auto_due(db: AsyncSession) -> bool:
     """到了自动同步的时间没有：关闭了不同步；从没同步过立即同步；否则距上次同步（含手动）满间隔才同步。"""
-    auto = auto_settings(db)
+    auto = await auto_settings(db)
     if not auto["enabled"]:
         return False
-    jr = get_job(db, JOB)
+    jr = await get_job(db, JOB)
     if jr is None or jr.last_run_at is None:
         return True
     return clock.now() - jr.last_run_at >= timedelta(minutes=auto["interval"]) - SLACK
@@ -268,11 +273,11 @@ def _norm_dt(v) -> datetime | None:
     return None
 
 
-def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
+async def _update(db: AsyncSession, doc: ErpDoc, row: dict) -> bool:
     """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。
     绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注与明细行。"""
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
-    have = {ln.line_no: ln for ln in doc.lines}
+    have = {ln.line_no: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all()}
     was_approved = doc.erp_approved
     changes: list[tuple] = []
     if "erp_doc_status" in row:
@@ -297,7 +302,7 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
         changes.append(("remark", remark))
     for no, ln in want_lines.items():
         code = str(ln.get("material_code") or "").strip()
-        m = db.scalar(select(Material).where(Material.code == code))
+        m = await db.scalar(select(Material).where(Material.code == code))
         if not m:
             raise BizError(f"第 {no} 行物料编码不存在：{code}")
         qty, price, proj = D(ln.get("qty")), _dec(ln.get("unit_price")), ln.get("project_code")
@@ -308,11 +313,11 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
             changes.append(("line", cur, m, qty, price, proj))
     for no, cur in have.items():
         if no not in want_lines and D(cur.qty) != 0:
-            changes.append(("line", cur, db.get(Material, cur.material_id), D(0), _dec(cur.unit_price),
+            changes.append(("line", cur, await db.get(Material, cur.material_id), D(0), _dec(cur.unit_price),
                             cur.project_code))
     if not changes:
         return False
-    if period_closed(db, doc.doc_date):
+    if await period_closed(db, doc.doc_date):
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，请开具调整单")
     for c in changes:
         if c[0] == "erp_doc_status":
@@ -331,23 +336,23 @@ def _update(db: Session, doc: ErpDoc, row: dict) -> bool:
                                      ref_line_no=int(ref) if ref else None))
         else:
             _, cur, m, qty, price, proj = c
-            if m.id != cur.material_id and erp.line_bound(db, cur.id):
+            if m.id != cur.material_id and await erp.line_bound(db, cur.id):
                 raise BizError(f"第 {cur.line_no} 行已生成领用行，金蝶里不能再换物料，请领料专员核对")
             cur.material_id, cur.qty, cur.unit_price, cur.project_code = m.id, qty, price, proj
     now_approved = doc.erp_approved
     if was_approved and not now_approved:
         # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
-        for u in users_with_role(db, "KEEPER"):
-            add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
-                     "erpdoc", doc.id, due_hours=48, dedupe=True)
+        for u in await users_with_role(db, "KEEPER"):
+            await add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
+                           "erpdoc", doc.id, due_hours=48, dedupe=True)
     elif now_approved:
-        close_todos(db, "erpdoc", doc.id, ("ERP_UNPOSTED",))
-    db.flush()
-    erp.after_doc_change(db, doc)
+        await close_todos(db, "erpdoc", doc.id, ("ERP_UNPOSTED",))
+    await db.flush()
+    await erp.after_doc_change(db, doc)
     return True
 
 
-def _ensure_materials(db: Session, rows: list[dict], reader) -> dict:
+async def _ensure_materials(db: AsyncSession, rows: list[dict], reader) -> dict:
     """单据入库前自动按编码补齐本地缺失的物料（含历史单据引用的已禁用物料，建入后置为停用）。"""
     codes = sorted({str(ln.get("material_code") or "").strip()
                     for row in rows for ln in (row.get("lines") or [])} - {""})
@@ -355,22 +360,22 @@ def _ensure_materials(db: Session, rows: list[dict], reader) -> dict:
         return {"missing": 0, "created": 0}
     existing: set[str] = set()
     for i in range(0, len(codes), 500):
-        existing.update(db.scalars(select(Material.code).where(Material.code.in_(codes[i:i + 500]))))
+        existing.update((await db.scalars(select(Material.code).where(Material.code.in_(codes[i:i + 500])))).all())
     missing = [c for c in codes if c not in existing]
     if not missing:
         return {"missing": 0, "created": 0}
     fetch_by_codes = getattr(reader, "fetch_materials_by_codes", None)
     if not callable(fetch_by_codes):
         return {"missing": len(missing), "created": 0}
-    mat_rows = fetch_by_codes(missing)
+    mat_rows = await _maybe(fetch_by_codes(missing))
     if not mat_rows:
         return {"missing": len(missing), "created": 0}
-    st = master_sync.apply_materials(db, mat_rows, include_forbidden=True)
+    st = await master_sync.apply_materials(db, mat_rows, include_forbidden=True)
     log.info("doc sync auto-backfilled %d/%d missing material(s)", st["created"], len(missing))
     return {"missing": len(missing), "created": st["created"]}
 
 
-def _apply_docs(db: Session, rows: list[dict]) -> tuple[dict, list[datetime], list[datetime]]:
+async def _apply_docs(db: AsyncSession, rows: list[dict]) -> tuple[dict, list[datetime], list[datetime]]:
     """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。"""
     stats: dict = {"fetched": len(rows), "created": 0, "updated": 0, "unchanged": 0, "errors": []}
     ok_marks: list[datetime] = []
@@ -382,12 +387,12 @@ def _apply_docs(db: Session, rows: list[dict]) -> tuple[dict, list[datetime], li
             data["doc_date"] = (data["doc_date"].date() if isinstance(data["doc_date"], datetime)
                                 else data["doc_date"]).isoformat()
         try:
-            with db.begin_nested():
-                doc = db.scalar(select(ErpDoc).where(ErpDoc.no == no)) if no else None
+            async with db.begin_nested():
+                doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == no)) if no else None
                 if doc is None:
-                    erp.save_doc(db, None, data, source="API")
+                    await erp.save_doc(db, None, data, source="API")
                     stats["created"] += 1
-                elif _update(db, doc, data):
+                elif await _update(db, doc, data):
                     stats["updated"] += 1
                 else:
                     stats["unchanged"] += 1
@@ -402,14 +407,16 @@ def _apply_docs(db: Session, rows: list[dict]) -> tuple[dict, list[datetime], li
         first = stats["errors"][0]
         log.warning("doc sync skipped %d doc(s); first %d: %s", n, min(n, 20), " | ".join(stats["errors"][:20]))
         title = (f"金蝶单据同步跳过 {first}" if n == 1 else f"金蝶单据同步跳过 {n} 张（如 {first}）")[:200]
-        for uid in dict.fromkeys(u.id for u in users_with_role(db, "KEEPER") + users_with_role(db, "ADMIN")):
-            add_todo(db, uid, "SYNC_FAIL", title, "erpsync", 0, dedupe=True)
+        keepers = await users_with_role(db, "KEEPER")
+        admins = await users_with_role(db, "ADMIN")
+        for uid in dict.fromkeys(u.id for u in keepers + admins):
+            await add_todo(db, uid, "SYNC_FAIL", title, "erpsync", 0, dedupe=True)
     return stats, ok_marks, fail_marks
 
 
-def apply_docs(db: Session, rows: list[dict]) -> dict:
+async def apply_docs(db: AsyncSession, rows: list[dict]) -> dict:
     """把金蝶单据写进单据镜像，返回统计；单张失败不影响其他单据。"""
-    return _apply_docs(db, rows)[0]
+    return (await _apply_docs(db, rows))[0]
 
 
 def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[datetime], has_errors: bool) -> None:
@@ -435,9 +442,9 @@ def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[
         jr.last_key = candidate.isoformat(timespec="seconds")
 
 
-def sync_docs(db: Session, full: bool = False, reader=None) -> dict:
+async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
     """拉取金蝶单据、自动补齐缺失物料、写入镜像、自动生成领用行。full=True 时忽略水位全量拉取。"""
-    jr = _job(db)
+    jr = await _job(db)
     since = None
     if not full and jr.last_key:
         try:
@@ -450,13 +457,13 @@ def sync_docs(db: Session, full: bool = False, reader=None) -> dict:
     own = reader is None
     reader = reader or make_reader()
     try:
-        rows = reader.fetch_docs(since)
-        mat_backfill = _ensure_materials(db, rows, reader)
+        rows = await _maybe(reader.fetch_docs(since))
+        mat_backfill = await _ensure_materials(db, rows, reader)
     finally:
         if own and hasattr(reader, "close"):
-            reader.close()
-    stats, ok_marks, fail_marks = _apply_docs(db, rows)
-    stats["auto_bound"] = erp.auto_bind(db)
+            await _maybe(reader.close())
+    stats, ok_marks, fail_marks = await _apply_docs(db, rows)
+    stats["auto_bound"] = await erp.auto_bind(db)
     stats["materials_created"] = mat_backfill["created"]
     _advance_watermark(jr, ok_marks, fail_marks, bool(stats["errors"]))
     stats["mode"] = "incremental" if incremental else "full"
@@ -466,11 +473,11 @@ def sync_docs(db: Session, full: bool = False, reader=None) -> dict:
     # 落库只存汇总计数，不存错误明细列表（避免大批量报错撑爆 TEXT 字段；错误明细已记入日志）
     summary = {k: v for k, v in stats.items() if k != "errors"}
     jr.last_result = json.dumps(summary, ensure_ascii=False)
-    put_job(db, jr)
+    await put_job(db, jr)
     return stats
 
 
-def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
+async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
     """按单号从金蝶取一张退料 / 报废单写进单据镜像（领料专员分摊时用，不用先录入或导入）。
     中台已有这张单就按金蝶最新内容更新；若引用了本地缺失的物料会自动补齐。"""
     if doc_type not in ("TL", "BF"):
@@ -478,18 +485,18 @@ def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
     no = (bill_no or "").strip()
     if not no:
         raise BizError("请输入金蝶单号")
-    have = db.scalar(select(ErpDoc).where(ErpDoc.no == no))
+    have = await db.scalar(select(ErpDoc).where(ErpDoc.no == no))
     if have is not None and have.doc_type != doc_type:
         raise BizError(f"单据 {no} 在中台已登记为其他类型（{have.doc_type}），请核对单号")
     own = reader is None
     reader = reader or make_reader()
     try:
-        row = reader.fetch_doc(no, doc_type)
+        row = await _maybe(reader.fetch_doc(no, doc_type))
         if row is not None and row.get("lines"):
-            _ensure_materials(db, [row], reader)
+            await _ensure_materials(db, [row], reader)
     finally:
         if own and hasattr(reader, "close"):
-            reader.close()
+            await _maybe(reader.close())
     if row is None:
         raise BizError(f"金蝶里查不到单据 {no}（库存组织 {settings.k3_use_org or '不限'}）")
     if not row.get("lines"):
@@ -499,25 +506,25 @@ def fetch_one(db: Session, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
         data["doc_date"] = (data["doc_date"].date() if isinstance(data["doc_date"], datetime)
                             else data["doc_date"]).isoformat()
     if have is None:
-        return erp.save_doc(db, None, data, source="API")
-    _update(db, have, data)
+        return await erp.save_doc(db, None, data, source="API")
+    await _update(db, have, data)
     return have
 
 
-def quarter_sync(db: Session) -> dict | None:
+async def quarter_sync(db: AsyncSession) -> dict | None:
     """每 15 分钟的巡检调用：没配置金蝶就跳过；网页上关闭了自动同步、或距上次同步不满设定间隔时跳过；
     单据表单还没接入时跳过且不报警；缺失物料自动按编码补齐；其他失败通知管理员，不影响其他任务。"""
     if not settings.k3_enabled:
         return None
-    if not auto_due(db):
+    if not await auto_due(db):
         return {"skipped": "未到自动同步时间或已关闭自动同步"}
     try:
-        with db.begin_nested():
-            return sync_docs(db)
+        async with db.begin_nested():
+            return await sync_docs(db)
     except NotImplementedError as e:
         return {"skipped": str(e)[:200]}
     except Exception as e:  # noqa: BLE001  接口失败只记录，不中断巡检
         log.exception("doc sync failed")
-        for a in users_with_role(db, "ADMIN"):
-            add_todo(db, a.id, "SYNC_FAIL", f"金蝶单据同步失败：{str(e)[:180]}", "job", 1, dedupe=True)
+        for a in await users_with_role(db, "ADMIN"):
+            await add_todo(db, a.id, "SYNC_FAIL", f"金蝶单据同步失败：{str(e)[:180]}", "job", 1, dedupe=True)
         return {"error": str(e)[:200]}

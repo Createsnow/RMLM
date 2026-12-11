@@ -1,18 +1,25 @@
 """账号与组织模块路由：登录、岗位权限、用户管理、团队解冻、代理审核、企微通讯录管理。"""
+import asyncio
 from datetime import datetime
+import io
 
 from fastapi import APIRouter, Body, Depends, File, Request, UploadFile
 from openpyxl import load_workbook
 from pydantic import BaseModel
 from sqlalchemy import and_, delete, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s, user_out
 from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError, forbid
-from ...core.security import default_initial_password, hash_password, make_token, verify_password
+from ...core.security import (
+    default_initial_password,
+    hash_password_async,
+    make_token,
+    verify_password_async,
+)
 from ...db.models import (
     Delegate,
     DocAlloc,
@@ -49,6 +56,15 @@ from .services.provision import provision_members
 router = APIRouter(prefix="/api")
 
 
+def _parse_user_rows(raw: bytes) -> list[tuple]:
+    wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        return [r for r in ws.iter_rows(min_row=2, values_only=True) if r and len(r) > 2 and r[2]]
+    finally:
+        wb.close()
+
+
 # ------------------------------------------------------------------ 登录
 class LoginIn(BaseModel):
     username: str
@@ -56,21 +72,21 @@ class LoginIn(BaseModel):
 
 
 @router.post("/auth/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
-    u = db.scalar(select(User).where(User.username == body.username.strip()))
-    if not u or not u.active or not verify_password(body.password, u.password_hash):
+async def login(body: LoginIn, db: AsyncSession = Depends(get_db)):
+    u = await db.scalar(select(User).where(User.username == body.username.strip()))
+    if not u or not u.active or not await verify_password_async(body.password, u.password_hash):
         raise BizError("账号或密码错误", 401)
-    return {"token": make_token(u, "pw"), "user": user_out(u, db)}
+    return {"token": make_token(u, "pw"), "user": await user_out(u, db)}
 
 
 @router.get("/auth/config")
-def auth_config():
+async def auth_config():
     return {"wecom": settings.wecom_enabled, "wms": settings.wms_enabled}
 
 
 @router.get("/auth/wecom/url")
-def wecom_login_url(request: Request, next: str = "/"):
-    return wecom.login_url(next, str(request.base_url))
+async def wecom_login_url(request: Request, next: str = "/"):
+    return await wecom.login_url(next, str(request.base_url))
 
 
 class WecomLoginIn(BaseModel):
@@ -78,22 +94,22 @@ class WecomLoginIn(BaseModel):
 
 
 @router.post("/auth/wecom")
-def wecom_login(body: WecomLoginIn, db: Session = Depends(get_db)):
-    u = wecom.login_by_code(db, body.code.strip())
-    return {"token": make_token(u, "wx"), "user": user_out(u, db)}
+async def wecom_login(body: WecomLoginIn, db: AsyncSession = Depends(get_db)):
+    u = await wecom.login_by_code(db, body.code.strip())
+    return {"token": make_token(u, "wx"), "user": await user_out(u, db)}
 
 
 @router.get("/auth/me")
-def me(request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    d = user_out(user, db)
-    d["delegated_by"] = [
-        p.name
-        for p in db.scalars(
+async def me(request: Request, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    d = await user_out(user, db)
+    delegators = (
+        await db.scalars(
             select(User)
             .join(Delegate, Delegate.principal_id == User.id)
             .where(Delegate.agent_id == user.id, Delegate.start_at <= clock.now(), Delegate.end_at >= clock.now())
         )
-    ]
+    ).all()
+    d["delegated_by"] = [p.name for p in delegators]
     return d
 
 
@@ -103,14 +119,14 @@ class PwIn(BaseModel):
 
 
 @router.post("/auth/password")
-def change_password(request: Request, body: PwIn, user: User = Depends(current_user)):
-    if not verify_password(body.old, user.password_hash):
+async def change_password(request: Request, body: PwIn, user: User = Depends(current_user)):
+    if not await verify_password_async(body.old, user.password_hash):
         raise BizError("原密码不正确")
     if len(body.new) < 8:
         raise BizError("新密码至少 8 位")
     if body.new == body.old:
         raise BizError("新密码不能与原密码相同")
-    user.password_hash = hash_password(body.new)
+    user.password_hash = await hash_password_async(body.new)
     user.token_version = (user.token_version or 0) + 1
     token = make_token(user, getattr(request.state, "login_method", None) or "pw")
     request.state.new_token = token
@@ -119,7 +135,7 @@ def change_password(request: Request, body: PwIn, user: User = Depends(current_u
 
 # ------------------------------------------------------------------ 岗位、权限与账号管理
 @router.get("/roles")
-def roles():
+async def roles():
     return [
         {"code": k, "name": v, "desc": ROLE_DESC.get(k, ""), "perms": sorted(role_perms(k))}
         for k, v in ROLES.items()
@@ -127,23 +143,24 @@ def roles():
 
 
 @router.get("/permissions")
-def permissions(user: User = Depends(current_user)):
+async def permissions(user: User = Depends(current_user)):
     return [{"code": k, "name": v} for k, v in PERMISSIONS.items()]
 
 
 @router.get("/users")
-def list_users(
+async def list_users(
     q: str = "",
     include_inactive: bool = False,
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     stmt = select(User).order_by(User.id)
     if not include_inactive:
         stmt = stmt.where(User.active.is_(True))
     if q:
         stmt = stmt.where(or_(User.name.like(f"%{q}%"), User.username.like(f"%{q}%"), User.emp_no.like(f"%{q}%")))
-    return [user_out(u, db) for u in db.scalars(stmt)]
+    rows = (await db.scalars(stmt)).all()
+    return [await user_out(u, db) for u in rows]
 
 
 class UserIn(BaseModel):
@@ -158,11 +175,11 @@ class UserIn(BaseModel):
     wecom_userid: str | None = None
 
 
-def _apply_user(db: Session, u: User, body: UserIn) -> None:
+async def _apply_user(db: AsyncSession, u: User, body: UserIn) -> None:
     username = body.username.strip()
     if not username:
         raise BizError("账号不能为空")
-    if db.scalar(select(User.id).where(User.username == username, User.id != (u.id or 0))):
+    if await db.scalar(select(User.id).where(User.username == username, User.id != (u.id or 0))):
         raise BizError("账号已存在")
     name = body.name.strip()
     if not name:
@@ -172,13 +189,13 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
         raise BizError(f"角色不存在：{bad}")
     role_set = set(body.roles) | {"USER"}
     if body.manager_id:
-        mgr = db.get(User, body.manager_id)
+        mgr = await db.get(User, body.manager_id)
         if not mgr:
             raise BizError("直属上级不存在")
-        if u.id and (body.manager_id == u.id or body.manager_id in descendants(db, u.id)):
+        if u.id and (body.manager_id == u.id or body.manager_id in await descendants(db, u.id)):
             raise BizError("直属上级不能是本人或其下属")
     wx = (body.wecom_userid or "").strip() or None
-    if wx and db.scalar(select(User.id).where(User.wecom_userid == wx, User.id != (u.id or 0))):
+    if wx and await db.scalar(select(User.id).where(User.wecom_userid == wx, User.id != (u.id or 0))):
         raise BizError(f"企业微信账号 {wx} 已绑定到其他账号")
     u.username = username
     u.name, u.title, u.emp_no, u.manager_id = name, body.title, body.emp_no, body.manager_id
@@ -186,29 +203,29 @@ def _apply_user(db: Session, u: User, body: UserIn) -> None:
     u.roles = ",".join(sorted(role_set))
 
 
-def _check_clearance(db: Session, u: User) -> None:
-    c = build_clearance_report(db, u.id)
+async def _check_clearance(db: AsyncSession, u: User) -> None:
+    c = await build_clearance_report(db, u.id)
     if c["text"]:
         raise BizError(f"{u.name} {c['text']}，处理完后才能停用（离职 / 调岗卡点）")
 
 
 @router.post("/users")
-def create_user(body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def create_user(body: UserIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
     raw_pw = (body.password or "").strip() or default_initial_password(body.emp_no, fallback=body.username)
-    u = User(username=body.username.strip(), password_hash=hash_password(raw_pw))
-    _apply_user(db, u, body)
+    u = User(username=body.username.strip(), password_hash=await hash_password_async(raw_pw))
+    await _apply_user(db, u, body)
     db.add(u)
-    db.flush()
+    await db.flush()
     if u.wecom_userid and u.active:
-        wecom.link_subordinates(db, u)
-    return user_out(u, db)
+        await wecom.link_subordinates(db, u)
+    return await user_out(u, db)
 
 
 @router.put("/users/{uid}")
-def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    u = get_or_404(db, User, uid, "账号")
+    u = await get_or_404(db, User, uid, "账号")
     if u.id == user.id:
         if not body.active:
             raise BizError("不能停用当前登录账号")
@@ -216,35 +233,35 @@ def update_user(uid: int, body: UserIn, user: User = Depends(current_user), db: 
             raise BizError("不能取消当前登录账号的系统管理员角色")
     old_manager = u.manager_id
     old_wx = u.wecom_userid
-    _apply_user(db, u, body)
+    await _apply_user(db, u, body)
     if u.manager_id != old_manager:
-        db.flush()
-        emit_manager_changed(db, u)
+        await db.flush()
+        await emit_manager_changed(db, u)
     if body.password:
-        u.password_hash = hash_password(body.password)
+        u.password_hash = await hash_password_async(body.password)
         u.token_version = (u.token_version or 0) + 1
     if not body.active and u.active:
-        _check_clearance(db, u)
+        await _check_clearance(db, u)
     u.active = body.active
     if u.active and u.wecom_userid and u.wecom_userid != old_wx:
-        db.flush()
-        wecom.link_subordinates(db, u)
-    return user_out(u, db)
+        await db.flush()
+        await wecom.link_subordinates(db, u)
+    return await user_out(u, db)
 
 
 @router.post("/users/{uid}/active")
-def set_user_active(uid: int, body: ActiveIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def set_user_active(uid: int, body: ActiveIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    u = get_or_404(db, User, uid, "账号")
+    u = await get_or_404(db, User, uid, "账号")
     if u.id == user.id and not body.active:
         raise BizError("不能停用当前登录账号")
     if not body.active and u.active:
-        _check_clearance(db, u)
+        await _check_clearance(db, u)
     u.active = body.active
-    return user_out(u, db)
+    return await user_out(u, db)
 
 
-def _user_biz_refs(db: Session, uid: int) -> list[str]:
+async def _user_biz_refs(db: AsyncSession, uid: int) -> list[str]:
     checks = [
         ("领料申请", select(Requisition.id).where(or_(
             Requisition.user_id == uid, Requisition.created_by == uid, Requisition.approver_id == uid,
@@ -265,20 +282,20 @@ def _user_biz_refs(db: Session, uid: int) -> list[str]:
             User.unfrozen_by == uid,
         ))),
     ]
-    refs = [label for label, stmt in checks if db.scalar(stmt.limit(1)) is not None]
+    refs = [label for label, stmt in checks if await db.scalar(stmt.limit(1)) is not None]
     if any(
         isinstance(lg, dict) and lg.get("operator_id") == uid
-        for logs in db.scalars(select(Requisition.logs).where(Requisition.logs.is_not(None)))
+        for logs in (await db.scalars(select(Requisition.logs).where(Requisition.logs.is_not(None)))).all()
         for lg in (logs or [])
     ):
         refs.append("申请流转记录")
-    if any(uid in (c.get("requested_by"), c.get("decided_by")) for c in dict_changes_store(db)["items"]):
+    if any(uid in (c.get("requested_by"), c.get("decided_by")) for c in (await dict_changes_store(db))["items"]):
         refs.append("字典变更")
-    if any(v.get("closed_by") == uid for v in list_period_closes(db).values()):
+    if any(v.get("closed_by") == uid for v in (await list_period_closes(db)).values()):
         refs.append("月度关账")
     if any(
         isinstance(r, dict) and r.get("checked_by") == uid
-        for rows in kv_list(db, "parallel:").values()
+        for rows in (await kv_list(db, "parallel:")).values()
         if isinstance(rows, list)
         for r in rows
     ):
@@ -286,30 +303,30 @@ def _user_biz_refs(db: Session, uid: int) -> list[str]:
     return refs
 
 
-def _delete_user_row(db: Session, u: User) -> list[User]:
-    subs = list(db.scalars(select(User).where(User.manager_id == u.id)))
+async def _delete_user_row(db: AsyncSession, u: User) -> list[User]:
+    subs = list((await db.scalars(select(User).where(User.manager_id == u.id))).all())
     for sub in subs:
         sub.manager_id = None
-    db.flush()
-    delete_user_todos(db, u.id)
-    db.execute(delete(Delegate).where(or_(Delegate.principal_id == u.id, Delegate.agent_id == u.id)))
-    db.delete(u)
-    db.flush()
+    await db.flush()
+    await delete_user_todos(db, u.id)
+    await db.execute(delete(Delegate).where(or_(Delegate.principal_id == u.id, Delegate.agent_id == u.id)))
+    await db.delete(u)
+    await db.flush()
     return subs
 
 
 @router.delete("/users/{uid}")
-def delete_user(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def delete_user(uid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    u = get_or_404(db, User, uid, "账号")
+    u = await get_or_404(db, User, uid, "账号")
     if u.id == user.id:
         raise BizError("不能删除当前登录账号")
-    refs = _user_biz_refs(db, u.id)
+    refs = await _user_biz_refs(db, u.id)
     if refs:
         raise BizError(f"该账号已有业务记录（{'、'.join(refs)}），无法删除，请改用「停用」")
-    subs = _delete_user_row(db, u)
+    subs = await _delete_user_row(db, u)
     for sub in subs:
-        emit_manager_changed(db, sub)
+        await emit_manager_changed(db, sub)
     return {"ok": True}
 
 
@@ -319,7 +336,7 @@ class BatchUserRolesIn(BaseModel):
 
 
 @router.post("/users/batch-roles")
-def batch_update_user_roles(body: BatchUserRolesIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def batch_update_user_roles(body: BatchUserRolesIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
     uids = list(dict.fromkeys(body.ids))
     if not uids:
@@ -332,7 +349,7 @@ def batch_update_user_roles(body: BatchUserRolesIn, user: User = Depends(current
     updated = 0
     skipped: list[dict] = []
     for uid in uids:
-        u = db.get(User, uid)
+        u = await db.get(User, uid)
         if not u:
             continue
         if u.id == user.id and "ADMIN" not in role_set:
@@ -344,7 +361,7 @@ def batch_update_user_roles(body: BatchUserRolesIn, user: User = Depends(current
 
 
 @router.post("/users/batch-delete")
-def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
     uids = list(dict.fromkeys(body.ids))
     if not uids:
@@ -353,37 +370,37 @@ def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user), db:
     skipped: list[dict] = []
     affected_subs: dict[int, User] = {}
     for uid in uids:
-        u = db.get(User, uid)
+        u = await db.get(User, uid)
         if not u:
             continue
         if u.id == user.id:
             skipped.append({"id": u.id, "name": u.name, "reason": "不能删除当前登录账号"})
             continue
-        refs = _user_biz_refs(db, u.id)
+        refs = await _user_biz_refs(db, u.id)
         if refs:
             skipped.append({"id": u.id, "name": u.name, "reason": f"已有业务记录（{'、'.join(refs)}）"})
             continue
-        for sub in _delete_user_row(db, u):
+        for sub in await _delete_user_row(db, u):
             affected_subs[sub.id] = sub
         deleted_ids.add(u.id)
     remaining_subs = [sub for sid, sub in affected_subs.items() if sid not in deleted_ids]
     for sub in remaining_subs:
-        emit_manager_changed(db, sub)
+        await emit_manager_changed(db, sub)
     return {"deleted": len(deleted_ids), "skipped": skipped}
 
 
 @router.get("/users/{uid}/clearance")
-def clearance(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    u = get_or_404(db, User, uid, "账号")
+async def clearance(uid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    u = await get_or_404(db, User, uid, "账号")
     if not (has_role(user, "ADMIN", "MANAGER") or u.manager_id == user.id or u.id == user.id):
         raise forbid()
-    c = build_clearance_report(db, u.id)
+    c = await build_clearance_report(db, u.id)
     return {"user": u.name, "clear": not c["text"], **c}
 
 
 @router.post("/users/{uid}/unfreeze")
-def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    u = get_or_404(db, User, uid, "账号")
+async def unfreeze(uid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    u = await get_or_404(db, User, uid, "账号")
     can_unfreeze = (
         u.manager_id == user.id
         or (has_perm(user, "team:unfreeze") and (u.id != user.id or admin_bypasses_sod(user)))
@@ -395,18 +412,17 @@ def unfreeze(uid: int, user: User = Depends(current_user), db: Session = Depends
     u.frozen = False
     u.unfrozen_at = clock.now()
     u.unfrozen_by = user.id
-    close_todos(db, "user", u.id, ("UNFREEZE",))
-    notify(db, u.id, f"{user.name} 已为您解冻新领用权限")
-    return user_out(u, db)
+    await close_todos(db, "user", u.id, ("UNFREEZE",))
+    await notify(db, u.id, f"{user.name} 已为您解冻新领用权限")
+    return await user_out(u, db)
 
 
 @router.post("/users/import")
-def import_users(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def import_users(file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    ws = load_workbook(file.file, read_only=True, data_only=True).active
-    rows = [r for r in ws.iter_rows(min_row=2, values_only=True) if r and r[2]]
+    rows = await asyncio.to_thread(_parse_user_rows, await file.read())
     created = 0
-    by_name = {u.name: u for u in db.scalars(select(User))}
+    by_name = {u.name: u for u in (await db.scalars(select(User))).all()}
     for r in rows:
         name = str(r[2]).strip()
         if name in by_name:
@@ -414,37 +430,37 @@ def import_users(file: UploadFile = File(...), user: User = Depends(current_user
         username = str(r[4]).strip() if len(r) > 4 and r[4] else name
         role_codes = {x.strip() for x in str(r[5]).split(",")} if len(r) > 5 and r[5] else set()
         wx = str(r[6]).strip() if len(r) > 6 and r[6] else None
-        if wx and db.scalar(select(User.id).where(User.wecom_userid == wx)):
+        if wx and await db.scalar(select(User.id).where(User.wecom_userid == wx)):
             wx = None
         u = User(
             username=username, name=name, title=str(r[1] or ""),
-            password_hash=hash_password(default_initial_password(None, fallback=username)),
+            password_hash=await hash_password_async(default_initial_password(None, fallback=username)),
             roles=",".join(sorted((role_codes & set(ROLES)) | {"USER"})), wecom_userid=wx,
         )
         db.add(u)
         by_name[name] = u
         created += 1
-    db.flush()
+    await db.flush()
     for r in rows:
         mgr = str(r[3] or "").strip()
         if mgr and mgr != "/" and mgr in by_name:
             u = by_name[str(r[2]).strip()]
             m = by_name[mgr]
-            if m.id != u.id and m.id not in descendants(db, u.id):
+            if m.id != u.id and m.id not in await descendants(db, u.id):
                 u.manager_id = m.id
     return {"created": created, "initial_password": "adt#+工号/账号"}
 
 
 @router.get("/org/team")
-def my_team(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def my_team(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    chain = [await user_out(a) for a in await ancestors(db, user)]
     if has_perm(user, "team:unfreeze"):
-        subs = list(db.scalars(select(User).where(
-            User.active.is_(True), or_(User.id != user.id, User.frozen.is_(True))).order_by(User.id)))
-        return {"subordinates": [user_out(u, db) for u in subs],
-                "chain": [user_out(a) for a in ancestors(db, user)]}
-    sub = descendants(db, user.id)
-    return {"subordinates": [user_out(db.get(User, i), db) for i in sorted(sub)],
-            "chain": [user_out(a) for a in ancestors(db, user)]}
+        subs = list((await db.scalars(select(User).where(
+            User.active.is_(True), or_(User.id != user.id, User.frozen.is_(True))).order_by(User.id))).all())
+        return {"subordinates": [await user_out(u, db) for u in subs], "chain": chain}
+    sub = await descendants(db, user.id)
+    sub_users = [await db.get(User, i) for i in sorted(sub)]
+    return {"subordinates": [await user_out(u, db) for u in sub_users], "chain": chain}
 
 
 # ------------------------------------------------------------------ 代理审核
@@ -456,57 +472,59 @@ class DelegateIn(BaseModel):
 
 
 @router.get("/delegates")
-def list_delegates(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def list_delegates(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     stmt = select(Delegate).order_by(Delegate.id.desc())
     if not is_admin(user):
         stmt = stmt.where(or_(Delegate.principal_id == user.id, Delegate.agent_id == user.id))
-    rows = db.scalars(stmt)
-    return [
-        {
+    rows = (await db.scalars(stmt)).all()
+    out = []
+    for d in rows:
+        p = await db.get(User, d.principal_id)
+        a = await db.get(User, d.agent_id)
+        out.append({
             "id": d.id,
             "principal_id": d.principal_id,
-            "principal": db.get(User, d.principal_id).name,
+            "principal": p.name if p else None,
             "agent_id": d.agent_id,
-            "agent": db.get(User, d.agent_id).name,
+            "agent": a.name if a else None,
             "start_at": s(d.start_at),
             "end_at": s(d.end_at),
             "active": d.start_at <= clock.now() <= d.end_at,
-        }
-        for d in rows
-    ]
+        })
+    return out
 
 
 @router.post("/delegates")
-def add_delegate(body: DelegateIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def add_delegate(body: DelegateIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     if body.principal_id is not None and body.principal_id != user.id:
         if not is_admin(user):
             raise forbid("仅系统管理员可代他人设置代理审核")
-        principal = get_or_404(db, User, body.principal_id, "被代理人")
+        principal = await get_or_404(db, User, body.principal_id, "被代理人")
         if not principal.active:
             raise BizError("被代理人已停用")
     else:
         principal = user
-    agent = get_or_404(db, User, body.agent_id, "代理人")
+    agent = await get_or_404(db, User, body.agent_id, "代理人")
     if not agent.active:
         raise BizError("代理人已停用")
-    validate_delegate(db, principal, agent, operator=user)
+    await validate_delegate(db, principal, agent, operator=user)
     if body.end_at <= body.start_at:
         raise BizError("结束时间须晚于开始时间")
     d = Delegate(principal_id=principal.id, agent_id=agent.id, start_at=body.start_at, end_at=body.end_at)
     db.add(d)
-    db.flush()
+    await db.flush()
     span_txt = f"{body.start_at:%m-%d %H:%M} 至 {body.end_at:%m-%d %H:%M}"
     if principal.id == user.id:
-        notify(db, agent.id, f"{principal.name} 设置您为代理审核人（{span_txt}）")
+        await notify(db, agent.id, f"{principal.name} 设置您为代理审核人（{span_txt}）")
     else:
-        notify(db, agent.id, f"{user.name} 代 {principal.name} 设置您为代理审核人（{span_txt}）")
-        notify(db, principal.id, f"{user.name} 已为您设置代理审核人 {agent.name}（{span_txt}）")
+        await notify(db, agent.id, f"{user.name} 代 {principal.name} 设置您为代理审核人（{span_txt}）")
+        await notify(db, principal.id, f"{user.name} 已为您设置代理审核人 {agent.name}（{span_txt}）")
     return {"id": d.id}
 
 
 @router.delete("/delegates/{did}")
-def end_delegate(did: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    d = get_or_404(db, Delegate, did)
+async def end_delegate(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    d = await get_or_404(db, Delegate, did)
     if d.principal_id != user.id and not is_admin(user):
         raise forbid()
     d.end_at = min(d.end_at, clock.now())
@@ -515,15 +533,15 @@ def end_delegate(did: int, user: User = Depends(current_user), db: Session = Dep
 
 # ------------------------------------------------------------------ 企微通讯录与点选开通
 @router.get("/admin/wecom/status")
-def wecom_status(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_status(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    return wecom.status(db)
+    return await wecom.status(db)
 
 
 @router.get("/admin/wecom/sync-scope")
-def wecom_get_sync_scope(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_get_sync_scope(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    return wecom.sync_scope(db)
+    return await wecom.sync_scope(db)
 
 
 class WeComSyncScopeIn(BaseModel):
@@ -532,16 +550,16 @@ class WeComSyncScopeIn(BaseModel):
 
 
 @router.put("/admin/wecom/sync-scope")
-def wecom_set_sync_scope(body: WeComSyncScopeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_set_sync_scope(body: WeComSyncScopeIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    return wecom.save_sync_scope(db, user.id, body.dept_ids, body.include_children)
+    return await wecom.save_sync_scope(db, user.id, body.dept_ids, body.include_children)
 
 
 @router.post("/admin/wecom/sync-depts")
-def wecom_sync_depts(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_sync_depts(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
     try:
-        return wecom.sync_depts(db)
+        return await wecom.sync_depts(db)
     except wecom.WeComError as e:
         raise BizError(str(e), 502)
 
@@ -554,14 +572,14 @@ class WeComSyncIn(BaseModel):
 
 
 @router.post("/admin/wecom/sync-contacts")
-def wecom_sync_contacts(
+async def wecom_sync_contacts(
     body: WeComSyncIn | None = Body(default=None),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:users")
     try:
-        return wecom.run_sync(
+        return await wecom.run_sync(
             db,
             dept_ids=body.dept_ids if body else None,
             include_children=body.include_children if body else None,
@@ -573,17 +591,17 @@ def wecom_sync_contacts(
 
 
 @router.get("/admin/wecom/directory")
-def wecom_directory(
+async def wecom_directory(
     dept_id: int | None = None,
     include_children: bool = True,
     q: str = "",
     status: str = "all",
     include_inactive: bool = False,
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:users")
-    return wecom.directory(
+    return await wecom.directory(
         db, dept_id=dept_id, include_children=include_children, q=q,
         status_filter=status, include_inactive=include_inactive,
     )
@@ -600,9 +618,9 @@ class WeComProvisionIn(BaseModel):
 
 
 @router.post("/admin/wecom/provision")
-def wecom_provision(body: WeComProvisionIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_provision(body: WeComProvisionIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    return provision_members(
+    return await provision_members(
         db, userids=body.userids, roles=body.roles, password=body.password,
         username=body.username, emp_no=body.emp_no, title=body.title,
         manager_id=body.manager_id, format_user=user_out,

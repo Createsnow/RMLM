@@ -1,22 +1,23 @@
 """企业微信通讯录点选开通账号服务（归属 org 模块，统一维护 users 表写入边界）。"""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+import inspect
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core.errors import BizError
-from ....core.security import default_initial_password, hash_password
+from ....core.security import default_initial_password, hash_password_async
 from ....db.models import User, WeComMember
 from ....platform.policies import ROLES, descendants
 from ....platform.wecom.constants import ACTIVE_STATUSES
 from ....platform.wecom.directory import link_subordinates, suggest_username
 
-UserFormatter = Callable[[User, Session], dict]
+UserFormatter = Callable[[User, AsyncSession], Awaitable[dict] | dict]
 
 
-def _default_user_dict(u: User, _db: Session) -> dict:
+def _default_user_dict(u: User, _db: AsyncSession) -> dict:
     return {
         "id": u.id, "username": u.username, "name": u.name, "emp_no": u.emp_no,
         "title": u.title, "manager_id": u.manager_id, "roles": sorted(u.role_set),
@@ -24,8 +25,8 @@ def _default_user_dict(u: User, _db: Session) -> dict:
     }
 
 
-def provision_members(
-    db: Session,
+async def provision_members(
+    db: AsyncSession,
     userids: list[str],
     roles: list[str] | None = None,
     password: str | None = None,
@@ -46,21 +47,21 @@ def provision_members(
     role_str = ",".join(sorted(set(role_list) | {"USER"}))
     single = len(uids) == 1
 
-    members = {m.userid: m for m in db.scalars(select(WeComMember).where(WeComMember.userid.in_(uids)))}
+    members = {m.userid: m for m in (await db.scalars(select(WeComMember).where(WeComMember.userid.in_(uids)))).all()}
     if single and uids[0] not in members:
         raise BizError("企微通讯录中未找到该成员，请先同步企微通讯录")
 
-    existing_users = list(db.scalars(select(User)))
+    existing_users = list((await db.scalars(select(User))).all())
     by_wx = {u.wecom_userid: u for u in existing_users if u.wecom_userid}
     taken_usernames = {u.username for u in existing_users}
 
     if single and manager_id is not None:
-        mgr = db.get(User, manager_id)
+        mgr = await db.get(User, manager_id)
         if not mgr:
             raise BizError("直属上级不存在")
 
     custom_pw = (password or "").strip()
-    custom_pw_hash = hash_password(custom_pw) if custom_pw else None
+    custom_pw_hash = await hash_password_async(custom_pw) if custom_pw else None
 
     created_pairs: list[tuple[User, WeComMember]] = []
     created_pws: list[str] = []
@@ -92,7 +93,7 @@ def provision_members(
         taken_usernames.add(use_username)
 
         user_raw_pw = custom_pw or default_initial_password(use_emp_no, fallback=use_username)
-        user_pw_hash = custom_pw_hash or hash_password(user_raw_pw)
+        user_pw_hash = custom_pw_hash or await hash_password_async(user_raw_pw)
 
         u = User(
             username=use_username,
@@ -112,31 +113,35 @@ def provision_members(
     if not created_pairs:
         raise BizError("所选人员均已开通或不可开通")
 
-    db.flush()
+    await db.flush()
 
     for u, m in created_pairs:
         if single and manager_id is not None:
-            if manager_id == u.id or manager_id in descendants(db, u.id):
+            if manager_id == u.id or manager_id in await descendants(db, u.id):
                 raise BizError("直属上级不能是本人或其下属")
             u.manager_id = manager_id
-            db.flush()
+            await db.flush()
             continue
         if m.direct_leader:
             leader = by_wx.get(m.direct_leader)
-            if leader and leader.active and leader.id != u.id and leader.id not in descendants(db, u.id):
+            if leader and leader.active and leader.id != u.id and leader.id not in await descendants(db, u.id):
                 u.manager_id = leader.id
-                db.flush()
+                await db.flush()
 
     linked_total = 0
     for u, _ in created_pairs:
-        linked_total += link_subordinates(db, u)
+        linked_total += await link_subordinates(db, u)
 
     fmt = format_user or _default_user_dict
     pw_label = custom_pw or (created_pws[0] if len(created_pws) == 1 else "adt#+工号")
+    formatted = []
+    for u, _ in created_pairs:
+        res = fmt(u, db)
+        formatted.append(await res if inspect.isawaitable(res) else res)
     return {
         "created": len(created_pairs),
         "skipped": skipped,
         "linked_subordinates": linked_total,
         "initial_password": pw_label,
-        "users": [fmt(u, db) for u, _ in created_pairs],
+        "users": formatted,
     }

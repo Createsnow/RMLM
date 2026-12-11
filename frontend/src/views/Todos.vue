@@ -1,7 +1,18 @@
 <template>
   <div>
     <div class="page-head">
-      <h2 v-if="!mobile">{{ scope === 'all' ? '全员待办' : '我的待办' }}</h2>
+      <div v-if="!mobile" class="head-title">
+        <h2>{{ scope === 'all' ? '全员待办' : '我的待办' }}</h2>
+        <span class="sub">业务待办完成对应操作后自动关闭；纯通知类事项点击或标为已读即可</span>
+      </div>
+      <div class="head-actions">
+        <el-button size="small" :loading="loading" @click="load">
+          <el-icon v-if="!loading"><Refresh /></el-icon>刷新
+        </el-button>
+      </div>
+    </div>
+
+    <div class="filter-bar">
       <el-radio-group v-if="isAdmin()" v-model="scope" size="small" @change="onScopeChange">
         <el-radio-button value="mine">我的待办</el-radio-button>
         <el-radio-button value="all">全员待办</el-radio-button>
@@ -18,56 +29,106 @@
         style="width: 190px"
         @update:model-value="load"
       />
+      <span class="grow" />
+      <span class="count-hint">显示 <b>{{ rows.length }}</b> 条</span>
     </div>
-    <!-- 按类型筛选：一眼看出各类事项有几件 -->
+
+    <!-- 按类型快速筛选 -->
     <div v-if="kinds.length > 1 || kind" class="kinds">
       <button type="button" class="kchip" :class="{ on: !kind }" @click="kind = ''">全部 <b>{{ all.length }}</b></button>
       <button v-for="k in kinds" :key="k.kind" type="button" class="kchip" :class="{ on: kind === k.kind }" @click="kind = k.kind">
         {{ TODO_KINDS[k.kind] || k.kind }} <b>{{ k.n }}</b>
       </button>
     </div>
+
     <div v-if="transferId" class="card">
       <h3>确认接收转交</h3>
       <div class="muted" style="margin-bottom: 10px">确认后您成为持有人，超期责任随之转移。</div>
       <el-button type="primary" @click="decideTransfer(true)">确认接收</el-button>
       <el-button @click="decideTransfer(false)">拒绝</el-button>
     </div>
-    <div class="card" style="padding: 0">
-      <div v-for="t in rows" :key="t.id" class="todo" @click="go(t)">
-        <el-tag size="small" :type="t.is_notice ? 'info' : t.level > 1 ? 'danger' : 'primary'">{{ t.level > 1 ? `${t.level} 级` : '' }}{{ TODO_KINDS[t.kind] || t.kind }}</el-tag>
-        <el-tag v-if="scope === 'all' && t.user_name" size="small" type="info" effect="plain">{{ t.user_name }}</el-tag>
-        <div class="tt">
-          <div>{{ t.title }}</div>
-          <div class="muted">{{ t.created_at }}<span v-if="t.due_at" :style="{ color: t.overdue ? '#c0392b' : '' }"> · 期限 {{ t.due_at }}</span></div>
+
+    <!-- PC 表格视图 -->
+    <div v-if="!mobile" class="table-card" v-loading="loading">
+      <el-table :data="rows" empty-text="当前没有待办事项" style="cursor: pointer" @row-click="go">
+        <el-table-column label="事项类型" width="140">
+          <template #default="{ row }">
+            <div class="tag-group">
+              <el-tag size="small" :type="row.is_notice ? 'info' : row.level > 1 ? 'danger' : 'primary'">
+                {{ TODO_KINDS[row.kind] || row.kind }}
+              </el-tag>
+              <el-tag v-if="row.level > 1" size="small" type="danger" effect="dark">{{ row.level }}级</el-tag>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="scope === 'all'" label="归属人" width="95">
+          <template #default="{ row }">{{ row.user_name || '—' }}</template>
+        </el-table-column>
+        <el-table-column prop="title" label="事项说明" min-width="260" show-overflow-tooltip />
+        <el-table-column label="产生时间" width="150">
+          <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
+        </el-table-column>
+        <el-table-column label="截止期限" width="150">
+          <template #default="{ row }">
+            <span v-if="row.due_at" class="num" :style="{ color: row.overdue ? '#c0392b' : 'var(--ink2)', fontWeight: row.overdue ? 600 : 400 }">
+              {{ row.due_at }}
+            </span>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="190" fixed="right" align="right">
+          <template #default="{ row }">
+            <div class="tag-group" @click.stop>
+              <el-button v-if="row.is_notice && row.state === 'OPEN'" size="small" link type="primary" @click="read(row)">标为已读</el-button>
+              <template v-else-if="!row.is_notice">
+                <el-tag
+                  v-if="row.wecom_todo_id"
+                  size="small"
+                  type="success"
+                  effect="plain"
+                  :style="inWx ? 'cursor: pointer' : ''"
+                  @click="inWx && openWeComTodo(row)"
+                >企微待办</el-tag>
+                <el-button
+                  v-else-if="row.state === 'OPEN' && wxTodoReady"
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="pushingId === row.id"
+                  @click="pushToWeCom(row)"
+                >推企微</el-button>
+                <el-button v-if="row.state === 'OPEN' && isAdmin()" size="small" link type="danger" @click="forceClose(row)">关闭</el-button>
+              </template>
+              <el-button v-if="todoLink(row, false)" size="small" link type="primary" @click="go(row)">处理 ›</el-button>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 移动端结构化卡片 -->
+    <div v-else v-loading="loading">
+      <div v-for="t in rows" :key="t.id" class="m-card" @click="go(t)">
+        <div class="m-card-head">
+          <div class="tag-group">
+            <el-tag size="small" :type="t.is_notice ? 'info' : t.level > 1 ? 'danger' : 'primary'">
+              {{ t.level > 1 ? `${t.level}级 · ` : '' }}{{ TODO_KINDS[t.kind] || t.kind }}
+            </el-tag>
+            <el-tag v-if="scope === 'all' && t.user_name" size="small" type="info" effect="plain">{{ t.user_name }}</el-tag>
+          </div>
+          <span v-if="t.overdue" class="muted" style="color: #c0392b; font-weight: 600">已超期</span>
         </div>
-        <el-button v-if="t.is_notice && t.state === 'OPEN'" size="small" text @click.stop="read(t)">已读</el-button>
-        <template v-else-if="!t.is_notice">
-          <el-tag
-            v-if="t.wecom_todo_id"
-            size="small"
-            type="success"
-            effect="plain"
-            :style="inWx ? 'cursor: pointer' : ''"
-            @click.stop="inWx && openWeComTodo(t)"
-          >企微待办</el-tag>
-          <el-button
-            v-else-if="t.state === 'OPEN' && wxTodoReady"
-            size="small"
-            type="primary"
-            plain
-            :loading="pushingId === t.id"
-            @click.stop="pushToWeCom(t)"
-          >推到企微待办</el-button>
-          <el-button
-            v-if="t.state === 'OPEN' && isAdmin()"
-            size="small"
-            text
-            type="danger"
-            @click.stop="forceClose(t)"
-          >关闭</el-button>
-        </template>
+        <div style="font-size: 13.5px; font-weight: 500; margin-bottom: 6px">{{ t.title }}</div>
+        <div class="m-card-foot">
+          <span class="muted num">{{ t.created_at }}<template v-if="t.due_at"> · 限 {{ t.due_at.slice(5, 16) }}</template></span>
+          <div class="tag-group" @click.stop>
+            <el-button v-if="t.is_notice && t.state === 'OPEN'" size="small" link type="primary" @click="read(t)">已读</el-button>
+            <el-button v-else-if="!t.is_notice && !t.wecom_todo_id && t.state === 'OPEN' && wxTodoReady" size="small" type="primary" plain :loading="pushingId === t.id" @click="pushToWeCom(t)">推企微</el-button>
+            <el-button v-if="!t.is_notice && t.state === 'OPEN' && isAdmin()" size="small" link type="danger" @click="forceClose(t)">关闭</el-button>
+          </div>
+        </div>
       </div>
-      <el-empty v-if="!rows.length" description="暂无" />
+      <el-empty v-if="!rows.length" description="暂无待办" :image-size="60" />
     </div>
   </div>
 </template>
@@ -89,11 +150,13 @@ const mobile = computed(() => route.path.startsWith('/m'))
 const scope = ref(isAdmin() && route.query.scope === 'all' ? 'all' : 'mine')
 const filterUserId = ref(null)
 const state = ref('OPEN')
+const loading = ref(false)
 const all = ref([])
 const kind = ref(typeof route.query.kind === 'string' ? route.query.kind : '')
 const inWx = inWeCom()
 const wxTodoReady = ref(false)
 const pushingId = ref(null)
+
 const kinds = computed(() => {
   const m = new Map()
   for (const t of all.value) m.set(t.kind, (m.get(t.kind) || 0) + 1)
@@ -107,10 +170,13 @@ function onScopeChange() {
   load()
 }
 async function load() {
-  const params = new URLSearchParams({ state: state.value, scope: scope.value })
-  if (scope.value === 'all' && filterUserId.value) params.set('user_id', String(filterUserId.value))
-  all.value = await api.get(`/api/todos?${params.toString()}`)
-  store.counts = await api.get('/api/todos/count')
+  loading.value = true
+  try {
+    const params = new URLSearchParams({ state: state.value, scope: scope.value })
+    if (scope.value === 'all' && filterUserId.value) params.set('user_id', String(filterUserId.value))
+    all.value = await api.get(`/api/todos?${params.toString()}`)
+    store.counts = await api.get('/api/todos/count')
+  } finally { loading.value = false }
 }
 async function read(t) { await api.post(`/api/todos/${t.id}/read`); load() }
 async function forceClose(t) {
@@ -131,22 +197,12 @@ async function pushToWeCom(t) {
   try {
     const res = await api.get(`/api/wecom/todos/drafts?ids=${t.id}`, { skipWeComTodo: true })
     const draft = res?.drafts?.[0]
-    if (!draft) {
-      ElMessage.warning('当前账号未绑定企业微信，无法推送到企微待办')
-      return
-    }
+    if (!draft) { ElMessage.warning('当前账号未绑定企业微信，无法推送到企微待办'); return }
     const r = await createWeComTodoDraft(api, draft)
-    if (r.status === 'created') {
-      ElMessage.success('已同步到企业微信「待办」')
-      load()
-    }
-  } finally {
-    pushingId.value = null
-  }
+    if (r.status === 'created') { ElMessage.success('已同步到企业微信「待办」'); load() }
+  } finally { pushingId.value = null }
 }
-function openWeComTodo(t) {
-  viewWeComTodo(api, t.wecom_todo_id)
-}
+function openWeComTodo(t) { viewWeComTodo(api, t.wecom_todo_id) }
 function go(t) {
   const link = todoLink(t, mobile.value)
   if (t.is_notice && t.state === 'OPEN' && (!t.user_id || t.user_id === store.user?.id)) api.post(`/api/todos/${t.id}/read`)
@@ -157,19 +213,17 @@ async function decideTransfer(accept) {
   ElMessage.success(accept ? '已接收' : '已拒绝')
   router.replace(`${mobile.value ? '/m' : ''}/line/${line.id}`)
 }
-onMounted(async () => {
-  if (inWx) wxTodoReady.value = await isWeComEnabled(api)
-})
+onMounted(async () => { if (inWx) wxTodoReady.value = await isWeComEnabled(api) })
 useRefresh(load)
 </script>
 
 <style scoped>
-.todo { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
-.todo:hover { background: #f7f9fc; }
-.tt { flex: 1; font-size: 13.5px; }
 .kinds { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.kchip { border: 1px solid var(--line); background: #fff; border-radius: 16px; padding: 4px 12px; font: inherit; font-size: 13px; color: var(--ink); cursor: pointer; }
-.kchip b { margin-left: 2px; color: var(--brand); font-variant-numeric: tabular-nums; }
+.kchip {
+  border: 1px solid var(--line); background: #fff; border-radius: 16px;
+  padding: 4px 12px; font: inherit; font-size: 12.5px; color: var(--ink); cursor: pointer;
+}
+.kchip b { margin-left: 3px; color: var(--brand); font-variant-numeric: tabular-nums; }
 .kchip:hover { border-color: #a9c8ec; }
 .kchip.on { background: var(--brand); border-color: var(--brand); color: #fff; }
 .kchip.on b { color: #fff; }

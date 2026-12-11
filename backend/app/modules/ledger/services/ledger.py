@@ -7,7 +7,7 @@ from datetime import date
 from decimal import Decimal
 
 from sqlalchemy import delete as sql_delete, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....db.models import DocAlloc, Event, LedgerLine, Material, MaterialCode, ReqItem, Requisition, User
@@ -43,12 +43,12 @@ def effective(events: list[Event]) -> list[Event]:
     return [e for e in events if e.status == "EFFECTIVE" and e.id not in reversed_ids and e.etype != "REVERSAL"]
 
 
-def alloc_map(db: Session, event_ids: list[int], lock: bool = False) -> dict[int, Decimal]:
+async def alloc_map(db: AsyncSession, event_ids: list[int], lock: bool = False) -> dict[int, Decimal]:
     if not event_ids:
         return {}
     q = select(DocAlloc.event_id, DocAlloc.qty).where(DocAlloc.event_id.in_(event_ids))
     out: dict[int, Decimal] = {}
-    for eid, qty in db.execute(q.with_for_update(read=True) if lock else q):
+    for eid, qty in (await db.execute(q.with_for_update(read=True) if lock else q)).all():
         out[eid] = out.get(eid, D(0)) + D(qty)
     return out
 
@@ -121,7 +121,7 @@ def code_state(code: MaterialCode, line: LedgerLine, c: Calc) -> str:
     return "B2"
 
 
-def load(db: Session, lines: list[LedgerLine], lock: bool = False) -> dict[int, Calc]:
+async def load(db: AsyncSession, lines: list[LedgerLine], lock: bool = False) -> dict[int, Calc]:
     """批量计算一组行的结存。lock=True 用锁定读取（读最新已提交的数据）：动作校验结存时用，
     配合行锁，避免 MySQL 可重复读下读到本事务开始时的旧快照、把并发提交的事件漏算。"""
     ids = [l.id for l in lines]
@@ -130,34 +130,34 @@ def load(db: Session, lines: list[LedgerLine], lock: bool = False) -> dict[int, 
     q = select(Event).where(Event.line_id.in_(ids)).order_by(Event.id)
     if lock:
         q = q.with_for_update(read=True)
-    events = list(db.scalars(q))
+    events = list((await db.scalars(q)).all())
     by_line: dict[int, list[Event]] = {i: [] for i in ids}
     for e in events:
         by_line[e.line_id].append(e)
-    allocs = alloc_map(db, [e.id for e in events if e.etype in ("RETURN", "SCRAP")], lock=lock)
+    allocs = await alloc_map(db, [e.id for e in events if e.etype in ("RETURN", "SCRAP")], lock=lock)
     return {l.id: calc(l, by_line[l.id], allocs) for l in lines}
 
 
-def load_one(db: Session, line: LedgerLine, lock: bool = False) -> Calc:
-    return load(db, [line], lock=lock)[line.id]
+async def load_one(db: AsyncSession, line: LedgerLine, lock: bool = False) -> Calc:
+    return (await load(db, [line], lock=lock))[line.id]
 
 
-def scoped_lines(db: Session, user: User, include_void: bool = False) -> list[LedgerLine]:
+async def scoped_lines(db: AsyncSession, user: User, include_void: bool = False) -> list[LedgerLine]:
     q = select(LedgerLine)
     if not include_void:
         q = q.where(LedgerLine.voided.is_(False))
-    ids = visible_user_ids(db, user)
+    ids = await visible_user_ids(db, user)
     if ids is not None:
         q = q.where((LedgerLine.holder_id.in_(ids)) | (LedgerLine.user_id.in_(ids)))
-    return list(db.scalars(q.order_by(LedgerLine.id.desc())))
+    return list((await db.scalars(q.order_by(LedgerLine.id.desc()))).all())
 
 
-def create_line(db: Session, op: User | None, req: Requisition, item: ReqItem, qty, erp_line) -> LedgerLine:
+async def create_line(db: AsyncSession, op: User | None, req: Requisition, item: ReqItem, qty, erp_line) -> LedgerLine:
     """生成领用行。op 为空表示系统按金蝶单据自动生成（没有经手的领料专员）。"""
-    m = db.get(Material, item.material_id)
+    m = await db.get(Material, item.material_id)
     price = erp_line.unit_price if erp_line is not None and erp_line.unit_price is not None else m.unit_price
     line = LedgerLine(
-        code=new_line_no(db) if wms.enabled() else new_code(db),
+        code=await new_line_no(db) if wms.enabled() else await new_code(db),
         level=1,
         requisition_id=req.id,
         req_item_id=item.id,
@@ -175,16 +175,16 @@ def create_line(db: Session, op: User | None, req: Requisition, item: ReqItem, q
         self_issue=(op is not None and op.id == req.user_id),
     )
     db.add(line)
-    db.flush()
+    await db.flush()
     line.root_id = line.id
     if not wms.enabled():  # 接了仓储：签收时扫仓储条码再建码
         db.add(MaterialCode(code=line.code, line_id=line.id, layer=1, qty_init=D(qty), source="RM"))
-    db.flush()
+    await db.flush()
     return line
 
 
-def delete_unsigned_line(db: Session, line: LedgerLine) -> None:
+async def delete_unsigned_line(db: AsyncSession, line: LedgerLine) -> None:
     """撤绑未签收领用行时清理该行及其关联物料码。"""
-    db.execute(sql_delete(MaterialCode).where(MaterialCode.line_id == line.id))
-    db.delete(line)
-    db.flush()
+    await db.execute(sql_delete(MaterialCode).where(MaterialCode.line_id == line.id))
+    await db.delete(line)
+    await db.flush()

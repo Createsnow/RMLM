@@ -1,37 +1,77 @@
 <template>
   <div v-if="l">
+    <!-- 1. 头部概览卡片：物料身份 + 结存数值 + 6项分栏统计 + 可执行动作 -->
     <div class="card">
       <div class="top">
-        <div>
-          <div class="name">{{ l.material }} <span class="muted">{{ l.material_code }}</span></div>
-          <div class="muted">{{ l.spec }}</div>
-          <div style="margin-top: 6px">
+        <div class="identity">
+          <div class="head-row">
+            <span class="name">{{ l.material }}</span>
+            <el-tag size="small" effect="plain" type="info" class="mono">{{ l.material_code }}</el-tag>
+          </div>
+          <div v-if="l.spec" class="muted" style="margin-top: 3px">规格型号：{{ l.spec }}</div>
+          <div class="tag-group" style="margin-top: 8px">
             <el-tag :type="STATUS_TYPE[l.status]">{{ l.status_name }}</el-tag>
-            <el-tag v-for="fl in l.flags" :key="fl" type="warning" size="small" class="flag" style="margin-left: 4px">{{ fl }}</el-tag>
+            <el-tag v-for="fl in l.flags" :key="fl" type="warning" size="small" effect="plain">{{ fl }}</el-tag>
           </div>
         </div>
         <div class="bal">
           <div class="muted">当前结存</div>
           <div class="balance-big num">{{ l.balance }} <small>{{ l.unit }}</small></div>
-          <div class="muted">¥{{ fmtMoney(l.balance_amount) }}</div>
+          <div class="muted num">结存金额 ¥{{ fmtMoney(l.balance_amount) }}</div>
         </div>
       </div>
-      <div style="margin: 10px 0 4px"><BalanceBar :line="l" legend /></div>
-      <div class="muted num">领用 {{ l.qty }} · 耗用 {{ l.consumed }} · 损耗 {{ l.loss }} · 拆出 {{ l.split_out }} · 退库 {{ l.returned }} · 报废 {{ l.scrapped }}</div>
+
+      <div style="margin: 14px 0 8px"><BalanceBar :line="l" legend /></div>
+
+      <!-- 6格分栏指标条，替代原来的中点拼接长文本 -->
+      <div class="metric-strip">
+        <div class="metric-cell">
+          <div class="mk">初始领用</div>
+          <div class="mv">{{ l.qty }} <small class="muted">{{ l.unit }}</small></div>
+        </div>
+        <div class="metric-cell">
+          <div class="mk">正常耗用</div>
+          <div class="mv">{{ l.consumed }}</div>
+        </div>
+        <div class="metric-cell" :class="{ warn: +l.loss > 0 }">
+          <div class="mk">损耗</div>
+          <div class="mv">{{ l.loss }}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="mk">拆分拆出</div>
+          <div class="mv">{{ l.split_out }}</div>
+        </div>
+        <div class="metric-cell" :class="{ ok: +l.returned > 0 }">
+          <div class="mk">已退库</div>
+          <div class="mv">{{ l.returned }}</div>
+        </div>
+        <div class="metric-cell" :class="{ bad: +l.scrapped > 0 }">
+          <div class="mk">整件报废</div>
+          <div class="mv">{{ l.scrapped }}</div>
+        </div>
+      </div>
+
       <el-alert
         v-if="l.locked"
         type="error"
         :closable="false"
         :title="`${l.lock_reason ? `该行已锁定（${l.lock_reason}）` : '该行已锁定（结存异常）'}${l.actions.unlock ? '，系统管理员可在核查或冲销修正结存后解锁' : '，请联系 IT 处理'}`"
-        style="margin-top: 10px"
+        style="margin-top: 12px"
       >
         <div v-if="l.actions.unlock" style="margin-top: 6px">
           <el-button size="small" type="danger" plain @click="unlockLine">管理员解锁</el-button>
         </div>
       </el-alert>
-      <el-alert v-if="l.pending_transfer" :type="l.pending_transfer.external && !l.pending_transfer.to_user ? 'warning' : 'info'" :closable="false" style="margin-top: 10px"
-                :title="l.pending_transfer.to_user ? `已发起转交给 ${l.pending_transfer.to_user}${l.pending_transfer.external ? `（外部：${l.pending_transfer.external}）` : ''}，等待对方确认`
-                  : `外部·待认领：${l.pending_transfer.external}。持有人不变，等待领料专员指派到系统账号`">
+
+      <el-alert
+        v-if="l.pending_transfer"
+        :type="l.pending_transfer.external && !l.pending_transfer.to_user ? 'warning' : 'info'"
+        :closable="false"
+        style="margin-top: 12px"
+        :title="l.pending_transfer.to_user
+          ? `已发起转交给 ${l.pending_transfer.to_user}${l.pending_transfer.external ? `（外部：${l.pending_transfer.external}）` : ''}，等待对方确认`
+          : `外部·待认领：${l.pending_transfer.external}。持有人不变，等待领料专员指派到系统账号`"
+      >
         <div class="tr-ops">
           <template v-if="l.actions.assign_transfer">
             <RemoteSelect v-model="assignTo" kind="user" :exclude="[l.holder_id]" style="width: 200px" />
@@ -40,9 +80,16 @@
           <el-button v-if="l.actions.cancel_transfer" size="small" @click="cancelTransfer">撤回转交</el-button>
         </div>
       </el-alert>
-      <el-alert v-if="l.lab_pending.length" type="warning" :closable="false" style="margin-top: 10px"
-                :title="`有 ${l.lab_pending.length} 次可靠性实验（D02）还没回填结论，送实验室 30 天内须回填`" />
-      <div class="actions-bar">
+
+      <el-alert
+        v-if="l.lab_pending.length"
+        type="warning"
+        :closable="false"
+        style="margin-top: 12px"
+        :title="`有 ${l.lab_pending.length} 次可靠性实验（D02）尚未回填结论，送实验室 30 天内须回填`"
+      />
+
+      <div class="actions-bar" style="margin-bottom: 0; padding-top: 12px; border-top: 1px solid var(--line-soft)">
         <el-button v-if="l.actions.sign" type="primary" @click="op('sign')">{{ l.holder_id === store.user?.id ? '本人签收' : '代签收' }}</el-button>
         <el-button v-if="l.actions.confirm_transfer" type="primary" @click="decideTransfer(true)">确认接收转交</el-button>
         <el-button v-if="l.actions.confirm_transfer" @click="decideTransfer(false)">拒绝转交</el-button>
@@ -58,74 +105,161 @@
         <el-button v-if="l.actions.renew" @click="op('renew')">续期</el-button>
         <el-button v-if="l.actions.due_change && !l.long_cycle_max" @click="op('due_change')">改归还日</el-button>
         <el-button v-if="l.actions.unbind" type="danger" plain @click="unbindLine">撤销绑定</el-button>
-        <el-button v-if="l.signed || !l.actions.sign_needs_codes" @click="$router.push(`/labels?ids=${l.id}`)"><el-icon><Printer /></el-icon>标签</el-button>
+        <el-button v-if="l.signed || !l.actions.sign_needs_codes" @click="$router.push(`/labels?ids=${l.id}`)">
+          <el-icon><Printer /></el-icon>打印标签
+        </el-button>
       </div>
     </div>
 
-    <div class="card">
-      <el-descriptions :column="mobile ? 1 : 3" border size="small">
-        <el-descriptions-item label="物料码"><span class="mono">{{ l.code }}</span>
-          <span class="muted"> {{ { WMS: '仓储条码', LINE: '签收前的行号，签收时扫仓储条码', RM: '本系统临时码（未接仓储）' }[l.code_kind] }}</span></el-descriptions-item>
-        <el-descriptions-item label="项目">{{ l.project }} {{ l.project_name }}</el-descriptions-item>
-        <el-descriptions-item label="客户代码">{{ l.customer_code || '—' }}</el-descriptions-item>
-        <el-descriptions-item label="领用人">{{ l.user }}</el-descriptions-item>
-        <el-descriptions-item label="当前持有人">{{ l.holder }}</el-descriptions-item>
-        <el-descriptions-item label="位置">{{ l.location || '—' }}</el-descriptions-item>
-        <el-descriptions-item label="预计归还日"><span :style="{ color: l.overdue ? '#c0392b' : '' }">{{ l.due_date }}{{ l.overdue ? '（已超期）' : '' }}</span></el-descriptions-item>
-        <el-descriptions-item v-if="l.long_cycle_max" label="长周期最长期限">{{ l.long_cycle_max }}</el-descriptions-item>
-        <el-descriptions-item label="ERP 单据">{{ l.erp_doc_no ? `${l.erp_doc_no} 第 ${l.erp_line_no} 行${l.erp_approved === false ? '（金蝶未审核/已作废）' : ''}${l.erp_posted ? ' · 对账已过账' : ''}` : '—' }}</el-descriptions-item>
-        <el-descriptions-item label="申请">
-          <router-link :to="`${p}/req/${l.requisition.id}`">{{ l.requisition.no }}</router-link> · {{ dictName('REASON', l.requisition.reason_code) }}
-        </el-descriptions-item>
-        <el-descriptions-item label="单价">{{ l.unit_price ?? '—' }}</el-descriptions-item>
-      </el-descriptions>
-    </div>
+    <!-- 2. 结构化归属与单据档案（字段拆清，零胶合） -->
+    <el-row :gutter="14">
+      <el-col :md="14" :xs="24">
+        <div class="card">
+          <h3>持有人与位置信息</h3>
+          <el-descriptions :column="mobile ? 1 : 2" border size="small">
+            <el-descriptions-item label="当前物料码">
+              <span class="mono">{{ l.code }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="码来源">
+              <el-tag size="small" effect="plain" type="info">
+                {{ { WMS: '仓储条码', LINE: '行号（待扫码签收）', RM: '系统临时码' }[l.code_kind] || l.code_kind }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="项目编码">
+              <span class="mono">{{ l.project }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="项目名称">
+              {{ l.project_name || '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="客户代码">
+              <span class="mono">{{ l.customer_code || '—' }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="参考单价">
+              <span class="num">{{ l.unit_price ?? '—' }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="领用人">{{ l.user }}</el-descriptions-item>
+            <el-descriptions-item label="当前持有人"><b>{{ l.holder }}</b></el-descriptions-item>
+            <el-descriptions-item label="当前位置" :span="2">{{ l.location || '—' }}</el-descriptions-item>
+          </el-descriptions>
+        </div>
+      </el-col>
 
+      <el-col :md="10" :xs="24">
+        <div class="card">
+          <h3>单据溯源与期限</h3>
+          <el-descriptions :column="1" border size="small">
+            <el-descriptions-item label="领料申请">
+              <router-link :to="`${p}/req/${l.requisition.id}`" class="mono">{{ l.requisition.no }}</router-link>
+            </el-descriptions-item>
+            <el-descriptions-item label="领料原因">
+              {{ dictName('REASON', l.requisition.reason_code) }}
+            </el-descriptions-item>
+            <el-descriptions-item label="关联 ERP 单">
+              <template v-if="l.erp_doc_no">
+                <span class="mono">{{ l.erp_doc_no }}</span>
+                <span class="muted"> 第 {{ l.erp_line_no }} 行</span>
+              </template>
+              <span v-else class="muted">—</span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="l.erp_doc_no" label="单据状态">
+              <div class="tag-group">
+                <el-tag :type="l.erp_approved === false ? 'warning' : 'success'" size="small" effect="plain">
+                  {{ l.erp_approved === false ? '金蝶未审核 / 作废' : '金蝶审核有效' }}
+                </el-tag>
+                <el-tag v-if="l.erp_posted" type="success" size="small" effect="plain">对账已过账</el-tag>
+              </div>
+            </el-descriptions-item>
+            <el-descriptions-item label="预计归还日">
+              <span class="num" :style="{ color: l.overdue ? '#c0392b' : '', fontWeight: l.overdue ? 600 : 400 }">
+                {{ l.due_date }}
+              </span>
+              <el-tag v-if="l.overdue" type="danger" size="small" style="margin-left: 6px">已超期</el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="l.long_cycle_max" label="长周期上限">
+              <span class="num">{{ l.long_cycle_max }}</span>
+            </el-descriptions-item>
+          </el-descriptions>
+        </div>
+      </el-col>
+    </el-row>
+
+    <!-- 3. 事件流水（结构化卡片，告别超长中点句） -->
     <div class="card">
-      <h3>事件流水（只增不改）</h3>
+      <div class="section-head">
+        <h3>事件流水（只增不改） <span class="count-pill">{{ l.events.length }}</span></h3>
+      </div>
       <el-timeline>
-        <el-timeline-item v-for="e in [...l.events].reverse()" :key="e.id" :timestamp="e.created_at" :type="evType(e)" placement="top">
-          <div class="ev">
-            <b>{{ e.etype_name }}</b>
-            <span v-if="+e.qty" class="num"> {{ e.qty }} {{ l.unit }}</span>
-            <span v-if="e.dest"> · {{ dictName('DEST', e.dest) }}</span>
-            <span v-if="e.is_loss"> · 损耗 {{ dictName('LOSS_REASON', e.loss_reason) }}</span>
-            <span v-if="e.scrap_mode === 'WHOLE'"> · 整件 {{ dictName('SCRAP_REASON', e.scrap_reason) }} · {{ e.box }}</span>
-            <span v-if="e.scrap_mode === 'RESIDUE'"> · 残料直接报废</span>
-            <span v-if="e.location"> · {{ e.location }}</span>
-            <span v-if="e.to_user"> → {{ e.to_user }}</span>
-            <span v-if="e.extra?.external && !e.to_user"> → 外部：{{ e.extra.external }}</span>
-            <span v-if="e.extra?.ship_no"> · 出货单 <span class="mono">{{ e.extra.ship_no }}</span></span>
-            <span v-if="e.etype === 'CONCLUSION'"> · 对应 #{{ e.extra?.for }}</span>
-            <el-tag v-if="e.status !== 'EFFECTIVE'" size="small" :type="e.status === 'PENDING' ? 'warning' : 'info'" style="margin-left: 6px">{{ { PENDING: e.etype === 'TRANSFER_REQ' && !e.to_user ? '待认领' : '待确认', ASSIGNED: '已指派', CANCELLED: '已撤回' }[e.status] || '已拒绝' }}</el-tag>
-            <el-tag v-if="e.reversed" size="small" type="info" style="margin-left: 6px">已冲销</el-tag>
-            <el-tag v-if="e.is_proxy" size="small" type="warning" style="margin-left: 6px">代录</el-tag>
-            <div class="muted">经手 {{ e.operator }}<span v-if="e.reason"> · {{ e.reason }}</span><span v-if="e.note"> · {{ e.note }}</span>
-              <span v-if="e.extra?.children"> · 新码 {{ e.extra.children.join('、') }}</span>
-              <span v-if="e.etype === 'BIND_CODE'"> · {{ e.extra.old }} → {{ e.extra.new }}</span></div>
+        <el-timeline-item
+          v-for="e in [...l.events].reverse()"
+          :key="e.id"
+          :timestamp="e.created_at"
+          :type="evType(e)"
+          placement="top"
+        >
+          <div class="ev-card">
+            <div class="ev-head">
+              <b>{{ e.etype_name }}</b>
+              <el-tag v-if="+e.qty" size="small" effect="plain" class="num">{{ e.qty }} {{ l.unit }}</el-tag>
+              <el-tag v-if="e.status !== 'EFFECTIVE'" size="small" :type="e.status === 'PENDING' ? 'warning' : 'info'">
+                {{ { PENDING: e.etype === 'TRANSFER_REQ' && !e.to_user ? '待认领' : '待确认', ASSIGNED: '已指派', CANCELLED: '已撤回' }[e.status] || '已拒绝' }}
+              </el-tag>
+              <el-tag v-if="e.reversed" size="small" type="info">已冲销</el-tag>
+              <el-tag v-if="e.is_proxy" size="small" type="warning">代录</el-tag>
+              <span class="grow" />
+              <el-button v-if="l.lab_pending.includes(e.id) && l.actions.conclusion" size="small" type="warning" plain @click="openConclusion(e)">回填实验结论</el-button>
+              <el-button v-if="l.actions.reversal && canReverse(e)" size="small" link type="danger" @click="reverse(e)">发起冲销</el-button>
+            </div>
+
+            <div class="ev-meta">
+              <span class="ev-pill"><b>经手：</b>{{ e.operator }}</span>
+              <span v-if="e.dest" class="ev-pill"><b>去向：</b>{{ dictName('DEST', e.dest) }}</span>
+              <span v-if="e.is_loss" class="ev-pill"><b>损耗原因：</b>{{ dictName('LOSS_REASON', e.loss_reason) }}</span>
+              <span v-if="e.scrap_mode === 'WHOLE'" class="ev-pill"><b>整件报废：</b>{{ dictName('SCRAP_REASON', e.scrap_reason) }}（{{ e.box }}）</span>
+              <span v-if="e.scrap_mode === 'RESIDUE'" class="ev-pill"><b>方式：</b>残料直接报废</span>
+              <span v-if="e.location" class="ev-pill"><b>位置：</b>{{ e.location }}</span>
+              <span v-if="e.to_user" class="ev-pill"><b>受让人：</b>{{ e.to_user }}</span>
+              <span v-if="e.extra?.external && !e.to_user" class="ev-pill"><b>外部受让人：</b>{{ e.extra.external }}</span>
+              <span v-if="e.extra?.ship_no" class="ev-pill"><b>出货单：</b><span class="mono">{{ e.extra.ship_no }}</span></span>
+              <span v-if="e.etype === 'CONCLUSION'" class="ev-pill"><b>对应事件：</b>#{{ e.extra?.for }}</span>
+              <span v-if="e.extra?.children" class="ev-pill"><b>拆分新码：</b><span class="mono">{{ e.extra.children.join('、') }}</span></span>
+              <span v-if="e.etype === 'BIND_CODE'" class="ev-pill"><b>换码：</b>{{ e.extra.old }} → {{ e.extra.new }}</span>
+            </div>
+
+            <div v-if="e.reason || e.note" class="ev-note muted">
+              <span v-if="e.reason">原因：{{ e.reason }}</span>
+              <span v-if="e.reason && e.note"> ｜ </span>
+              <span v-if="e.note">说明：{{ e.note }}</span>
+            </div>
+
             <PhotoThumbs v-if="e.photos.length" :ids="e.photos" />
-            <el-button v-if="l.lab_pending.includes(e.id) && l.actions.conclusion" size="small" type="warning" plain @click="openConclusion(e)">回填实验结论</el-button>
-            <el-button v-if="l.actions.reversal && canReverse(e)" size="small" text type="danger" @click="reverse(e)">发起冲销</el-button>
           </div>
         </el-timeline-item>
       </el-timeline>
     </div>
 
-    <div class="card" v-if="l.codes.length">
-      <h3>物料码与拆分关系</h3>
-      <el-table :data="l.codes" size="small">
-        <el-table-column label="物料码"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
-        <el-table-column prop="layer" label="层" width="50" />
-        <el-table-column label="上级码"><template #default="{ row }"><span class="mono">{{ row.parent_code || '—' }}</span></template></el-table-column>
-        <el-table-column label="来源" width="90"><template #default="{ row }">{{ row.source === 'WMS' ? '仓储' : '旧 RM 码' }}</template></el-table-column>
-        <el-table-column label="码状态" width="130"><template #default="{ row }">{{ dictName('CODE_STATUS', row.state) }}</template></el-table-column>
-      </el-table>
-      <div v-if="l.children.length" style="margin-top: 10px">子行：
-        <router-link v-for="c in l.children" :key="c.id" :to="`${p}/line/${c.id}`" class="mono" style="margin-right: 10px">{{ c.code }}（{{ c.qty }}）{{ c.voided ? '已作废' : '' }}</router-link>
+    <!-- 4. 物料码与拆分关系 -->
+    <div v-if="l.codes.length || l.children.length || l.parent_id" class="card">
+      <div class="section-head">
+        <h3>物料码与拆分关系</h3>
+        <router-link v-if="l.parent_id" :to="`${p}/line/${l.parent_id}`" style="font-size: 13px">查看父行 ›</router-link>
       </div>
-      <div v-if="l.parent_id" style="margin-top: 10px">父行：<router-link :to="`${p}/line/${l.parent_id}`">查看</router-link></div>
+      <el-table v-if="l.codes.length" :data="l.codes" size="small" border>
+        <el-table-column label="物料码"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
+        <el-table-column prop="layer" label="层级" width="70" align="center" />
+        <el-table-column label="上级码"><template #default="{ row }"><span class="mono">{{ row.parent_code || '—' }}</span></template></el-table-column>
+        <el-table-column label="来源" width="110"><template #default="{ row }">{{ row.source === 'WMS' ? '仓储条码' : '旧 RM 码' }}</template></el-table-column>
+        <el-table-column label="码状态" width="140"><template #default="{ row }">{{ dictName('CODE_STATUS', row.state) }}</template></el-table-column>
+      </el-table>
+      <div v-if="l.children.length" class="child-strip">
+        <span class="muted">拆分出的子行：</span>
+        <router-link v-for="c in l.children" :key="c.id" :to="`${p}/line/${c.id}`" class="child-pill mono">
+          {{ c.code }}（{{ c.qty }}）<el-tag v-if="c.voided" size="small" type="info" style="margin-left: 4px">已作废</el-tag>
+        </router-link>
+      </div>
     </div>
+
     <LineOps ref="ops" :line="l" :mobile="mobile" @done="onDone" />
+
     <el-dialog v-model="cdlg" title="回填实验结论" :width="mobile ? '94%' : '480px'" append-to-body>
       <div class="muted" style="margin-bottom: 8px">{{ cEvent?.created_at }} 送可靠性实验 {{ cEvent?.qty }} {{ l.unit }}</div>
       <el-input v-model="cf.text" type="textarea" :rows="3" placeholder="实验项目、条件与结论，如：高低温 500 次循环后插损合格" />
@@ -161,13 +295,12 @@ const cdlg = ref(false)
 const cEvent = ref(null)
 const cf = reactive({ text: '', photos: [] })
 
-async function load() {
-  l.value = await api.get(`/api/lines/${route.params.id}`)
-}
+async function load() { l.value = await api.get(`/api/lines/${route.params.id}`) }
 async function firstLoad() {
   await load()
-  // 从扫码页扫到待签收的仓储条码过来：直接打开签收并带上这个码（只在打开页面时，切回页签刷新时不再弹）
-  if ((route.query.sign_code || route.query.sign) && l.value.actions.sign) setTimeout(() => ops.value.open('sign', { code: route.query.sign_code ? String(route.query.sign_code) : '' }))
+  if ((route.query.sign_code || route.query.sign) && l.value.actions.sign) {
+    setTimeout(() => ops.value.open('sign', { code: route.query.sign_code ? String(route.query.sign_code) : '' }))
+  }
 }
 function op(k) { ops.value.open(k) }
 function onDone(res, kind) {
@@ -242,9 +375,28 @@ useRefresh(load, firstLoad)
 </script>
 
 <style scoped>
-.top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.name { font-size: 18px; font-weight: 700; }
-.bal { text-align: right; }
-.ev { font-size: 13.5px; }
+.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
+.identity { min-width: 0; flex: 1; }
+.head-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.name { font-size: 19px; font-weight: 700; color: var(--ink); }
+.bal { text-align: right; flex-shrink: 0; }
 .tr-ops { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.ev-card {
+  background: var(--surface-sub); border: 1px solid var(--line-soft);
+  border-radius: 8px; padding: 10px 12px;
+}
+.ev-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13.5px; }
+.ev-head .grow { flex: 1; }
+.ev-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.ev-pill {
+  font-size: 12px; color: var(--ink); background: #fff;
+  border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px;
+}
+.ev-pill b { font-weight: 500; color: var(--ink2); }
+.ev-note { margin-top: 6px; font-size: 12.5px; }
+.child-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.child-pill {
+  display: inline-flex; align-items: center; padding: 3px 10px;
+  background: var(--surface-sub); border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px;
+}
 </style>

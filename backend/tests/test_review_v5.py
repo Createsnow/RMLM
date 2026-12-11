@@ -1,4 +1,5 @@
 """第五轮（2026-11-25 业务答复"都按建议"）：登录与权限、定时任务单步失败不连坐、超量开单比例。"""
+import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -107,21 +108,28 @@ def test_tick_step_failure_does_not_roll_back_other_steps(org, ref, monkeypatch)
         raise RuntimeError("模拟自动绑定出错")
 
     monkeypatch.setattr(erp, "auto_bind", boom)
-    with dbmod.SessionLocal() as db:
-        out = jobs.tick(db)
-        db.commit()
+    async def _run_tick():
+        async with dbmod.SessionLocal() as db:
+            res = await jobs.tick(db)
+            await db.commit()
+            return res
+
+    out = asyncio.run(_run_tick())
     assert "error" in str(out["quarter_hour"]["auto_bound"])
     assert out["quarter_hour"]["remind"] == 1 and "daily" in out
-    with dbmod.SessionLocal() as db:
-        from sqlalchemy import select
 
-        fails = list(db.scalars(select(Todo).where(Todo.kind == "JOB_FAIL")))
-        assert fails and "自动生成领用行" in fails[0].title
-        from app.db.models import Requisition
-        from app.platform.common import get_job
+    async def _verify():
+        async with dbmod.SessionLocal() as db:
+            from sqlalchemy import select
+            from app.db.models import Requisition
+            from app.platform.common import get_job
 
-        assert get_job(db, "daily").last_key == clock.today().isoformat()
-        assert db.get(Requisition, req["id"]).escalation == 1
+            fails = list((await db.scalars(select(Todo).where(Todo.kind == "JOB_FAIL"))).all())
+            assert fails and "自动生成领用行" in fails[0].title
+            assert (await get_job(db, "daily")).last_key == clock.today().isoformat()
+            assert (await db.get(Requisition, req["id"])).escalation == 1
+
+    asyncio.run(_verify())
 
 
 # ------------------------------------------------------------------ 14 超量开单比例（默认 0 = 不允许超出）
@@ -144,7 +152,10 @@ def test_tokens_issued_before_upgrade_still_work(org):
     import jwt
     from sqlalchemy import select
 
-    with dbmod.SessionLocal() as db:
-        user = db.scalar(select(User).where(User.username == "a1"))
-        old = jwt.encode({"sub": str(user.id), "exp": int(time.time()) + 3600}, settings.jwt_secret, algorithm="HS256")
+    async def _mk_old():
+        async with dbmod.SessionLocal() as db:
+            user = await db.scalar(select(User).where(User.username == "a1"))
+            return jwt.encode({"sub": str(user.id), "exp": int(time.time()) + 3600}, settings.jwt_secret, algorithm="HS256")
+
+    old = asyncio.run(_mk_old())
     assert org.c.get("/api/lines", headers=_h(old)).status_code == 200

@@ -1,54 +1,69 @@
-"""进程内定时任务调度器（不依赖 Redis）。每 15 分钟执行一次 tick（启动 15 分钟后第一次）。
+"""进程内异步定时任务调度器（运行在 asyncio 事件循环上，不依赖 Redis）。
 
-跑在守护线程里：停服务时不等正在执行的 tick（如金蝶同步），进程可以马上退出；
-没提交的事务由 MySQL 回滚，命名锁随连接断开释放，下一次 tick 会重新处理。
+每 15 分钟执行一次 tick（启动 15 分钟后第一次）；多 worker 进程下由 MySQL 命名锁防重。
+停机时取消后台任务，未提交事务由 MySQL 回滚，命名锁随连接断开释放。
 """
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 import logging
-import threading
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import db as dbmod
 
 log = logging.getLogger("rmlm.scheduler")
 INTERVAL_SECONDS = 15 * 60
-_stop = threading.Event()
-_thread: threading.Thread | None = None
-_tick_fn: Callable[[Session], dict | None] | None = None
+_task: asyncio.Task | None = None
+_stop_event: asyncio.Event | None = None
+_tick_fn: Callable[[AsyncSession], Awaitable[dict | None]] | None = None
 
 
-def _run() -> None:
+async def _run() -> None:
     if _tick_fn is None:
         return
-    with dbmod.SessionLocal() as db:
+    async with dbmod.SessionLocal() as db:
         try:
-            res = _tick_fn(db)
-            db.commit()
+            res = await _tick_fn(db)
+            await db.commit()
             if res:
                 log.info("tick %s", res)
+        except asyncio.CancelledError:
+            await db.rollback()
+            raise
         except Exception:
-            db.rollback()
+            await db.rollback()
             log.exception("tick failed")
 
 
-def _loop() -> None:
-    while not _stop.wait(INTERVAL_SECONDS):
-        _run()
+async def _loop() -> None:
+    assert _stop_event is not None
+    while True:
+        try:
+            await asyncio.wait_for(_stop_event.wait(), timeout=INTERVAL_SECONDS)
+            return
+        except TimeoutError:
+            await _run()
 
 
-def start(tick_fn: Callable[[Session], dict | None]) -> None:
-    global _thread, _tick_fn
+def start(tick_fn: Callable[[AsyncSession], Awaitable[dict | None]]) -> None:
+    global _task, _stop_event, _tick_fn
     _tick_fn = tick_fn
-    if _thread and _thread.is_alive():
+    if _task and not _task.done():
         return
-    _stop.clear()
-    _thread = threading.Thread(target=_loop, name="rmlm-scheduler", daemon=True)
-    _thread.start()
+    _stop_event = asyncio.Event()
+    _task = asyncio.create_task(_loop(), name="rmlm-scheduler")
 
 
-def stop() -> None:
-    """停止调度；正在执行的 tick 不等它结束。"""
-    global _thread
-    _stop.set()
-    _thread = None
+async def stop() -> None:
+    """停止调度；正在执行的 tick 立即取消并清理连接。"""
+    global _task, _stop_event
+    if _stop_event is not None:
+        _stop_event.set()
+    task = _task
+    _task = None
+    _stop_event = None
+    if task is not None and not task.done():
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task

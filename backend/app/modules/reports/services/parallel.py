@@ -7,7 +7,7 @@ import random
 from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....core.errors import BizError, not_found
@@ -35,27 +35,27 @@ def week_range(week: str) -> tuple[datetime, datetime]:
     return s, s + timedelta(days=7)
 
 
-def list_week(db: Session, week: str) -> list[dict]:
-    rows = kv_get(db, f"{PARALLEL_PREFIX}{week}")
+async def list_week(db: AsyncSession, week: str) -> list[dict]:
+    rows = await kv_get(db, f"{PARALLEL_PREFIX}{week}")
     if not isinstance(rows, list):
         return []
     return sorted(rows, key=lambda x: x["id"])
 
 
-def sample(db: Session, op: User, week: str | None = None) -> list[dict]:
+async def sample(db: AsyncSession, op: User, week: str | None = None) -> list[dict]:
     require_perm(op, "parallel:manage")
     week = week or week_of(clock.today())
     start, end = week_range(week)
-    have = list_week(db, week)
+    have = await list_week(db, week)
     if have:
         return have
-    pool = list(db.scalars(select(LedgerLine).where(
+    pool = list((await db.scalars(select(LedgerLine).where(
         LedgerLine.level == 1, LedgerLine.voided.is_(False), LedgerLine.signed.is_(True),
-        LedgerLine.signed_at >= start, LedgerLine.signed_at < end).order_by(LedgerLine.id)))
+        LedgerLine.signed_at >= start, LedgerLine.signed_at < end).order_by(LedgerLine.id))).all())
     if not pool:
         raise BizError(f"{week} 没有新签收的领用行，无需抽查")
     picked = random.Random(week).sample(pool, min(SAMPLE_SIZE, len(pool)))
-    all_weeks = kv_list(db, PARALLEL_PREFIX)
+    all_weeks = await kv_list(db, PARALLEL_PREFIX)
     next_id = max((int(r["id"]) for rs in all_weeks.values() if isinstance(rs, list) for r in rs), default=0) + 1
     now_str = clock.now().isoformat(sep=" ")
     rows = []
@@ -70,17 +70,17 @@ def sample(db: Session, op: User, week: str | None = None) -> list[dict]:
             "checked_at": None,
             "created_at": now_str,
         })
-    kv_set(db, f"{PARALLEL_PREFIX}{week}", rows, updated_by=op.id)
+    await kv_set(db, f"{PARALLEL_PREFIX}{week}", rows, updated_by=op.id)
     return rows
 
 
-def mark(db: Session, op: User, pid: int, result: str, note: str | None) -> dict:
+async def mark(db: AsyncSession, op: User, pid: int, result: str, note: str | None) -> dict:
     require_perm(op, "parallel:manage")
     if result not in ("MATCH", "DIFF"):
         raise BizError("比对结果只能是一致或不一致")
     if result == "DIFF" and not (note or "").strip():
         raise BizError("不一致时请写明差在哪里")
-    for week, rows in kv_list(db, PARALLEL_PREFIX).items():
+    for week, rows in (await kv_list(db, PARALLEL_PREFIX)).items():
         if not isinstance(rows, list):
             continue
         for r in rows:
@@ -89,17 +89,17 @@ def mark(db: Session, op: User, pid: int, result: str, note: str | None) -> dict
                 r["note"] = (note or "").strip() or None
                 r["checked_by"] = op.id
                 r["checked_at"] = clock.now().isoformat(sep=" ")
-                kv_set(db, f"{PARALLEL_PREFIX}{week}", rows, updated_by=op.id)
+                await kv_set(db, f"{PARALLEL_PREFIX}{week}", rows, updated_by=op.id)
                 return r
     raise not_found("抽查记录")
 
 
-def rows_out(db: Session, rows: list[dict]) -> list[dict]:
-    users = {u.id: u.name for u in db.scalars(select(User))}
+async def rows_out(db: AsyncSession, rows: list[dict]) -> list[dict]:
+    users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
     out = []
     for r in rows:
-        l = db.get(LedgerLine, r["line_id"])
-        m, p = db.get(Material, l.material_id), db.get(Project, l.project_id)
+        l = await db.get(LedgerLine, r["line_id"])
+        m, p = await db.get(Material, l.material_id), await db.get(Project, l.project_id)
         out.append({"id": r["id"], "week": r["week"], "line_id": l.id, "code": l.code, "material": m.name,
                     "material_code": m.code, "qty": qs(l.qty), "unit": m.unit, "project": p.code,
                     "user": users.get(l.user_id), "signed_at": l.signed_at.isoformat(sep=" ") if l.signed_at else None,
@@ -108,9 +108,9 @@ def rows_out(db: Session, rows: list[dict]) -> list[dict]:
     return out
 
 
-def summary(db: Session) -> dict:
+async def summary(db: AsyncSession) -> dict:
     weeks: dict[str, dict] = {}
-    for week, rows in sorted(kv_list(db, PARALLEL_PREFIX).items()):
+    for week, rows in sorted((await kv_list(db, PARALLEL_PREFIX)).items()):
         if not isinstance(rows, list):
             continue
         for r in rows:

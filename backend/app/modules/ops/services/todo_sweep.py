@@ -12,7 +12,7 @@
 from datetime import timedelta
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Project, Requisition, Todo
@@ -25,7 +25,7 @@ from ...requisition import api as requisition_api
 LINE_KINDS = ("OVERDUE", "MUST_RETURN", "PROJECT_CLOSED", "RENEW_REMIND", "LAB_CONCLUSION")
 
 
-def _line_done_kinds(db: Session, line: LedgerLine, c: ledger.Calc) -> list[str]:
+async def _line_done_kinds(db: AsyncSession, line: LedgerLine, c: ledger.Calc) -> list[str]:
     today, now = clock.today(), clock.now()
     cleared = line.voided or c.balance <= 0
     done = []
@@ -34,58 +34,59 @@ def _line_done_kinds(db: Session, line: LedgerLine, c: ledger.Calc) -> list[str]
     if cleared:
         done += ["MUST_RETURN", "PROJECT_CLOSED", "RENEW_REMIND"]
     else:
-        if not db.get(Project, line.project_id).closed:
+        proj = await db.get(Project, line.project_id)
+        if not proj.closed:
             done.append("PROJECT_CLOSED")  # 项目重新打开
         if not line.long_cycle or not line.long_cycle_max or (line.long_cycle_max - today).days > 30:
             done.append("RENEW_REMIND")  # 已续期，离最长期限超过 30 天
     LAB_CONCLUSION_DAYS, lab_pending = ledger.LAB_CONCLUSION_DAYS, ledger.lab_pending
 
     if line.voided or not any(e.created_at < now - timedelta(days=LAB_CONCLUSION_DAYS)
-                              for e in lab_pending(db, [line.id])):
+                              for e in await lab_pending(db, [line.id])):
         done.append("LAB_CONCLUSION")  # 超 30 天未回填的 D02 耗用已回填或已被冲销
     return done
 
 
-def _close_line(db: Session, line: LedgerLine, c: ledger.Calc) -> None:
-    kinds = _line_done_kinds(db, line, c)
+async def _close_line(db: AsyncSession, line: LedgerLine, c: ledger.Calc) -> None:
+    kinds = await _line_done_kinds(db, line, c)
     if kinds:
-        close_todos(db, "line", line.id, tuple(kinds))
+        await close_todos(db, "line", line.id, tuple(kinds))
 
 
-def sweep_line(db: Session, line: LedgerLine) -> None:
-    _close_line(db, line, ledger.load_one(db, line))
+async def sweep_line(db: AsyncSession, line: LedgerLine) -> None:
+    await _close_line(db, line, await ledger.load_one(db, line))
 
 
-def sweep(db: Session) -> None:
-    open_todos = list(db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.is_notice.is_(False), Todo.kind.in_(
-        LINE_KINDS + ("RETURN_DOC", "ERP_UNBOUND", "OFFBOARD", "ISSUE")))))
+async def sweep(db: AsyncSession) -> None:
+    open_todos = list((await db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.is_notice.is_(False), Todo.kind.in_(
+        LINE_KINDS + ("RETURN_DOC", "ERP_UNBOUND", "OFFBOARD", "ISSUE"))))).all())
     # 1. 领用行上的
     line_ids = {t.ref_id for t in open_todos if t.ref_type == "line" and t.kind in LINE_KINDS}
-    lines = list(db.scalars(select(LedgerLine).where(LedgerLine.id.in_(line_ids)))) if line_ids else []
-    calcs = ledger.load(db, lines)
+    lines = list((await db.scalars(select(LedgerLine).where(LedgerLine.id.in_(line_ids)))).all()) if line_ids else []
+    calcs = await ledger.load(db, lines)
     for line in lines:
-        _close_line(db, line, calcs[line.id])
+        await _close_line(db, line, calcs[line.id])
     # 2. 待开退料单：退库事件已被冲销或已摊满退料单（摊满时 allocate 已关；这里兜底冲销的情况）
-    reversed_ids = set(db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL",
-                                                                  Event.status == "EFFECTIVE")))
+    reversed_ids = set((await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL",
+                                                                         Event.status == "EFFECTIVE"))).all())
     ev_ids = {t.ref_id for t in open_todos if t.kind == "RETURN_DOC" and t.ref_type == "event"}
-    for e in db.scalars(select(Event).where(Event.id.in_(ev_ids))) if ev_ids else []:
-        if e.id in reversed_ids or e.status != "EFFECTIVE" or D(e.qty) - disposal_api._allocated(db, event_id=e.id) <= 0:
-            close_todos(db, "event", e.id, ("RETURN_DOC",))
+    for e in ((await db.scalars(select(Event).where(Event.id.in_(ev_ids)))).all() if ev_ids else []):
+        if e.id in reversed_ids or e.status != "EFFECTIVE" or D(e.qty) - await disposal_api._allocated(db, event_id=e.id) <= 0:
+            await close_todos(db, "event", e.id, ("RETURN_DOC",))
     # 3. ERP 有单无明细：已补登、金蝶反审核 / 作废、或金蝶删了这一行（数量置 0）
     erp_ids = {t.ref_id for t in open_todos if t.kind == "ERP_UNBOUND" and t.ref_type == "erpline"}
-    for ln, doc in (db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpLine.id.in_(erp_ids))).all()
+    for ln, doc in ((await db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpLine.id.in_(erp_ids)))).all()
                     if erp_ids else []):
-        bound = db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id).limit(1)) is not None
+        bound = await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id).limit(1)) is not None
         if bound or not doc.erp_approved or ln.qty <= 0:
-            close_todos(db, "erpline", ln.id, ("ERP_UNBOUND",))
+            await close_todos(db, "erpline", ln.id, ("ERP_UNBOUND",))
     # 4. 离职清零：名下已清零、没有待他确认的转交、没有未开完单的申请（下次通讯录同步时停用账号）
     for uid in {t.ref_id for t in open_todos if t.kind == "OFFBOARD" and t.ref_type == "user"}:
-        if not any(ledger.offboard_blockers(db, uid).values()):
-            close_todos(db, "user", uid, ("OFFBOARD",))
+        if not any((await ledger.offboard_blockers(db, uid)).values()):
+            await close_todos(db, "user", uid, ("OFFBOARD",))
     # 5. 待开单：已开够申请数量（含金蝶自动绑定）或申请已撤回
     req_ids = {t.ref_id for t in open_todos if t.kind == "ISSUE" and t.ref_type == "req"}
-    for r in db.scalars(select(Requisition).where(Requisition.id.in_(req_ids))) if req_ids else []:
-        requisition_api.close_issue_if_done(db, r)
-    db.flush()
+    for r in ((await db.scalars(select(Requisition).where(Requisition.id.in_(req_ids)))).all() if req_ids else []):
+        await requisition_api.close_issue_if_done(db, r)
+    await db.flush()
 

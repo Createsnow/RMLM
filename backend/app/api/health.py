@@ -12,20 +12,20 @@ router = APIRouter()
 
 
 @router.get("/api/health")
-def health():
+async def health():
     return {"ok": True}
 
 
 @router.get("/health/live", include_in_schema=False)
-def health_live():
+async def health_live():
     return {"status": "UP"}
 
 
 @router.get("/health/ready", include_in_schema=False)
-def health_ready():
+async def health_ready():
     try:
-        with dbmod.engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        async with dbmod.engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
     except Exception:
         log.warning("health/ready: 数据库连接失败", exc_info=True)
         return JSONResponse({"status": "DOWN", "db": "DOWN"}, status_code=503)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
 from ...core.errors import BizError
@@ -40,11 +40,11 @@ def parse_int_ids(raw: str | None) -> list[int]:
     return out
 
 
-def sync_scope(db: Session) -> dict:
+async def sync_scope(db: AsyncSession) -> dict:
     """读取当前企微同步范围设置（优先级：网页配置 > .env WECOM_SYNC_DEPTS/TAGS > 应用可见范围）。"""
     rows = {
         r.key: r.value
-        for r in db.scalars(select(SysSetting).where(SysSetting.key.in_((SCOPE_DEPTS_KEY, SCOPE_CHILDREN_KEY))))
+        for r in (await db.scalars(select(SysSetting).where(SysSetting.key.in_((SCOPE_DEPTS_KEY, SCOPE_CHILDREN_KEY))))).all()
     }
     web_depts = parse_int_ids(rows.get(SCOPE_DEPTS_KEY))
     include_children = rows.get(SCOPE_CHILDREN_KEY, "1") != "0"
@@ -62,7 +62,7 @@ def sync_scope(db: Session) -> dict:
     dept_names: dict[str, str] = {}
     if effective_depts:
         want = set(effective_depts)
-        for d in (kv_get(db, "wecom_depts") or []):
+        for d in (await kv_get(db, "wecom_depts") or []):
             if isinstance(d, dict) and d.get("id") in want:
                 dept_names[str(d["id"])] = str(d.get("name") or "")
     return {
@@ -76,7 +76,7 @@ def sync_scope(db: Session) -> dict:
     }
 
 
-def save_sync_scope(db: Session, user_id: int, dept_ids: list[int], include_children: bool = True) -> dict:
+async def save_sync_scope(db: AsyncSession, user_id: int, dept_ids: list[int], include_children: bool = True) -> dict:
     """保存网页配置的企微同步部门节点（空列表表示清除网页覆盖，退回 .env 或应用可见范围）。"""
     clean: list[int] = []
     for x in dept_ids:
@@ -93,10 +93,10 @@ def save_sync_scope(db: Session, user_id: int, dept_ids: list[int], include_chil
         (SCOPE_CHILDREN_KEY, "1" if include_children else "0"),
     )
     for key, value in payloads:
-        row = db.get(SysSetting, key)
+        row = await db.get(SysSetting, key)
         if row is None:
             db.add(SysSetting(key=key, value=value, updated_by=user_id))
         else:
             row.value, row.updated_by = value, user_id
-    db.flush()
-    return sync_scope(db)
+    await db.flush()
+    return await sync_scope(db)

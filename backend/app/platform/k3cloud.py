@@ -10,9 +10,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import time
 import uuid
 from datetime import datetime
 
@@ -70,7 +70,7 @@ def _error_of(result) -> str | None:
 class K3Client:
     def __init__(self, server_url: str | None = None, acct_id: str | None = None, username: str | None = None,
                  app_id: str | None = None, app_secret: str | None = None, lcid: int | None = None,
-                 timeout: int | None = None, transport: httpx.BaseTransport | None = None,
+                 timeout: int | None = None, transport: httpx.AsyncBaseTransport | None = None,
                  page_retries: int | None = None, page_retry_seconds: float | None = None) -> None:
         self.base = (server_url or settings.k3_server_url).rstrip("/") + "/"
         self.acct_id = acct_id or settings.k3_acct_id
@@ -85,23 +85,23 @@ class K3Client:
         self.page_retries = settings.k3_page_retries if page_retries is None else page_retries
         self.page_retry_seconds = settings.k3_page_retry_seconds if page_retry_seconds is None else page_retry_seconds
         # trust_env=False：内网地址不走代理
-        self.http = httpx.Client(timeout=self.query_timeout, trust_env=False, transport=transport)
+        self.http = httpx.AsyncClient(timeout=self.query_timeout, trust_env=False, transport=transport)
         self.logged_in = False
 
-    def close(self) -> None:
-        self.http.close()
+    async def close(self) -> None:
+        await self.http.aclose()
 
-    def __enter__(self) -> "K3Client":
+    async def __aenter__(self) -> "K3Client":
         return self
 
-    def __exit__(self, *exc) -> None:
-        self.close()
+    async def __aexit__(self, *exc) -> None:
+        await self.close()
 
-    def _post(self, service: str, *params, timeout: float | None = None) -> object:
+    async def _post(self, service: str, *params, timeout: float | None = None) -> object:
         payload = {"format": 1, "useragent": "ApiClient", "rid": str(uuid.uuid4()), "parameters": list(params),
                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "v": "1.0"}
         try:
-            resp = self.http.post(self.base + service, json=payload, timeout=timeout or self.query_timeout)
+            resp = await self.http.post(self.base + service, json=payload, timeout=timeout or self.query_timeout)
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as e:
@@ -113,9 +113,9 @@ class K3Client:
         except ValueError as e:
             raise K3Error("金蝶返回的不是 JSON") from e
 
-    def login(self) -> None:
-        result = self._post(LOGIN_SVC, self.acct_id, self.username, self.app_id, self.app_secret, self.lcid,
-                            timeout=self.login_timeout)
+    async def login(self) -> None:
+        result = await self._post(LOGIN_SVC, self.acct_id, self.username, self.app_id, self.app_secret, self.lcid,
+                                  timeout=self.login_timeout)
         if not isinstance(result, dict) or result.get("LoginResultType") != 1:
             msg = result.get("Message") if isinstance(result, dict) else None
             raise K3Error(f"金蝶登录失败：{msg or result}")
@@ -124,14 +124,14 @@ class K3Client:
             self.http.cookies.set("kdservice-sessionid", sid)
         self.logged_in = True
 
-    def _ensure_login(self) -> None:
+    async def _ensure_login(self) -> None:
         if not self.logged_in:
-            self.login()
+            await self.login()
 
-    def query(self, form_id: str, fields: tuple[str, ...] | list[str], filter_string: str = "",
-              order: str = "", page_size: int = PAGE_MAX) -> list[dict]:
+    async def query(self, form_id: str, fields: tuple[str, ...] | list[str], filter_string: str = "",
+                    order: str = "", page_size: int = PAGE_MAX) -> list[dict]:
         """ExecuteBillQuery 分页拉全量，每行按字段名转成 dict。"""
-        self._ensure_login()
+        await self._ensure_login()
         keys = list(fields)
         limit = min(max(page_size, 1), PAGE_MAX)
         rows: list[dict] = []
@@ -139,7 +139,7 @@ class K3Client:
         while True:
             data = {"FormId": form_id, "FieldKeys": ",".join(keys), "FilterString": filter_string,
                     "OrderString": order, "TopRowCount": 0, "StartRow": start, "Limit": limit}
-            page = self._query_page(json.dumps(data, ensure_ascii=False), form_id, start)
+            page = await self._query_page(json.dumps(data, ensure_ascii=False), form_id, start)
             err = _error_of(page)
             if err:
                 raise K3Error(f"金蝶查询 {form_id} 失败：{err}")
@@ -150,24 +150,24 @@ class K3Client:
                 return rows
             start += limit
 
-    def _query_page(self, data: str, form_id: str, start: int) -> object:
+    async def _query_page(self, data: str, form_id: str, start: int) -> object:
         """查一页；网络类失败按 K3_PAGE_RETRIES / K3_PAGE_RETRY_SECONDS 重试，业务错误（权限等）不重试。"""
         for attempt in range(self.page_retries + 1):
             try:
-                return self._post(QUERY_SVC, data, timeout=self.query_timeout)
+                return await self._post(QUERY_SVC, data, timeout=self.query_timeout)
             except K3NetworkError as e:
                 if attempt >= self.page_retries:
                     raise
                 log.warning("金蝶查询 %s 第 %d 行起失败，%s 秒后第 %d 次重试：%s",
                             form_id, start, self.page_retry_seconds, attempt + 1, e)
-                time.sleep(self.page_retry_seconds)
+                await asyncio.sleep(self.page_retry_seconds)
         raise AssertionError("unreachable")
 
-    def view(self, form_id: str, number: str = "", bill_id: str = "") -> dict:
+    async def view(self, form_id: str, number: str = "", bill_id: str = "") -> dict:
         """View 单查：编码与内码二选一，返回 Result.Result。"""
-        self._ensure_login()
+        await self._ensure_login()
         data = {"CreateOrgId": 0, "Number": number, "Id": bill_id, "IsSortBySeq": False}
-        result = self._post(VIEW_SVC, form_id, json.dumps(data, ensure_ascii=False), timeout=self.view_timeout)
+        result = await self._post(VIEW_SVC, form_id, json.dumps(data, ensure_ascii=False), timeout=self.view_timeout)
         err = _error_of(result)
         if err:
             raise K3Error(f"金蝶查看 {form_id} {number or bill_id} 失败：{err}")
@@ -319,21 +319,27 @@ def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
 
 
 class K3CloudReader:
-    """ErpReader 的金蝶云星空实现：物料档案、研发领料单（批量）、退料 / 报废单（按单号）。项目档案的表单待确认。"""
+    """ErpReader 的金蝶云星空异步实现：物料档案、研发领料单（批量）、退料 / 报废单（按单号）。"""
 
     def __init__(self, client: K3Client | None = None, use_org: str | None = None) -> None:
         self.client = client or K3Client()
         self.use_org = settings.k3_use_org if use_org is None else use_org
 
-    def close(self) -> None:
-        self.client.close()
+    async def close(self) -> None:
+        await self.client.close()
 
-    def fetch_materials(self, since: datetime | None = None) -> list[dict]:
-        rows = self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_filter(self.use_org, since),
-                                 "FNumber ASC")
+    async def __aenter__(self) -> "K3CloudReader":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.close()
+
+    async def fetch_materials(self, since: datetime | None = None) -> list[dict]:
+        rows = await self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_filter(self.use_org, since),
+                                       "FNumber ASC")
         return [m for m in (material_row(r) for r in rows) if m["code"]]
 
-    def fetch_materials_by_codes(self, codes: list[str]) -> list[dict]:
+    async def fetch_materials_by_codes(self, codes: list[str]) -> list[dict]:
         """按编码批量补查物料（优先当前使用组织；未命中的再不限组织补查一次，兼顾跨组织 / 已禁用历史物料）。"""
         uniq = sorted({c.strip() for c in codes if c and c.strip()})
         if not uniq:
@@ -342,8 +348,8 @@ class K3CloudReader:
         found: set[str] = set()
         for i in range(0, len(uniq), MATERIAL_CODE_BATCH):
             batch = uniq[i:i + MATERIAL_CODE_BATCH]
-            rows = self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_codes_filter(self.use_org, batch),
-                                     "FNumber ASC")
+            rows = await self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_codes_filter(self.use_org, batch),
+                                           "FNumber ASC")
             for r in rows:
                 m = material_row(r)
                 if m["code"]:
@@ -353,35 +359,35 @@ class K3CloudReader:
         if rest and self.use_org:
             for i in range(0, len(rest), MATERIAL_CODE_BATCH):
                 batch = rest[i:i + MATERIAL_CODE_BATCH]
-                rows = self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_codes_filter("", batch),
-                                         "FNumber ASC")
+                rows = await self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_codes_filter("", batch),
+                                               "FNumber ASC")
                 for r in rows:
                     m = material_row(r)
                     if m["code"]:
                         out.append(m)
         return out
 
-    def fetch_projects(self) -> list[dict]:
+    async def fetch_projects(self) -> list[dict]:
         raise NotImplementedError("项目档案在金蝶中的表单尚未确认，暂用 Excel 导入")
 
-    def fetch_docs(self, since: datetime | None = None) -> list[dict]:
+    async def fetch_docs(self, since: datetime | None = None) -> list[dict]:
         """研发领料：其他出库单里单据类型为研发领料的（全部状态），按修改日期增量。"""
         if not settings.k3_ll_bill_types:
             raise NotImplementedError("未配置研发领料的单据类型（K3_LL_BILL_TYPES），不能自动拉取领料单")
-        rows = self.client.query(MIS_OUT, DOC_FIELDS[MIS_OUT],
-                                 doc_filter(self.use_org, settings.k3_ll_bill_types, since),
-                                 "FBillNo ASC, FEntity_FEntryId ASC")
+        rows = await self.client.query(MIS_OUT, DOC_FIELDS[MIS_OUT],
+                                       doc_filter(self.use_org, settings.k3_ll_bill_types, since),
+                                       "FBillNo ASC, FEntity_FEntryId ASC")
         return merge_doc_rows(rows, "LL")
 
-    def fetch_doc(self, bill_no: str, doc_type: str) -> dict | None:
+    async def fetch_doc(self, bill_no: str, doc_type: str) -> dict | None:
         """按单号取一张退料（TL）/ 报废（BF）单，不限单据类型：QTRK 开头查其他入库单、QTCK 开头查其他出库单，
         都不是就两张表单各查一次。没找到返回 None。"""
         no = bill_no.strip()
         forms = ([MIS_IN] if no.upper().startswith("QTRK") else [MIS_OUT] if no.upper().startswith("QTCK")
                  else [MIS_IN, MIS_OUT])
         for form in forms:
-            rows = self.client.query(form, DOC_FIELDS[form], doc_filter(self.use_org, [], None, no),
-                                     "FEntity_FEntryId ASC")
+            rows = await self.client.query(form, DOC_FIELDS[form], doc_filter(self.use_org, [], None, no),
+                                           "FEntity_FEntryId ASC")
             docs = merge_doc_rows(rows, doc_type)
             if docs:
                 return docs[0]

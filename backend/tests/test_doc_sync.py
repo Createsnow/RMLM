@@ -2,11 +2,12 @@
 
 金蝶不真正连接：用假读取器返回 ErpReader.fetch_docs 格式的单据。
 """
+import asyncio
 from datetime import datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core import clock
 from app import db as dbmod
@@ -52,8 +53,11 @@ def k3_on(monkeypatch):
 
 
 def _line_of(item_id):
-    with dbmod.SessionLocal() as db:
-        return db.scalar(select(LedgerLine).where(LedgerLine.req_item_id == item_id))
+    async def _q():
+        async with dbmod.SessionLocal() as db:
+            return await db.scalar(select(LedgerLine).where(LedgerLine.req_item_id == item_id))
+
+    return asyncio.run(_q())
 
 
 def _approved_req(api, ref, **kw):
@@ -73,8 +77,11 @@ def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
     line = _line_of(req["items"][0]["id"])
     assert line is not None and line.qty == Decimal("10") and line.unit_price == Decimal("2.5")
     assert line.issued_by is None and line.self_issue is False  # 系统生成，没有经手的领料专员
-    with dbmod.SessionLocal() as db:
-        assert db.scalar(select(ErpDoc).where(ErpDoc.no == "QTCK-0001")).source == "API"
+    async def _doc_source():
+        async with dbmod.SessionLocal() as db:
+            return (await db.scalar(select(ErpDoc).where(ErpDoc.no == "QTCK-0001"))).source
+
+    assert asyncio.run(_doc_source()) == "API"
     assert any(t["kind"] == "SIGN" for t in org.ok(org.get("a1", "/api/todos")))
     out = org.ok(org.post("a1", f"/api/lines/{line.id}/sign", {"photos": [org.photo("a1")]}))
     assert out["status"] == "S1"
@@ -118,8 +125,11 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     reader.rows = [_ll("QTCK-0002", req["no"], [], erp_doc_status="C", modified=datetime(2026, 11, 2, 10, 0))]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["updated"] == 1
-    with dbmod.SessionLocal() as db:
-        assert db.scalar(select(ErpLine).where(ErpLine.id == line.erp_line_id)).qty == 0
+    async def _line_qty():
+        async with dbmod.SessionLocal() as db:
+            return (await db.scalar(select(ErpLine).where(ErpLine.id == line.erp_line_id))).qty
+
+    assert asyncio.run(_line_qty()) == 0
 
 
 def test_waits_for_approval_and_skips_ambiguous(org, ref, reader):
@@ -149,9 +159,12 @@ def test_manual_doc_is_not_auto_bound(org, ref):
 
 def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, reader, k3_on):
     def admin_fail_todos():
-        with dbmod.SessionLocal() as db:
-            admin = db.scalar(select(User).where(User.username == "admin"))
-            return list(db.scalars(select(Todo).where(Todo.user_id == admin.id, Todo.kind == "SYNC_FAIL")))
+        async def _q():
+            async with dbmod.SessionLocal() as db:
+                admin = await db.scalar(select(User).where(User.username == "admin"))
+                return list((await db.scalars(select(Todo).where(Todo.user_id == admin.id, Todo.kind == "SYNC_FAIL"))).all())
+
+        return asyncio.run(_q())
 
     reader.error = NotImplementedError("金蝶单据表单尚未确认，暂不能自动拉取单据")
     out = org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
@@ -177,11 +190,15 @@ def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, r
 def test_closed_month_change_is_not_applied(org, ref, reader):
     reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 5}])]
     org.ok(org.post("keeper", "/api/erp/docs/sync"))
-    with dbmod.SessionLocal() as db:  # 让这张单据平账，好关 11 月
-        ln = db.scalar(select(ErpLine).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpDoc.no == "QTCK-0008"))
-        ln.qty = 0
-        doc_id = ln.doc_id
-        db.commit()
+    async def _zero_doc():
+        async with dbmod.SessionLocal() as db:  # 让这张单据平账，好关 11 月
+            ln = await db.scalar(select(ErpLine).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpDoc.no == "QTCK-0008"))
+            ln.qty = 0
+            did = ln.doc_id
+            await db.commit()
+            return did
+
+    doc_id = asyncio.run(_zero_doc())
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     # 账虽已平，但未确认过账前不能关账
     r_unposted = org.post("fin", "/api/recon/close/2026-11")
@@ -210,9 +227,12 @@ def test_tick_syncs_materials_before_docs(org, reader, k3_on, monkeypatch):
     from app.modules.master.services import master_sync
     from app.modules.ops.services import jobs
 
-    with dbmod.SessionLocal() as db:
-        db.query(Material).delete()
-        db.commit()
+    async def _clear_mats():
+        async with dbmod.SessionLocal() as db:
+            await db.execute(delete(Material))
+            await db.commit()
+
+    asyncio.run(_clear_mats())
 
     # 每日首次 tick 先同步物料再同步单据，单据一次即可入库
     class FakeMatReader:
@@ -222,9 +242,14 @@ def test_tick_syncs_materials_before_docs(org, reader, k3_on, monkeypatch):
 
     monkeypatch.setattr(master_sync, "make_reader", lambda: FakeMatReader())
     reader.rows = [_ll("QTCK-FIRST", "", [{"material_code": "M-NEW", "qty": 5}])]
-    with dbmod.SessionLocal() as db:
-        tk = jobs.tick(db)
-        db.commit()
+
+    async def _run_tick():
+        async with dbmod.SessionLocal() as db:
+            res = await jobs.tick(db)
+            await db.commit()
+            return res
+
+    tk = asyncio.run(_run_tick())
     assert tk["daily"]["material_sync"]["created"] == 1
     assert tk["quarter_hour"]["doc_sync"]["created"] == 1 and tk["quarter_hour"]["doc_sync"]["error_count"] == 0
 
@@ -233,9 +258,12 @@ def test_doc_sync_auto_backfills_missing_and_forbidden_materials_on_empty_db(org
     """空库或白天新增物料场景：直接同步领料单时自动按缺失编码回查金蝶补齐物料（含已禁用历史物料，建入后置停用）。"""
     from app.db.models import Material
 
-    with dbmod.SessionLocal() as db:
-        db.query(Material).delete()
-        db.commit()
+    async def _clear_mats2():
+        async with dbmod.SessionLocal() as db:
+            await db.execute(delete(Material))
+            await db.commit()
+
+    asyncio.run(_clear_mats2())
 
     class BackfillReader:
         def __init__(self):
@@ -262,11 +290,15 @@ def test_doc_sync_auto_backfills_missing_and_forbidden_materials_on_empty_db(org
     assert (st["fetched"], st["created"], st["error_count"], st["materials_created"]) == (2, 2, 0, 2)
     assert r.code_calls == [["M-FRESH", "M-OLD-DIS"]]
 
-    with dbmod.SessionLocal() as db:
-        fresh = db.scalar(select(Material).where(Material.code == "M-FRESH"))
-        dis = db.scalar(select(Material).where(Material.code == "M-OLD-DIS"))
-        assert fresh is not None and fresh.active is True
-        assert dis is not None and dis.active is False  # 已禁用物料保留单据引用，但不能新申请
+    async def _check_mats():
+        async with dbmod.SessionLocal() as db:
+            fresh = await db.scalar(select(Material).where(Material.code == "M-FRESH"))
+            dis = await db.scalar(select(Material).where(Material.code == "M-OLD-DIS"))
+            return fresh, dis
+
+    fresh, dis = asyncio.run(_check_mats())
+    assert fresh is not None and fresh.active is True
+    assert dis is not None and dis.active is False  # 已禁用物料保留单据引用，但不能新申请
 
     # 已禁用物料仍不允许新建申请
     res = org.post("a1", "/api/requisitions", {

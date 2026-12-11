@@ -2,6 +2,7 @@
 
 仓储系统不真正连接：用 httpx.MockTransport 模拟一个按《仓储接口规范》实现的仓储服务。
 """
+import asyncio
 import json
 from decimal import Decimal
 
@@ -84,12 +85,12 @@ def _err(resp):
 # ------------------------------------------------------------------ 客户端
 def test_client_parses_and_maps_errors(fake):
     fake.add("WMS-1", "M-CABLE", 100, out_doc_no="LL-1")
-    bc = wms.lookup("WMS-1")
+    bc = asyncio.run(wms.lookup("WMS-1"))
     assert (bc.material_code, bc.qty, bc.status, bc.out_doc_no) == ("M-CABLE", Decimal("100.000"), "OUTBOUND", "LL-1")
-    assert wms.lookup("NOPE") is None
+    assert asyncio.run(wms.lookup("NOPE")) is None
     fake.down = True
     with pytest.raises(BizError, match="暂时连不上"):
-        wms.lookup("WMS-1")
+        asyncio.run(wms.lookup("WMS-1"))
 
 
 # ------------------------------------------------------------------ 签收
@@ -107,13 +108,16 @@ def test_sign_requires_wms_codes_and_splits_by_code(org, ref, fake):
     assert res["code"] == "WMS-A" and res["qty"] == "100" and res["signed"]
     assert [l["code"] for l in res["result"]["lines"]] == ["WMS-A", "WMS-B"]
 
-    with dbmod.SessionLocal() as db:
-        rows = list(db.scalars(select(LedgerLine).where(LedgerLine.requisition_id == line["_req"]["id"])
-                               .order_by(LedgerLine.id)))
-        assert [(l.code, l.qty, l.level, l.signed, l.erp_line_id) for l in rows] == [
-            ("WMS-A", Decimal("100.000"), 1, True, line["_doc"]["lines"][0]["id"]),
-            ("WMS-B", Decimal("100.000"), 1, True, line["_doc"]["lines"][0]["id"])]
-        assert {c.source for c in db.scalars(select(MaterialCode))} == {"WMS"}
+    async def _check_wms_rows():
+        async with dbmod.SessionLocal() as db:
+            rows = list((await db.scalars(select(LedgerLine).where(LedgerLine.requisition_id == line["_req"]["id"])
+                                          .order_by(LedgerLine.id))).all())
+            assert [(l.code, l.qty, l.level, l.signed, l.erp_line_id) for l in rows] == [
+                ("WMS-A", Decimal("100.000"), 1, True, line["_doc"]["lines"][0]["id"]),
+                ("WMS-B", Decimal("100.000"), 1, True, line["_doc"]["lines"][0]["id"])]
+            assert {c.source for c in (await db.scalars(select(MaterialCode))).all()} == {"WMS"}
+
+    asyncio.run(_check_wms_rows())
     # 对账：同一单据行的两条领用行合计 = 金蝶数量，不产生差异
     org.ok(org.post("keeper", "/api/recon/run"))
     diffs = [d for d in org.ok(org.get("keeper", "/api/recon/diffs")) if d["erp_doc_no"] == doc_no]
@@ -165,10 +169,13 @@ def test_split_requests_codes_from_wms(org, ref, fake):
     assert r["children"] == ["WMS-S0001", "WMS-S0002"] and r["remainder_code"] == "WMS-S0003" and r["remainder"] == "30.000"
     assert fake.codes["WMS-R"]["status"] == "SPLIT"
     assert [c["qty"] for c in fake.splits[next(iter(fake.splits))]] == [40, 25, 30]  # 余量排最后
-    with dbmod.SessionLocal() as db:
-        codes = {c.code: c for c in db.scalars(select(MaterialCode))}
-        assert codes["WMS-R"].replaced and codes["WMS-S0003"].parent_code == "WMS-R"
-        assert all(codes[c].source == "WMS" and codes[c].layer == 2 for c in ("WMS-S0001", "WMS-S0002", "WMS-S0003"))
+    async def _check_split_codes():
+        async with dbmod.SessionLocal() as db:
+            codes = {c.code: c for c in (await db.scalars(select(MaterialCode))).all()}
+            assert codes["WMS-R"].replaced and codes["WMS-S0003"].parent_code == "WMS-R"
+            assert all(codes[c].source == "WMS" and codes[c].layer == 2 for c in ("WMS-S0001", "WMS-S0002", "WMS-S0003"))
+
+    asyncio.run(_check_split_codes())
     assert "B4" in _err(org.get("a1", "/api/lines/by-code/WMS-R"))
     # 仓储出错时整笔不生效
     fake.down = True
@@ -180,12 +187,19 @@ def test_split_requests_codes_from_wms(org, ref, fake):
 def test_split_request_is_idempotent():
     f = FakeWms()
     f.add("P", "M", 10)
-    client = wms.WmsClient(base="http://wms.test/api", token="tok-test", transport=httpx.MockTransport(f.handler))
-    a = client.split("RMLM-P-x", "P", "M", [Decimal(4), Decimal(6)], "甲", None)
-    b = client.split("RMLM-P-x", "P", "M", [Decimal(4), Decimal(6)], "甲", None)
-    assert a == b and len(f.codes) == 3
-    with pytest.raises(BizError, match="已拆分"):
-        client.split("RMLM-P-y", "P", "M", [Decimal(10)], "甲", None)
+
+    async def _run():
+        client = wms.WmsClient(base="http://wms.test/api", token="tok-test", transport=httpx.MockTransport(f.handler))
+        try:
+            a = await client.split("RMLM-P-x", "P", "M", [Decimal(4), Decimal(6)], "甲", None)
+            b = await client.split("RMLM-P-x", "P", "M", [Decimal(4), Decimal(6)], "甲", None)
+            assert a == b and len(f.codes) == 3
+            with pytest.raises(BizError, match="已拆分"):
+                await client.split("RMLM-P-y", "P", "M", [Decimal(10)], "甲", None)
+        finally:
+            await client.close()
+
+    asyncio.run(_run())
 
 
 def test_without_wms_keeps_rm_codes(org, ref):

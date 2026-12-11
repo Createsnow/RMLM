@@ -9,7 +9,10 @@
     <div class="sec">待我处理<span v-if="todos.length" class="cnt">{{ todos.length }}</span><span class="grow" /><router-link v-if="todos.length > 5" to="/m/todos" class="more">全部 ›</router-link></div>
     <div v-for="t in todos.slice(0, 5)" :key="t.id" class="item" @click="go(t)">
       <el-tag size="small" :type="t.is_notice ? 'info' : t.level > 1 ? 'danger' : 'primary'">{{ TODO_KINDS[t.kind] || t.kind }}</el-tag>
-      <div class="tt">{{ t.title }}<div class="muted">{{ t.created_at }}</div></div>
+      <div class="tt">
+        <div class="cell-main">{{ t.title }}</div>
+        <div class="cell-sub mono">{{ t.created_at }}</div>
+      </div>
     </div>
     <div v-if="loaded && !todos.length" class="none">没有待处理的事项</div>
 
@@ -21,7 +24,7 @@
     </div>
 
     <template v-if="d">
-      <div class="sec">数据<span class="muted" style="margin-left: 6px; font-weight: 400">按您的权限</span></div>
+      <div class="sec">数据概览<span class="muted" style="margin-left: 6px; font-weight: 400">按您的权限</span></div>
       <div class="mk" :class="{ two: !ops }">
         <div class="c" @click="$router.push('/m/mine')"><b style="color: var(--brand)">{{ d.counts.active }}</b><span>在制结存行</span></div>
         <div class="c"><b :style="{ color: d.counts.overdue ? '#c0392b' : '' }">{{ d.counts.overdue }}</b><span>超期未结案</span></div>
@@ -32,16 +35,32 @@
       </div>
       <template v-if="d.need_today.length">
         <div class="sec">需要处理的物料（{{ d.need_today.length }}）</div>
-        <div v-for="l in d.need_today.slice(0, 10)" :key="l.id" class="item" @click="$router.push(`/m/line/${l.id}`)">
-          <div class="tt"><b>{{ l.material }}</b><div class="muted">{{ l.project }} · {{ l.holder }} · 结存 {{ l.balance }} {{ l.unit }}</div></div>
-          <el-tag size="small" :type="STATUS_TYPE[l.status]">{{ l.status === 'S5' ? '超期未结案' : '待批次处置' }}</el-tag>
+        <div v-for="l in d.need_today.slice(0, 10)" :key="l.id" class="m-card" @click="$router.push(`/m/line/${l.id}`)">
+          <div class="m-card-head">
+            <span class="cell-main">{{ l.material }}</span>
+            <el-tag size="small" :type="STATUS_TYPE[l.status]">{{ l.status === 'S5' ? '超期未结案' : '待批次处置' }}</el-tag>
+          </div>
+          <div class="m-kv-grid">
+            <div class="m-kv"><span class="k">项目</span><span class="v">{{ l.project || '—' }}</span></div>
+            <div class="m-kv"><span class="k">持有人</span><span class="v">{{ l.holder || '—' }}</span></div>
+            <div class="m-kv"><span class="k">当前结存</span><span class="v num">{{ l.balance }} {{ l.unit }}</span></div>
+          </div>
         </div>
       </template>
       <template v-if="d.recent_events.length">
         <div class="sec">最近登记</div>
-        <div v-for="e in d.recent_events.slice(0, 3)" :key="e.id" class="item" @click="$router.push(`/m/line/${e.line_id}`)">
-          <div class="tt"><b>{{ e.etype_name }} · {{ e.material }}</b><div class="muted">{{ e.created_at }} · {{ e.operator }}</div></div>
-          <span v-if="+e.qty" class="num">{{ e.qty }} {{ e.unit }}</span>
+        <div v-for="e in d.recent_events.slice(0, 3)" :key="e.id" class="m-card" @click="$router.push(`/m/line/${e.line_id}`)">
+          <div class="m-card-head">
+            <div class="tag-group">
+              <el-tag size="small" effect="plain">{{ e.etype_name }}</el-tag>
+              <span class="cell-main">{{ e.material }}</span>
+            </div>
+            <b v-if="+e.qty" class="num">{{ e.qty }} {{ e.unit }}</b>
+          </div>
+          <div class="m-kv-grid">
+            <div class="m-kv"><span class="k">经手人</span><span class="v">{{ e.operator }}</span></div>
+            <div class="m-kv"><span class="k">登记时间</span><span class="v mono">{{ e.created_at }}</span></div>
+          </div>
         </div>
       </template>
     </template>
@@ -67,7 +86,6 @@ const d = ref(null)
 const ops = computed(() => isOps())
 const approver = computed(() => hasPerm('req:approve') || store.user?.is_manager || (store.user?.delegated_by || []).length)
 const byKind = k => (store.counts.by_kind || {})[k] || 0
-/** 常用功能：人人都有的四项，审核人多一项「待我审核」 */
 const cells = computed(() => [
   { to: '/m/apply', name: '新建申请', icon: 'EditPen' },
   { to: '/m/mine', name: '我的领用', icon: 'Tickets' },
@@ -82,7 +100,6 @@ function go(t) {
 }
 function toPc() { sessionStorage.setItem('rmlm_pc', '1'); router.push('/') }
 onMounted(async () => {
-  // 未读通知排在待办事项后面
   todos.value = (await api.get('/api/todos')).sort((a, b) => Number(a.is_notice) - Number(b.is_notice))
   loaded.value = true
   d.value = await api.get('/api/reports/dashboard', { silent: true }).catch(() => null)

@@ -2,6 +2,7 @@
 
 金蝶不真正连接：用 httpx.MockTransport 模拟 WebAPI，返回列与《其他出库单》《其他入库单》文档里的全查格式一致。
 """
+import asyncio
 import json
 from datetime import date, datetime
 
@@ -60,7 +61,14 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
             _out("QTCK-ADT-26110004", 1, "M-CABLE", 2.0, status="C", cancel="B")]
     reader = _reader({"STK_MisDelivery": rows}, seen)
     reader.client.query = (lambda q: lambda *a, **k: q(*a, **{**k, "page_size": 2}))(reader.client.query)
-    docs = reader.fetch_docs(datetime(2026, 11, 1))
+
+    async def _fetch():
+        try:
+            return await reader.fetch_docs(datetime(2026, 11, 1))
+        finally:
+            await reader.close()
+
+    docs = asyncio.run(_fetch())
     f = seen[0]["FilterString"]
     # 不限金蝶单据状态（暂存/创建/审核中/已审核/重新审核及作废均拉取）
     assert "FDocumentStatus" not in f and "FStockOrgId.FNumber='100'" in f
@@ -94,21 +102,28 @@ def test_fetch_doc_by_number_picks_form_by_prefix():
     seen = []
     reader = _reader({"STK_MISCELLANEOUS": [_in("QTRK2611000001", 1, "M-CABLE", 4.0)],
                       "STK_MisDelivery": [_out("XX-1", 1, "M-CABLE", -2.0)]}, seen)
-    d = reader.fetch_doc("QTRK2611000001", "TL")
-    assert seen[0]["FormId"] == "STK_MISCELLANEOUS" and "FBillNo='QTRK2611000001'" in seen[0]["FilterString"]
-    assert "FDocumentStatus" not in seen[0]["FilterString"]
-    assert "FBillTypeID" not in seen[0]["FilterString"]  # 退料 / 报废单不限单据类型
-    assert "posted" not in d
-    assert (d["doc_type"], d["erp_doc_status"], d["erp_cancel_status"], d["lines"][0]["qty"]) == (
-        "TL", "C", "A", 4.0
-    )
-    assert d["erp_bill_type"] == "标准其他入库单"
-    # 单号认不出前缀：两张表单都查；退货方向的负数量取绝对值
-    seen.clear()
-    d = reader.fetch_doc("XX-1", "BF")
-    assert [q["FormId"] for q in seen] == ["STK_MISCELLANEOUS", "STK_MisDelivery"]
-    assert d["lines"][0]["qty"] == 2.0
-    assert reader.fetch_doc("QTRK-NOPE", "TL") is None
+
+    async def _run():
+        try:
+            d = await reader.fetch_doc("QTRK2611000001", "TL")
+            assert seen[0]["FormId"] == "STK_MISCELLANEOUS" and "FBillNo='QTRK2611000001'" in seen[0]["FilterString"]
+            assert "FDocumentStatus" not in seen[0]["FilterString"]
+            assert "FBillTypeID" not in seen[0]["FilterString"]  # 退料 / 报废单不限单据类型
+            assert "posted" not in d
+            assert (d["doc_type"], d["erp_doc_status"], d["erp_cancel_status"], d["lines"][0]["qty"]) == (
+                "TL", "C", "A", 4.0
+            )
+            assert d["erp_bill_type"] == "标准其他入库单"
+            # 单号认不出前缀：两张表单都查；退货方向的负数量取绝对值
+            seen.clear()
+            d = await reader.fetch_doc("XX-1", "BF")
+            assert [q["FormId"] for q in seen] == ["STK_MISCELLANEOUS", "STK_MisDelivery"]
+            assert d["lines"][0]["qty"] == 2.0
+            assert await reader.fetch_doc("QTRK-NOPE", "TL") is None
+        finally:
+            await reader.close()
+
+    asyncio.run(_run())
 
 
 class FakeReader:
@@ -174,9 +189,16 @@ def test_pulled_ll_with_req_no_creates_line(org, ref, monkeypatch):
                                                 modified="2026-11-02T08:00:00")]}, seen)
     from app import db as dbmod
 
-    with dbmod.SessionLocal() as db:
-        stats = doc_sync.sync_docs(db, reader=reader)
-        db.commit()
+    async def _sync_ll():
+        try:
+            async with dbmod.SessionLocal() as db:
+                res = await doc_sync.sync_docs(db, reader=reader)
+                await db.commit()
+                return res
+        finally:
+            await reader.close()
+
+    stats = asyncio.run(_sync_ll())
     assert (stats["created"], stats["auto_bound"]) == (1, 1)
     lines = org.ok(org.get("a1", "/api/lines"))
     assert lines[0]["erp_doc_no"] == "QTCK-ADT-26110001" and lines[0]["status"] == "S0"
@@ -196,9 +218,16 @@ def test_pulled_customer_supplied_ll_creates_line(org, ref):
                      seen)
     from app import db as dbmod
 
-    with dbmod.SessionLocal() as db:
-        stats = doc_sync.sync_docs(db, reader=reader)
-        db.commit()
+    async def _sync_ll():
+        try:
+            async with dbmod.SessionLocal() as db:
+                res = await doc_sync.sync_docs(db, reader=reader)
+                await db.commit()
+                return res
+        finally:
+            await reader.close()
+
+    stats = asyncio.run(_sync_ll())
     assert (stats["created"], stats["auto_bound"]) == (1, 1)
     line = org.ok(org.get("a1", "/api/lines"))[0]
     assert line["erp_doc_no"] == "QTCK-ADT-26110009" and line["status"] == "S0" and line["qty"] == "5"
@@ -210,6 +239,7 @@ def test_pulled_customer_supplied_ll_creates_line(org, ref):
 def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_backfill(org):
     """K3CloudReader 按编码补查物料：优先查当前组织，未命中的不限组织补查，并能在空物料库下一次性拉通领料单与按单取单。"""
     from app import db as dbmod
+    from sqlalchemy import delete, select
     from app.db.models import Material
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -241,32 +271,39 @@ def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_back
             return httpx.Response(200, json=[])
         return httpx.Response(200, json=[])
 
-    with dbmod.SessionLocal() as db:
-        db.query(Material).delete()
-        db.commit()
-
     seen = []
-    client = k3cloud.K3Client("http://k3.test/k3cloud/", "acct", "user", "app", "secret",
-                              transport=httpx.MockTransport(handler))
-    reader = k3cloud.K3CloudReader(client, use_org="100")
 
-    with dbmod.SessionLocal() as db:
-        stats = doc_sync.sync_docs(db, reader=reader)
-        ret_doc = doc_sync.fetch_one(db, "QTRK-BK-001", "TL", reader=reader)
-        db.commit()
+    async def _run_backfill():
+        async with dbmod.SessionLocal() as db:
+            await db.execute(delete(Material))
+            await db.commit()
+
+        client = k3cloud.K3Client("http://k3.test/k3cloud/", "acct", "user", "app", "secret",
+                                  transport=httpx.MockTransport(handler))
+        reader = k3cloud.K3CloudReader(client, use_org="100")
+        try:
+            async with dbmod.SessionLocal() as db:
+                st = await doc_sync.sync_docs(db, reader=reader)
+                rd = await doc_sync.fetch_one(db, "QTRK-BK-001", "TL", reader=reader)
+                await db.commit()
+                rd_no, rd_len = rd.no, len(rd.lines)
+        finally:
+            await reader.close()
+
+        async with dbmod.SessionLocal() as db:
+            mats = {m.code: m for m in (await db.scalars(select(Material))).all()}
+        return st, rd_no, rd_len, mats
+
+    stats, ret_doc_no, ret_doc_len, mats = asyncio.run(_run_backfill())
 
     assert (stats["created"], stats["error_count"], stats["materials_created"]) == (1, 0, 2)
-    assert ret_doc.no == "QTRK-BK-001" and len(ret_doc.lines) == 1
+    assert ret_doc_no == "QTRK-BK-001" and ret_doc_len == 1
     mat_queries = [q["FilterString"] for q in seen if q["FormId"] == "BD_MATERIAL"]
     assert any("FUseOrgId.FNumber='100'" in f and "'MAT-ORG100'" in f and "'MAT-SHARED'" in f for f in mat_queries)
     assert any("FUseOrgId" not in f and "'MAT-SHARED'" in f for f in mat_queries)  # 跨组织回查兜底
-    with dbmod.SessionLocal() as db:
-        from sqlalchemy import select
-
-        mats = {m.code: m for m in db.scalars(select(Material))}
-        assert mats["MAT-ORG100"].active is True
-        assert mats["MAT-SHARED"].active is True
-        assert mats["MAT-RET-DIS"].active is False
+    assert mats["MAT-ORG100"].active is True
+    assert mats["MAT-SHARED"].active is True
+    assert mats["MAT-RET-DIS"].active is False
 
 
 def test_bind_any_status_recon_only_approved_and_recon_confirms_posted(org, ref):
@@ -280,12 +317,15 @@ def test_bind_any_status_recon_only_approved_and_recon_confirms_posted(org, ref)
     from app.db.models import User
     from .conftest import PW
 
-    with dbmod.SessionLocal() as db:
-        db.add_all([
-            User(username="k_pure", name="纯领料员", roles="USER,KEEPER", password_hash=hash_password(PW)),
-            User(username="r_pure", name="纯对账员", roles="USER,RECON", password_hash=hash_password(PW)),
-        ])
-        db.commit()
+    async def _seed_pure_users():
+        async with dbmod.SessionLocal() as db:
+            db.add_all([
+                User(username="k_pure", name="纯领料员", roles="USER,KEEPER", password_hash=hash_password(PW)),
+                User(username="r_pure", name="纯对账员", roles="USER,RECON", password_hash=hash_password(PW)),
+            ])
+            await db.commit()
+
+    asyncio.run(_seed_pure_users())
 
     req1 = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req1['id']}/decide", {"approve": True}))
@@ -300,9 +340,16 @@ def test_bind_any_status_recon_only_approved_and_recon_confirms_posted(org, ref)
         _out("QTCK-NEW-CAN", 1, "M-MPO", 5.0, status="C", cancel="B", note=req2["no"],
              modified="2026-11-02T08:05:00", bill_type="客供领料其他出库单"),
     ]}, seen)
-    with dbmod.SessionLocal() as db:
-        st = doc_sync.sync_docs(db, reader=reader1)
-        db.commit()
+    async def _sync_r(r):
+        try:
+            async with dbmod.SessionLocal() as db:
+                res = await doc_sync.sync_docs(db, reader=r)
+                await db.commit()
+                return res
+        finally:
+            await r.close()
+
+    st = asyncio.run(_sync_r(reader1))
     assert (st["created"], st["auto_bound"]) == (2, 2)
 
     docs = {d["no"]: d for d in org.ok(org.get("r_pure", "/api/erp/docs"))}
@@ -332,9 +379,7 @@ def test_bind_any_status_recon_only_approved_and_recon_confirms_posted(org, ref)
         _out("QTCK-NEW-A", 1, "M-CABLE", 10.0, status="C", cancel="A", note=req1["no"],
              modified="2026-11-02T09:00:00", bill_type="研发测试其他出库单"),
     ]}, seen)
-    with dbmod.SessionLocal() as db:
-        st2 = doc_sync.sync_docs(db, reader=reader2)
-        db.commit()
+    st2 = asyncio.run(_sync_r(reader2))
     assert st2["updated"] == 1
     d_a2 = next(d for d in org.ok(org.get("r_pure", "/api/erp/docs?erp_doc_status=C&posted=0")) if d["no"] == "QTCK-NEW-A")
     assert d_a2["posted"] is False and d_a2["erp_approved"] is True
@@ -354,9 +399,7 @@ def test_bind_any_status_recon_only_approved_and_recon_confirms_posted(org, ref)
         _out("QTCK-NEW-A", 1, "M-CABLE", 10.0, status="C", cancel="A", note=f"{req1['no']} 备注补充",
              modified="2026-11-02T10:00:00", bill_type="研发测试其他出库单"),
     ]}, seen)
-    with dbmod.SessionLocal() as db:
-        doc_sync.sync_docs(db, reader=reader3)
-        db.commit()
+    asyncio.run(_sync_r(reader3))
     d_after = next(d for d in org.ok(org.get("r_pure", "/api/erp/docs")) if d["no"] == "QTCK-NEW-A")
     assert d_after["posted"] is True and d_after["posted_by"] == "纯对账员" and d_after["posted_at"]
     assert "备注补充" in d_after["remark"]
@@ -372,12 +415,15 @@ def test_recon_posting_tabs_batch_post_and_month_close_gate(org, ref):
     from app.db.models import User
     from .conftest import PW
 
-    with dbmod.SessionLocal() as db:
-        db.add_all([
-            User(username="k_pure", name="纯领料员", roles="USER,KEEPER", password_hash=hash_password(PW)),
-            User(username="r_pure", name="纯对账员", roles="USER,RECON", password_hash=hash_password(PW)),
-        ])
-        db.commit()
+    async def _seed_pure_users():
+        async with dbmod.SessionLocal() as db:
+            db.add_all([
+                User(username="k_pure", name="纯领料员", roles="USER,KEEPER", password_hash=hash_password(PW)),
+                User(username="r_pure", name="纯对账员", roles="USER,RECON", password_hash=hash_password(PW)),
+            ])
+            await db.commit()
+
+    asyncio.run(_seed_pure_users())
 
     # 1. 准备 10 月与 11 月两笔已审核领料单（均由同步拉入，初始未过账），以及一张 11 月未审核单据（不阻断关账）
     clock.set_now(datetime(2026, 10, 15, 9, 0))
@@ -397,9 +443,16 @@ def test_recon_posting_tabs_batch_post_and_month_close_gate(org, ref):
          1003, 1, "M-CABLE", 2.0, 2.5, "PDJ001"],
     ]
     reader = _reader({"STK_MisDelivery": rows}, seen)
-    with dbmod.SessionLocal() as db:
-        st = doc_sync.sync_docs(db, reader=reader)
-        db.commit()
+    async def _sync_r4():
+        try:
+            async with dbmod.SessionLocal() as db:
+                res = await doc_sync.sync_docs(db, reader=reader)
+                await db.commit()
+                return res
+        finally:
+            await reader.close()
+
+    st = asyncio.run(_sync_r4())
     assert (st["created"], st["auto_bound"]) == (3, 2)
 
     # 签收两笔已审核领料单，使账目完全平账
@@ -503,3 +556,63 @@ def test_recon_posting_tabs_batch_post_and_month_close_gate(org, ref):
     assert posted_after["QTCK-NOV-01"]["period_closed"] is True
     assert org.post("r_pure", f"/api/erp/docs/{by_no['QTCK-NOV-01']['id']}/posted?posted=false").status_code == 400
     assert org.post("k_pure", f"/api/erp/docs/{man_doc['id']}/erp-status", {"erp_doc_status": "D"}).status_code == 400
+
+
+def test_erp_docs_three_tabs_summary_and_migrated_business_filters(org, ref):
+    """验证 ERP 单据三页签（开单/退单/调整单）分组筛选、汇总计数，以及迁移至退库/报废与对账页的过滤与经办人字段。"""
+    d_ll = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "LL-TAB-01", "doc_type": "LL", "doc_date": "2026-11-10",
+        "erp_doc_status": "C", "erp_cancel_status": "A",
+        "lines": [{"material_code": "M-CABLE", "qty": 5}],
+    }))
+    d_ab = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "AB-TAB-01", "doc_type": "AB", "doc_date": "2026-11-10",
+        "erp_doc_status": "C", "erp_cancel_status": "A",
+        "lines": [{"material_code": "M-CABLE", "qty": 2}],
+    }))
+    d_tl = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "TL-TAB-01", "doc_type": "TL", "doc_date": "2026-11-11",
+        "erp_doc_status": "C", "erp_cancel_status": "A",
+        "lines": [{"material_code": "M-CABLE", "qty": 1}],
+    }))
+    d_bf = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "BF-TAB-01", "doc_type": "BF", "doc_date": "2026-11-11",
+        "erp_doc_status": "A", "erp_cancel_status": "A",
+        "lines": [{"material_code": "M-CABLE", "qty": 1}],
+    }))
+    d_tz = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "TZ-TAB-01", "doc_type": "TZ", "doc_date": "2026-11-12",
+        "erp_doc_status": "C", "erp_cancel_status": "A", "ref_doc_no": "LL-TAB-01",
+        "lines": [{"material_code": "M-CABLE", "qty": -1, "ref_line_no": 1}],
+    }))
+
+    # 1. 三页签分组过滤
+    issue_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB"))
+    assert {d["no"] for d in issue_docs} == {d_ll["no"], d_ab["no"]}
+    return_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF"))
+    assert {d["no"] for d in return_docs} == {d_tl["no"], d_bf["no"]}
+    tz_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_types=TZ"))
+    assert {d["no"] for d in tz_docs} == {d_tz["no"]}
+
+    # 2. 汇总计数与对账页待复核调整单计数
+    sm = org.ok(org.get("keeper", "/api/erp/docs/summary"))
+    assert (sm["issue"], sm["return"], sm["adjust"], sm["total"]) == (2, 2, 1, 5)
+    assert (sm["pending_receive"], sm["received_docs"], sm["pending_tz"]) == (1, 0, 1)
+    recon_sm = org.ok(org.get("fin", "/api/recon/summary"))
+    assert recon_sm["pending_tz"] == 1
+
+    # 3. 退库与报废页：按 received=0/1 过滤，确认实物收货后返回 received_by 且计数更新
+    assert {d["no"] for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&received=0"))} == {"TL-TAB-01", "BF-TAB-01"}
+    assert org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&received=1")) == []
+    org.ok(org.post("keeper", f"/api/erp/docs/{d_tl['id']}/receive"))
+    rec_list = org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&received=1"))
+    assert len(rec_list) == 1 and rec_list[0]["no"] == "TL-TAB-01" and rec_list[0]["received_by"] == "领料员"
+
+    # 4. 对账与关账页：按 finance_approved=0/1 过滤，调整单复核后返回 finance_by 且待复核计数归零
+    assert [d["no"] for d in org.ok(org.get("fin", "/api/erp/docs?doc_types=TZ&finance_approved=0"))] == ["TZ-TAB-01"]
+    org.ok(org.post("fin", f"/api/erp/docs/{d_tz['id']}/finance-approve"))
+    app_tz = org.ok(org.get("fin", "/api/erp/docs?doc_types=TZ&finance_approved=1"))
+    assert len(app_tz) == 1 and app_tz[0]["finance_by"] == "关账复核员" and app_tz[0]["finance_approved"] is True
+    sm2 = org.ok(org.get("keeper", "/api/erp/docs/summary"))
+    assert (sm2["pending_receive"], sm2["received_docs"], sm2["pending_tz"]) == (0, 1, 0)
+    assert org.ok(org.get("fin", "/api/recon/summary"))["pending_tz"] == 0

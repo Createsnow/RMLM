@@ -17,7 +17,7 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
 from ...core.config import settings
@@ -348,9 +348,9 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
     return cfg
 
 
-def get_config(db: Session) -> dict:
+async def get_config(db: AsyncSession) -> dict:
     """读取网页保存的对账差异消息卡配置；未配置时返回默认（关闭）。"""
-    row = db.get(SysSetting, CONFIG_KEY)
+    row = await db.get(SysSetting, CONFIG_KEY)
     if row is None or not (row.value or "").strip():
         return copy.deepcopy(DEFAULT_CONFIG)
     try:
@@ -360,19 +360,19 @@ def get_config(db: Session) -> dict:
     return normalize_config(loaded, strict=False)
 
 
-def save_config(db: Session, user_id: int, raw: dict) -> dict:
+async def save_config(db: AsyncSession, user_id: int, raw: dict) -> dict:
     """校验并保存网页配置到 sys_setting；切换为关闭或定时模式时清理遗留的顺延实时待办标记。"""
     cfg = normalize_config(raw, strict=True)
     # 校验自定义人员 ID 确实存在
     all_uids = sorted(set(cfg["claim_user_ids"]) | set(cfg["resolve_user_ids"]) | set(cfg["extra_user_ids"]))
     if all_uids:
-        existing_ids = set(db.scalars(select(User.id).where(User.id.in_(all_uids))))
+        existing_ids = set((await db.scalars(select(User.id).where(User.id.in_(all_uids)))).all())
         missing = [i for i in all_uids if i not in existing_ids]
         if missing:
             raise BizError(f"指定的接收人不存在（ID：{', '.join(str(i) for i in missing)}）")
 
     payload = json.dumps(cfg, ensure_ascii=False)
-    row = db.get(SysSetting, CONFIG_KEY)
+    row = await db.get(SysSetting, CONFIG_KEY)
     if row is None:
         db.add(SysSetting(key=CONFIG_KEY, value=payload, updated_by=user_id))
     else:
@@ -382,10 +382,10 @@ def save_config(db: Session, user_id: int, raw: dict) -> dict:
 
     # 若已关闭或切换到定时汇总模式，清掉旧的 PENDING / WAIT 队列，避免切回实时模式或下次补发时发出陈年旧卡
     if not cfg["enabled"] or cfg["mode"] != "realtime":
-        for t in db.scalars(select(Todo).where(Todo.push_state.in_(("PENDING", "WAIT")))):
+        for t in (await db.scalars(select(Todo).where(Todo.push_state.in_(("PENDING", "WAIT"))))).all():
             if is_recon_diff_todo(t):
                 t.push_state = None
-    db.flush()
+    await db.flush()
     return cfg
 
 
@@ -501,7 +501,7 @@ def next_digest_run(cfg: dict, jr: JobState | None, now: datetime | None = None)
 
 
 # ------------------------------------------------------------------ 实时模式判定与发送
-def todo_matches_config(db: Session, cfg: dict, t: Todo) -> bool:
+async def todo_matches_config(db: AsyncSession, cfg: dict, t: Todo) -> bool:
     """检查单条对账差异待办是否命中网页配置的触发环节与差异类型。"""
     scene = todo_scene(t)
     if not (cfg.get("scenes") or {}).get(scene, False):
@@ -510,34 +510,34 @@ def todo_matches_config(db: Session, cfg: dict, t: Todo) -> bool:
     if not allowed_kinds:
         return False
     if t.ref_type == "diff" and t.ref_id:
-        d = db.get(ReconDiff, t.ref_id)
+        d = await db.get(ReconDiff, t.ref_id)
         if d is not None and d.kind not in allowed_kinds:
             return False
     return True
 
 
-def _resolve_users_by_roles_and_ids(db: Session, roles: list[str], user_ids: list[int]) -> list[User]:
+async def _resolve_users_by_roles_and_ids(db: AsyncSession, roles: list[str], user_ids: list[int]) -> list[User]:
     by_id: dict[int, User] = {}
     for r in roles:
-        for u in users_with_role(db, r):
+        for u in await users_with_role(db, r):
             by_id[u.id] = u
     if user_ids:
-        for u in db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True))):
+        for u in (await db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True)))).all():
             by_id[u.id] = u
     return [by_id[k] for k in sorted(by_id)]
 
 
-def _realtime_recipients_for_group(db: Session, cfg: dict, group_todos: list[Todo]) -> list[User]:
+async def _realtime_recipients_for_group(db: AsyncSession, cfg: dict, group_todos: list[Todo]) -> list[User]:
     rep = group_todos[0]
     scene = todo_scene(rep)
     extra_ids = cfg.get("extra_user_ids") or []
     if cfg.get("recipient_mode") == "custom" and scene == "claim":
-        users = _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], list(cfg.get("claim_user_ids") or []) + list(extra_ids))
+        users = await _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], list(cfg.get("claim_user_ids") or []) + list(extra_ids))
     elif cfg.get("recipient_mode") == "custom" and scene == "resolve":
-        users = _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], list(cfg.get("resolve_user_ids") or []) + list(extra_ids))
+        users = await _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], list(cfg.get("resolve_user_ids") or []) + list(extra_ids))
     else:
         uids = list({t.user_id for t in group_todos} | set(extra_ids))
-        users = _resolve_users_by_roles_and_ids(db, [], uids)
+        users = await _resolve_users_by_roles_and_ids(db, [], uids)
     # 按企微 userid 去重，过滤未绑定企微账号的人员
     out: list[User] = []
     seen_wx: set[str] = set()
@@ -548,18 +548,18 @@ def _realtime_recipients_for_group(db: Session, cfg: dict, group_todos: list[Tod
     return out
 
 
-def has_realtime_recipient(db: Session, cfg: dict, t: Todo) -> bool:
-    return bool(_realtime_recipients_for_group(db, cfg, [t]))
+async def has_realtime_recipient(db: AsyncSession, cfg: dict, t: Todo) -> bool:
+    return bool(await _realtime_recipients_for_group(db, cfg, [t]))
 
 
-def realtime_action(db: Session, t: Todo, cfg: dict | None = None, now: datetime | None = None) -> str:
+async def realtime_action(db: AsyncSession, t: Todo, cfg: dict | None = None, now: datetime | None = None) -> str:
     """判定新产生的对账差异待办在实时模式下的动作：SEND / WAIT / SKIP。"""
-    cfg = cfg if cfg is not None else get_config(db)
+    cfg = cfg if cfg is not None else await get_config(db)
     if not cfg.get("enabled") or cfg.get("mode") != "realtime":
         return "SKIP"
-    if not todo_matches_config(db, cfg, t):
+    if not await todo_matches_config(db, cfg, t):
         return "SKIP"
-    if not has_realtime_recipient(db, cfg, t):
+    if not await has_realtime_recipient(db, cfg, t):
         return "SKIP"
     if is_in_window(cfg, now):
         return "SEND"
@@ -582,14 +582,14 @@ def _prefixed_title(prefix: str, title: str) -> str:
     return f"{p}{t}"[:60]
 
 
-def _send_card(client: WeComClient, userids: list[str], title: str, desc: str, url: str, btntxt: str = "查看") -> dict:
+async def _send_card(client: WeComClient, userids: list[str], title: str, desc: str, url: str, btntxt: str = "查看") -> dict:
     btn = (btntxt or "查看").strip()[:12] or "查看"
     if btn == "查看":
-        return client.send_card(userids, title, desc, url)
+        return await client.send_card(userids, title, desc, url)
     try:
-        return client.send_card(userids, title, desc, url, btntxt=btn)
+        return await client.send_card(userids, title, desc, url, btntxt=btn)
     except TypeError:
-        return client.send_card(userids, title, desc, url)
+        return await client.send_card(userids, title, desc, url)
 
 
 # 供同包 policy.py 复用的公开别名
@@ -602,14 +602,14 @@ prefixed_title = _prefixed_title
 send_card_message = _send_card
 
 
-def _realtime_card_of(db: Session, cfg: dict, t: Todo) -> tuple[str, str]:
+async def _realtime_card_of(db: AsyncSession, cfg: dict, t: Todo) -> tuple[str, str]:
     scene = todo_scene(t)
     head = "通知" if t.is_notice else SCENE_LABELS.get(scene, "对账差异")
     lines = [f"{head} · {t.created_at:%m-%d %H:%M}"]
     if t.ref_type == "diff" and t.ref_id:
-        d = db.get(ReconDiff, t.ref_id)
+        d = await db.get(ReconDiff, t.ref_id)
         if d is not None:
-            mat = db.get(Material, d.material_id) if d.material_id else None
+            mat = await db.get(Material, d.material_id) if d.material_id else None
             ref = f"{d.erp_doc_no} 第{d.erp_line_no}行" if d.erp_doc_no else d.key
             mat_name = f" · {mat.name}" if mat else ""
             lines.append(f"{ref}{mat_name}（差额 {d.diff.normalize():f}）")
@@ -622,8 +622,8 @@ def _realtime_card_of(db: Session, cfg: dict, t: Todo) -> tuple[str, str]:
     return _prefixed_title(cfg.get("title_prefix") or "", t.title), "\n".join(lines)[:250]
 
 
-def send_realtime_todos(
-    db: Session,
+async def send_realtime_todos(
+    db: AsyncSession,
     todos: list[Todo],
     client: WeComClient | None = None,
     *,
@@ -633,13 +633,13 @@ def send_realtime_todos(
     stats = {"sent": 0, "failed": 0}
     if not todos:
         return stats
-    cfg = get_config(db)
+    cfg = await get_config(db)
     now = clock.now()
 
     if not cfg.get("enabled") or cfg.get("mode") != "realtime":
         for t in todos:
             t.push_state = None
-        db.flush()
+        await db.flush()
         return stats
 
     eligible: list[Todo] = []
@@ -647,20 +647,20 @@ def send_realtime_todos(
         if not t.is_notice and t.state != "OPEN":
             t.push_state = None
             continue
-        if not todo_matches_config(db, cfg, t):
+        if not await todo_matches_config(db, cfg, t):
             t.push_state = None
             continue
         eligible.append(t)
 
     if not eligible:
-        db.flush()
+        await db.flush()
         return stats
 
     if not is_in_window(cfg, now):
         pol = cfg.get("outside_window_policy") or "defer"
         for t in eligible:
             t.push_state = "WAIT" if pol == "defer" else None
-        db.flush()
+        await db.flush()
         return stats
 
     # 按同一业务差异事项聚合，避免自定义接收人/抄送人收到重复卡片
@@ -684,7 +684,7 @@ def send_realtime_todos(
         if use_per_todo:
             matched_any = False
             for t in g_todos:
-                u = db.get(User, t.user_id)
+                u = await db.get(User, t.user_id)
                 if not u or not u.active or not u.wecom_userid:
                     t.push_state = None
                     continue
@@ -692,7 +692,7 @@ def send_realtime_todos(
                 by_wx.setdefault(u.wecom_userid, []).append((g_id, t, [t]))
             group_has_target[g_id] = matched_any
         else:
-            recips = _realtime_recipients_for_group(db, cfg, g_todos)
+            recips = await _realtime_recipients_for_group(db, cfg, g_todos)
             if not recips:
                 for t in g_todos:
                     t.push_state = None
@@ -704,7 +704,7 @@ def send_realtime_todos(
                 by_wx.setdefault(u.wecom_userid, []).append((g_id, rep, g_todos))
 
     if not by_wx:
-        db.flush()
+        await db.flush()
         return stats
 
     url = _card_url(cfg.get("link_path") or "/recon")
@@ -728,11 +728,11 @@ def send_realtime_todos(
                 folded = []
 
             for _, rep, affected in singles:
-                title, desc = _realtime_card_of(db, cfg, rep)
+                title, desc = await _realtime_card_of(db, cfg, rep)
                 for t in affected:
                     todo_touched.add(t.id)
                 try:
-                    _send_card(client, [wx_uid], title, desc, url, btntxt=btn)
+                    await _send_card(client, [wx_uid], title, desc, url, btntxt=btn)
                     stats["sent"] += 1
                 except WeComError as e:
                     stats["failed"] += 1
@@ -753,7 +753,7 @@ def send_realtime_todos(
                 else:
                     preview_lines.append("点击进入系统查看全部")
                 try:
-                    _send_card(client, [wx_uid], fold_title, "\n".join(preview_lines)[:250], url, btntxt=btn)
+                    await _send_card(client, [wx_uid], fold_title, "\n".join(preview_lines)[:250], url, btntxt=btn)
                     stats["sent"] += 1
                 except WeComError as e:
                     stats["failed"] += 1
@@ -762,7 +762,7 @@ def send_realtime_todos(
                     log.warning("push folded recon todos to %s failed: %s", wx_uid, e)
     finally:
         if own:
-            client.close()
+            await client.close()
 
     by_id = {t.id: t for t in eligible}
     for tid in todo_touched:
@@ -773,12 +773,12 @@ def send_realtime_todos(
         else:
             t.push_state = "SENT"
 
-    db.flush()
+    await db.flush()
     return stats
 
 
-def flush_deferred(
-    db: Session,
+async def flush_deferred(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
@@ -786,20 +786,20 @@ def flush_deferred(
     """每 15 分钟巡检：发送非时段内顺延暂存（push_state=WAIT）的对账差异消息卡。"""
     rows = [
         t
-        for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT").order_by(Todo.id).limit(500))
+        for t in (await db.scalars(select(Todo).where(Todo.push_state == "WAIT").order_by(Todo.id).limit(500))).all()
         if is_recon_diff_todo(t)
     ]
     if not rows:
         return {"sent": 0, "failed": 0, "deferred": 0}
-    cfg = get_config(db)
+    cfg = await get_config(db)
     if not cfg.get("enabled") or cfg.get("mode") != "realtime":
         for t in rows:
             t.push_state = None
-        db.flush()
+        await db.flush()
         return {"sent": 0, "failed": 0, "cleared": len(rows)}
     if not is_in_window(cfg):
         return {"sent": 0, "failed": 0, "deferred": len(rows)}
-    return send_realtime_todos(db, rows, client=client, client_factory=client_factory)
+    return await send_realtime_todos(db, rows, client=client, client_factory=client_factory)
 
 
 # ------------------------------------------------------------------ 定时汇总模式
@@ -816,22 +816,24 @@ def _diff_brief(d: ReconDiff, mat_names: dict[int, str]) -> str:
     return f"[{kname}] {ref}{mat_part} 差{_fmt_qty(d.diff)}"
 
 
-def _job(db: Session) -> JobState:
-    return get_job(db, DIGEST_JOB) or JobState(name=DIGEST_JOB)
+async def _job(db: AsyncSession) -> JobState:
+    return await get_job(db, DIGEST_JOB) or JobState(name=DIGEST_JOB)
 
 
-def build_digest_payload(db: Session, cfg: dict) -> dict:
+async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
     """按配置聚合当前未平对账差异与升级待办，生成按人合并的汇总消息卡列表（纯只读，可用于预览或发送）。"""
     scenes = cfg.get("scenes") or {}
     allowed_kinds = set(cfg.get("diff_kinds") or [])
     now = clock.now()
 
     open_diffs = list(
-        db.scalars(
-            select(ReconDiff)
-            .where(ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
-            .order_by(ReconDiff.id.desc())
-        )
+        (
+            await db.scalars(
+                select(ReconDiff)
+                .where(ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
+                .order_by(ReconDiff.id.desc())
+            )
+        ).all()
     )
     filtered_diffs = [d for d in open_diffs if d.kind in allowed_kinds]
     claim_diffs = [d for d in filtered_diffs if d.state == "OPEN"] if scenes.get("claim") else []
@@ -840,11 +842,13 @@ def build_digest_payload(db: Session, cfg: dict) -> dict:
     diff_by_id = {d.id: d for d in open_diffs}
     escalate_todos: list[Todo] = []
     if scenes.get("escalate"):
-        for t in db.scalars(
-            select(Todo)
-            .where(Todo.ref_type == "diff", Todo.state == "OPEN")
-            .order_by(Todo.id.desc())
-        ):
+        for t in (
+            await db.scalars(
+                select(Todo)
+                .where(Todo.ref_type == "diff", Todo.state == "OPEN")
+                .order_by(Todo.id.desc())
+            )
+        ).all():
             if not (t.is_notice or (t.level or 1) >= 2):
                 continue
             d = diff_by_id.get(t.ref_id) if t.ref_id else None
@@ -862,18 +866,18 @@ def build_digest_payload(db: Session, cfg: dict) -> dict:
 
     mat_ids = {d.material_id for d in filtered_diffs if d.material_id}
     mat_names = (
-        {m.id: m.name for m in db.scalars(select(Material).where(Material.id.in_(mat_ids)))}
+        {m.id: m.name for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()}
         if mat_ids else {}
     )
 
     # 计算各类接收人
-    extra_users = _resolve_users_by_roles_and_ids(db, [], list(cfg.get("extra_user_ids") or []))
+    extra_users = await _resolve_users_by_roles_and_ids(db, [], list(cfg.get("extra_user_ids") or []))
     if cfg.get("recipient_mode") == "custom":
-        claim_pool = _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], cfg.get("claim_user_ids") or [])
-        resolve_pool = _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], cfg.get("resolve_user_ids") or [])
+        claim_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], cfg.get("claim_user_ids") or [])
+        resolve_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], cfg.get("resolve_user_ids") or [])
     else:
-        claim_pool = users_with_role(db, "RECON") or users_with_role(db, "KEEPER")
-        resolve_pool = _resolve_users_by_roles_and_ids(db, ["FINANCE", "ADMIN"], [])
+        claim_pool = await users_with_role(db, "RECON") or await users_with_role(db, "KEEPER")
+        resolve_pool = await _resolve_users_by_roles_and_ids(db, ["FINANCE", "ADMIN"], [])
 
     # 每个接收人聚合：claim_diffs / resolve_diffs / escalate_todos
     per_user: dict[int, dict] = {}
@@ -887,7 +891,7 @@ def build_digest_payload(db: Session, cfg: dict) -> dict:
     for d in claim_diffs:
         targets = {u.id: u for u in claim_pool}
         if cfg.get("recipient_mode") == "default" and d.owner_id:
-            owner = db.get(User, d.owner_id)
+            owner = await db.get(User, d.owner_id)
             if owner and owner.active:
                 targets[owner.id] = owner
         for u in extra_users:
@@ -910,7 +914,7 @@ def build_digest_payload(db: Session, cfg: dict) -> dict:
     # 超时升级 / 三级挂账
     for t in escalate_todos:
         targets: dict[int, User] = {}
-        u = db.get(User, t.user_id)
+        u = await db.get(User, t.user_id)
         if u and u.active:
             targets[u.id] = u
         for ex in extra_users:
@@ -1027,10 +1031,10 @@ def build_digest_payload(db: Session, cfg: dict) -> dict:
     }
 
 
-def preview_digest(db: Session, draft_config: dict | None = None) -> dict:
+async def preview_digest(db: AsyncSession, draft_config: dict | None = None) -> dict:
     """预览当前汇总消息卡效果（不发企微、不落库；支持用前端未保存草稿预览）。"""
-    cfg = normalize_config(draft_config, strict=True) if draft_config is not None else get_config(db)
-    payload = build_digest_payload(db, cfg)
+    cfg = normalize_config(draft_config, strict=True) if draft_config is not None else await get_config(db)
+    payload = await build_digest_payload(db, cfg)
     skip_reason = None
     if payload["matched_diffs"] == 0 and payload["escalate_count"] == 0 and cfg.get("skip_when_empty", True):
         skip_reason = "当前无符合条件的未平对账差异（已开启「无差异跳过」）"
@@ -1049,8 +1053,8 @@ def preview_digest(db: Session, draft_config: dict | None = None) -> dict:
     }
 
 
-def send_digest(
-    db: Session,
+async def send_digest(
+    db: AsyncSession,
     *,
     force: bool = False,
     draft_config: dict | None = None,
@@ -1063,8 +1067,8 @@ def send_digest(
             raise BizError("未配置企业微信（请先在 .env 填写 WECOM_CORP_ID、WECOM_AGENT_ID、WECOM_SECRET）")
         return None
 
-    cfg = normalize_config(draft_config, strict=True) if draft_config is not None else get_config(db)
-    jr = _job(db)
+    cfg = normalize_config(draft_config, strict=True) if draft_config is not None else await get_config(db)
+    jr = await _job(db)
     now = clock.now()
 
     slot: str | None = None
@@ -1075,7 +1079,7 @@ def send_digest(
         if slot is None:
             return {"skipped": "未到定时推送时间"}
 
-    payload = build_digest_payload(db, cfg)
+    payload = await build_digest_payload(db, cfg)
     prev_result = {}
     if jr.last_result:
         try:
@@ -1099,7 +1103,7 @@ def send_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps(summary, ensure_ascii=False)
-            put_job(db, jr)
+            await put_job(db, jr)
         return summary
 
     if not force and cfg.get("only_on_change") and prev_result.get("signature") == payload["signature"]:
@@ -1116,7 +1120,7 @@ def send_digest(
         jr.last_key = slot
         jr.last_run_at = now
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        put_job(db, jr)
+        await put_job(db, jr)
         return summary
 
     messages = payload["messages"]
@@ -1136,7 +1140,7 @@ def send_digest(
             jr.last_key = slot
             jr.last_run_at = now
             jr.last_result = json.dumps({k: v for k, v in summary.items() if k != "unlinked_recipients"}, ensure_ascii=False)
-            put_job(db, jr)
+            await put_job(db, jr)
         return summary
 
     sent, failed = 0, 0
@@ -1146,7 +1150,7 @@ def send_digest(
     try:
         for msg in messages:
             try:
-                _send_card(
+                await _send_card(
                     client,
                     [msg["wecom_userid"]],
                     msg["title"],
@@ -1161,7 +1165,7 @@ def send_digest(
                 log.warning("send recon digest to %s failed: %s", msg["wecom_userid"], e)
     finally:
         if own:
-            client.close()
+            await client.close()
 
     summary = {
         "sent": sent,
@@ -1180,15 +1184,15 @@ def send_digest(
         if not force and slot:
             jr.last_key = slot
         jr.last_result = json.dumps(summary, ensure_ascii=False)
-        put_job(db, jr)
+        await put_job(db, jr)
     out = {**summary, "unlinked_recipients": payload["unlinked_recipients"]}
     if errors:
         out["errors"] = errors[:20]
     return out
 
 
-def run_scheduled_jobs(
-    db: Session,
+async def run_scheduled_jobs(
+    db: AsyncSession,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict | None:
@@ -1196,20 +1200,20 @@ def run_scheduled_jobs(
     if not settings.wecom_enabled:
         return None
     out: dict = {}
-    deferred = flush_deferred(db, client_factory=client_factory)
+    deferred = await flush_deferred(db, client_factory=client_factory)
     if deferred.get("sent") or deferred.get("failed") or deferred.get("cleared") or deferred.get("deferred"):
         out["deferred"] = deferred
-    cfg = get_config(db)
+    cfg = await get_config(db)
     if cfg.get("enabled") and cfg.get("mode") == "digest":
-        out["digest"] = send_digest(db, force=False, client_factory=client_factory)
+        out["digest"] = await send_digest(db, force=False, client_factory=client_factory)
     return out or None
 
 
-def status(db: Session) -> dict:
+async def status(db: AsyncSession) -> dict:
     """前端「对账与关账」状态条与配置弹窗所需的完整配置、元数据与运行状态。"""
-    cfg = get_config(db)
-    row = db.get(SysSetting, CONFIG_KEY)
-    jr = get_job(db, DIGEST_JOB)
+    cfg = await get_config(db)
+    row = await db.get(SysSetting, CONFIG_KEY)
+    jr = await get_job(db, DIGEST_JOB)
     nxt = next_digest_run(cfg, jr)
     last_result = None
     if jr and jr.last_result:
@@ -1220,19 +1224,19 @@ def status(db: Session) -> dict:
 
     wait_count = sum(
         1
-        for t in db.scalars(select(Todo).where(Todo.push_state == "WAIT"))
+        for t in (await db.scalars(select(Todo).where(Todo.push_state == "WAIT"))).all()
         if is_recon_diff_todo(t)
     )
-    open_claim = db.scalar(
+    open_claim = await db.scalar(
         select(func.count()).select_from(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state == "OPEN")
     ) or 0
-    open_resolve = db.scalar(
+    open_resolve = await db.scalar(
         select(func.count()).select_from(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state == "CLAIMED")
     ) or 0
 
     updated_by_name = None
     if row and row.updated_by:
-        u = db.get(User, row.updated_by)
+        u = await db.get(User, row.updated_by)
         updated_by_name = u.name if u else None
 
     return {

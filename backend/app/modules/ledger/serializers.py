@@ -2,34 +2,34 @@
 from decimal import Decimal
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.serial import s
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import ErpLine, LedgerLine, Location, Material, MaterialCode, Project, Requisition, User
+from ...db.models import ErpDoc, ErpLine, LedgerLine, Location, Material, MaterialCode, Project, Requisition, User
 from ...platform.common import D
 from ...platform.policies import has_perm, is_admin, proxy_check
 from .services import ledger, lineops
 
 
-def _can_operate(db: Session, viewer: User, line: LedgerLine) -> bool:
+async def _can_operate(db: AsyncSession, viewer: User, line: LedgerLine) -> bool:
     try:
-        proxy_check(db, viewer, db.get(User, line.holder_id))
+        proxy_check(db, viewer, await db.get(User, line.holder_id))
         return True
     except BizError:
         return False
 
 
-def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = False) -> dict:
-    c = c or ledger.load_one(db, line)
+async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, full: bool = False) -> dict:
+    c = c or await ledger.load_one(db, line)
     st = ledger.status_of(line, c)
-    m = db.get(Material, line.material_id)
-    p = db.get(Project, line.project_id)
-    req = db.get(Requisition, line.requisition_id)
-    holder = db.get(User, line.holder_id)
+    m = await db.get(Material, line.material_id)
+    p = await db.get(Project, line.project_id)
+    req = await db.get(Requisition, line.requisition_id)
+    holder = await db.get(User, line.holder_id)
     price = D(line.unit_price or 0)
-    loc = db.get(Location, line.location_id) if line.location_id else None
+    loc = await db.get(Location, line.location_id) if line.location_id else None
     flags = []
     if line.long_cycle:
         flags.append("长周期" + ("（已按标准类）" if line.long_cycle_lapsed else ""))
@@ -47,17 +47,18 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
         flags.append("外部·待认领")
     out = None
     if line.location_text and st == "S3":
-        out = lineops.out_dest(db, line)
+        out = await lineops.out_dest(db, line)
         if out:
             flags.append("外出·" + {"D08": "委外加工", "D09": "展会 / 出差"}.get(out, out))
-    wms_bound = db.scalar(
+    wms_bound = await db.scalar(
         select(MaterialCode.id).where(MaterialCode.code == line.code, MaterialCode.source == "WMS")
     ) is not None
+    user_obj = await db.get(User, line.user_id)
     d = {
         "id": line.id, "code": line.code, "level": line.level, "parent_id": line.parent_id, "root_id": line.root_id,
         "material_id": m.id, "material_code": m.code, "material": m.name, "spec": m.spec, "unit": m.unit,
         "project_id": p.id, "project": p.code, "project_name": p.name, "customer_code": req.customer_code if req else None,
-        "qty": s(D(line.qty)), "unit_price": s(line.unit_price), "user": db.get(User, line.user_id).name,
+        "qty": s(D(line.qty)), "unit_price": s(line.unit_price), "user": user_obj.name,
         "user_id": line.user_id, "holder": holder.name, "holder_id": holder.id,
         "location": loc.name if loc else line.location_text, "location_id": line.location_id,
         "location_text": line.location_text, "out_dest": out, "due_date": s(line.due_date),
@@ -72,39 +73,42 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
         "code_kind": "WMS" if wms_bound else ("LINE" if line.code.startswith("LN") else "RM"),
     }
     if line.erp_line_id or line.root_id:
-        root = db.get(LedgerLine, line.root_id or line.id)
+        root = await db.get(LedgerLine, line.root_id or line.id)
         if root and root.erp_line_id:
-            ln = db.get(ErpLine, root.erp_line_id)
-            d["erp_doc_no"], d["erp_line_no"], d["erp_posted"] = ln.doc.no, ln.line_no, ln.doc.posted
-            d["erp_approved"] = ln.doc.erp_approved
-            d["erp_doc_status"] = ln.doc.erp_doc_status
-            d["erp_cancel_status"] = ln.doc.erp_cancel_status
+            ln = await db.get(ErpLine, root.erp_line_id)
+            doc = await db.get(ErpDoc, ln.doc_id) if ln else None
+            if doc:
+                d["erp_doc_no"], d["erp_line_no"], d["erp_posted"] = doc.no, ln.line_no, doc.posted
+                d["erp_approved"] = doc.erp_approved
+                d["erp_doc_status"] = doc.erp_doc_status
+                d["erp_cancel_status"] = doc.erp_cancel_status
     if not full:
         return d
     d["requisition"] = {
         "id": req.id, "no": req.no, "reason_code": req.reason_code, "remark": req.remark, "status": req.status,
     }
-    users = {}
+    users: dict[int, str] = {}
 
-    def uname(i):
+    async def uname(i):
         if i and i not in users:
-            users[i] = db.get(User, i).name
+            users[i] = (await db.get(User, i)).name
         return users.get(i)
 
     reversed_ids = {e.reverses_id for e in c.events if e.etype == "REVERSAL" and e.status == "EFFECTIVE"}
-    d["events"] = [
-        {
+    ev_rows = []
+    for e in c.events:
+        ev_loc = (await db.get(Location, e.location_id)).name if e.location_id else (e.extra or {}).get("place")
+        ev_rows.append({
             "id": e.id, "etype": e.etype, "etype_name": lineops.etype_name(e.etype), "qty": s(e.qty), "dest": e.dest,
             "is_loss": e.is_loss, "loss_reason": e.loss_reason, "scrap_mode": e.scrap_mode, "scrap_reason": e.scrap_reason,
-            "box": e.box, "to_user": uname(e.to_user_id), "to_user_id": e.to_user_id, "reason": e.reason, "note": e.note,
-            "operator": uname(e.operator_id), "holder": uname(e.holder_id), "is_proxy": e.is_proxy,
+            "box": e.box, "to_user": await uname(e.to_user_id), "to_user_id": e.to_user_id, "reason": e.reason, "note": e.note,
+            "operator": await uname(e.operator_id), "holder": await uname(e.holder_id), "is_proxy": e.is_proxy,
             "photos": e.photos or [], "status": e.status, "reverses_id": e.reverses_id, "reversed": e.id in reversed_ids,
             "extra": e.extra, "code": e.code, "created_at": s(e.created_at),
-            "location": (db.get(Location, e.location_id).name if e.location_id else (e.extra or {}).get("place")),
-        }
-        for e in c.events
-    ]
-    codes = list(db.scalars(select(MaterialCode).where(MaterialCode.line_id == line.id).order_by(MaterialCode.id)))
+            "location": ev_loc,
+        })
+    d["events"] = ev_rows
+    codes = list((await db.scalars(select(MaterialCode).where(MaterialCode.line_id == line.id).order_by(MaterialCode.id))).all())
     d["codes"] = [
         {
             "code": k.code, "layer": k.layer, "parent_code": k.parent_code, "qty_init": s(k.qty_init),
@@ -114,14 +118,14 @@ def line_out(db: Session, line: LedgerLine, viewer: User, c=None, full: bool = F
     ]
     d["children"] = [
         {"id": k.id, "code": k.code, "qty": s(k.qty), "voided": k.voided}
-        for k in db.scalars(select(LedgerLine).where(LedgerLine.parent_id == line.id))
+        for k in (await db.scalars(select(LedgerLine).where(LedgerLine.parent_id == line.id))).all()
     ]
-    can = _can_operate(db, viewer, line) and not line.locked and not line.voided
+    can = await _can_operate(db, viewer, line) and not line.locked and not line.voided
     active = line.signed and c.balance > 0
     pending_transfer = next((e for e in c.events if e.etype == "TRANSFER_REQ" and e.status == "PENDING"), None)
     d["pending_transfer"] = (
         {
-            "id": pending_transfer.id, "to_user": uname(pending_transfer.to_user_id),
+            "id": pending_transfer.id, "to_user": await uname(pending_transfer.to_user_id),
             "external": (pending_transfer.extra or {}).get("external"), "reason": pending_transfer.reason,
             "operator_id": pending_transfer.operator_id,
         }

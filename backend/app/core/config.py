@@ -21,13 +21,26 @@ def _int_list(name: str) -> list[int]:
     return list(dict.fromkeys(int(p.strip()) for p in _env(name).split(",") if p.strip()))
 
 
+def to_async_database_url(url: str) -> str:
+    """将常见同步数据库连接串自动适配为 SQLAlchemy AsyncIO 驱动（兼容旧 .env / CI 配置）。"""
+    if url.startswith("mysql+pymysql://"):
+        return "mysql+asyncmy://" + url.removeprefix("mysql+pymysql://")
+    if url.startswith("mysql://"):
+        return "mysql+asyncmy://" + url.removeprefix("mysql://")
+    if url.startswith("sqlite:///"):
+        return "sqlite+aiosqlite:///" + url.removeprefix("sqlite:///")
+    if url.startswith("sqlite://"):
+        return "sqlite+aiosqlite://" + url.removeprefix("sqlite://")
+    return url
+
+
 def _database_url() -> str:
     """优先用完整连接串 RMLM_DATABASE_URL（兼容旧配置 / 测试）；否则由 DB_HOST 等分项拼出。"""
     full = _env("RMLM_DATABASE_URL")
     if full:
-        return full
+        return to_async_database_url(full)
     url = URL.create(
-        "mysql+pymysql",
+        "mysql+asyncmy",
         username=_env("DB_USER", "rmlm"),
         password=_env("DB_PASSWORD", "rmlm_dev"),  # URL.create 会处理密码里的特殊字符
         host=_env("DB_HOST", "127.0.0.1"),
@@ -52,8 +65,13 @@ def check_jwt_secret(secret: str) -> None:
 
 class Settings:
     def __init__(self) -> None:
-        # ---------- 数据库（MySQL 8）
+        # ---------- 数据库（MySQL 8 · asyncmy 异步引擎）与多进程运行参数
         self.database_url: str = _database_url()
+        self.workers: int = max(1, _int("RMLM_WORKERS", 2))
+        self.db_pool_size: int = max(1, _int("RMLM_DB_POOL_SIZE", 10))
+        self.db_max_overflow: int = max(0, _int("RMLM_DB_MAX_OVERFLOW", 20))
+        self.db_pool_recycle: int = max(60, _int("RMLM_DB_POOL_RECYCLE", 3600))
+        self.db_null_pool: bool = _env("RMLM_DB_NULL_POOL", "0") == "1"
 
         # ---------- 安全与登录
         self.jwt_secret: str = _env("RMLM_JWT_SECRET")  # 启动时由 check_jwt_secret 校验

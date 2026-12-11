@@ -1,12 +1,15 @@
 <template>
   <div>
     <div class="page-head">
-      <h2 v-if="!mobile">领料申请</h2>
-      <span v-if="!mobile" class="sub">查看审核与开单进度；未开单的申请可修改或删除</span>
-      <span class="grow" />
-      <el-button type="primary" @click="router.push(`${prefix}/apply`)">
-        <el-icon><Plus /></el-icon>新建申请
-      </el-button>
+      <div v-if="!mobile" class="head-title">
+        <h2>领料申请</h2>
+        <span class="sub">查看审核与开单进度；未通过首个审核节点的申请可修改、撤回或删除，审核通过后如需改动须由领料专员退单打回</span>
+      </div>
+      <div class="head-actions">
+        <el-button type="primary" @click="router.push(`${prefix}/apply`)">
+          <el-icon><Plus /></el-icon>新建申请
+        </el-button>
+      </div>
     </div>
 
     <el-tabs v-model="scope" class="page-tabs" @tab-change="onScopeChange">
@@ -14,7 +17,7 @@
       <el-tab-pane label="可见范围" name="all" />
     </el-tabs>
 
-    <div class="toolbar">
+    <div class="filter-bar">
       <el-radio-group v-model="status" size="small" @change="onStatusChange">
         <el-radio-button value="">全部 ({{ counts.all }})</el-radio-button>
         <el-radio-button value="PENDING">待审核 ({{ counts.PENDING }})</el-radio-button>
@@ -26,22 +29,26 @@
       <span class="grow" />
       <el-input
         v-model="q"
+        size="small"
         placeholder="申请号 / 项目 / 客户代码 / 使用人 / 备注"
         clearable
-        :style="{ width: mobile ? '100%' : '240px' }"
+        :style="{ width: mobile ? '100%' : '260px' }"
         @change="load"
         @clear="load"
-      />
+      >
+        <template #prefix><el-icon><Search /></el-icon></template>
+      </el-input>
     </div>
 
     <div v-if="!mobile && selectedReqs.length" class="batch-bar">
-      <span>已选择 <b>{{ selectedReqs.length }}</b> 条申请</span>
+      <span>已选择 <b>{{ selectedReqs.length }}</b> 条可删除申请</span>
       <span class="grow" />
       <el-button size="small" @click="clearSelection">取消选择</el-button>
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemove">批量删除所选申请</el-button>
     </div>
 
-    <div v-if="!mobile" class="card" style="padding: 0">
+    <!-- PC 表格视图 -->
+    <div v-if="!mobile" class="table-card">
       <el-table
         ref="tableRef"
         v-loading="loading"
@@ -49,52 +56,124 @@
         row-key="id"
         empty-text="暂无领料申请"
         style="cursor: pointer"
-        @row-click="openDetail"
+        @row-click="onRowClick"
         @selection-change="onSelectionChange"
       >
-        <el-table-column type="selection" width="40" :selectable="row => !!row.can_delete" />
-        <el-table-column label="申请号" width="165">
-          <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
-        </el-table-column>
-        <el-table-column label="状态" width="145">
+        <el-table-column type="selection" width="42" :selectable="row => !!row.can_delete" />
+        <el-table-column type="expand">
           <template #default="{ row }">
-            <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[row.status]?.[0] || row.status }}</el-tag>
-            <div v-if="row.has_lines && row.issue_done" class="muted" style="margin-top: 2px">
-              已开单<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }} 单</template>
+            <div class="expand-wrap">
+              <div class="expand-title">
+                <span>申请物料明细（共 {{ row.items.length }} 项）</span>
+                <span class="muted">备注：{{ row.remark || '—' }}</span>
+              </div>
+              <el-table :data="row.items" size="small" border>
+                <el-table-column label="物料编码" width="150">
+                  <template #default="{ row: it }"><span class="mono">{{ it.material_code }}</span></template>
+                </el-table-column>
+                <el-table-column prop="material" label="物料名称" min-width="150" show-overflow-tooltip />
+                <el-table-column label="规格型号" min-width="150" show-overflow-tooltip>
+                  <template #default="{ row: it }"><span class="muted">{{ it.spec || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="申请数量" width="100" align="right">
+                  <template #default="{ row: it }"><span class="num">{{ it.qty }} {{ it.unit }}</span></template>
+                </el-table-column>
+                <el-table-column label="已开数量" width="100" align="right">
+                  <template #default="{ row: it }"><b class="num">{{ it.issued_qty ?? 0 }}</b> {{ it.unit }}</template>
+                </el-table-column>
+                <el-table-column label="开单状态" width="105" align="center">
+                  <template #default="{ row: it }">
+                    <el-tag v-if="it.issue_done" size="small" type="success" effect="plain">已开齐</el-tag>
+                    <el-tag v-else-if="+(it.issued_qty || 0) > 0" size="small" type="warning" effect="plain">部分已开</el-tag>
+                    <span v-else class="muted">未开单</span>
+                  </template>
+                </el-table-column>
+              </el-table>
             </div>
-            <div v-else-if="row.has_lines && !row.issue_done" class="partial-tip" style="margin-top: 2px">
-              部分已开 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items.length }}<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }} 单</template>
-            </div>
-            <div v-else-if="row.issue_claimed_by && row.status === 'APPROVED'" class="muted" style="margin-top: 2px">{{ row.issue_claimed_by }} 开单中</div>
           </template>
         </el-table-column>
-        <el-table-column prop="user" label="使用人" width="85" />
-        <el-table-column label="项目" width="145" show-overflow-tooltip>
+
+        <el-table-column label="申请号" width="168">
           <template #default="{ row }">
-            <div>{{ row.project }}</div>
-            <div v-if="row.project_name" class="muted">{{ row.project_name }}</div>
+            <div class="cell-stack">
+              <span class="mono cell-main">{{ row.no }}</span>
+              <span v-if="row.long_cycle" class="cell-sub">
+                <el-tag size="small" effect="plain">长周期 {{ row.long_cycle_months }}月</el-tag>
+              </span>
+            </div>
           </template>
         </el-table-column>
+
+        <el-table-column label="审批状态" width="96">
+          <template #default="{ row }">
+            <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">
+              {{ REQ_STATUS[row.status]?.[0] || row.status }}
+            </el-tag>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="开单进度" width="135">
+          <template #default="{ row }">
+            <template v-if="row.has_lines && row.issue_done">
+              <el-tag size="small" type="success" effect="plain">
+                已开齐<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }}单</template>
+              </el-tag>
+            </template>
+            <template v-else-if="row.has_lines && !row.issue_done">
+              <el-tag size="small" type="warning" effect="plain">
+                部分 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items.length }}
+              </el-tag>
+            </template>
+            <template v-else-if="row.issue_claimed_by && row.status === 'APPROVED'">
+              <span class="muted">{{ row.issue_claimed_by }} 开单中</span>
+            </template>
+            <span v-else-if="row.status === 'APPROVED'" class="muted">待专员接单</span>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column prop="user" label="使用人" width="84" />
+
+        <el-table-column label="项目" width="150" show-overflow-tooltip>
+          <template #default="{ row }">
+            <div class="cell-stack">
+              <span class="mono cell-main">{{ row.project }}</span>
+              <span v-if="row.project_name" class="cell-sub">{{ row.project_name }}</span>
+            </div>
+          </template>
+        </el-table-column>
+
         <el-table-column label="客户代码" width="95" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.customer_code || '—' }}</template>
+          <template #default="{ row }"><span class="mono">{{ row.customer_code || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="原因" width="110" show-overflow-tooltip>
+
+        <el-table-column label="领料原因" width="115" show-overflow-tooltip>
           <template #default="{ row }">{{ dictName('REASON', row.reason_code) }}</template>
         </el-table-column>
-        <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
-        <el-table-column label="物料" min-width="160" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.items.map(i => `${i.material}×${i.qty}`).join('，') }}</template>
-        </el-table-column>
-        <el-table-column label="标记" width="85">
+
+        <el-table-column label="物料汇总" min-width="180">
           <template #default="{ row }">
-            <el-tag v-if="row.long_cycle" size="small" class="flag">长周期</el-tag>
+            <div class="mat-summary">
+              <span class="count-pill">{{ row.items.length }} 项</span>
+              <span v-if="row.items.length" class="mat-first" :title="row.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，')">
+                {{ row.items[0].material }} × {{ row.items[0].qty }}{{ row.items[0].unit }}
+              </span>
+            </div>
           </template>
         </el-table-column>
-        <el-table-column prop="approver" label="审核人" width="85" />
-        <el-table-column prop="created_at" label="提交时间" width="155" />
-        <el-table-column label="操作" width="210" fixed="right">
+
+        <el-table-column prop="approver" label="审核人" width="84" />
+
+        <el-table-column label="提交时间" width="148">
+          <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
+        </el-table-column>
+
+        <el-table-column label="操作" width="215" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="openEdit(row)">{{ row.status === 'PENDING' ? '修改' : '重提' }}</el-button>
+            <el-button size="small" link type="primary" @click.stop="openDetail(row)">详情</el-button>
+            <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="openEdit(row)">
+              {{ row.status === 'PENDING' ? '修改' : '重提' }}
+            </el-button>
             <el-button size="small" link @click.stop="copyRow(row)">复制</el-button>
             <el-button v-if="row.can_cancel" size="small" link type="warning" @click.stop="doCancel(row)">撤回</el-button>
             <el-button v-if="row.can_delete" size="small" link type="danger" @click.stop="doDelete(row)">删除</el-button>
@@ -103,28 +182,38 @@
       </el-table>
     </div>
 
+    <!-- 移动端结构化卡片 -->
     <div v-else v-loading="loading">
       <div v-for="row in filteredRows" :key="row.id" class="m-card" @click="openDetail(row)">
-        <div class="m-head">
-          <span class="mono">{{ row.no }}</span>
-          <el-tag :type="REQ_STATUS[row.status][1]" size="small">{{ REQ_STATUS[row.status][0] }}</el-tag>
-          <el-tag v-if="row.long_cycle" size="small">长周期</el-tag>
-          <el-tag v-if="row.has_lines && row.issue_done" size="small" type="info" effect="plain">
-            已开单{{ row.bound_docs?.length ? ` · ${row.bound_docs.length}单` : '' }}
-          </el-tag>
-          <el-tag v-else-if="row.has_lines && !row.issue_done" size="small" type="warning" effect="plain">
-            部分已开 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items.length }}
-          </el-tag>
+        <div class="m-card-head">
+          <span class="mono" style="font-weight: 700">{{ row.no }}</span>
+          <div class="tag-group">
+            <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[row.status]?.[0] || row.status }}</el-tag>
+            <el-tag v-if="row.long_cycle" size="small" effect="plain">长周期</el-tag>
+            <el-tag v-if="row.has_lines && row.issue_done" size="small" type="success" effect="plain">已开齐</el-tag>
+            <el-tag v-else-if="row.has_lines" size="small" type="warning" effect="plain">部分已开</el-tag>
+          </div>
         </div>
-        <div class="m-line">
-          <b>{{ row.user }}</b> · {{ row.project }}<span v-if="row.customer_code"> · 客户 {{ row.customer_code }}</span> · {{ dictName('REASON', row.reason_code) }}
+        <div class="m-kv-grid">
+          <div class="m-kv"><span class="k">使用人</span><span class="v">{{ row.user }}</span></div>
+          <div class="m-kv"><span class="k">项目</span><span class="v mono">{{ row.project }}</span></div>
+          <div class="m-kv"><span class="k">领料原因</span><span class="v">{{ dictName('REASON', row.reason_code) }}</span></div>
+          <div class="m-kv"><span class="k">客户代码</span><span class="v mono">{{ row.customer_code || '—' }}</span></div>
+          <div class="m-kv full">
+            <span class="k">物料明细（{{ row.items.length }} 项）</span>
+            <span class="v">{{ row.items.map(i => `${i.material} × ${i.qty}${i.unit}`).join('；') }}</span>
+          </div>
+          <div v-if="row.remark" class="m-kv full">
+            <span class="k">备注</span>
+            <span class="v muted">{{ row.remark }}</span>
+          </div>
         </div>
-        <div class="muted">{{ row.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，') }}</div>
-        <div class="muted">{{ row.remark }}</div>
-        <div class="m-foot">
+        <div class="m-card-foot">
           <span class="muted">审核人 {{ row.approver }} · {{ row.created_at }}</span>
-          <div class="m-ops" @click.stop>
-            <el-button v-if="row.can_edit" size="small" link type="primary" @click="openEdit(row)">{{ row.status === 'PENDING' ? '修改' : '重提' }}</el-button>
+          <div class="tag-group" @click.stop>
+            <el-button v-if="row.can_edit" size="small" link type="primary" @click="openEdit(row)">
+              {{ row.status === 'PENDING' ? '修改' : '重提' }}
+            </el-button>
             <el-button size="small" link @click="copyRow(row)">复制</el-button>
             <el-button v-if="row.can_cancel" size="small" link type="warning" @click="doCancel(row)">撤回</el-button>
             <el-button v-if="row.can_delete" size="small" link type="danger" @click="doDelete(row)">删除</el-button>
@@ -189,11 +278,7 @@ function clearSelection() {
   tableRef.value?.clearSelection()
   selectedReqs.value = []
 }
-
-function onSelectionChange(list) {
-  selectedReqs.value = list || []
-}
-
+function onSelectionChange(list) { selectedReqs.value = list || [] }
 function closeDeletedDetailTabs(ids) {
   if (mobile.value) return
   const detailTab = findTab('/req/:id')
@@ -212,57 +297,30 @@ async function load() {
   }
 }
 
-function onScopeChange() {
-  clearSelection()
-  load()
+function onScopeChange() { clearSelection(); load() }
+function onStatusChange() { clearSelection() }
+function onRowClick(row, column) {
+  if (column?.type === 'selection' || column?.type === 'expand') return
+  openDetail(row)
 }
-
-function onStatusChange() {
-  clearSelection()
-}
-
-function openDetail(row) {
-  router.push(`${prefix.value}/req/${row.id}`)
-}
-
-function copyRow(row) {
-  router.push(`${prefix.value}/apply?copy=${row.id}`)
-}
-
-function openEdit(row) {
-  editingReq.value = row
-  editOpen.value = true
-}
-
-function onEdited() {
-  load()
-}
+function openDetail(row) { router.push(`${prefix.value}/req/${row.id}`) }
+function copyRow(row) { router.push(`${prefix.value}/apply?copy=${row.id}`) }
+function openEdit(row) { editingReq.value = row; editOpen.value = true }
+function onEdited() { load() }
 
 async function doCancel(row) {
-  const tip = row.status === 'APPROVED' && row.has_lines
-    ? `确定撤回申请 ${row.no} 的未开单部分？已生成的领用行不受影响。`
-    : `确定撤回申请 ${row.no}？`
   try {
-    await ElMessageBox.confirm(tip, '撤回申请', { type: 'warning', confirmButtonText: '确认撤回' })
-  } catch {
-    return
-  }
+    await ElMessageBox.confirm(`确定撤回待审核申请 ${row.no}？`, '撤回申请', { type: 'warning', confirmButtonText: '确认撤回' })
+  } catch { return }
   await cancelRequisition(row.id)
   ElMessage.success('已撤回')
   load()
 }
 
 async function doDelete(row) {
-  const extra = row.status === 'APPROVED' ? '该申请虽已审核通过但尚未开单，' : ''
   try {
-    await ElMessageBox.confirm(
-      `确认删除申请「${row.no}」？${extra}删除后无法恢复。`,
-      '删除申请',
-      { type: 'warning', confirmButtonText: '确认删除' }
-    )
-  } catch {
-    return
-  }
+    await ElMessageBox.confirm(`确认删除申请「${row.no}」？删除后无法恢复。`, '删除申请', { type: 'warning', confirmButtonText: '确认删除' })
+  } catch { return }
   await deleteRequisition(row.id)
   closeDeletedDetailTabs([row.id])
   ElMessage.success('已删除')
@@ -274,13 +332,11 @@ async function batchRemove() {
   if (!targets.length) return
   try {
     await ElMessageBox.confirm(
-      `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复；已开单或无权操作的申请会自动跳过。`,
+      `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复；已通过审核节点或无权操作的申请会自动跳过。`,
       '批量删除申请',
       { type: 'warning', confirmButtonText: '确认删除' }
     )
-  } catch {
-    return
-  }
+  } catch { return }
   batchDeleting.value = true
   try {
     const ids = targets.map(r => r.id)
@@ -290,66 +346,16 @@ async function batchRemove() {
     const skipHint = r.skipped?.length
       ? `，跳过 ${r.skipped.length} 条（${r.skipped.slice(0, 3).map(s => `${s.no}：${s.reason}`).join('；')}${r.skipped.length > 3 ? '…' : ''}）`
       : ''
-    ElMessage({
-      type: r.skipped?.length ? 'warning' : 'success',
-      message: `已删除 ${r.deleted} 条申请${skipHint}`
-    })
+    ElMessage({ type: r.skipped?.length ? 'warning' : 'success', message: `已删除 ${r.deleted} 条申请${skipHint}` })
     clearSelection()
     load()
-  } finally {
-    batchDeleting.value = false
-  }
+  } finally { batchDeleting.value = false }
 }
 
 useRefresh(load)
 </script>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-.toolbar .grow { flex: 1; }
-.batch-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  margin-bottom: 10px;
-  background: #f0f6ff;
-  border: 1px solid #c9dffb;
-  border-radius: 8px;
-  font-size: 13px;
-}
-.batch-bar .grow { flex: 1; }
-.m-card {
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px;
-  margin-bottom: 10px;
-  cursor: pointer;
-}
-.m-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 6px;
-}
-.m-line { font-size: 13.5px; margin-bottom: 4px; }
-.m-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-}
-.m-ops { display: flex; gap: 4px; flex: none; }
-.partial-tip { font-size: 12px; color: #b46a00; font-weight: 600; }
+.mat-summary { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mat-first { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--ink); }
 </style>

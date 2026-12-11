@@ -1,138 +1,342 @@
 <template>
   <div>
-    <div class="page-head"><h2>统计报表</h2><span class="sub">数据范围按您的权限</span></div>
-    <el-tabs v-model="tab" @tab-change="load">
+    <div class="page-head">
+      <div class="head-title">
+        <h2>统计报表</h2>
+        <span class="sub">按您的可见数据范围统计周报挂账、项目在制、损耗观察、月/季度清单、双轨抽查与一期验收指标</span>
+      </div>
+      <div class="head-actions">
+        <el-button size="small" :loading="loading" @click="load">
+          <el-icon v-if="!loading"><Refresh /></el-icon>刷新
+        </el-button>
+      </div>
+    </div>
+
+    <el-tabs v-model="tab" class="page-tabs" @tab-change="load">
+      <!-- 1. 周报挂账 -->
       <el-tab-pane label="周报挂账" name="weekly">
-        <div v-if="weekly">
-          <div v-for="(t, k) in W" :key="k" class="card">
-            <h3>{{ t }}（{{ weekly[k].length }}）</h3>
-            <el-table v-if="k !== 'level3'" :data="weekly[k]" size="small" @row-click="r => $router.push(`/line/${r.id}`)">
-              <el-table-column label="物料码" width="130"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
-              <el-table-column prop="material" label="物料" />
-              <el-table-column prop="project" label="项目" width="120" />
+        <div v-if="weekly" v-loading="loading">
+          <div class="kpis">
+            <div
+              v-for="(label, k) in W"
+              :key="k"
+              class="kpi clickable"
+              :class="{ active: weeklyKey === k, bad: weekly[k]?.length && ['overdue', 'level3'].includes(k), a: weekly[k]?.length && !['overdue', 'level3'].includes(k) }"
+              @click="weeklyKey = k"
+            >
+              <div class="l">{{ label }}</div>
+              <div class="v">{{ weekly[k]?.length ?? 0 }}</div>
+              <div class="s">{{ weeklyKey === k ? '当前查看' : '点击切换明细' }}</div>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">
+                {{ W[weeklyKey] }}
+                <span class="count-pill" :class="{ danger: weekly[weeklyKey]?.length && ['overdue', 'level3'].includes(weeklyKey) }">
+                  {{ weekly[weeklyKey]?.length ?? 0 }}
+                </span>
+              </span>
+            </div>
+
+            <el-table
+              v-if="weeklyKey !== 'level3'"
+              :data="weekly[weeklyKey] || []"
+              size="small"
+              style="cursor: pointer"
+              empty-text="该项暂无挂账记录"
+              @row-click="r => $router.push(`/line/${r.id}`)"
+            >
+              <el-table-column label="物料码" width="140">
+                <template #default="{ row }"><span class="mono">{{ row.code }}</span></template>
+              </el-table-column>
+              <el-table-column prop="material" label="物料名称" min-width="180" show-overflow-tooltip />
+              <el-table-column label="项目" width="130">
+                <template #default="{ row }"><span class="mono">{{ row.project }}</span></template>
+              </el-table-column>
               <el-table-column prop="holder" label="持有人" width="90" />
-              <el-table-column label="结存" width="100"><template #default="{ row }">{{ row.balance }} {{ row.unit }}</template></el-table-column>
-              <el-table-column v-if="k === 'lab_pending'" prop="sent_at" label="送实验时间" width="160" />
-              <el-table-column v-else prop="due_date" label="归还日" width="110" />
+              <el-table-column label="当前结存" width="110" align="right">
+                <template #default="{ row }"><b class="num">{{ row.balance }}</b> {{ row.unit }}</template>
+              </el-table-column>
+              <el-table-column v-if="weeklyKey === 'lab_pending'" label="送实验时间" width="160">
+                <template #default="{ row }"><span class="muted num">{{ row.sent_at }}</span></template>
+              </el-table-column>
+              <el-table-column v-else label="预计归还日" width="120">
+                <template #default="{ row }"><span class="num">{{ row.due_date }}</span></template>
+              </el-table-column>
             </el-table>
-            <el-table v-else :data="weekly.level3" size="small">
-              <el-table-column prop="title" label="事项" />
+
+            <el-table v-else :data="weekly.level3 || []" size="small" empty-text="当前没有三级挂账事项">
+              <el-table-column prop="title" label="挂账事项" min-width="260" />
               <el-table-column prop="owner" label="责任人" width="100" />
-              <el-table-column prop="created_at" label="产生时间" width="160" />
+              <el-table-column label="产生时间" width="165">
+                <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
+              </el-table-column>
             </el-table>
           </div>
         </div>
       </el-tab-pane>
+
+      <!-- 2. 项目视图 -->
       <el-tab-pane label="项目视图" name="projects">
-        <div class="card" style="padding: 0">
-          <el-table :data="projects">
-            <el-table-column prop="project" label="项目" width="140" />
-            <el-table-column prop="name" label="名称" />
-            <el-table-column label="结项" width="70"><template #default="{ row }">{{ row.closed ? '是' : '' }}</template></el-table-column>
-            <el-table-column prop="lines" label="行数" width="70" />
-            <el-table-column prop="active" label="在制" width="70" />
-            <el-table-column label="领用金额" width="120" align="right"><template #default="{ row }">{{ fmtMoney(row.issued_amount) }}</template></el-table-column>
-            <el-table-column label="耗用金额（含损耗）" width="150" align="right"><template #default="{ row }">{{ fmtMoney(row.consumed_amount) }}</template></el-table-column>
-            <el-table-column label="结存金额" width="120" align="right"><template #default="{ row }">{{ fmtMoney(row.balance_amount) }}</template></el-table-column>
+        <div class="table-card" v-loading="loading">
+          <el-table :data="projects" empty-text="暂无项目领用汇总">
+            <el-table-column label="项目编码" width="145">
+              <template #default="{ row }"><span class="mono">{{ row.project }}</span></template>
+            </el-table-column>
+            <el-table-column prop="name" label="项目名称" min-width="180" show-overflow-tooltip />
+            <el-table-column label="状态" width="90" align="center">
+              <template #default="{ row }">
+                <el-tag :type="row.closed ? 'info' : 'success'" size="small" effect="plain">
+                  {{ row.closed ? '已结项' : '进行中' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="领用行数" width="90" align="right">
+              <template #default="{ row }"><span class="num">{{ row.lines }}</span></template>
+            </el-table-column>
+            <el-table-column label="在制行数" width="90" align="right">
+              <template #default="{ row }"><b class="num" :style="{ color: row.active ? 'var(--brand)' : '' }">{{ row.active }}</b></template>
+            </el-table-column>
+            <el-table-column label="领用金额" width="125" align="right">
+              <template #default="{ row }"><span class="num">{{ fmtMoney(row.issued_amount) }}</span></template>
+            </el-table-column>
+            <el-table-column label="耗用金额（含损耗）" width="150" align="right">
+              <template #default="{ row }"><span class="num">{{ fmtMoney(row.consumed_amount) }}</span></template>
+            </el-table-column>
+            <el-table-column label="当前结存金额" width="130" align="right">
+              <template #default="{ row }"><b class="num">{{ fmtMoney(row.balance_amount) }}</b></template>
+            </el-table-column>
           </el-table>
         </div>
       </el-tab-pane>
+
+      <!-- 3. 损耗观察 -->
       <el-tab-pane label="损耗" name="loss">
-        <el-row v-if="loss" :gutter="14">
-          <el-col v-for="(t, k) in { by_user: '按人', by_material: '按物料' }" :key="k" :md="12" :xs="24">
-            <div class="card"><h3>{{ t }}（只观察，不拦截）</h3>
-              <el-table :data="loss[k]" size="small">
-                <el-table-column prop="name" label="名称" />
-                <el-table-column prop="issued" label="领用" width="90" />
-                <el-table-column prop="loss" label="损耗" width="90" />
-                <el-table-column label="损耗率" width="90"><template #default="{ row }">{{ row.rate ?? '—' }}{{ row.rate != null ? '%' : '' }}</template></el-table-column>
+        <el-row v-if="loss" :gutter="14" v-loading="loading">
+          <el-col v-for="(t, k) in { by_user: '按人员统计', by_material: '按物料统计' }" :key="k" :md="12" :xs="24">
+            <div class="table-card">
+              <div class="pane-head">
+                <span class="pane-title">{{ t }} <span class="count-pill">{{ loss[k]?.length || 0 }}</span></span>
+                <span class="muted">只观察，不拦截</span>
+              </div>
+              <el-table :data="loss[k]" size="small" empty-text="暂无损耗数据">
+                <el-table-column prop="name" label="名称" min-width="140" show-overflow-tooltip />
+                <el-table-column label="领用总量" width="95" align="right">
+                  <template #default="{ row }"><span class="num">{{ row.issued }}</span></template>
+                </el-table-column>
+                <el-table-column label="损耗总量" width="95" align="right">
+                  <template #default="{ row }"><span class="num">{{ row.loss }}</span></template>
+                </el-table-column>
+                <el-table-column label="损耗率" width="95" align="right">
+                  <template #default="{ row }">
+                    <b class="num">{{ row.rate ?? '—' }}{{ row.rate != null ? '%' : '' }}</b>
+                  </template>
+                </el-table-column>
               </el-table>
             </div>
           </el-col>
         </el-row>
       </el-tab-pane>
+
+      <!-- 4. 月度清单 -->
       <el-tab-pane v-if="hasPerm('report:monthly')" label="月度清单" name="monthly">
-        <el-date-picker v-model="period" type="month" value-format="YYYY-MM" @change="load" style="margin-bottom: 12px" />
-        <div v-if="monthly">
-          <div class="card"><h3>R06「其他」原因申请（月度复盘逐条清理）</h3>
-            <el-table :data="monthly.r06" size="small"><el-table-column prop="no" label="申请号" width="170" /><el-table-column prop="user" label="使用人" width="90" /><el-table-column prop="remark" label="说明" /><el-table-column prop="created_at" label="时间" width="160" /></el-table>
+        <div class="filter-bar">
+          <span class="muted">统计月份</span>
+          <el-date-picker v-model="period" type="month" value-format="YYYY-MM" size="small" @change="load" />
+        </div>
+        <div v-if="monthly" v-loading="loading">
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">R06「其他」原因申请 <span class="count-pill">{{ monthly.r06.length }}</span></span>
+              <span class="muted">月度复盘逐条清理</span>
+            </div>
+            <el-table :data="monthly.r06" size="small" empty-text="本月无 R06 其他原因申请">
+              <el-table-column label="申请号" width="175"><template #default="{ row }"><span class="mono">{{ row.no }}</span></template></el-table-column>
+              <el-table-column prop="user" label="使用人" width="95" />
+              <el-table-column prop="remark" label="原因说明" min-width="220" show-overflow-tooltip />
+              <el-table-column label="提交时间" width="160"><template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template></el-table-column>
+            </el-table>
           </div>
-          <div class="card"><h3>自领自开（月度抽查）</h3>
-            <el-table :data="monthly.self_issue" size="small"><el-table-column prop="code" label="物料码" /><el-table-column prop="user" label="领料专员" /><el-table-column prop="created_at" label="时间" /></el-table>
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">自领自开抽查 <span class="count-pill">{{ monthly.self_issue.length }}</span></span>
+              <span class="muted">月度抽查核验</span>
+            </div>
+            <el-table :data="monthly.self_issue" size="small" empty-text="本月无自领自开记录">
+              <el-table-column label="物料码" width="180"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
+              <el-table-column prop="user" label="领料专员" width="120" />
+              <el-table-column label="开单时间"><template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template></el-table-column>
+            </el-table>
           </div>
         </div>
       </el-tab-pane>
+
+      <!-- 5. 季度清单 -->
       <el-tab-pane label="季度清单" name="quarterly">
-        <div v-if="quarterly">
-          <div class="card"><h3>{{ quarterly.quarter }} 盘点抽样（每项目抽 20% 在制行，至少 1 行；差异不追责但须修正数据并记录原因）</h3>
-            <el-table :data="quarterly.stocktake_sample" size="small"><el-table-column prop="project" label="项目" /><el-table-column prop="code" label="物料码" /><el-table-column prop="balance" label="系统结存" /><el-table-column label="实盘数量"><template #default>______</template></el-table-column></el-table>
+        <div v-if="quarterly" v-loading="loading">
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">{{ quarterly.quarter }} 盘点抽样 <span class="count-pill">{{ quarterly.stocktake_sample.length }}</span></span>
+              <span class="muted">每项目抽 20% 在制行（至少 1 行）；差异不追责但须修正数据并记录原因</span>
+            </div>
+            <el-table :data="quarterly.stocktake_sample" size="small" empty-text="本季暂无抽样行">
+              <el-table-column label="项目" width="150"><template #default="{ row }"><span class="mono">{{ row.project }}</span></template></el-table-column>
+              <el-table-column label="物料码" width="170"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
+              <el-table-column label="系统结存" width="120" align="right"><template #default="{ row }"><b class="num">{{ row.balance }}</b></template></el-table-column>
+              <el-table-column label="实盘数量" width="140"><template #default><span class="muted">____________</span></template></el-table-column>
+            </el-table>
           </div>
-          <div class="card"><h3>字典使用复盘（整季零使用或使用率低于 1% 的枚举建议合并 / 停用，走字典变更）</h3>
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">字典使用复盘 <span class="count-pill">{{ quarterly.dict_review.length }}</span></span>
+              <span class="muted">整季零使用或使用率 &lt; 1% 的枚举建议合并或停用</span>
+            </div>
             <el-table :data="quarterly.dict_review" size="small">
-              <el-table-column label="字典" width="120"><template #default="{ row }">{{ DICT_NAMES[row.dict_type] }}</template></el-table-column>
-              <el-table-column prop="code" label="编码" width="80" /><el-table-column prop="name" label="名称" />
-              <el-table-column prop="count" label="本季使用" width="100" />
-              <el-table-column label="使用率" width="100"><template #default="{ row }">{{ row.pct ?? '—' }}{{ row.pct != null ? '%' : '' }}</template></el-table-column>
-              <el-table-column label="建议" width="130"><template #default="{ row }"><el-tag v-if="row.suggest" type="warning" size="small">建议合并 / 停用</el-tag></template></el-table-column>
+              <el-table-column label="字典" width="125"><template #default="{ row }">{{ DICT_NAMES[row.dict_type] || row.dict_type }}</template></el-table-column>
+              <el-table-column label="编码" width="85"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
+              <el-table-column prop="name" label="名称" min-width="150" />
+              <el-table-column label="本季使用" width="100" align="right"><template #default="{ row }"><span class="num">{{ row.count }}</span></template></el-table-column>
+              <el-table-column label="使用率" width="100" align="right"><template #default="{ row }"><span class="num">{{ row.pct ?? '—' }}{{ row.pct != null ? '%' : '' }}</span></template></el-table-column>
+              <el-table-column label="复盘建议" width="140"><template #default="{ row }"><el-tag v-if="row.suggest" type="warning" size="small" effect="plain">建议合并 / 停用</el-tag><span v-else class="muted">正常</span></template></el-table-column>
             </el-table>
           </div>
         </div>
       </el-tab-pane>
+
+      <!-- 6. 双轨抽查 -->
       <el-tab-pane v-if="hasPerm('parallel:view')" label="双轨抽查" name="parallel">
-        <div v-if="par">
-          <div class="page-head" style="margin-bottom: 10px">
-            <el-date-picker v-model="weekDate" type="week" format="YYYY [第] ww [周]" value-format="YYYY-MM-DD" @change="loadPar" />
-            <span class="sub">第 1 月并行期：每周从当周签收的行里抽 {{ par.summary.sample_size }} 单与旧表比对，连续两周一致率 ≥ {{ par.summary.target }}% 即可进入收口</span>
+        <div v-if="par" v-loading="loading">
+          <div class="filter-bar">
+            <el-date-picker v-model="weekDate" type="week" size="small" format="YYYY [第] ww [周]" value-format="YYYY-MM-DD" @change="loadPar" />
+            <span class="muted">每周从当周签收行抽取 {{ par.summary.sample_size }} 单与旧表比对，连续两周一致率 ≥ {{ par.summary.target }}% 满足退出条件</span>
             <span class="grow" />
-            <el-tag :type="par.summary.exit_ok ? 'success' : 'info'">{{ par.summary.exit_ok ? '已满足退出条件，可进入收口' : '未满足退出条件' }}</el-tag>
-            <el-button v-if="hasPerm('parallel:manage') && !par.rows.length" type="primary" @click="samplePar">抽取 {{ par.week }} 样本</el-button>
+            <el-tag :type="par.summary.exit_ok ? 'success' : 'info'" size="small">
+              {{ par.summary.exit_ok ? '已满足退出条件' : '未满足退出条件' }}
+            </el-tag>
+            <el-button v-if="hasPerm('parallel:manage') && !par.rows.length" size="small" type="primary" @click="samplePar">
+              抽取 {{ par.week }} 样本
+            </el-button>
           </div>
-          <div class="card"><h3>{{ par.week }} 样本（{{ par.rows.length }}）</h3>
+
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">{{ par.week }} 抽查样本 <span class="count-pill">{{ par.rows.length }}</span></span>
+            </div>
             <el-table :data="par.rows" size="small" empty-text="本周尚未抽样">
-              <el-table-column label="物料码" width="130"><template #default="{ row }"><router-link :to="`/line/${row.line_id}`" class="mono">{{ row.code }}</router-link></template></el-table-column>
-              <el-table-column label="物料"><template #default="{ row }">{{ row.material_code }} {{ row.material }}</template></el-table-column>
-              <el-table-column label="数量" width="90"><template #default="{ row }">{{ row.qty }} {{ row.unit }}</template></el-table-column>
-              <el-table-column prop="project" label="项目" width="110" />
-              <el-table-column prop="user" label="使用人" width="80" />
-              <el-table-column label="与旧表比对" width="300"><template #default="{ row }">
-                <template v-if="hasPerm('parallel:manage')">
-                  <el-radio-group v-model="row.result" size="small" @change="v => markPar(row, v)">
-                    <el-radio-button value="MATCH">一致</el-radio-button><el-radio-button value="DIFF">不一致</el-radio-button>
+              <el-table-column label="物料码" width="135">
+                <template #default="{ row }"><router-link :to="`/line/${row.line_id}`" class="mono">{{ row.code }}</router-link></template>
+              </el-table-column>
+              <el-table-column label="物料编码" width="130">
+                <template #default="{ row }"><span class="mono">{{ row.material_code }}</span></template>
+              </el-table-column>
+              <el-table-column prop="material" label="物料名称" min-width="150" show-overflow-tooltip />
+              <el-table-column label="数量" width="95" align="right">
+                <template #default="{ row }"><span class="num">{{ row.qty }} {{ row.unit }}</span></template>
+              </el-table-column>
+              <el-table-column label="项目" width="115">
+                <template #default="{ row }"><span class="mono">{{ row.project }}</span></template>
+              </el-table-column>
+              <el-table-column prop="user" label="使用人" width="84" />
+              <el-table-column label="差异备注" min-width="140" show-overflow-tooltip>
+                <template #default="{ row }"><span class="muted">{{ row.note || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column label="与旧表比对" width="160" fixed="right" align="center">
+                <template #default="{ row }">
+                  <el-radio-group v-if="hasPerm('parallel:manage')" v-model="row.result" size="small" @change="v => markPar(row, v)">
+                    <el-radio-button value="MATCH">一致</el-radio-button>
+                    <el-radio-button value="DIFF">不一致</el-radio-button>
                   </el-radio-group>
-                  <span v-if="row.note" class="muted" style="margin-left: 6px">{{ row.note }}</span>
+                  <el-tag v-else size="small" :type="row.result === 'MATCH' ? 'success' : row.result === 'DIFF' ? 'danger' : 'info'">
+                    {{ { MATCH: '一致', DIFF: '不一致' }[row.result] || '未比对' }}
+                  </el-tag>
                 </template>
-                <span v-else>{{ { MATCH: '一致', DIFF: '不一致' }[row.result] || '未比对' }} {{ row.note || '' }}</span>
-              </template></el-table-column>
+              </el-table-column>
             </el-table>
           </div>
-          <div class="card"><h3>各周一致率</h3>
+
+          <div class="table-card">
+            <div class="pane-head"><span class="pane-title">各周一致率汇总</span></div>
             <el-table :data="par.summary.weeks" size="small">
-              <el-table-column prop="week" label="周" width="110" /><el-table-column prop="sampled" label="样本" width="80" />
-              <el-table-column prop="checked" label="已比对" width="80" /><el-table-column prop="match" label="一致" width="80" />
-              <el-table-column label="一致率" width="100"><template #default="{ row }"><b :style="{ color: row.rate == null ? '' : row.pass ? '#1c7f47' : '#c0392b' }">{{ row.rate ?? '—' }}{{ row.rate != null ? '%' : '' }}</b></template></el-table-column>
-              <el-table-column label="状态"><template #default="{ row }">{{ !row.done ? '比对中' : row.pass ? '达标' : '未达标' }}</template></el-table-column>
+              <el-table-column prop="week" label="周次" width="115" />
+              <el-table-column label="样本数" width="85" align="right"><template #default="{ row }"><span class="num">{{ row.sampled }}</span></template></el-table-column>
+              <el-table-column label="已比对" width="85" align="right"><template #default="{ row }"><span class="num">{{ row.checked }}</span></template></el-table-column>
+              <el-table-column label="一致数" width="85" align="right"><template #default="{ row }"><span class="num">{{ row.match }}</span></template></el-table-column>
+              <el-table-column label="一致率" width="100" align="right">
+                <template #default="{ row }">
+                  <b class="num" :style="{ color: row.rate == null ? '' : row.pass ? '#1c7f47' : '#c0392b' }">{{ row.rate ?? '—' }}{{ row.rate != null ? '%' : '' }}</b>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="100">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="!row.done ? 'info' : row.pass ? 'success' : 'danger'" effect="plain">
+                    {{ !row.done ? '比对中' : row.pass ? '达标' : '未达标' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
             </el-table>
           </div>
         </div>
       </el-tab-pane>
+
+      <!-- 7. 验收指标 -->
       <el-tab-pane label="验收指标" name="metrics">
         <template v-if="dash">
-          <div class="card">
-            <h3>一期验收六个数字 <el-tag :type="dash.gate.passed ? 'success' : 'danger'" size="small">三项门槛{{ dash.gate.passed ? '已达标' : '未达标' }}</el-tag></h3>
-            <el-table :data="metricRows" size="small">
-              <el-table-column prop="name" label="指标" />
-              <el-table-column label="类别" width="90"><template #default="{ row }"><el-tag :type="row.gate ? 'danger' : 'info'" size="small" effect="plain">{{ row.gate ? '门槛' : '观察' }}</el-tag></template></el-table-column>
-              <el-table-column prop="target" label="目标" width="110" />
-              <el-table-column label="当前" width="100"><template #default="{ row }"><b :style="{ color: row.v == null ? '' : row.ok ? '#1c7f47' : '#c0392b' }">{{ row.v ?? '—' }}{{ row.v != null ? '%' : '' }}</b></template></el-table-column>
-              <el-table-column prop="how" label="取数方式" min-width="220" />
-            </el-table>
-            <div class="muted" style="margin-top: 8px">审核 24 小时完成率 {{ pct(dash.observe.approve_24h_rate) }} · 损耗率 {{ pct(dash.observe.loss_rate) }}（只观察，不拦截）</div>
+          <div class="kpis">
+            <div class="kpi" :class="dash.gate.passed ? 'ok' : 'bad'">
+              <div class="l">一期三项门槛</div>
+              <div class="v">{{ dash.gate.passed ? '已达标' : '未达标' }}</div>
+              <div class="s">项目关联、码绑定、代录率</div>
+            </div>
+            <div class="kpi b">
+              <div class="l">审核 24 小时完成率</div>
+              <div class="v">{{ pct(dash.observe.approve_24h_rate) }}</div>
+              <div class="s">观察指标</div>
+            </div>
+            <div class="kpi a">
+              <div class="l">综合损耗率</div>
+              <div class="v">{{ pct(dash.observe.loss_rate) }}</div>
+              <div class="s">只观察，不拦截</div>
+            </div>
           </div>
+
+          <div class="table-card">
+            <div class="pane-head">
+              <span class="pane-title">一期验收六个核心指标</span>
+              <el-tag :type="dash.gate.passed ? 'success' : 'danger'" size="small">
+                三项门槛{{ dash.gate.passed ? '已达标' : '未达标' }}
+              </el-tag>
+            </div>
+            <el-table :data="metricRows" size="small">
+              <el-table-column prop="name" label="指标名称" width="180" />
+              <el-table-column label="类别" width="90" align="center">
+                <template #default="{ row }">
+                  <el-tag :type="row.gate ? 'danger' : 'info'" size="small" effect="plain">{{ row.gate ? '门槛' : '观察' }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="target" label="验收目标" width="115" />
+              <el-table-column label="当前值" width="105" align="right">
+                <template #default="{ row }">
+                  <b class="num" :style="{ color: row.v == null ? '' : row.ok ? '#1c7f47' : '#c0392b' }">
+                    {{ row.v ?? '—' }}{{ row.v != null ? '%' : '' }}
+                  </b>
+                </template>
+              </el-table-column>
+              <el-table-column prop="how" label="取数口径说明" min-width="240" />
+            </el-table>
+          </div>
+
           <div class="card">
-            <h3>行状态分布</h3>
-            <el-space wrap>
-              <el-tag v-for="(n, k) in dash.status" :key="k" :type="STATUS_TYPE[k]">{{ statusName(k) }}：{{ n }}</el-tag>
-            </el-space>
+            <h3>领用行状态分布</h3>
+            <div class="metric-strip">
+              <div v-for="(n, k) in dash.status" :key="k" class="metric-cell">
+                <div class="mk">
+                  <el-tag :type="STATUS_TYPE[k]" size="small" effect="plain">{{ statusName(k) }}</el-tag>
+                </div>
+                <div class="mv">{{ n }}</div>
+              </div>
+            </div>
           </div>
         </template>
       </el-tab-pane>
@@ -149,11 +353,19 @@ import { hasPerm } from '../store'
 import { STATUS_TYPE, dictName, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 
-const W = { overdue: '超期未结案', hold_30d: '暂存超 30 天', doc_pending: '待单据处置', lab_pending: 'D02 实验结论超 30 天未回填', level3: '三级挂账（提交月度经营会）' }
+const W = {
+  overdue: '超期未结案',
+  hold_30d: '暂存超 30 天',
+  doc_pending: '待单据处置',
+  lab_pending: 'D02 结论超 30 天',
+  level3: '三级挂账'
+}
 const route = useRoute()
 const TABS = ['weekly', 'projects', 'loss', 'monthly', 'quarterly', 'parallel', 'metrics']
 const tab = ref(TABS.includes(route.query.tab) ? route.query.tab : 'weekly')
-// 验收指标（原首页「一期验收六个数字」「行状态分布」）
+const weeklyKey = ref('overdue')
+const loading = ref(false)
+
 const dash = ref(null)
 const statusName = k => k === 'VOID' ? '已作废' : (dictName('LINE_STATUS', k).replace(/^S\d /, '') || k)
 const pct = v => v == null ? '—' : `${v}%`
@@ -169,6 +381,7 @@ const metricRows = computed(() => {
     row('超期挂账清理率', false, '首季 ≥ 80%', o.overdue_clear_rate, o.overdue_clear_rate >= 80, '本季清理行数 / 季初挂账行数')
   ]
 })
+
 const weekly = ref(null)
 const projects = ref([])
 const loss = ref(null)
@@ -179,9 +392,10 @@ const period = ref(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0
 const DICT_NAMES = { DEST: '去向', REASON: '领料原因', LOSS_REASON: '损耗原因', SCRAP_REASON: '报废原因', RECON_REASON: '差异原因码' }
 const par = ref(null)
 const weekDate = ref(null)
+
 function isoWeek(dateStr) {
-  const d = dateStr ? new Date(dateStr) : new Date()
-  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()))
+  const dt = dateStr ? new Date(dateStr) : new Date()
+  const t = new Date(Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate()))
   const day = t.getUTCDay() || 7
   t.setUTCDate(t.getUTCDate() + 4 - day)
   const y = t.getUTCFullYear()
@@ -189,7 +403,10 @@ function isoWeek(dateStr) {
   return `${y}-W${String(w).padStart(2, '0')}`
 }
 async function loadPar() { par.value = await api.get(`/api/parallel?week=${isoWeek(weekDate.value)}`) }
-async function samplePar() { par.value = await api.post(`/api/parallel/sample?week=${par.value.week}`); ElMessage.success(`已抽取 ${par.value.rows.length} 单`) }
+async function samplePar() {
+  par.value = await api.post(`/api/parallel/sample?week=${par.value.week}`)
+  ElMessage.success(`已抽取 ${par.value.rows.length} 单`)
+}
 async function markPar(row, v) {
   let note = null
   if (v === 'DIFF') {
@@ -200,14 +417,29 @@ async function markPar(row, v) {
   } catch { row.result = null; return }
   par.value.summary = (await api.get(`/api/parallel?week=${par.value.week}`)).summary
 }
+
 async function load() {
-  if (tab.value === 'weekly') weekly.value = await api.get('/api/reports/weekly')
-  if (tab.value === 'projects') projects.value = await api.get('/api/reports/projects')
-  if (tab.value === 'loss') loss.value = await api.get('/api/reports/loss')
-  if (tab.value === 'monthly') monthly.value = await api.get(`/api/reports/monthly?period=${period.value}`)
-  if (tab.value === 'quarterly') quarterly.value = await api.get('/api/reports/quarterly')
-  if (tab.value === 'parallel') await loadPar()
-  if (tab.value === 'metrics') dash.value = await api.get('/api/reports/dashboard')
+  loading.value = true
+  try {
+    if (tab.value === 'weekly') weekly.value = await api.get('/api/reports/weekly')
+    if (tab.value === 'projects') projects.value = await api.get('/api/reports/projects')
+    if (tab.value === 'loss') loss.value = await api.get('/api/reports/loss')
+    if (tab.value === 'monthly') monthly.value = await api.get(`/api/reports/monthly?period=${period.value}`)
+    if (tab.value === 'quarterly') quarterly.value = await api.get('/api/reports/quarterly')
+    if (tab.value === 'parallel') await loadPar()
+    if (tab.value === 'metrics') dash.value = await api.get('/api/reports/dashboard')
+  } finally { loading.value = false }
 }
 useRefresh(load)
 </script>
+
+<style scoped>
+.kpi.clickable { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.kpi.clickable:hover { border-color: #b5cef2; }
+.kpi.clickable.active { border-color: var(--brand); box-shadow: 0 0 0 2px rgba(27, 101, 212, .12); }
+.pane-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 12px 16px; border-bottom: 1px solid var(--line-soft);
+}
+.pane-title { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14.5px; }
+</style>

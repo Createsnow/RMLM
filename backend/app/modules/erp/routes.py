@@ -1,12 +1,13 @@
 """ERP 单据镜像、金蝶同步与开单绑定路由。"""
 import calendar
 from datetime import date
+import io
 import re
 
 from fastapi import APIRouter, Body, Depends, File, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import and_, func, not_, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
@@ -48,24 +49,56 @@ class ErpStatusIn(BaseModel):
     erp_cancel_status: str = "A"
 
 
+@router.get("/erp/docs/summary")
+async def docs_summary(
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
+        require_perm(user, "erp:view")
+    docs = list((await db.scalars(select(ErpDoc))).all())
+    issue = sum(1 for d in docs if d.doc_type in ("LL", "AB"))
+    ret = sum(1 for d in docs if d.doc_type in ("TL", "BF"))
+    adjust = sum(1 for d in docs if d.doc_type == "TZ")
+    pending_receive = sum(1 for d in docs if d.doc_type in ("TL", "BF") and d.erp_approved and not d.received)
+    received_docs = sum(1 for d in docs if d.doc_type in ("TL", "BF") and d.received)
+    pending_tz = sum(1 for d in docs if d.doc_type == "TZ" and not d.finance_approved)
+    return {
+        "issue": issue,
+        "return": ret,
+        "adjust": adjust,
+        "total": len(docs),
+        "pending_receive": pending_receive,
+        "received_docs": received_docs,
+        "pending_tz": pending_tz,
+    }
+
+
 @router.get("/erp/docs")
-def list_docs(
+async def list_docs(
     doc_type: str = "",
+    doc_types: str = "",
     q: str = "",
     erp_doc_status: str = "",
     posted: str = "",
     erp_approved: str = "",
+    received: str = "",
+    finance_approved: str = "",
     exclude_tz: bool = False,
     period: str = "",
     unbound_only: bool = False,
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    if not (has_perm(user, "erp:view") or has_perm(user, "recon:view")):
+    if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
     stmt = select(ErpDoc).order_by(ErpDoc.id.desc())
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
+    elif doc_types:
+        types = [t.strip().upper() for t in doc_types.split(",") if t.strip()]
+        if types:
+            stmt = stmt.where(ErpDoc.doc_type.in_(types))
     if exclude_tz:
         stmt = stmt.where(ErpDoc.doc_type != "TZ")
     if erp_doc_status:
@@ -74,6 +107,14 @@ def list_docs(
         stmt = stmt.where(ErpDoc.posted.is_(True))
     elif posted in ("0", "false", "False"):
         stmt = stmt.where(ErpDoc.posted.is_(False))
+    if received in ("1", "true", "True"):
+        stmt = stmt.where(ErpDoc.received.is_(True))
+    elif received in ("0", "false", "False"):
+        stmt = stmt.where(ErpDoc.received.is_(False))
+    if finance_approved in ("1", "true", "True"):
+        stmt = stmt.where(ErpDoc.finance_approved.is_(True))
+    elif finance_approved in ("0", "false", "False"):
+        stmt = stmt.where(ErpDoc.finance_approved.is_(False))
     if erp_approved in ("1", "true", "True", "0", "false", "False"):
         approved_expr = and_(
             ErpDoc.erp_doc_status == "C",
@@ -96,37 +137,40 @@ def list_docs(
     if q:
         stmt = stmt.where(or_(ErpDoc.no.like(f"%{q}%"), ErpDoc.remark.like(f"%{q}%")))
     stmt = stmt.limit(300)
-    docs = list(db.scalars(stmt))
-    poster_ids = {d.posted_by for d in docs if d.posted_by}
+    docs = list((await db.scalars(stmt)).all())
+    uid_set = {uid for d in docs for uid in (d.posted_by, d.received_by, d.finance_by) if uid}
     user_names = (
-        dict(db.execute(select(User.id, User.name).where(User.id.in_(poster_ids))).all())
-        if poster_ids else {}
+        dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
+        if uid_set else {}
     )
     doc_nos = [d.no for d in docs]
     open_diffs_by_doc = (
         dict(
-            db.execute(
-                select(ReconDiff.erp_doc_no, func.count())
-                .where(ReconDiff.erp_doc_no.in_(doc_nos), ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
-                .group_by(ReconDiff.erp_doc_no)
+            (
+                await db.execute(
+                    select(ReconDiff.erp_doc_no, func.count())
+                    .where(ReconDiff.erp_doc_no.in_(doc_nos), ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
+                    .group_by(ReconDiff.erp_doc_no)
+                )
             ).all()
         )
         if doc_nos else {}
     )
-    return [erp_doc_out(db, d, user_names=user_names, open_diffs_by_doc=open_diffs_by_doc) for d in docs]
+    return [await erp_doc_out(db, d, user_names=user_names, open_diffs_by_doc=open_diffs_by_doc) for d in docs]
 
 
 @router.post("/erp/docs")
-def create_doc(body: ErpDocIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    doc = erpsvc.save_doc(db, user, body.model_dump())
-    recon_api.run(db)
-    return erp_doc_out(db, doc)
+async def create_doc(body: ErpDocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    doc = await erpsvc.save_doc(db, user, body.model_dump())
+    await recon_api.run(db)
+    return await erp_doc_out(db, doc)
 
 
 @router.post("/erp/docs/import")
-def import_docs(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
-    n = erpsvc.import_docs_xlsx(db, user, file.file)
-    recon_api.run(db)
+async def import_docs(file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    raw = await file.read()
+    n = await erpsvc.import_docs_xlsx(db, user, io.BytesIO(raw))
+    await recon_api.run(db)
     return {"count": n}
 
 
@@ -136,41 +180,41 @@ class BatchPostedIn(BaseModel):
 
 
 @router.post("/erp/docs/posted-batch")
-def set_posted_batch(body: BatchPostedIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    docs = erpsvc.set_posted_batch(db, user, body.doc_ids, body.posted)
-    recon_api.run(db)
-    return {"count": len(docs), "docs": [erp_doc_out(db, d) for d in docs]}
+async def set_posted_batch(body: BatchPostedIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    docs = await erpsvc.set_posted_batch(db, user, body.doc_ids, body.posted)
+    await recon_api.run(db)
+    return {"count": len(docs), "docs": [await erp_doc_out(db, d) for d in docs]}
 
 
 @router.post("/erp/docs/{did}/erp-status")
-def set_erp_status(did: int, body: ErpStatusIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    doc = erpsvc.set_erp_status(db, user, get_or_404(db, ErpDoc, did, "单据"), body.erp_doc_status, body.erp_cancel_status)
-    recon_api.run(db)
-    return erp_doc_out(db, doc)
+async def set_erp_status(did: int, body: ErpStatusIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    doc = await erpsvc.set_erp_status(db, user, await get_or_404(db, ErpDoc, did, "单据"), body.erp_doc_status, body.erp_cancel_status)
+    await recon_api.run(db)
+    return await erp_doc_out(db, doc)
 
 
 @router.post("/erp/docs/{did}/posted")
-def set_posted(did: int, posted: bool, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    doc = erpsvc.set_posted(db, user, get_or_404(db, ErpDoc, did, "单据"), posted)
-    recon_api.run(db)
-    return erp_doc_out(db, doc)
+async def set_posted(did: int, posted: bool, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    doc = await erpsvc.set_posted(db, user, await get_or_404(db, ErpDoc, did, "单据"), posted)
+    await recon_api.run(db)
+    return await erp_doc_out(db, doc)
 
 
 @router.post("/erp/docs/{did}/finance-approve")
-def finance_approve(did: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    doc = erpsvc.finance_approve(db, user, get_or_404(db, ErpDoc, did, "单据"))
-    recon_api.run(db)
-    return erp_doc_out(db, doc)
+async def finance_approve(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    doc = await erpsvc.finance_approve(db, user, await get_or_404(db, ErpDoc, did, "单据"))
+    await recon_api.run(db)
+    return await erp_doc_out(db, doc)
 
 
 @router.post("/erp/docs/{did}/receive")
-def receive(did: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return erp_doc_out(db, erpsvc.warehouse_receive(db, user, get_or_404(db, ErpDoc, did, "单据")))
+async def receive(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    return await erp_doc_out(db, await erpsvc.warehouse_receive(db, user, await get_or_404(db, ErpDoc, did, "单据")))
 
 
 @router.get("/erp/docs/sync/status")
-def erp_doc_sync_status(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return doc_sync.status(db)
+async def erp_doc_sync_status(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    return await doc_sync.status(db)
 
 
 class DocAutoSyncIn(BaseModel):
@@ -179,22 +223,22 @@ class DocAutoSyncIn(BaseModel):
 
 
 @router.put("/erp/docs/sync/settings")
-def erp_doc_sync_settings(body: DocAutoSyncIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def erp_doc_sync_settings(body: DocAutoSyncIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:sync_settings")
-    doc_sync.save_auto_settings(db, user.id, body.enabled, body.interval)
-    return doc_sync.status(db)
+    await doc_sync.save_auto_settings(db, user.id, body.enabled, body.interval)
+    return await doc_sync.status(db)
 
 
 @router.post("/erp/docs/sync")
-def erp_doc_sync(full: bool = False, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def erp_doc_sync(full: bool = False, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "erp:manage")
     try:
-        out = doc_sync.sync_docs(db, full=full)
+        out = await doc_sync.sync_docs(db, full=full)
     except NotImplementedError as e:
         raise BizError(str(e))
     except K3Error as e:
         raise BizError(str(e), 502)
-    recon_api.run(db)
+    await recon_api.run(db)
     return out
 
 
@@ -204,22 +248,22 @@ class FetchDocIn(BaseModel):
 
 
 @router.post("/erp/docs/fetch")
-def erp_doc_fetch(body: FetchDocIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def erp_doc_fetch(body: FetchDocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "erp:manage")
     if not settings.k3_enabled:
         raise BizError("未配置金蝶接口，请在「ERP 单据」手工录入或导入")
     try:
-        doc = doc_sync.fetch_one(db, body.no, body.doc_type)
+        doc = await doc_sync.fetch_one(db, body.no, body.doc_type)
     except K3Error as e:
         raise BizError(str(e), 502)
-    db.flush()
-    return erp_doc_out(db, doc)
+    await db.flush()
+    return await erp_doc_out(db, doc)
 
 
 @router.get("/erp/suggestions")
-def suggestions(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def suggestions(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "issue:view")
-    return erpsvc.suggestions(db)
+    return await erpsvc.suggestions(db)
 
 
 class BindIn(BaseModel):
@@ -232,18 +276,18 @@ class BindBatchIn(BaseModel):
 
 
 @router.post("/erp/bind")
-def bind(body: BindIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    line = erpsvc.bind(db, user, body.req_item_id, body.erp_line_id)
-    recon_api.run(db)
-    return ledger_api.line_out(db, line, user)
+async def bind(body: BindIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    line = await erpsvc.bind(db, user, body.req_item_id, body.erp_line_id)
+    await recon_api.run(db)
+    return await ledger_api.line_out(db, line, user)
 
 
 @router.post("/erp/bind-batch")
-def bind_batch(body: BindBatchIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def bind_batch(body: BindBatchIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     pairs = [(x.req_item_id, x.erp_line_id) for x in body.items]
-    lines = erpsvc.bind_batch(db, user, pairs)
-    recon_api.run(db)
-    return {"count": len(lines), "lines": [ledger_api.line_out(db, l, user) for l in lines]}
+    lines = await erpsvc.bind_batch(db, user, pairs)
+    await recon_api.run(db)
+    return {"count": len(lines), "lines": [await ledger_api.line_out(db, l, user) for l in lines]}
 
 
 class UnbindIn(BaseModel):
@@ -256,19 +300,19 @@ class UnbindBatchIn(BaseModel):
 
 
 @router.post("/erp/unbind/{lid}")
-def unbind(
+async def unbind(
     lid: int,
     body: UnbindIn | None = Body(default=None),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    res = erpsvc.unbind(db, user, lid, body.reason if body else "")
-    recon_api.run(db)
+    res = await erpsvc.unbind(db, user, lid, body.reason if body else "")
+    await recon_api.run(db)
     return res
 
 
 @router.post("/erp/unbind-batch")
-def unbind_batch(body: UnbindBatchIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    items = erpsvc.unbind_batch(db, user, body.line_ids, body.reason)
-    recon_api.run(db)
+async def unbind_batch(body: UnbindBatchIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    items = await erpsvc.unbind_batch(db, user, body.line_ids, body.reason)
+    await recon_api.run(db)
     return {"ok": True, "count": len(items), "items": items}

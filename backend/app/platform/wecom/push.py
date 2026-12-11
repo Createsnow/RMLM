@@ -14,13 +14,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
-import threading
 from collections.abc import Callable
 
-from sqlalchemy import event, select
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
 from ...core.config import settings
@@ -128,7 +128,7 @@ def todo_content_of(t: Todo, *, title_override: str | None = None) -> str:
     return f"{head}（请在「研发物料管家」处理）"
 
 
-def partition_todo_drafts(db: Session, todos: list[Todo]) -> tuple[list[dict], list[int]]:
+async def partition_todo_drafts(db: AsyncSession, todos: list[Todo]) -> tuple[list[dict], list[int]]:
     """把一组未完成且未同步的非通知待办，按同一业务事项聚合为 ww.createTodo 预填草稿。
 
     企微官方限制单条原生待办最多 20 位参与人：
@@ -139,7 +139,7 @@ def partition_todo_drafts(db: Session, todos: list[Todo]) -> tuple[list[dict], l
     for t in todos:
         if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
             continue
-        u = db.get(User, t.user_id)
+        u = await db.get(User, t.user_id)
         if not u or not u.active or not u.wecom_userid:
             continue
         key = (t.kind, t.ref_type, t.ref_id, t.level)
@@ -189,15 +189,15 @@ def partition_todo_drafts(db: Session, todos: list[Todo]) -> tuple[list[dict], l
     return drafts, overflow_todo_ids
 
 
-def build_todo_drafts(db: Session, todos: list[Todo]) -> list[dict]:
+async def build_todo_drafts(db: AsyncSession, todos: list[Todo]) -> list[dict]:
     """把一组未完成且未同步的非通知待办，按同一业务事项聚合为 ww.createTodo 预填草稿（单事项超过 20 人自动跳过）。"""
-    drafts, _ = partition_todo_drafts(db, todos)
+    drafts, _ = await partition_todo_drafts(db, todos)
     return drafts
 
 
-def _queue_card_push(db: Session, t: Todo, queue: list[int], *, after_native_bind: bool = False) -> bool:
+async def _queue_card_push(db: AsyncSession, t: Todo, queue: list[int], *, after_native_bind: bool = False) -> bool:
     """将单条待办按统一消息卡策略排入推送队列（返回是否排入即时发送队列）。"""
-    act = policy.todo_card_action(db, t, after_native_bind=after_native_bind)
+    act = await policy.todo_card_action(db, t, after_native_bind=after_native_bind)
     if act == "SEND":
         t.push_state = "PENDING"
         queue.append(t.id)
@@ -207,7 +207,7 @@ def _queue_card_push(db: Session, t: Todo, queue: list[int], *, after_native_bin
     return False
 
 
-def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
+async def bind_wecom_todo(db: AsyncSession, todos: list[Todo], wecom_todo_id: str) -> dict:
     """将前端 ww.createTodo 返回的 todoId 绑定到站内待办；
     - 仍为 OPEN 时：同时补发可点击直达系统页面的应用消息卡片（已发过的不重复发）；
     - 若绑定时站内已关闭：立刻排入销项，不补发卡片。
@@ -229,17 +229,17 @@ def bind_wecom_todo(db: Session, todos: list[Todo], wecom_todo_id: str) -> dict:
         if t.state == "OPEN":
             t.wecom_todo_state = "OPEN"
             if settings.wecom_enabled and t.push_state is None:
-                if _queue_card_push(db, t, push_queue, after_native_bind=True):
+                if await _queue_card_push(db, t, push_queue, after_native_bind=True):
                     pushed += 1
         else:
             t.wecom_todo_state = "CLOSING"
             db.info.setdefault("wecom_todo_close", []).append(t.id)
         bound += 1
-    db.flush()
+    await db.flush()
     return {"ok": True, "bound": bound, "wecom_todo_id": wid, "pushed": pushed}
 
 
-def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
+async def fallback_push_todos(db: AsyncSession, todos: list[Todo]) -> dict:
     """企微内唤起 ww.createTodo 取消或失败时，兜底改发企微自建应用提醒卡片（已绑定或已发过的不重复发）。"""
     queued = 0
     if not settings.wecom_enabled:
@@ -248,13 +248,13 @@ def fallback_push_todos(db: Session, todos: list[Todo]) -> dict:
     for t in todos:
         if t.is_notice or t.state != "OPEN" or t.wecom_todo_id or t.push_state is not None:
             continue
-        if _queue_card_push(db, t, queue):
+        if await _queue_card_push(db, t, queue):
             queued += 1
-    db.flush()
+    await db.flush()
     return {"ok": True, "queued": queued}
 
 
-def mark_pending(db: Session, t: Todo) -> None:
+async def mark_pending(db: AsyncSession, t: Todo) -> None:
     """待办创建钩子：
     - 纯通知类（is_notice=True）、普通浏览器/后台定时任务，或策略关闭了「企微原生待办自动弹窗」（默认关闭）：
       直接按统一策略排入企微自建应用消息卡片推送队列（后台静默推送，零弹窗）；
@@ -263,27 +263,29 @@ def mark_pending(db: Session, t: Todo) -> None:
     """
     if not settings.wecom_enabled:
         return
-    if t.is_notice or not is_wecom_request() or not policy.auto_native_todo_popup_enabled(db):
-        _queue_card_push(db, t, db.info.setdefault("wecom_push", []))
+    if t.is_notice or not is_wecom_request() or not await policy.auto_native_todo_popup_enabled(db):
+        await _queue_card_push(db, t, db.info.setdefault("wecom_push", []))
         return
-    u = db.get(User, t.user_id)
+    u = await db.get(User, t.user_id)
     if u is None or not u.wecom_userid or not u.active:
         return
     db.info.setdefault("wecom_todo_created", []).append(t.id)
 
 
-def mark_todo_closing(db: Session, todo_ids: list[int]) -> None:
+async def mark_todo_closing(db: AsyncSession, todo_ids: list[int]) -> None:
     """待办关闭钩子：已绑定企微原生待办的记录排入销项队列，事务提交后调用 todo/update 标记完成。"""
     if not settings.wecom_enabled or not todo_ids:
         return
     rows = list(
-        db.scalars(
-            select(Todo).where(
-                Todo.id.in_(todo_ids),
-                Todo.wecom_todo_id.is_not(None),
-                Todo.wecom_todo_state == "OPEN",
+        (
+            await db.scalars(
+                select(Todo).where(
+                    Todo.id.in_(todo_ids),
+                    Todo.wecom_todo_id.is_not(None),
+                    Todo.wecom_todo_state == "OPEN",
+                )
             )
-        )
+        ).all()
     )
     if not rows:
         return
@@ -291,11 +293,11 @@ def mark_todo_closing(db: Session, todo_ids: list[int]) -> None:
     for t in rows:
         t.wecom_todo_state = "CLOSING"
         queue.append(t.id)
-    db.flush()
+    await db.flush()
 
 
-def push_pending(
-    db: Session,
+async def push_pending(
+    db: AsyncSession,
     ids: list[int] | None = None,
     client: WeComClient | None = None,
     *,
@@ -310,7 +312,7 @@ def push_pending(
     )
     if ids:
         stmt = stmt.where(Todo.id.in_(ids))
-    todos = list(db.scalars(stmt))
+    todos = list((await db.scalars(stmt)).all())
     stats = {"sent": 0, "failed": 0}
     if not todos:
         return stats
@@ -329,7 +331,7 @@ def push_pending(
             buckets["direct"].append(t)
 
     if buckets["direct"]:
-        pol = policy.get_policy(db)
+        pol = await policy.get_policy(db)
         own = client is None
         cli = client or client_factory()
         try:
@@ -337,16 +339,16 @@ def push_pending(
                 if not t.is_notice and t.state != "OPEN":
                     t.push_state = None
                     continue
-                if policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
+                if await policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
                     t.push_state = None
                     continue
-                u = db.get(User, t.user_id)
+                u = await db.get(User, t.user_id)
                 if not u or not u.active or not u.wecom_userid:
                     t.push_state = None
                     continue
                 title, desc = card_of(t)
                 try:
-                    cli.send_card([u.wecom_userid], title, desc, link_of(t))
+                    await cli.send_card([u.wecom_userid], title, desc, link_of(t))
                     t.push_state = "SENT"
                     stats["sent"] += 1
                 except WeComError as e:
@@ -357,22 +359,22 @@ def push_pending(
                     log.warning("push notice todo %s failed: %s", t.id, e)
         finally:
             if own:
-                cli.close()
+                await cli.close()
     if buckets["recon"]:
-        r_stats = recon_card.send_realtime_todos(db, buckets["recon"], client=client, client_factory=client_factory)
+        r_stats = await recon_card.send_realtime_todos(db, buckets["recon"], client=client, client_factory=client_factory)
         stats["sent"] += r_stats["sent"]
         stats["failed"] += r_stats["failed"]
     for ch in ("erp_alerts", "ledger_alerts", "ops_alerts"):
         if buckets[ch]:
-            m_stats = policy.send_managed_realtime_todos(db, ch, buckets[ch], client=client, client_factory=client_factory)
+            m_stats = await policy.send_managed_realtime_todos(db, ch, buckets[ch], client=client, client_factory=client_factory)
             stats["sent"] += m_stats["sent"]
             stats["failed"] += m_stats["failed"]
-    db.flush()
+    await db.flush()
     return stats
 
 
-def close_pending_todos(
-    db: Session,
+async def close_pending_todos(
+    db: AsyncSession,
     ids: list[int] | None = None,
     client: WeComClient | None = None,
     *,
@@ -387,7 +389,7 @@ def close_pending_todos(
     )
     if ids:
         stmt = stmt.where(Todo.id.in_(ids))
-    todos = list(db.scalars(stmt))
+    todos = list((await db.scalars(stmt)).all())
     stats = {"closed": 0, "failed": 0}
     if not todos:
         return stats
@@ -401,24 +403,24 @@ def close_pending_todos(
     client = client or client_factory()
     try:
         for wid, group in by_wid.items():
-            still_open = db.scalar(
+            still_open = await db.scalar(
                 select(Todo.id)
                 .where(Todo.wecom_todo_id == wid, Todo.state == "OPEN")
                 .limit(1)
             )
             try:
                 if still_open is None:
-                    client.update_todo(wid, status=0)
+                    await client.update_todo(wid, status=0)
                 else:
                     attendees = []
                     seen_uids: set[str] = set()
                     for t in group:
-                        u = db.get(User, t.user_id)
+                        u = await db.get(User, t.user_id)
                         if u and u.wecom_userid and u.wecom_userid not in seen_uids:
                             seen_uids.add(u.wecom_userid)
                             attendees.append({"userid": u.wecom_userid, "status": 0})
                     if attendees:
-                        client.update_todo(wid, attendees=attendees)
+                        await client.update_todo(wid, attendees=attendees)
                 for t in group:
                     t.wecom_todo_state = "CLOSED"
                 stats["closed"] += 1
@@ -431,12 +433,12 @@ def close_pending_todos(
                 log.warning("close wecom todo %s failed: %s", wid, e)
     finally:
         if own:
-            client.close()
-    db.flush()
+            await client.close()
+    await db.flush()
     return stats
 
 
-def _prepare_request_todos(session: Session) -> None:
+async def _prepare_request_todos(session: AsyncSession) -> None:
     """事务提交前分流企微客户端内产生的新待办：
     同一业务事项去重参与人超过企微原生待办上限（20 人）时，自动降级为服务端应用消息卡片推送，
     避免前端连续弹出多个阻塞式 ww.createTodo 面板或因截断漏推。
@@ -445,7 +447,7 @@ def _prepare_request_todos(session: Session) -> None:
     if not raw_ids or not settings.wecom_enabled:
         return
     ids = list(dict.fromkeys(raw_ids))
-    rows = list(session.scalars(select(Todo).where(Todo.id.in_(ids)).order_by(Todo.id)))
+    rows = list((await session.scalars(select(Todo).where(Todo.id.in_(ids)).order_by(Todo.id))).all())
     if not rows:
         session.info["wecom_todo_created"] = []
         return
@@ -454,7 +456,7 @@ def _prepare_request_todos(session: Session) -> None:
     for t in rows:
         if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
             continue
-        u = session.get(User, t.user_id)
+        u = await session.get(User, t.user_id)
         if not u or not u.active or not u.wecom_userid:
             continue
         key = (t.kind, t.ref_type, t.ref_id, t.level)
@@ -473,8 +475,8 @@ def _prepare_request_todos(session: Session) -> None:
         push_queue = session.info.setdefault("wecom_push", [])
         for t in downgraded:
             if t.push_state is None:
-                _queue_card_push(session, t, push_queue)
-        session.flush()
+                await _queue_card_push(session, t, push_queue)
+        await session.flush()
         log.info(
             "wecom native todo downgraded %d todos (>%d attendees) to app message card",
             len(downgraded),
@@ -483,7 +485,7 @@ def _prepare_request_todos(session: Session) -> None:
     session.info["wecom_todo_created"] = keep_ids
 
 
-def _collect_request_todos(session: Session) -> None:
+def _collect_request_todos(session: AsyncSession) -> None:
     ids = session.info.pop("wecom_todo_created", None)
     if not ids or not settings.wecom_enabled:
         return
@@ -492,34 +494,43 @@ def _collect_request_todos(session: Session) -> None:
         bucket.extend(ids)
 
 
-def _drop_request_todos(session: Session) -> None:
+def _drop_request_todos(session: AsyncSession) -> None:
     session.info.pop("wecom_todo_created", None)
 
 
-def _push_after_commit(session: Session) -> None:
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _push_after_commit(session: AsyncSession) -> None:
     push_ids = session.info.pop("wecom_push", None)
     close_ids = session.info.pop("wecom_todo_close", None)
     if (not push_ids and not close_ids) or not settings.wecom_enabled:
         return
 
-    def run() -> None:
+    async def run() -> None:
         from ...db import SessionLocal
 
-        with SessionLocal() as db:
+        async with SessionLocal() as db:
             try:
                 if push_ids:
-                    push_pending(db, push_ids)
+                    await push_pending(db, push_ids)
                 if close_ids:
-                    close_pending_todos(db, close_ids)
-                db.commit()
+                    await close_pending_todos(db, close_ids)
+                await db.commit()
             except Exception:  # noqa: BLE001  推送/销项失败留给定时任务补发
-                db.rollback()
+                await db.rollback()
                 log.exception("wecom async sync failed")
 
-    threading.Thread(target=run, daemon=True, name="wecom-push").start()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(run(), name="wecom-push")
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
-def _drop_on_rollback(session: Session) -> None:
+def _drop_on_rollback(session: AsyncSession) -> None:
     session.info.pop("wecom_push", None)
     session.info.pop("wecom_todo_close", None)
     session.info.pop("wecom_todo_created", None)
@@ -530,35 +541,39 @@ _installed = False
 
 
 def install_request_todo_hook() -> None:
-    """安装同步轻量的提交钩子：将本次请求已提交的非通知待办 ID 收集到请求上下文（不启后台线程）。"""
+    """安装异步会话提交钩子：将本次请求已提交的非通知待办 ID 收集到请求上下文。"""
     global _req_hook_installed
     register_todo_hook(mark_pending)
     register_todo_closed_hook(mark_todo_closing)
     if _req_hook_installed:
         return
-    from ...db import SessionLocal
+    from ...db import register_session_hooks
 
-    event.listen(SessionLocal, "before_commit", _prepare_request_todos)
-    event.listen(SessionLocal, "after_commit", _collect_request_todos)
-    event.listen(SessionLocal, "after_soft_rollback", lambda s, _t: _drop_request_todos(s))
+    register_session_hooks(
+        before_commit=_prepare_request_todos,
+        after_commit=_collect_request_todos,
+        after_rollback=_drop_request_todos,
+    )
     _req_hook_installed = True
 
 
 def install_push_hook() -> None:
-    """应用启动时调用：事务提交后再异步推送通知消息与同步销项企微原生待办。"""
+    """应用启动时调用：事务提交后在事件循环上异步推送通知消息与同步销项企微原生待办。"""
     global _installed
     install_request_todo_hook()
     if _installed:
         return
-    from ...db import SessionLocal
+    from ...db import register_session_hooks
 
-    event.listen(SessionLocal, "after_commit", _push_after_commit)
-    event.listen(SessionLocal, "after_soft_rollback", lambda s, _t: _drop_on_rollback(s))
+    register_session_hooks(
+        after_commit=_push_after_commit,
+        after_rollback=_drop_on_rollback,
+    )
     _installed = True
 
 
-def retry_pending(
-    db: Session,
+async def retry_pending(
+    db: AsyncSession,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict | None:
@@ -566,9 +581,9 @@ def retry_pending(
     if not settings.wecom_enabled:
         return None
     try:
-        policy.clear_suppressed_queue(db)
-        push_stats = push_pending(db, client_factory=client_factory)
-        close_stats = close_pending_todos(db, client_factory=client_factory)
+        await policy.clear_suppressed_queue(db)
+        push_stats = await push_pending(db, client_factory=client_factory)
+        close_stats = await close_pending_todos(db, client_factory=client_factory)
         return {
             "sent": push_stats["sent"],
             "failed": push_stats["failed"],

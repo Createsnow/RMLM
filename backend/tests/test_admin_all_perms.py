@@ -1,4 +1,5 @@
 """系统管理员（ADMIN）具备所有业务与管理功能权限；其他角色原有权限与限制保持不变。"""
+import asyncio
 from datetime import datetime, timedelta
 
 from sqlalchemy import select, text
@@ -14,18 +15,22 @@ from .helpers import erp_doc, issue, make_req
 
 def test_admin_single_account_full_workflow(api):
     """仅有一个系统管理员账号时，单账号也可走通申请→自审→开单绑定→签收→耗用/退库/报废→冲销自复核→对账认领/调整/关闭→关账→字典变更自批准。"""
-    with dbmod.SessionLocal() as db:
-        db.execute(text("DELETE FROM users"))
-        db.add(User(username="solo_admin", name="系统管理员", roles="ADMIN,USER",
-                    password_hash=hash_password(PW)))
-        p = Project(code="PDJ-SOLO", name="单账号测试项目")
-        m = Material(code="M-SOLO", name="单账号测试料", spec="1m", unit="米", unit_price=10)
-        db.add_all([p, m])
-        db.flush()
-        pid, mid = p.id, m.id
-        from app.db.models import Location
-        db.add(Location(code="BOX-SOLO", name="报废箱", kind="SCRAP_BOX"))
-        db.commit()
+    async def _seed_solo():
+        async with dbmod.SessionLocal() as db:
+            await db.execute(text("DELETE FROM users"))
+            db.add(User(username="solo_admin", name="系统管理员", roles="ADMIN,USER",
+                        password_hash=hash_password(PW)))
+            p = Project(code="PDJ-SOLO", name="单账号测试项目")
+            m = Material(code="M-SOLO", name="单账号测试料", spec="1m", unit="米", unit_price=10)
+            db.add_all([p, m])
+            await db.flush()
+            p_id, m_id = p.id, m.id
+            from app.db.models import Location
+            db.add(Location(code="BOX-SOLO", name="报废箱", kind="SCRAP_BOX"))
+            await db.commit()
+            return p_id, m_id
+
+    pid, mid = asyncio.run(_seed_solo())
 
     # 1. 提交申请（无其他上级/VP 时自动回退本人）并在「待我审核」中自审
     req = api.ok(api.post("solo_admin", "/api/requisitions", {
@@ -194,9 +199,14 @@ def test_admin_org_and_proxy_operations_across_users(org, ref):
     team = org.ok(org.get("admin", "/api/org/team"))
     sub_ids = {u["id"] for u in team["subordinates"]}
     assert {ref.user("a1"), ref.user("b1"), ref.user("keeper")} <= sub_ids
-    with dbmod.SessionLocal() as db:
-        db.get(User, ref.user("a1")).frozen = True
-        db.commit()
+    a1_uid = ref.user("a1")
+
+    async def _freeze_a1():
+        async with dbmod.SessionLocal() as db:
+            (await db.get(User, a1_uid)).frozen = True
+            await db.commit()
+
+    asyncio.run(_freeze_a1())
     assert org.post("lead_b", f"/api/users/{ref.user('a1')}/unfreeze").status_code == 403
     unfrozen = org.ok(org.post("admin", f"/api/users/{ref.user('a1')}/unfreeze"))
     assert unfrozen["frozen"] is False
@@ -303,18 +313,25 @@ def test_admin_modify_disable_delete_other_accounts(org, ref):
     org.ok(org.post("lead_b", "/api/delegates", {
         "agent_id": ref.user("head"), "start_at": "2026-11-01T00:00:00", "end_at": "2026-11-10T00:00:00",
     }))
-    with dbmod.SessionLocal() as db:
-        add_todo(db, lead_b_id, "NOTICE", "测试通知", notice=True)
-        add_todo(db, admin_id, "OFFBOARD", "关于该用户的待办", "user", lead_b_id)
-        db.commit()
+    async def _add_todos_lead_b():
+        async with dbmod.SessionLocal() as db:
+            await add_todo(db, lead_b_id, "NOTICE", "测试通知", notice=True)
+            await add_todo(db, admin_id, "OFFBOARD", "关于该用户的待办", "user", lead_b_id)
+            await db.commit()
+
+    asyncio.run(_add_todos_lead_b())
     assert org.ok(org.c.delete(f"/api/users/{lead_b_id}", headers=org._h("admin"))) == {"ok": True}
     assert org.c.get("/api/auth/me", headers={"Authorization": f"Bearer {lead_b_tok}"}).status_code == 401
-    with dbmod.SessionLocal() as db:
-        assert db.get(User, lead_b_id) is None
-        assert db.get(User, b1_id).manager_id is None
-        assert db.scalar(select(Todo.id).where(Todo.user_id == lead_b_id)) is None
-        assert db.scalar(select(Todo.id).where(Todo.ref_type == "user", Todo.ref_id == lead_b_id)) is None
-        assert db.scalar(select(Delegate.id).where(Delegate.principal_id == lead_b_id)) is None
+
+    async def _check_deleted_lead_b():
+        async with dbmod.SessionLocal() as db:
+            assert await db.get(User, lead_b_id) is None
+            assert (await db.get(User, b1_id)).manager_id is None
+            assert await db.scalar(select(Todo.id).where(Todo.user_id == lead_b_id)) is None
+            assert await db.scalar(select(Todo.id).where(Todo.ref_type == "user", Todo.ref_id == lead_b_id)) is None
+            assert await db.scalar(select(Delegate.id).where(Delegate.principal_id == lead_b_id)) is None
+
+    asyncio.run(_check_deleted_lead_b())
 
     # 可删除其他管理员账号，删除不存在账号返回 404
     assert org.ok(org.c.delete(f"/api/users/{admin2_id}", headers=org._h("admin"))) == {"ok": True}
@@ -322,48 +339,49 @@ def test_admin_modify_disable_delete_other_accounts(org, ref):
 
 
 def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, ref):
-    """系统管理员可绕过领料专员接单锁，直接修改、删除及批量删除未开单申请，并通知原接单专员；普通用户仍受接单锁拦截。"""
+    """通过首个审核节点后，全员（含系统管理员）禁止直接修改、撤回或删除；管理员可代释放接单或退单打回后再修改重提。"""
     req = make_req(org, ref, who="a1")
     rid = req["id"]
     org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
 
-    # 普通申请人被接单锁拦截，系统管理员可直接编辑/删除
-    a1_view = org.ok(org.get("a1", f"/api/requisitions/{rid}"))
-    assert a1_view["can_edit"] is False and a1_view["can_delete"] is False
-    admin_view = org.ok(org.get("admin", f"/api/requisitions/{rid}"))
-    assert admin_view["can_edit"] is True and admin_view["can_delete"] is True
+    # 已通过首个审核节点：普通申请人与系统管理员均不可直接编辑/删除/撤回
+    for who in ("a1", "admin"):
+        v = org.ok(org.get(who, f"/api/requisitions/{rid}"))
+        assert v["passed_first_node"] is True
+        assert v["can_edit"] is False and v["can_delete"] is False and v["can_cancel"] is False
 
     edit_body = {
         "project_id": ref.project("PDJ001"),
         "reason_code": "R02",
-        "remark": "管理员直接修正已接单申请",
+        "remark": "退单后管理员修正并重提",
         "expected_return": (clock.today() + timedelta(days=20)).isoformat(),
         "items": [{"material_id": ref.material("M-CABLE"), "qty": 6}],
     }
     assert org.put("a1", f"/api/requisitions/{rid}", edit_body).status_code == 400
+    assert org.put("admin", f"/api/requisitions/{rid}", edit_body).status_code == 400
+    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin")).status_code == 400
+    assert org.post("admin", f"/api/requisitions/{rid}/cancel").status_code == 400
+
+    # 系统管理员可释放他人接单锁并执行退单打回，打回后可代修改重提（仍禁止删除/撤回）
+    released = org.ok(org.post("admin", f"/api/requisitions/{rid}/issue-release"))
+    assert released["issue_claimed_by"] is None
+    ret = org.ok(org.post("admin", f"/api/requisitions/{rid}/return", {"reason": "管理员退单修正"}))
+    assert ret["status"] == "RETURNED" and ret["can_edit"] is True and ret["can_delete"] is False
     updated = org.ok(org.put("admin", f"/api/requisitions/{rid}", edit_body))
-    assert updated["status"] == "PENDING" and updated["issue_claimed_by"] is None
-    keeper_notices = [t["title"] for t in org.ok(org.get("keeper", "/api/todos")) if t["is_notice"]]
-    assert any(req["no"] in title and "接单" in title for title in keeper_notices)
+    assert updated["status"] == "PENDING" and updated["passed_first_node"] is True
+    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin")).status_code == 400
+    assert org.post("admin", f"/api/requisitions/{rid}/cancel").status_code == 400
 
-    # 重新审批并接单后，管理员可直接单个删除并通知原接单专员
-    org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
-    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
-    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("a1")).status_code == 400
-    assert org.ok(org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin"))) == {"ok": True}
-    assert org.get("admin", f"/api/requisitions/{rid}").status_code == 404
-    keeper_notices_after = [t["title"] for t in org.ok(org.get("keeper", "/api/todos")) if t["is_notice"]]
-    assert any(req["no"] in title and "已删除" in title for title in keeper_notices_after)
-
-    # 批量删除：普通用户跳过接单中的申请，系统管理员可直接批量删除
+    # 批量删除：已通过审核节点的申请对普通用户与管理员均自动跳过；未过审的待审核申请管理员仍可批量删除
     req2 = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": True}))
-    org.ok(org.post("keeper", f"/api/requisitions/{req2['id']}/issue-claim"))
+    req_pen = make_req(org, ref, who="a1")
     r_a1_batch = org.ok(org.post("a1", "/api/requisitions/batch-delete", {"ids": [req2["id"]]}))
     assert r_a1_batch["deleted"] == 0 and len(r_a1_batch["skipped"]) == 1
-    r_adm_batch = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [req2["id"]]}))
-    assert r_adm_batch["deleted"] == 1 and r_adm_batch["skipped"] == []
+    assert "通过审核节点" in r_a1_batch["skipped"][0]["reason"]
+    r_adm_batch = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [req2["id"], req_pen["id"]]}))
+    assert r_adm_batch["deleted"] == 1 and [s["id"] for s in r_adm_batch["skipped"]] == [req2["id"]]
 
 
 def test_admin_proxy_requisition_and_delegate_for_others(org, ref):
@@ -407,13 +425,18 @@ def test_admin_unlock_locked_line(org, ref):
         "qty": 6, "dest": "D02", "photos": [org.photo("a1")],
     }))
     # 模拟并发超扣导致巡检锁行（结存 -2）
-    with dbmod.SessionLocal() as db:
-        bad_ev = Event(
-            line_id=line["id"], code=line["code"], etype="CONSUME", qty=6, dest="D02",
-            operator_id=ref.user("a1"), holder_id=ref.user("a1"),
-        )
-        db.add(bad_ev)
-        db.commit()
+    a1_id = ref.user("a1")
+
+    async def _inject_bad_ev():
+        async with dbmod.SessionLocal() as db:
+            bad_ev = Event(
+                line_id=line["id"], code=line["code"], etype="CONSUME", qty=6, dest="D02",
+                operator_id=a1_id, holder_id=a1_id,
+            )
+            db.add(bad_ev)
+            await db.commit()
+
+    asyncio.run(_inject_bad_ev())
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
 
     a1_detail = org.ok(org.get("a1", f"/api/lines/{line['id']}"))
@@ -430,13 +453,18 @@ def test_admin_unlock_locked_line(org, ref):
 
     # 模拟异常锁定行结存已正常（例如运维修复或人工锁定），管理员填原因解锁
     line2 = issue(org, ref, who="a1", qty=10)
-    with dbmod.SessionLocal() as db:
-        ln2 = db.get(LedgerLine, line2["id"])
-        ln2.locked = True
-        ln2.lock_reason = "人工排查暂锁"
-        db.add(Todo(user_id=ref.user("admin"), kind="LOCKED_LINE", title=f"锁行：{ln2.code}",
-                    ref_type="line", ref_id=ln2.id))
-        db.commit()
+    admin_uid = ref.user("admin")
+
+    async def _manual_lock():
+        async with dbmod.SessionLocal() as db:
+            ln2 = await db.get(LedgerLine, line2["id"])
+            ln2.locked = True
+            ln2.lock_reason = "人工排查暂锁"
+            db.add(Todo(user_id=admin_uid, kind="LOCKED_LINE", title=f"锁行：{ln2.code}",
+                        ref_type="line", ref_id=ln2.id))
+            await db.commit()
+
+    asyncio.run(_manual_lock())
 
     assert org.post("admin", f"/api/lines/{line2['id']}/unlock", {"reason": "   "}).status_code == 400
     unlocked = org.ok(org.post("admin", f"/api/lines/{line2['id']}/unlock", {"reason": "已核查结存无误"}))
@@ -486,13 +514,20 @@ def test_admin_global_todos_read_and_force_close(org, ref, monkeypatch):
     monkeypatch.setattr(settings, "wecom_corp_id", "ww_test")
     monkeypatch.setattr(settings, "wecom_agent_id", 1000001)
     monkeypatch.setattr(settings, "wecom_secret", "sec_test")
-    with dbmod.SessionLocal() as db:
-        t_row = db.get(Todo, keeper_issue["id"])
-        t_row.wecom_todo_id = "wx_todo_force_close_1"
-        t_row.wecom_todo_state = "OPEN"
-        db.commit()
+    async def _mark_wx_todo():
+        async with dbmod.SessionLocal() as db:
+            t_row = await db.get(Todo, keeper_issue["id"])
+            t_row.wecom_todo_id = "wx_todo_force_close_1"
+            t_row.wecom_todo_state = "OPEN"
+            await db.commit()
+
+    asyncio.run(_mark_wx_todo())
     assert org.ok(org.post("admin", f"/api/todos/{keeper_issue['id']}/close")) == {"ok": True}
-    with dbmod.SessionLocal() as db:
-        t_row = db.get(Todo, keeper_issue["id"])
-        assert t_row.state == "DONE"
-        assert t_row.wecom_todo_state == "CLOSING"
+
+    async def _check_wx_todo():
+        async with dbmod.SessionLocal() as db:
+            t_row = await db.get(Todo, keeper_issue["id"])
+            assert t_row.state == "DONE"
+            assert t_row.wecom_todo_state == "CLOSING"
+
+    asyncio.run(_check_wx_todo())

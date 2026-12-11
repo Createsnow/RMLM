@@ -4,13 +4,13 @@ from datetime import date
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...core import clock
 from ...core.errors import BizError, forbid
 from ...db.models import Delegate, LedgerLine, Project, Requisition, Todo, User
-from ...platform.policies import admin_bypasses_sod, has_perm, is_admin, require_perm, visible_user_ids
+from ...platform.policies import admin_bypasses_sod, has_perm, require_perm, visible_user_ids
 from ...schemas import BatchIdsIn, DecideIn
 from .serializers import req_out
 from .services import requisition as reqsvc
@@ -35,30 +35,32 @@ class ReqIn(BaseModel):
     items: list[ReqItemIn] = []
 
 
-def _delegating_principals(db: Session, user: User) -> list[int]:
+async def _delegating_principals(db: AsyncSession, user: User) -> list[int]:
     t = clock.now()
     return list(
-        db.scalars(
-            select(Delegate.principal_id).where(
-                Delegate.agent_id == user.id, Delegate.start_at <= t, Delegate.end_at >= t
+        (
+            await db.scalars(
+                select(Delegate.principal_id).where(
+                    Delegate.agent_id == user.id, Delegate.start_at <= t, Delegate.end_at >= t
+                )
             )
-        )
+        ).all()
     )
 
 
 @router.post("/requisitions")
-def create_req(body: ReqIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = reqsvc.create(db, user, body.model_dump())
-    return req_out(db, r, viewer=user)
+async def create_req(body: ReqIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.create(db, user, body.model_dump())
+    return await req_out(db, r, viewer=user)
 
 
 @router.get("/requisitions")
-def list_reqs(
+async def list_reqs(
     scope: str = "mine",
     status: str = "",
     q: str = "",
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Requisition)
     if scope == "mine":
@@ -69,7 +71,7 @@ def list_reqs(
         elif has_perm(user, "req:approve"):
             stmt = stmt.where(Requisition.status == "PENDING", Requisition.user_id != user.id)
         else:
-            principals = [user.id] + _delegating_principals(db, user)
+            principals = [user.id] + await _delegating_principals(db, user)
             stmt = stmt.where(
                 Requisition.status == "PENDING",
                 or_(Requisition.approver_id.in_(principals), Requisition.escalated_to_id == user.id),
@@ -79,7 +81,7 @@ def list_reqs(
         require_perm(user, "issue:view")
         stmt = stmt.where(Requisition.status == "APPROVED")
     else:
-        ids = visible_user_ids(db, user)
+        ids = await visible_user_ids(db, user)
         if ids is not None:
             stmt = stmt.where(Requisition.user_id.in_(ids))
     if status:
@@ -98,7 +100,7 @@ def list_reqs(
             )
         )
     if scope == "issue":
-        recent = list(db.scalars(stmt.order_by(Requisition.id.desc()).limit(300)))
+        recent = list((await db.scalars(stmt.order_by(Requisition.id.desc()).limit(300))).all())
         recent_ids = {r.id for r in recent}
         open_issue_ids = select(Todo.ref_id).where(
             Todo.ref_type == "req", Todo.kind == "ISSUE", Todo.state == "OPEN", Todo.ref_id.is_not(None)
@@ -117,81 +119,81 @@ def list_reqs(
         )
         if recent_ids:
             active_stmt = active_stmt.where(Requisition.id.not_in(recent_ids))
-        extra = list(db.scalars(active_stmt.order_by(Requisition.id.desc())))
+        extra = list((await db.scalars(active_stmt.order_by(Requisition.id.desc()))).all())
         rows = sorted([*recent, *extra], key=lambda r: r.id, reverse=True)
     else:
-        rows = list(db.scalars(stmt.order_by(Requisition.id.desc()).limit(300)))
-    return [req_out(db, r, viewer=user) for r in rows]
+        rows = list((await db.scalars(stmt.order_by(Requisition.id.desc()).limit(300))).all())
+    return [await req_out(db, r, viewer=user) for r in rows]
 
 
 @router.post("/requisitions/batch-delete")
-def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     rids = list(dict.fromkeys(body.ids))
     if not rids:
         raise BizError("请先选择要删除的申请")
     deleted = 0
     skipped: list[dict] = []
     for rid in rids:
-        r = db.get(Requisition, rid)
+        r = await db.get(Requisition, rid)
         if not r:
             continue
         if not reqsvc.can_manage(user, r):
             skipped.append({"id": r.id, "no": r.no, "reason": "无权删除该申请"})
             continue
-        if reqsvc.has_lines(db, r):
+        if await reqsvc.has_lines(db, r):
             skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
             continue
-        if r.issue_claimed_by and not is_admin(user):
-            skipped.append({"id": r.id, "no": r.no, "reason": "领料专员已接单开单中"})
+        if reqsvc.passed_first_node(r):
+            skipped.append({"id": r.id, "no": r.no, "reason": "已通过审核节点，不能删除"})
             continue
-        reqsvc.delete(db, user, r)
+        await reqsvc.delete(db, user, r)
         deleted += 1
     return {"deleted": deleted, "skipped": skipped}
 
 
 @router.get("/requisitions/{rid}")
-def get_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = get_or_404(db, Requisition, rid, "申请")
-    ids = visible_user_ids(db, user)
-    if ids is not None and r.user_id not in ids and r.created_by != user.id and reqsvc.approver_capacity(db, user, r) is None:
+async def get_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await get_or_404(db, Requisition, rid, "申请")
+    ids = await visible_user_ids(db, user)
+    if ids is not None and r.user_id not in ids and r.created_by != user.id and await reqsvc.approver_capacity(db, user, r) is None:
         raise forbid()
-    return req_out(db, r, viewer=user, detail=True)
+    return await req_out(db, r, viewer=user, detail=True)
 
 
 @router.put("/requisitions/{rid}")
-def update_req(rid: int, body: ReqIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = reqsvc.update(db, user, get_or_404(db, Requisition, rid, "申请"), body.model_dump())
-    return req_out(db, r, viewer=user, detail=True)
+async def update_req(rid: int, body: ReqIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.update(db, user, await get_or_404(db, Requisition, rid, "申请"), body.model_dump())
+    return await req_out(db, r, viewer=user, detail=True)
 
 
 @router.delete("/requisitions/{rid}")
-def delete_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    reqsvc.delete(db, user, get_or_404(db, Requisition, rid, "申请"))
+async def delete_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    await reqsvc.delete(db, user, await get_or_404(db, Requisition, rid, "申请"))
     return {"ok": True}
 
 
 @router.post("/requisitions/{rid}/decide")
-def decide_req(rid: int, body: DecideIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = reqsvc.decide(db, user, get_or_404(db, Requisition, rid, "申请"), body.approve, body.note)
-    return req_out(db, r, viewer=user)
+async def decide_req(rid: int, body: DecideIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.decide(db, user, await get_or_404(db, Requisition, rid, "申请"), body.approve, body.note)
+    return await req_out(db, r, viewer=user)
 
 
 @router.post("/requisitions/{rid}/cancel")
-def cancel_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    reqsvc.cancel(db, user, get_or_404(db, Requisition, rid, "申请"))
+async def cancel_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    await reqsvc.cancel(db, user, await get_or_404(db, Requisition, rid, "申请"))
     return {"ok": True}
 
 
 @router.post("/requisitions/{rid}/issue-claim")
-def claim_issue_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = reqsvc.claim_issue(db, user, get_or_404(db, Requisition, rid, "申请"))
-    return req_out(db, r, viewer=user, detail=True)
+async def claim_issue_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.claim_issue(db, user, await get_or_404(db, Requisition, rid, "申请"))
+    return await req_out(db, r, viewer=user, detail=True)
 
 
 @router.post("/requisitions/{rid}/issue-release")
-def release_issue_req(rid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = reqsvc.release_issue(db, user, get_or_404(db, Requisition, rid, "申请"))
-    return req_out(db, r, viewer=user, detail=True)
+async def release_issue_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.release_issue(db, user, await get_or_404(db, Requisition, rid, "申请"))
+    return await req_out(db, r, viewer=user, detail=True)
 
 
 class ReturnReqIn(BaseModel):
@@ -199,6 +201,6 @@ class ReturnReqIn(BaseModel):
 
 
 @router.post("/requisitions/{rid}/return")
-def return_req(rid: int, body: ReturnReqIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    r = reqsvc.return_to_applicant(db, user, get_or_404(db, Requisition, rid, "申请"), body.reason)
-    return req_out(db, r, viewer=user, detail=True)
+async def return_req(rid: int, body: ReturnReqIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.return_to_applicant(db, user, await get_or_404(db, Requisition, rid, "申请"), body.reason)
+    return await req_out(db, r, viewer=user, detail=True)

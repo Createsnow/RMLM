@@ -1,32 +1,64 @@
 <template>
   <div>
     <div class="page-head">
-      <h2>用户管理</h2><span class="sub">按岗定责：创建账号时勾选岗位角色，支持一人多岗；直属上级由汇报关系自动具备下属审核权限</span>
-      <span class="grow" />
-      <el-checkbox v-model="inactive" @change="load">含已停用</el-checkbox>
-      <el-select v-model="roleFilter" clearable placeholder="按角色筛选" style="width: 140px" @change="clearUserSelection">
-        <el-option v-for="r in roles" :key="r.code" :value="r.code" :label="r.name" />
-      </el-select>
-      <el-input v-model="q" placeholder="姓名 / 账号 / 工号" clearable style="width: 170px" @change="load" />
-      <el-dropdown v-if="wx.configured" split-button :disabled="syncing || syncingDepts" @click="syncContacts()" @command="onWxSyncCmd">
-        {{ syncing ? '同步中…' : '同步企微通讯录' }}
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item command="scope">设置同步范围（选择部门节点）…</el-dropdown-item>
-            <el-dropdown-item command="depts">仅同步部门树（不拉成员）</el-dropdown-item>
-            <el-dropdown-item command="bound">仅核对已开通账号（不拉目录）</el-dropdown-item>
-            <el-dropdown-item command="force" divided>同步全部可见范围（慎用）</el-dropdown-item>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
-      <el-button v-if="wx.configured" type="primary" plain @click="openDir">
-        <el-icon><UserFilled /></el-icon>从企微开通{{ wx.unbound_count ? `（${wx.unbound_count}）` : '' }}
-      </el-button>
-      <el-upload :show-file-list="false" :http-request="doImport" accept=".xlsx"><el-button><el-icon><Upload /></el-icon>批量导入</el-button></el-upload>
-      <el-button type="primary" @click="openNew"><el-icon><Plus /></el-icon>新建账号</el-button>
+      <div class="head-title">
+        <h2>用户管理</h2>
+        <span class="sub">按岗定责：创建账号时勾选岗位角色，支持一人多岗；直属上级由汇报关系自动具备下属审核权限</span>
+      </div>
+      <div class="head-actions">
+        <el-dropdown v-if="wx.configured" split-button :disabled="syncing || syncingDepts" @click="syncContacts()" @command="onWxSyncCmd">
+          {{ syncing ? '同步中…' : '同步企微通讯录' }}
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="scope">设置同步范围（选择部门节点）…</el-dropdown-item>
+              <el-dropdown-item command="depts">仅同步部门树（不拉成员）</el-dropdown-item>
+              <el-dropdown-item command="bound">仅核对已开通账号（不拉目录）</el-dropdown-item>
+              <el-dropdown-item command="force" divided>同步全部可见范围（慎用）</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-button v-if="wx.configured" type="primary" plain @click="openDir">
+          <el-icon><UserFilled /></el-icon>从企微开通{{ wx.unbound_count ? `（${wx.unbound_count}）` : '' }}
+        </el-button>
+        <el-upload :show-file-list="false" :http-request="doImport" accept=".xlsx">
+          <el-button><el-icon><Upload /></el-icon>批量导入</el-button>
+        </el-upload>
+        <el-popover placement="bottom-end" :width="380" trigger="click">
+          <template #reference>
+            <el-button text><el-icon><QuestionFilled /></el-icon>导入模板说明</el-button>
+          </template>
+          <div style="font-size: 12.5px; line-height: 1.7">
+            <div><b>批量导入 Excel 列顺序：</b></div>
+            <div class="muted">序号 | 岗位 | 姓名 | 直属上级（姓名，顶层填 /）| 账号 | 角色（代码逗号分隔，可空）| 企微 UserID（可空）</div>
+            <div style="margin-top: 6px">初始密码默认为 <span class="mono">adt#+工号</span>（无工号则为 <span class="mono">adt#+账号</span>），请提醒本人登录后在「修改密码」中自行修改。</div>
+          </div>
+        </el-popover>
+        <el-button type="primary" @click="openNew"><el-icon><Plus /></el-icon>新建账号</el-button>
+      </div>
     </div>
 
-    <div v-if="selectedUsers.length" class="wx-batch-bar" style="margin: 0 0 10px">
+    <div v-if="wx.configured" class="sync-bar">
+      <el-tag size="small" type="success" effect="plain">企微已启用</el-tag>
+      <span>范围：<b>{{ wxScopeSummary }}</b></span>
+      <span class="muted">部门缓存 {{ wx.dept_count ?? 0 }}</span>
+      <span class="muted">已拉成员 {{ wx.synced_dept_count ?? 0 }} 部门 / {{ wx.member_count ?? 0 }} 人</span>
+      <span class="muted">待开通 <b>{{ wx.unbound_count ?? 0 }}</b> 人</span>
+      <span class="muted">{{ wx.last_run_at ? `最近同步 ${wx.last_run_at}` : '尚未同步' }}</span>
+      <span class="grow" />
+      <el-button size="small" link type="primary" @click="openScopeDlg">设置同步范围</el-button>
+    </div>
+
+    <div class="filter-bar">
+      <el-select v-model="roleFilter" clearable placeholder="按岗位角色筛选" style="width: 160px" @change="clearUserSelection">
+        <el-option v-for="r in roles" :key="r.code" :value="r.code" :label="r.name" />
+      </el-select>
+      <el-input v-model="q" placeholder="搜索姓名 / 账号 / 工号" clearable style="width: 220px" @change="load" />
+      <el-checkbox v-model="inactive" @change="load">含已停用</el-checkbox>
+      <span class="grow" />
+      <span class="muted">共 <b>{{ filteredRows.length }}</b> 个账号</span>
+    </div>
+
+    <div v-if="selectedUsers.length" class="batch-bar">
       <span>已选择 <b>{{ selectedUsers.length }}</b> 个账号</span>
       <span class="grow" />
       <el-button size="small" @click="clearUserSelection">取消选择</el-button>
@@ -34,41 +66,57 @@
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemove">批量删除所选账号</el-button>
     </div>
 
-    <div class="card" style="padding: 0">
+    <div class="table-card">
       <el-table ref="userTableRef" :data="filteredRows" row-key="id" @row-click="onUserRowClick" @selection-change="onUserSelection">
-        <el-table-column type="selection" width="40" :selectable="row => row.id !== store.user?.id" />
-        <el-table-column prop="username" label="账号" width="120" />
-        <el-table-column prop="name" label="姓名" width="100" />
-        <el-table-column prop="title" label="岗位" />
-        <el-table-column prop="emp_no" label="工号" width="90" />
-        <el-table-column prop="wecom_userid" label="企微账号" width="120" />
-        <el-table-column prop="manager_name" label="直属上级" width="100" />
-        <el-table-column label="角色"><template #default="{ row }">
-          <el-tag v-for="r in row.role_names" :key="r" size="small" class="flag">{{ r }}</el-tag>
-          <el-tag v-if="row.is_manager" size="small" type="success" class="flag">直属上级</el-tag>
-        </template></el-table-column>
-        <el-table-column label="状态" width="110"><template #default="{ row }">
-          <el-tag v-if="!row.active" type="info" size="small">停用</el-tag>
-          <el-tag v-if="row.frozen" type="danger" size="small">冻结</el-tag>
-        </template></el-table-column>
-        <el-table-column label="操作" width="170"><template #default="{ row }">
-          <el-button size="small" link type="primary" @click.stop="edit(row)">修改</el-button>
-          <template v-if="row.id !== store.user?.id">
-            <el-button size="small" link :type="row.active ? 'warning' : 'success'" @click.stop="toggleActive(row)">{{ row.active ? '停用' : '启用' }}</el-button>
-            <el-button size="small" link type="danger" @click.stop="remove(row)">删除</el-button>
+        <el-table-column type="selection" width="44" :selectable="row => row.id !== store.user?.id" />
+        <el-table-column prop="name" label="姓名" width="100">
+          <template #default="{ row }"><b>{{ row.name }}</b></template>
+        </el-table-column>
+        <el-table-column prop="username" label="账号" width="130">
+          <template #default="{ row }"><span class="mono">{{ row.username }}</span></template>
+        </el-table-column>
+        <el-table-column prop="emp_no" label="工号" width="96">
+          <template #default="{ row }"><span class="mono muted">{{ row.emp_no || '—' }}</span></template>
+        </el-table-column>
+        <el-table-column prop="title" label="岗位" min-width="130" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.title || '—' }}</template>
+        </el-table-column>
+        <el-table-column prop="manager_name" label="直属上级" width="100">
+          <template #default="{ row }">{{ row.manager_name || '—' }}</template>
+        </el-table-column>
+        <el-table-column prop="wecom_userid" label="企微账号" width="130" show-overflow-tooltip>
+          <template #default="{ row }"><span class="mono muted">{{ row.wecom_userid || '—' }}</span></template>
+        </el-table-column>
+        <el-table-column label="岗位角色" min-width="180">
+          <template #default="{ row }">
+            <div class="tag-group">
+              <el-tag v-for="r in row.role_names" :key="r" size="small" effect="plain">{{ r }}</el-tag>
+              <el-tag v-if="row.is_manager" size="small" type="success" effect="plain">直属上级</el-tag>
+            </div>
           </template>
-        </template></el-table-column>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <div class="tag-group">
+              <el-tag v-if="!row.active" type="info" size="small">停用</el-tag>
+              <el-tag v-if="row.frozen" type="danger" size="small">冻结</el-tag>
+              <el-tag v-if="row.active && !row.frozen" type="success" effect="plain" size="small">正常</el-tag>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="160" fixed="right">
+          <template #default="{ row }">
+            <el-button size="small" link type="primary" @click.stop="edit(row)">修改</el-button>
+            <template v-if="row.id !== store.user?.id">
+              <el-button size="small" link :type="row.active ? 'warning' : 'success'" @click.stop="toggleActive(row)">{{ row.active ? '停用' : '启用' }}</el-button>
+              <el-button size="small" link type="danger" @click.stop="remove(row)">删除</el-button>
+            </template>
+          </template>
+        </el-table-column>
       </el-table>
     </div>
 
-    <div class="muted">批量导入列：序号 | 岗位 | 姓名 | 直属上级（姓名，顶层填 /）| 账号 | 角色（代码逗号分隔，可空）| 企微 UserID（可空）。初始密码默认为 adt#+工号（无工号则为 adt#+账号），请提醒本人登录后在“修改密码”里自行修改（系统不强制）。</div>
-    <div v-if="wx.configured" class="muted wx-status-line">
-      <span>
-        已启用企业微信（{{ wxScopeSummary }}；已缓存 {{ wx.dept_count ?? 0 }} 个部门、已拉成员 {{ wx.synced_dept_count ?? 0 }} 个部门 / {{ wx.member_count ?? 0 }} 名在职成员，待开通 {{ wx.unbound_count ?? 0 }} 人；绝不自动建号，{{ wx.last_run_at ? '最近同步 ' + wx.last_run_at : '尚未同步' }}）
-      </span>
-      <el-button size="small" link type="primary" @click="openScopeDlg">设置同步范围</el-button>
-    </div>
-    <div v-else class="muted">未配置企业微信：用账号密码登录，消息只在站内待办。</div>
+    <div v-if="!wx.configured" class="muted" style="margin-top: 8px">未配置企业微信：使用账号密码登录，通知仅在站内待办展示。</div>
 
     <UserFormDialog
       v-model="dlg"

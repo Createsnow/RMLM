@@ -15,11 +15,12 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 import logging
 import re
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from sqlalchemy import UniqueConstraint, inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from . import Base
 from . import models as _models  # noqa: F401  确保所有 ORM 模型均已注册到 Base.metadata
@@ -132,7 +133,7 @@ def _mysql_ddl_to_sqlite_statements(tname: str, mysql_ddl: str) -> list[str]:
     return [create_ddl, *idx_ddls]
 
 
-def create_tables_from_init_sql(engine: Engine, table_names: list[str]) -> None:
+def create_tables_from_init_sql(bind: Engine | Connection, table_names: list[str]) -> None:
     """按 V1__init.sql 为指定缺失表一次性建表（绝不执行 ALTER TABLE）。"""
     if not table_names:
         return
@@ -141,8 +142,9 @@ def create_tables_from_init_sql(engine: Engine, table_names: list[str]) -> None:
     if missing_in_sql:
         raise RuntimeError(f"{INIT_SQL_PATH} 缺少建表语句：{', '.join(missing_in_sql)}")
 
-    is_mysql = engine.dialect.name == "mysql"
-    with engine.begin() as conn:
+    is_mysql = bind.dialect.name == "mysql"
+
+    def _exec(conn: Connection) -> None:
         for tname in table_names:
             ddl = ddls[tname]
             if is_mysql:
@@ -150,6 +152,12 @@ def create_tables_from_init_sql(engine: Engine, table_names: list[str]) -> None:
             else:
                 for sql_stmt in _mysql_ddl_to_sqlite_statements(tname, ddl):
                     conn.execute(text(sql_stmt))
+
+    if isinstance(bind, Connection):
+        _exec(bind)
+    else:
+        with bind.begin() as conn:
+            _exec(conn)
 
 
 def _norm_sql_type(col_type, dialect) -> str:
@@ -177,10 +185,11 @@ def _fmt_cols(cols: tuple[str, ...]) -> str:
     return "(" + ", ".join(f"`{c}`" for c in cols) + ")"
 
 
-def _inspect_mysql_hygiene(engine: Engine, expected_tables: set[str], existing_tables: set[str]) -> list[str]:
+def _inspect_mysql_hygiene(bind: Engine | Connection, expected_tables: set[str], existing_tables: set[str]) -> list[str]:
     """MySQL 8 专属干净与独立性校验：禁止分区表、触发器，要求 InnoDB + utf8mb4。"""
     issues: list[str] = []
-    with engine.connect() as conn:
+
+    def _run(conn: Connection) -> None:
         parts = conn.execute(
             text(
                 "SELECT TABLE_NAME, PARTITION_NAME FROM information_schema.PARTITIONS "
@@ -219,15 +228,21 @@ def _inspect_mysql_hygiene(engine: Engine, expected_tables: set[str], existing_t
                 issues.append(f"表 `{tname_s}` 存储引擎不匹配：库中为 {eng_name}，要求 InnoDB")
             if not (collation or "").lower().startswith("utf8mb4_"):
                 issues.append(f"表 `{tname_s}` 字符集排序规则不匹配：库中为 {collation}，要求 utf8mb4")
+
+    if isinstance(bind, Connection):
+        _run(bind)
+    else:
+        with bind.connect() as conn:
+            _run(conn)
     return issues
 
 
-def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> list[str]:
+def inspect_schema_issues(bind: Engine | Connection, *, only_existing: bool = False) -> list[str]:
     """检查数据库表结构与 models.py / V1__init.sql 的一致性，返回全部问题列表（空列表表示完全通过）。"""
-    insp = inspect(engine)
+    insp = inspect(bind)
     existing = {t for t in insp.get_table_names() if not t.startswith(_SQLITE_INTERNAL_PREFIX)}
     expected = set(Base.metadata.tables.keys())
-    dialect = engine.dialect
+    dialect = bind.dialect
     issues: list[str] = []
 
     extra_tables = sorted(existing - expected)
@@ -242,7 +257,7 @@ def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> lis
         issues.append(f"存在未声明的数据库视图：{', '.join(f'`{v}`' for v in views)}")
 
     if dialect.name == "mysql":
-        issues.extend(_inspect_mysql_hygiene(engine, expected, existing))
+        issues.extend(_inspect_mysql_hygiene(bind, expected, existing))
 
     init_defaults = load_init_table_defaults()
 
@@ -344,12 +359,9 @@ def inspect_schema_issues(engine: Engine, *, only_existing: bool = False) -> lis
     return issues
 
 
-def verify_schema(engine: Engine | None = None, *, only_existing: bool = False) -> None:
+def verify_schema(bind: Engine | Connection, *, only_existing: bool = False) -> None:
     """严格校验数据库表结构；发现任意问题则记录错误日志并抛出 RuntimeError 阻止服务启动。"""
-    from . import engine as default_engine
-
-    eng = engine or default_engine
-    issues = inspect_schema_issues(eng, only_existing=only_existing)
+    issues = inspect_schema_issues(bind, only_existing=only_existing)
     if issues:
         detail = "\n".join(f"  - {item}" for item in issues)
         msg = f"数据库表结构校验失败（共 {len(issues)} 项），服务拒绝启动：\n{detail}"
@@ -379,20 +391,64 @@ def _mysql_schema_lock(engine: Engine):
                 log.warning("释放数据库建表锁 %s 失败", _SCHEMA_LOCK_NAME, exc_info=True)
 
 
-def ensure_schema(engine: Engine | None = None) -> None:
-    """启动时自动建表并严格校验表结构：
-    1. 先检查数据库中已存在的业务表，有任意问题直接报错阻止启动；
-    2. 为缺失的业务表直接执行 V1__init.sql 中的完整建表语句一次性建表（无外键、无 ALTER 补列）；
-    3. 全量复核全部 23 张表，确保结构完整一致。
-    """
+@asynccontextmanager
+async def mysql_schema_lock_async(engine: AsyncEngine):
+    """异步多进程启动锁：串行化建表、结构校验与初始种子写入，避免多个 uvicorn worker 并发建表/插种子冲突。"""
+    if engine.dialect.name != "mysql":
+        yield
+        return
+    async with engine.connect() as conn:
+        got = (
+            await conn.execute(
+                text("SELECT GET_LOCK(:name, :timeout)"),
+                {"name": _SCHEMA_LOCK_NAME, "timeout": _SCHEMA_LOCK_TIMEOUT},
+            )
+        ).scalar()
+        if got != 1:
+            raise RuntimeError(f"获取数据库建表锁 {_SCHEMA_LOCK_NAME} 超时，服务拒绝启动")
+        try:
+            yield
+        finally:
+            try:
+                await conn.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": _SCHEMA_LOCK_NAME})
+            except Exception:
+                log.warning("释放数据库建表锁 %s 失败", _SCHEMA_LOCK_NAME, exc_info=True)
+
+
+def _ensure_on_sync_bind(bind: Engine | Connection) -> None:
+    verify_schema(bind, only_existing=True)
+    existing_before = set(inspect(bind).get_table_names())
+    missing = [t.name for t in Base.metadata.tables.values() if t.name not in existing_before]
+    if missing:
+        create_tables_from_init_sql(bind, missing)
+        log.info("schema: 已按 V1__init.sql 自动创建 %d 张缺失表：%s", len(missing), ", ".join(missing))
+    verify_schema(bind, only_existing=False)
+
+
+def ensure_schema(engine: Engine) -> None:
+    """同步建表与严格校验（供离线工具与同步 SQLite 单测使用）。"""
+    with _mysql_schema_lock(engine):
+        _ensure_on_sync_bind(engine)
+
+
+async def verify_schema_async(engine: AsyncEngine | None = None, *, only_existing: bool = False) -> None:
+    """异步严格校验数据库表结构。"""
     from . import engine as default_engine
 
     eng = engine or default_engine
-    with _mysql_schema_lock(eng):
-        verify_schema(eng, only_existing=True)
-        existing_before = set(inspect(eng).get_table_names())
-        missing = [t.name for t in Base.metadata.tables.values() if t.name not in existing_before]
-        if missing:
-            create_tables_from_init_sql(eng, missing)
-            log.info("schema: 已按 V1__init.sql 自动创建 %d 张缺失表：%s", len(missing), ", ".join(missing))
-        verify_schema(eng, only_existing=False)
+    async with eng.connect() as conn:
+        await conn.run_sync(lambda sc: verify_schema(sc, only_existing=only_existing))
+
+
+async def ensure_schema_async(engine: AsyncEngine | None = None, *, hold_lock: bool = True) -> None:
+    """异步启动自动建表并严格校验表结构（在异步引擎连接上通过 run_sync 完成反射与建表）。"""
+    from . import engine as default_engine
+
+    eng = engine or default_engine
+    if hold_lock:
+        async with mysql_schema_lock_async(eng):
+            async with eng.begin() as conn:
+                await conn.run_sync(_ensure_on_sync_bind)
+    else:
+        async with eng.begin() as conn:
+            await conn.run_sync(_ensure_on_sync_bind)

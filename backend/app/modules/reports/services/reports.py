@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....core.config import settings
@@ -34,18 +34,18 @@ def _pct(a, b) -> float | None:
     return round(float(a) / float(b) * 100, 1) if b else None
 
 
-def _reversed_ids(db: Session) -> set[int]:
-    return set(db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE")))
+async def _reversed_ids(db: AsyncSession) -> set[int]:
+    return set((await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE"))).all())
 
 
-def scoped_lines(db: Session, user: User, include_void: bool = False) -> list[LedgerLine]:
+async def scoped_lines(db: AsyncSession, user: User, include_void: bool = False) -> list[LedgerLine]:
     q = select(LedgerLine)
     if not include_void:
         q = q.where(LedgerLine.voided.is_(False))
-    ids = visible_user_ids(db, user)
+    ids = await visible_user_ids(db, user)
     if ids is not None:
         q = q.where((LedgerLine.holder_id.in_(ids)) | (LedgerLine.user_id.in_(ids)))
-    return list(db.scalars(q.order_by(LedgerLine.id.desc())))
+    return list((await db.scalars(q.order_by(LedgerLine.id.desc()))).all())
 
 
 def _period_since(today: date, period: str) -> tuple[str, datetime | None]:
@@ -230,9 +230,9 @@ def _today_ops(all_events: list[Event], reversed_ids: set[int], start_of_day: da
     ]
 
 
-def dashboard(db: Session, user: User, period: str = "year") -> dict:
-    lines = scoped_lines(db, user)
-    calcs = ledger.load(db, lines)
+async def dashboard(db: AsyncSession, user: User, period: str = "year") -> dict:
+    lines = await scoped_lines(db, user)
+    calcs = await ledger.load(db, lines)
     today = clock.today()
     status_cnt: dict[str, int] = defaultdict(int)
     active = overdue = 0
@@ -247,26 +247,26 @@ def dashboard(db: Session, user: User, period: str = "year") -> dict:
         if st == "S5":
             overdue += 1
     line_ids = [l.id for l in lines]
-    reversed_ids = _reversed_ids(db)
-    all_events = list(db.scalars(select(Event).where(
+    reversed_ids = await _reversed_ids(db)
+    all_events = list((await db.scalars(select(Event).where(
         Event.line_id.in_(line_ids or [0]),
         Event.status == "EFFECTIVE",
         Event.etype.notin_(("SPLIT_IN", "REVERSAL")),
-    )))
+    ))).all())
     # 代登率：已被冲销的事件不算（误登已更正）
     events = [e for e in all_events if e.etype != "SIGN" and e.id not in reversed_ids]
-    projects = {p.id: p for p in db.scalars(select(Project))}
+    projects = {p.id: p for p in (await db.scalars(select(Project))).all()}
     roots = [l for l in lines if l.level == 1]
     gate = {
         "project_link_rate": _pct(sum(1 for l in roots if projects[l.project_id].source == "ERP"), len(roots)),
-        "code_bind_rate": _code_bind_rate(db, roots),
+        "code_bind_rate": await _code_bind_rate(db, roots),
         "proxy_rate": _pct(sum(1 for e in events if e.is_proxy), len(events)),
     }
     gate["passed"] = (gate["project_link_rate"] in (None, 100.0)
                       and (gate["code_bind_rate"] is None or gate["code_bind_rate"] >= 95)
                       and (gate["proxy_rate"] is None or gate["proxy_rate"] < 10))
-    users = {u.id: u for u in db.scalars(select(User))}
-    mats = {m.id: m for m in db.scalars(select(Material))}
+    users = {u.id: u for u in (await db.scalars(select(User))).all()}
+    mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
     # 原型「总览看板」：在制结存按项目、需要今天处理、最近流向事件
     by_project: dict[int, dict] = {}
     need_today, scrap_wait = [], 0
@@ -286,11 +286,11 @@ def dashboard(db: Session, user: User, period: str = "year") -> dict:
     for b in by_project.values():
         b["balance_amount"] = str(b["balance_amount"].quantize(Decimal("0.01")))
     start_of_day = datetime.combine(today, datetime.min.time())
-    today_events = db.scalar(select(func.count()).select_from(Event).where(
+    today_events = await db.scalar(select(func.count()).select_from(Event).where(
         Event.line_id.in_(line_ids or [0]), Event.created_at >= start_of_day,
         Event.etype.notin_(("SPLIT_IN", "REVERSAL"))))
-    recon_open = db.scalar(select(func.count()).select_from(ReconDiff).where(ReconDiff.state != "RESOLVED",
-                                                                             ReconDiff.diff != 0))
+    recon_open = await db.scalar(select(func.count()).select_from(ReconDiff).where(ReconDiff.state != "RESOLVED",
+                                                                                   ReconDiff.diff != 0))
     return {
         "today": today.isoformat(),
         "counts": {"lines": len(lines), "active": active, "overdue": overdue,
@@ -299,43 +299,43 @@ def dashboard(db: Session, user: User, period: str = "year") -> dict:
                    "projects": len(by_project), "balance_amount": str(amount.quantize(Decimal("0.01")))},
         "status": dict(status_cnt),
         "gate": gate,
-        "observe": observe(db, lines, calcs),
+        "observe": await observe(db, lines, calcs),
         "by_project": sorted(by_project.values(), key=lambda x: (-x["lines"], x["project"])),
         "ranking": _build_ranking(lines, calcs, all_events, reversed_ids, projects, mats, today, period),
         "today_ops": _today_ops(all_events, reversed_ids, start_of_day),
         "need_today": need_today[:20],
-        "recent_events": recent_events(db, lines, users, mats),
-        "todos": db.scalar(select(func.count()).select_from(Todo).where(Todo.user_id == user.id, Todo.state == "OPEN")),
+        "recent_events": await recent_events(db, lines, users, mats),
+        "todos": await db.scalar(select(func.count()).select_from(Todo).where(Todo.user_id == user.id, Todo.state == "OPEN")),
     }
 
 
-def _code_bind_rate(db: Session, roots: list[LedgerLine]) -> float | None:
+async def _code_bind_rate(db: AsyncSession, roots: list[LedgerLine]) -> float | None:
     """码绑定率 = 已绑定实物码的行 / 已签收行。接了仓储后只认仓储条码（签收时扫码绑定），本系统临时码不算。"""
     signed = [l for l in roots if l.signed]
     if not settings.wms_enabled:
         return _pct(sum(1 for l in signed if l.code), len(signed))
     ids = [l.id for l in signed]
-    bound = set(db.scalars(select(MaterialCode.line_id).where(MaterialCode.line_id.in_(ids or [0]),
-                                                              MaterialCode.layer == 1, MaterialCode.source == "WMS")))
+    bound = set((await db.scalars(select(MaterialCode.line_id).where(MaterialCode.line_id.in_(ids or [0]),
+                                                                     MaterialCode.layer == 1, MaterialCode.source == "WMS"))).all())
     return _pct(sum(1 for l in signed if l.id in bound), len(signed))
 
 
-def recent_events(db: Session, lines: list[LedgerLine], users: dict, mats: dict, limit: int = 10) -> list[dict]:
+async def recent_events(db: AsyncSession, lines: list[LedgerLine], users: dict, mats: dict, limit: int = 10) -> list[dict]:
     """最近流向事件（只增不改，每条都有经手人与时间）。"""
     etype_name = ledger.etype_name
 
     by_id = {l.id: l for l in lines}
-    evs = list(db.scalars(select(Event).where(Event.line_id.in_(list(by_id) or [0]), Event.status == "EFFECTIVE",
-                                              Event.etype.notin_(("SPLIT_IN", "REVERSAL")))
-                          .order_by(Event.id.desc()).limit(limit)))
+    evs = list((await db.scalars(select(Event).where(Event.line_id.in_(list(by_id) or [0]), Event.status == "EFFECTIVE",
+                                                     Event.etype.notin_(("SPLIT_IN", "REVERSAL")))
+                                 .order_by(Event.id.desc()).limit(limit))).all())
     allocs: dict[int, list[str]] = {}
-    for eid, no in db.execute(select(DocAlloc.event_id, ErpDoc.no).join(ErpLine, ErpLine.id == DocAlloc.erp_line_id)
-                              .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
-                              .where(DocAlloc.event_id.in_([e.id for e in evs] or [0]))):
+    for eid, no in (await db.execute(select(DocAlloc.event_id, ErpDoc.no).join(ErpLine, ErpLine.id == DocAlloc.erp_line_id)
+                                     .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                                     .where(DocAlloc.event_id.in_([e.id for e in evs] or [0])))).all():
         allocs.setdefault(eid, [])
         if no not in allocs[eid]:
             allocs[eid].append(no)
-    locs = {x.id: x.name for x in db.scalars(select(Location))}
+    locs = {x.id: x.name for x in (await db.scalars(select(Location))).all()}
     out = []
     for e in evs:
         l = by_id[e.line_id]
@@ -344,7 +344,9 @@ def recent_events(db: Session, lines: list[LedgerLine], users: dict, mats: dict,
                  or (users[e.to_user_id].name if e.to_user_id else None))
         erp = None
         if e.etype == "SIGN" and l.erp_line_id:
-            erp = db.get(ErpLine, l.erp_line_id).doc.no
+            eln = await db.get(ErpLine, l.erp_line_id)
+            doc = await db.get(ErpDoc, eln.doc_id) if eln else None
+            erp = doc.no if doc else None
         elif e.etype in ("RETURN", "SCRAP"):
             erp = "、".join(allocs.get(e.id, [])) or None
         out.append({"id": e.id, "line_id": l.id, "code": e.code, "etype": e.etype, "etype_name": etype_name(e.etype),
@@ -355,22 +357,22 @@ def recent_events(db: Session, lines: list[LedgerLine], users: dict, mats: dict,
     return out
 
 
-def observe(db: Session, lines: list[LedgerLine], calcs) -> dict:
+async def observe(db: AsyncSession, lines: list[LedgerLine], calcs) -> dict:
     today = clock.today()
-    diffs = list(db.scalars(select(ReconDiff)))
+    diffs = list((await db.scalars(select(ReconDiff))).all())
     # 被冲销的整件报废不再需要报废单，不算进覆盖率分母
-    reversed_ids = _reversed_ids(db)
-    scrap_events = [e for e in db.scalars(select(Event).where(Event.etype == "SCRAP", Event.status == "EFFECTIVE",
-                                                              Event.scrap_mode == "WHOLE"))
+    reversed_ids = await _reversed_ids(db)
+    scrap_events = [e for e in (await db.scalars(select(Event).where(Event.etype == "SCRAP", Event.status == "EFFECTIVE",
+                                                                     Event.scrap_mode == "WHOLE"))).all()
                     if e.id not in reversed_ids]
-    alloc = dict(db.execute(select(DocAlloc.event_id, func.sum(DocAlloc.qty)).group_by(DocAlloc.event_id)).all())
+    alloc = dict((await db.execute(select(DocAlloc.event_id, func.sum(DocAlloc.qty)).group_by(DocAlloc.event_id))).all())
     covered = sum(1 for e in scrap_events if D(alloc.get(e.id, 0)) >= D(e.qty))
     q = quarter_of(today)
-    snap = set(kv_get(db, f"snapshot:overdue:{q}") or [])
+    snap = set(await kv_get(db, f"snapshot:overdue:{q}") or [])
     by_id = {l.id: l for l in lines}
     snap = {lid for lid in snap if lid in by_id}  # 分子分母都按本人可见范围（否则组长看到的清理率被别组的行拉低）
     cleared = sum(1 for lid in snap if not ledger.is_overdue(by_id[lid], calcs[lid], today))
-    reqs = list(db.scalars(select(Requisition).where(Requisition.decided_at.is_not(None))))
+    reqs = list((await db.scalars(select(Requisition).where(Requisition.decided_at.is_not(None)))).all())
     in24 = sum(1 for r in reqs if r.decided_at - r.created_at <= timedelta(hours=24))
     issued = sum(D(l.qty) for l in lines if l.level == 1)
     loss = sum(calcs[l.id].loss for l in lines)
@@ -383,19 +385,19 @@ def observe(db: Session, lines: list[LedgerLine], calcs) -> dict:
     }
 
 
-def line_brief(db: Session, l: LedgerLine, c, users: dict, mats: dict, projects: dict) -> dict:
+def line_brief(db: AsyncSession, l: LedgerLine, c, users: dict, mats: dict, projects: dict) -> dict:
     return {"id": l.id, "code": l.code, "material": mats[l.material_id].name, "unit": mats[l.material_id].unit,
             "project": projects[l.project_id].code, "holder": users[l.holder_id].name,
             "balance": str(c.balance), "due_date": l.due_date.isoformat(), "status": ledger.status_of(l, c)}
 
 
-def weekly_hanging(db: Session, user: User) -> dict:
+async def weekly_hanging(db: AsyncSession, user: User) -> dict:
     """周报挂账清单。"""
-    lines = scoped_lines(db, user)
-    calcs = ledger.load(db, lines)
-    users = {u.id: u for u in db.scalars(select(User))}
-    mats = {m.id: m for m in db.scalars(select(Material))}
-    projects = {p.id: p for p in db.scalars(select(Project))}
+    lines = await scoped_lines(db, user)
+    calcs = await ledger.load(db, lines)
+    users = {u.id: u for u in (await db.scalars(select(User))).all()}
+    mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
+    projects = {p.id: p for p in (await db.scalars(select(Project))).all()}
     now = clock.now()
     out = {"overdue": [], "hold_30d": [], "doc_pending": [], "lab_pending": [], "level3": []}
     for l in lines:
@@ -414,24 +416,24 @@ def weekly_hanging(db: Session, user: User) -> dict:
     LAB_CONCLUSION_DAYS, lab_pending = ledger.LAB_CONCLUSION_DAYS, ledger.lab_pending
 
     by_id = {l.id: l for l in lines}
-    for e in lab_pending(db, list(by_id)):
+    for e in await lab_pending(db, list(by_id)):
         if e.created_at < now - timedelta(days=LAB_CONCLUSION_DAYS):
             l = by_id[e.line_id]
             b = line_brief(db, l, calcs[l.id], users, mats, projects)
             b.update({"event_id": e.id, "sent_at": e.created_at.isoformat(sep=" "), "qty": qs(e.qty)})
             out["lab_pending"].append(b)
-    for t in db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.escalated >= 2)):
+    for t in (await db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.escalated >= 2))).all():
         out["level3"].append({"id": t.id, "title": t.title, "owner": users[t.user_id].name,
                               "created_at": t.created_at.isoformat(sep=" ")})
     return out
 
 
-def project_view(db: Session, user: User, project_id: int | None = None) -> list[dict]:
-    lines = scoped_lines(db, user)
+async def project_view(db: AsyncSession, user: User, project_id: int | None = None) -> list[dict]:
+    lines = await scoped_lines(db, user)
     if project_id:
         lines = [l for l in lines if l.project_id == project_id]
-    calcs = ledger.load(db, lines)
-    projects = {p.id: p for p in db.scalars(select(Project))}
+    calcs = await ledger.load(db, lines)
+    projects = {p.id: p for p in (await db.scalars(select(Project))).all()}
     agg: dict[int, dict] = {}
     for l in lines:
         c = calcs[l.id]
@@ -455,11 +457,11 @@ def project_view(db: Session, user: User, project_id: int | None = None) -> list
     return sorted(res, key=lambda x: x["project"])
 
 
-def loss_report(db: Session, user: User) -> dict:
-    lines = scoped_lines(db, user)
-    calcs = ledger.load(db, lines)
-    users = {u.id: u.name for u in db.scalars(select(User))}
-    mats = {m.id: m for m in db.scalars(select(Material))}
+async def loss_report(db: AsyncSession, user: User) -> dict:
+    lines = await scoped_lines(db, user)
+    calcs = await ledger.load(db, lines)
+    users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
+    mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
     by_user: dict[str, list] = defaultdict(lambda: [D(0), D(0)])
     by_mat: dict[str, list] = defaultdict(lambda: [D(0), D(0)])
     for l in lines:
@@ -475,32 +477,32 @@ def loss_report(db: Session, user: User) -> dict:
     return {"by_user": fmt(by_user), "by_material": fmt(by_mat)}
 
 
-def monthly_lists(db: Session, period: str) -> dict:
+async def monthly_lists(db: AsyncSession, period: str) -> dict:
     y, m = map(int, period.split("-"))
     start = datetime(y, m, 1)
     end = datetime(y + (m == 12), m % 12 + 1, 1)
-    users = {u.id: u.name for u in db.scalars(select(User))}
+    users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
     r06 = [{"no": r.no, "user": users[r.user_id], "remark": r.remark, "created_at": r.created_at.isoformat(sep=" ")}
-           for r in db.scalars(select(Requisition).where(Requisition.reason_code == "R06",
-                                                         Requisition.created_at >= start, Requisition.created_at < end))]
+           for r in (await db.scalars(select(Requisition).where(Requisition.reason_code == "R06",
+                                                                Requisition.created_at >= start, Requisition.created_at < end))).all()]
     self_issue = [{"code": l.code, "user": users[l.user_id], "created_at": l.created_at.isoformat(sep=" ")}
-                  for l in db.scalars(select(LedgerLine).where(LedgerLine.self_issue.is_(True),
-                                                               LedgerLine.created_at >= start, LedgerLine.created_at < end))]
+                  for l in (await db.scalars(select(LedgerLine).where(LedgerLine.self_issue.is_(True),
+                                                                      LedgerLine.created_at >= start, LedgerLine.created_at < end))).all()]
     return {"period": period, "r06": r06, "self_issue": self_issue}
 
 
-def quarterly_lists(db: Session, user: User) -> dict:
+async def quarterly_lists(db: AsyncSession, user: User) -> dict:
     """季度盘点抽样（每个项目抽 20% 在制行，至少 1 行）+ 字典使用复盘。"""
     today = clock.today()
     q = quarter_of(today)
-    lines = [l for l in scoped_lines(db, user) if l.signed]
-    calcs = ledger.load(db, lines)
+    lines = [l for l in await scoped_lines(db, user) if l.signed]
+    calcs = await ledger.load(db, lines)
     active = [l for l in lines if calcs[l.id].balance > 0]
     by_proj: dict[int, list] = defaultdict(list)
     for l in active:
         by_proj[l.project_id].append(l)
     rnd = random.Random(q)
-    projects = {p.id: p for p in db.scalars(select(Project))}
+    projects = {p.id: p for p in (await db.scalars(select(Project))).all()}
     sample = []
     for pid, ls in sorted(by_proj.items()):
         k = max(1, round(len(ls) * 0.2))
@@ -509,30 +511,30 @@ def quarterly_lists(db: Session, user: User) -> dict:
                            "location_id": l.location_id})
     qs = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
     usage: dict[str, int] = defaultdict(int)
-    reversed_ids = _reversed_ids(db)
-    for e in db.scalars(select(Event).where(Event.created_at >= qs, Event.status == "EFFECTIVE")):
+    reversed_ids = await _reversed_ids(db)
+    for e in (await db.scalars(select(Event).where(Event.created_at >= qs, Event.status == "EFFECTIVE"))).all():
         if e.id in reversed_ids:
             continue  # 已冲销的误登不算字典使用
         for code in (e.dest, e.loss_reason, e.scrap_reason):
             if code:
                 usage[code] += 1
-    for r in db.scalars(select(Requisition).where(Requisition.created_at >= qs)):
+    for r in (await db.scalars(select(Requisition).where(Requisition.created_at >= qs))).all():
         usage[r.reason_code] += 1
-    for d in db.scalars(select(ReconDiff).where(ReconDiff.resolved_at >= qs, ReconDiff.reason_code.is_not(None))):
+    for d in (await db.scalars(select(ReconDiff).where(ReconDiff.resolved_at >= qs, ReconDiff.reason_code.is_not(None)))).all():
         usage[d.reason_code] += 1
     return {"quarter": q, "stocktake_sample": sample, "dict_usage": dict(usage),
-            "dict_review": dict_review(db, usage)}
+            "dict_review": await dict_review(db, usage)}
 
 
 REVIEW_DICTS = ("DEST", "REASON", "LOSS_REASON", "SCRAP_REASON", "RECON_REASON")
 
 
-def dict_review(db: Session, usage: dict[str, int]) -> list[dict]:
+async def dict_review(db: AsyncSession, usage: dict[str, int]) -> list[dict]:
     """蓝图 5.3：每季度复盘字典使用情况，整季零使用或使用率低于 1% 的枚举建议合并或停用。"""
     out = []
     for t in REVIEW_DICTS:
-        items = list(db.scalars(select(DictItem).where(DictItem.dict_type == t, DictItem.active.is_(True))
-                                .order_by(DictItem.sort)))
+        items = list((await db.scalars(select(DictItem).where(DictItem.dict_type == t, DictItem.active.is_(True))
+                                       .order_by(DictItem.sort))).all())
         total = sum(usage.get(i.code, 0) for i in items)
         for i in items:
             n = usage.get(i.code, 0)

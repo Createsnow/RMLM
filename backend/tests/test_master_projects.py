@@ -1,8 +1,18 @@
 """基础资料项目新建校验、单个删除与批量删除测试。"""
+import asyncio
+
 from app import db as dbmod
 from app.db.models import Project
 
 from .helpers import issue, make_req
+
+
+def _proj_exists(pid: int) -> bool:
+    async def _q():
+        async with dbmod.SessionLocal() as db:
+            return await db.get(Project, pid) is not None
+
+    return asyncio.run(_q())
 
 
 def test_project_create_validation_and_delete_permissions(org):
@@ -26,9 +36,8 @@ def test_project_create_validation_and_delete_permissions(org):
     # 3. 领料专员与系统管理员可删除无业务记录的新建项目
     assert org.ok(org.c.delete(f"/api/projects/{p1['id']}", headers=org._h("keeper"))) == {"ok": True}
     assert org.ok(org.c.delete(f"/api/projects/{p2['id']}", headers=org._h("admin"))) == {"ok": True}
-    with dbmod.SessionLocal() as db:
-        assert db.get(Project, p1["id"]) is None
-        assert db.get(Project, p2["id"]) is None
+    assert not _proj_exists(p1["id"])
+    assert not _proj_exists(p2["id"])
     remaining_ids = {p["id"] for p in org.ok(org.get("keeper", "/api/projects?include_closed=true"))}
     assert p1["id"] not in remaining_ids and p2["id"] not in remaining_ids
 
@@ -62,8 +71,7 @@ def test_project_delete_blocked_by_business_refs(org, ref):
     assert r_line.status_code == 400
     detail = r_line.json()["detail"]
     assert "领料申请" in detail and "领用台账" in detail and "已结项" in detail
-    with dbmod.SessionLocal() as db:
-        assert db.get(Project, p_line["id"]) is not None
+    assert _proj_exists(p_line["id"])
 
 
 def test_project_batch_delete(org, ref):
@@ -84,7 +92,6 @@ def test_project_batch_delete(org, ref):
     skip = res["skipped"][0]
     assert skip["id"] == p2["id"] and skip["code"] == "PDJ-B2" and "领料申请" in skip["reason"]
 
-    with dbmod.SessionLocal() as db:
-        assert db.get(Project, p1["id"]) is None
-        assert db.get(Project, p2["id"]) is not None
-        assert db.get(Project, p3["id"]) is None
+    assert not _proj_exists(p1["id"])
+    assert _proj_exists(p2["id"])
+    assert not _proj_exists(p3["id"])

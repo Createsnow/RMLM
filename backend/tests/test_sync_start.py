@@ -1,4 +1,5 @@
 """金蝶领料单首次同步起始日期：首次 / 全量只拉起始日期之后的单据，之后按水位增量（.env K3_SYNC_START_DATE / MONTHS）。"""
+import asyncio
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -20,10 +21,13 @@ class Reader:
 
 
 def _sync(reader, full=False):
-    with dbmod.SessionLocal() as db:
-        out = doc_sync.sync_docs(db, full=full, reader=reader)
-        db.commit()
-    return out
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            out = await doc_sync.sync_docs(db, full=full, reader=reader)
+            await db.commit()
+            return out
+
+    return asyncio.run(_run())
 
 
 def test_months_ago_clamps_month_end():
@@ -68,10 +72,14 @@ def k3_on(monkeypatch):
 
 def _tick(reader, monkeypatch):
     monkeypatch.setattr(doc_sync, "make_reader", lambda: reader)
-    with dbmod.SessionLocal() as db:
-        out = doc_sync.quarter_sync(db)
-        db.commit()
-    return out
+
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            out = await doc_sync.quarter_sync(db)
+            await db.commit()
+            return out
+
+    return asyncio.run(_run())
 
 
 def test_default_auto_every_15_minutes(org, k3_on, monkeypatch):

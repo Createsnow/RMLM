@@ -15,7 +15,7 @@
 """
 from __future__ import annotations
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..hooks import check_offboard_blockers as offboard_blockers
 from ..hooks import format_offboard_blockers as blockers_text
@@ -88,42 +88,42 @@ from .scope import save_sync_scope, sync_scope
 public_base = _auth.public_base
 
 
-def login_url(next_path: str, request_base: str = "") -> dict:
-    return _auth.login_url(next_path, request_base, client_factory=make_client)
+async def login_url(next_path: str, request_base: str = "") -> dict:
+    return await _auth.login_url(next_path, request_base, client_factory=make_client)
 
 
-def login_by_code(db: Session, code: str):
-    return _auth.login_by_code(db, code, client_factory=make_client)
+async def login_by_code(db: AsyncSession, code: str):
+    return await _auth.login_by_code(db, code, client_factory=make_client)
 
 
-def jssdk_signature(url: str, *, kind: str = "both") -> dict:
-    return _jssdk.jssdk_signature(url, kind=kind, client_factory=make_client)
+async def jssdk_signature(url: str, *, kind: str = "both") -> dict:
+    return await _jssdk.jssdk_signature(url, kind=kind, client_factory=make_client)
 
 
-def push_pending(db: Session, ids: list[int] | None = None, client: WeComClient | None = None) -> dict:
-    return _push.push_pending(db, ids=ids, client=client, client_factory=make_client)
+async def push_pending(db: AsyncSession, ids: list[int] | None = None, client: WeComClient | None = None) -> dict:
+    return await _push.push_pending(db, ids=ids, client=client, client_factory=make_client)
 
 
-def close_pending_todos(db: Session, ids: list[int] | None = None, client: WeComClient | None = None) -> dict:
-    return _push.close_pending_todos(db, ids=ids, client=client, client_factory=make_client)
+async def close_pending_todos(db: AsyncSession, ids: list[int] | None = None, client: WeComClient | None = None) -> dict:
+    return await _push.close_pending_todos(db, ids=ids, client=client, client_factory=make_client)
 
 
-def retry_pending(db: Session) -> dict | None:
-    return _push.retry_pending(db, client_factory=make_client)
+async def retry_pending(db: AsyncSession) -> dict | None:
+    return await _push.retry_pending(db, client_factory=make_client)
 
 
-def flush_deferred_recon_cards(db: Session, client: WeComClient | None = None) -> dict:
-    return _recon_card.flush_deferred(db, client=client, client_factory=make_client)
+async def flush_deferred_recon_cards(db: AsyncSession, client: WeComClient | None = None) -> dict:
+    return await _recon_card.flush_deferred(db, client=client, client_factory=make_client)
 
 
-def send_recon_card_digest(
-    db: Session,
+async def send_recon_card_digest(
+    db: AsyncSession,
     *,
     force: bool = False,
     draft_config: dict | None = None,
     client: WeComClient | None = None,
 ) -> dict | None:
-    return _recon_card.send_digest(
+    return await _recon_card.send_digest(
         db,
         force=force,
         draft_config=draft_config,
@@ -132,23 +132,23 @@ def send_recon_card_digest(
     )
 
 
-def run_recon_card_jobs(db: Session) -> dict | None:
-    return _recon_card.run_scheduled_jobs(db, client_factory=make_client)
+async def run_recon_card_jobs(db: AsyncSession) -> dict | None:
+    return await _recon_card.run_scheduled_jobs(db, client_factory=make_client)
 
 
-def flush_deferred_policy_cards(db: Session, client: WeComClient | None = None) -> dict:
-    return _policy.flush_deferred(db, client=client, client_factory=make_client)
+async def flush_deferred_policy_cards(db: AsyncSession, client: WeComClient | None = None) -> dict:
+    return await _policy.flush_deferred(db, client=client, client_factory=make_client)
 
 
-def send_card_policy_digest(
-    db: Session,
+async def send_card_policy_digest(
+    db: AsyncSession,
     channel: str,
     *,
     force: bool = False,
     draft_config: dict | None = None,
     client: WeComClient | None = None,
 ) -> dict | None:
-    return _policy.send_channel_digest(
+    return await _policy.send_channel_digest(
         db,
         channel,
         force=force,
@@ -158,16 +158,16 @@ def send_card_policy_digest(
     )
 
 
-def run_card_policy_jobs(db: Session) -> dict | None:
-    return _policy.run_scheduled_jobs(db, client_factory=make_client)
+async def run_card_policy_jobs(db: AsyncSession) -> dict | None:
+    return await _policy.run_scheduled_jobs(db, client_factory=make_client)
 
 
-def sync_depts(db: Session, client: WeComClient | None = None) -> dict:
-    return _sync.sync_depts(db, client=client, client_factory=make_client)
+async def sync_depts(db: AsyncSession, client: WeComClient | None = None) -> dict:
+    return await _sync.sync_depts(db, client=client, client_factory=make_client)
 
 
-def sync_contacts(
-    db: Session,
+async def sync_contacts(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     dept_ids: list[int] | None = None,
@@ -176,7 +176,7 @@ def sync_contacts(
     force: bool = False,
     is_daily: bool = False,
 ) -> dict:
-    return _sync.sync_contacts(
+    return await _sync.sync_contacts(
         db,
         client=client,
         dept_ids=dept_ids,
@@ -188,8 +188,8 @@ def sync_contacts(
     )
 
 
-def run_sync(
-    db: Session,
+async def run_sync(
+    db: AsyncSession,
     client: WeComClient | None = None,
     *,
     dept_ids: list[int] | None = None,
@@ -198,7 +198,7 @@ def run_sync(
     force: bool = False,
     is_daily: bool = False,
 ) -> dict:
-    return _sync.run_sync(
+    return await _sync.run_sync(
         db,
         client=client,
         dept_ids=dept_ids,
@@ -210,8 +210,8 @@ def run_sync(
     )
 
 
-def daily_sync(db: Session) -> dict | None:
-    return _sync.daily_sync(db, client_factory=make_client)
+async def daily_sync(db: AsyncSession) -> dict | None:
+    return await _sync.daily_sync(db, client_factory=make_client)
 
 
 __all__ = [

@@ -7,12 +7,13 @@
 
 多账号：凭证不在服务端登记会话，同一浏览器的不同页签可以同时登录不同账号（前端每个页签各存一份凭证，见 frontend/src/store.js）。
 """
+import asyncio
 import time
 
 import bcrypt
 import jwt
 from fastapi import Depends, Header, Request
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..db.models import User
@@ -41,6 +42,16 @@ def verify_password(pw: str, hashed: str) -> bool:
         return False
 
 
+async def hash_password_async(pw: str) -> str:
+    """在工作线程中执行 bcrypt 哈希，避免阻塞 asyncio 事件循环。"""
+    return await asyncio.to_thread(hash_password, pw)
+
+
+async def verify_password_async(pw: str, hashed: str) -> bool:
+    """在工作线程中执行 bcrypt 校验，避免阻塞 asyncio 事件循环。"""
+    return await asyncio.to_thread(verify_password, pw, hashed)
+
+
 def make_token(user: User, method: str = "pw") -> str:
     """method：pw 账号密码登录 / wx 企业微信网页授权登录。v = 用户的凭证版本，改密码后旧凭证失效。"""
     # 过期时间用真实时间戳（不受业务时钟影响）
@@ -50,15 +61,15 @@ def make_token(user: User, method: str = "pw") -> str:
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 
-def current_user(request: Request, authorization: str | None = Header(default=None),
-                 db: Session = Depends(get_db)) -> User:
+async def current_user(request: Request, authorization: str | None = Header(default=None),
+                       db: AsyncSession = Depends(get_db)) -> User:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise BizError("请先登录", 401)
     try:
         payload = jwt.decode(authorization[7:], settings.jwt_secret, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise BizError("登录已过期，请重新登录", 401)
-    user = db.get(User, int(payload["sub"]))
+    user = await db.get(User, int(payload["sub"]))
     if not user or not user.active:
         raise BizError("账号不可用", 401)
     if int(payload.get("v", 0)) != (user.token_version or 0):

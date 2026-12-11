@@ -13,14 +13,16 @@ def test_health_live_and_ready():
 
 
 def test_health_ready_db_down(monkeypatch):
-    def broken():
-        raise OSError("db down")
+    class _BrokenEngine:
+        def connect(self):
+            raise OSError("db down")
 
     with TestClient(app) as c:
-        monkeypatch.setattr(main.dbmod.engine, "connect", broken)
-        r = c.get("/health/ready")
-        assert r.status_code == 503 and r.json()["db"] == "DOWN"
-        assert c.get("/health/live").status_code == 200
+        with monkeypatch.context() as mp:
+            mp.setattr(main.dbmod, "engine", _BrokenEngine())
+            r = c.get("/health/ready")
+            assert r.status_code == 503 and r.json()["db"] == "DOWN"
+            assert c.get("/health/live").status_code == 200
 
 
 def test_request_id_header():

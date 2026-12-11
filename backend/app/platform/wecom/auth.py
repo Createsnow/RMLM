@@ -6,7 +6,7 @@ from collections.abc import Callable
 from urllib.parse import quote
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
 from ...core.errors import BizError
@@ -19,7 +19,7 @@ def public_base(request_base: str = "") -> str:
     return settings.public_url or request_base.rstrip("/")
 
 
-def login_url(
+async def login_url(
     next_path: str,
     request_base: str = "",
     *,
@@ -34,23 +34,23 @@ def login_url(
     try:
         return {"url": client.authorize_url(redirect, state), "state": state}
     finally:
-        client.close()
+        await client.close()
 
 
-def login_by_code(
-    db: Session,
+async def login_by_code(
+    db: AsyncSession,
     code: str,
     *,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> User:
     client = client_factory()
     try:
-        userid = client.user_by_code(code)
+        userid = await client.user_by_code(code)
     except WeComError as e:
         raise BizError(f"企业微信登录失败：{e}", 401)
     finally:
-        client.close()
-    u = db.scalar(select(User).where(User.wecom_userid == userid))
+        await client.close()
+    u = await db.scalar(select(User).where(User.wecom_userid == userid))
     if not u or not u.active:
         raise BizError(f"企业微信账号 {userid} 尚未开通研发物料管家，请联系管理员", 401)
     return u

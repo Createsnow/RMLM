@@ -2,7 +2,7 @@
 from datetime import date
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....core.errors import BizError, forbid
@@ -52,8 +52,8 @@ _STATUS_LABELS: dict[str, str] = {
 }
 
 
-def add_log(
-    db: Session,
+async def add_log(
+    db: AsyncSession,
     req: Requisition,
     action: str,
     op: User | None,
@@ -70,14 +70,14 @@ def add_log(
         "created_at": clock.now().isoformat(sep=" "),
     }
     req.logs = [*cur, entry]
-    db.flush()
+    await db.flush()
     return entry
 
 
-def _validate_fields(db: Session, user: User, data: dict):
+async def _validate_fields(db: AsyncSession, user: User, data: dict):
     if user.frozen:
         raise BizError(f"{user.name} 因超期未处理已被冻结新领用，请先联系直属上级解冻")
-    project = db.get(Project, int(data.get("project_id") or 0))
+    project = await db.get(Project, int(data.get("project_id") or 0))
     if not project:
         raise BizError("请从项目档案中选择项目")
     if project.closed:
@@ -87,7 +87,7 @@ def _validate_fields(db: Session, user: User, data: dict):
     if customer_code and len(customer_code) > 32:
         raise BizError("客户代码不能超过 32 个字符")
     reason = data.get("reason_code")
-    if reason not in dict_codes(db, "REASON"):
+    if reason not in await dict_codes(db, "REASON"):
         raise BizError("请选择领料原因")
     remark = (data.get("remark") or "").strip()
     if not remark:
@@ -114,7 +114,7 @@ def _validate_fields(db: Session, user: User, data: dict):
         raise BizError("至少填写一项物料")
     parsed_items: list[tuple[Material, object]] = []
     for it in items:
-        m = db.get(Material, int(it.get("material_id") or 0))
+        m = await db.get(Material, int(it.get("material_id") or 0))
         if not m:
             raise BizError("物料只能扫码或从基础资料选择")
         if not m.active:
@@ -131,18 +131,18 @@ def _validate_fields(db: Session, user: User, data: dict):
     return project, customer_code, reason, remark, expected, long_cycle, months, parsed_items
 
 
-def create(db: Session, op: User, data: dict) -> Requisition:
+async def create(db: AsyncSession, op: User, data: dict) -> Requisition:
     user = op
     if data.get("user_id") and int(data["user_id"]) != op.id:
         # 申请人必须是使用人本人；替别人申请按代登留痕
-        user = db.get(User, int(data["user_id"]))
+        user = await db.get(User, int(data["user_id"]))
         if not user or not user.active:
             raise BizError("使用人不存在")
         proxy_check(db, op, user)
-    project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = _validate_fields(db, user, data)
-    approver = default_approver(db, user)
+    project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = await _validate_fields(db, user, data)
+    approver = await default_approver(db, user)
     req = Requisition(
-        no=new_no(db, "REQ"),
+        no=await new_no(db, "REQ"),
         user_id=user.id,
         created_by=op.id,
         project_id=project.id,
@@ -157,9 +157,9 @@ def create(db: Session, op: User, data: dict) -> Requisition:
     for m, q in parsed_items:
         req.items.append(ReqItem(material_id=m.id, qty=q))
     db.add(req)
-    db.flush()
+    await db.flush()
     log_note = f"代 {user.name} 提交" if op.id != user.id else None
-    add_log(
+    await add_log(
         db,
         req,
         "CREATE",
@@ -171,34 +171,34 @@ def create(db: Session, op: User, data: dict) -> Requisition:
             "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items],
         },
     )
-    _push_approval(db, req, approver.id)
+    await _push_approval(db, req, approver.id)
     if op.id != user.id:
-        notify(db, user.id, f"{op.name} 代您提交了领料申请 {req.no}", "req", req.id)
+        await notify(db, user.id, f"{op.name} 代您提交了领料申请 {req.no}", "req", req.id)
     return req
 
 
-def _push_approval(db: Session, req: Requisition, approver_id: int) -> None:
+async def _push_approval(db: AsyncSession, req: Requisition, approver_id: int) -> None:
     title = f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}"
     pushed: set[int] = set()
-    add_todo(db, approver_id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
+    await add_todo(db, approver_id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
     pushed.add(approver_id)
-    for agent in active_delegates(db, approver_id):
+    for agent in await active_delegates(db, approver_id):
         if agent != req.user_id and agent not in pushed:
-            add_todo(db, agent, "APPROVE", title + "【代理】", "req", req.id, due_hours=24, dedupe=True)
+            await add_todo(db, agent, "APPROVE", title + "【代理】", "req", req.id, due_hours=24, dedupe=True)
             pushed.add(agent)
     # 静态审核员岗（按岗派单，不写死具体人；任一人审完即自动关闭同岗所有待办）
-    for ap in users_with_role(db, "APPROVER"):
+    for ap in await users_with_role(db, "APPROVER"):
         if ap.id != req.user_id and ap.id not in pushed:
-            add_todo(db, ap.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
+            await add_todo(db, ap.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
             pushed.add(ap.id)
 
 
-def approver_capacity(db: Session, op: User, req: Requisition) -> str | None:
+async def approver_capacity(db: AsyncSession, op: User, req: Requisition) -> str | None:
     if op.id == req.user_id:
         return "ADMIN" if admin_bypasses_sod(op) else None
     if op.id == req.approver_id:
         return "SELF"
-    if op.id in active_delegates(db, req.approver_id):
+    if op.id in await active_delegates(db, req.approver_id):
         return "DELEGATE"
     if req.escalated_to_id and op.id == req.escalated_to_id:
         return "ESCALATED"
@@ -209,12 +209,12 @@ def approver_capacity(db: Session, op: User, req: Requisition) -> str | None:
     return None
 
 
-def decide(db: Session, op: User, req: Requisition, approve: bool, note: str | None) -> Requisition:
+async def decide(db: AsyncSession, op: User, req: Requisition, approve: bool, note: str | None) -> Requisition:
     if req.status != "PENDING":
         raise BizError("该申请已处理")
     if op.id == req.user_id and not admin_bypasses_sod(op):
         raise forbid("不能审核自己的申请")
-    cap = approver_capacity(db, op, req)
+    cap = await approver_capacity(db, op, req)
     if not cap:
         raise forbid("您不是该申请的审核人")
     if not approve and not (note or "").strip():
@@ -222,35 +222,44 @@ def decide(db: Session, op: User, req: Requisition, approve: bool, note: str | N
     req.status = "APPROVED" if approve else "REJECTED"
     req.decided_by, req.decided_as, req.decided_at, req.decision_note = op.id, cap, clock.now(), note
     req.returned_by, req.returned_at, req.return_note = None, None, None
-    close_todos(db, "req", req.id, ("APPROVE",))
-    add_log(db, req, "APPROVE" if approve else "REJECT", op, note=note, snapshot={"decided_as": cap})
-    notify(db, req.user_id, f"领料申请 {req.no} 已{'通过' if approve else '驳回'}", "req", req.id)
+    await close_todos(db, "req", req.id, ("APPROVE",))
+    await add_log(db, req, "APPROVE" if approve else "REJECT", op, note=note, snapshot={"decided_as": cap})
+    await notify(db, req.user_id, f"领料申请 {req.no} 已{'通过' if approve else '驳回'}", "req", req.id)
     if approve:
-        push_issue(db, req)
+        await push_issue(db, req)
     return req
 
 
-def issue_done(db: Session, req: Requisition) -> bool:
+async def issue_done(db: AsyncSession, req: Requisition) -> bool:
     """开单已完成：申请不再是"审核通过"（已撤回 / 已退单等），或每项物料绑定的金蝶领料单合计已开够申请数量。"""
-    return req_issue_done(db, req)
+    return await req_issue_done(db, req)
 
 
-def push_issue(db: Session, req: Requisition) -> None:
+async def push_issue(db: AsyncSession, req: Requisition) -> None:
     """蓝图 3.1 ②：审核通过即给领料专员岗派"待开单"待办；开够申请数量（自动或手工绑定金蝶单）后自动关闭。"""
-    if issue_done(db, req):
+    if await issue_done(db, req):
         return
-    for k in users_with_role(db, "KEEPER"):
-        add_todo(db, k.id, "ISSUE", f"待开单：领料申请 {req.no}", "req", req.id, dedupe=True)
+    for k in await users_with_role(db, "KEEPER"):
+        await add_todo(db, k.id, "ISSUE", f"待开单：领料申请 {req.no}", "req", req.id, dedupe=True)
 
 
-def close_issue_if_done(db: Session, req: Requisition) -> None:
-    if issue_done(db, req):
-        close_todos(db, "req", req.id, ("ISSUE",))
+async def close_issue_if_done(db: AsyncSession, req: Requisition) -> None:
+    if await issue_done(db, req):
+        await close_todos(db, "req", req.id, ("ISSUE",))
 
 
-def has_lines(db: Session, req: Requisition) -> bool:
+async def has_lines(db: AsyncSession, req: Requisition) -> bool:
     """申请是否已生成领用行（已开单）。已有领用行的申请不能修改、退单或删除。"""
-    return db.scalar(select(LedgerLine.id).where(LedgerLine.requisition_id == req.id).limit(1)) is not None
+    return await db.scalar(select(LedgerLine.id).where(LedgerLine.requisition_id == req.id).limit(1)) is not None
+
+
+def passed_first_node(req: Requisition) -> bool:
+    """申请是否已通过第一个审核节点（已通过、已退单，或流转历史中已有审核通过记录）。"""
+    if req.status in ("APPROVED", "RETURNED"):
+        return True
+    if req.decided_by is not None and req.status != "REJECTED":
+        return True
+    return any(isinstance(lg, dict) and lg.get("action") == "APPROVE" for lg in (req.logs or []))
 
 
 def can_manage(op: User, req: Requisition) -> bool:
@@ -258,30 +267,32 @@ def can_manage(op: User, req: Requisition) -> bool:
     return op.id in (req.user_id, req.created_by) or is_admin(op)
 
 
-def can_edit(db: Session, op: User, req: Requisition) -> bool:
-    return can_manage(op, req) and not has_lines(db, req) and (not req.issue_claimed_by or is_admin(op))
+async def can_edit(db: AsyncSession, op: User, req: Requisition) -> bool:
+    """已审核通过的申请禁止全员（含管理员）直接修改；需由领料专员退单打回（RETURNED）后方可修改重提。"""
+    return can_manage(op, req) and req.status != "APPROVED" and not await has_lines(db, req)
 
 
-def can_delete(db: Session, op: User, req: Requisition) -> bool:
-    return can_manage(op, req) and not has_lines(db, req) and (not req.issue_claimed_by or is_admin(op))
+async def can_delete(db: AsyncSession, op: User, req: Requisition) -> bool:
+    """第一个审核节点通过后，全员（含管理员）禁止删除申请。"""
+    return can_manage(op, req) and not passed_first_node(req) and not await has_lines(db, req)
 
 
-def can_claim_issue(db: Session, op: User, req: Requisition) -> bool:
-    if req.status != "APPROVED" or issue_done(db, req):
+async def can_claim_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
+    if req.status != "APPROVED" or await issue_done(db, req):
         return False
     if not has_perm(op, "issue:claim"):
         return False
     return not req.issue_claimed_by or (req.issue_claimed_by != op.id and is_admin(op))
 
 
-def can_release_issue(db: Session, op: User, req: Requisition) -> bool:
-    if req.status != "APPROVED" or not req.issue_claimed_by or issue_done(db, req):
+async def can_release_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
+    if req.status != "APPROVED" or not req.issue_claimed_by or await issue_done(db, req):
         return False
     return has_perm(op, "issue:claim") and (req.issue_claimed_by == op.id or is_admin(op))
 
 
-def can_return_req(db: Session, op: User, req: Requisition) -> bool:
-    if req.status != "APPROVED" or has_lines(db, req):
+async def can_return_req(db: AsyncSession, op: User, req: Requisition) -> bool:
+    if req.status != "APPROVED" or await has_lines(db, req):
         return False
     if not has_perm(op, "issue:return_req"):
         return False
@@ -290,23 +301,23 @@ def can_return_req(db: Session, op: User, req: Requisition) -> bool:
     return True
 
 
-def claim_issue(db: Session, op: User, req: Requisition) -> Requisition:
+async def claim_issue(db: AsyncSession, op: User, req: Requisition) -> Requisition:
     """领料执行岗接单锁定待开单申请，防止多名领料专员重复在金蝶开单，同时防止开单途中被误改/误删。"""
     require_perm(op, "issue:claim")
     if req.status != "APPROVED":
         raise BizError("只能接单已审核通过的领料申请")
-    if issue_done(db, req):
+    if await issue_done(db, req):
         raise BizError("该申请已全部开单，无需接单")
     if req.issue_claimed_by and req.issue_claimed_by != op.id and not is_admin(op):
-        claimer = db.get(User, req.issue_claimed_by)
+        claimer = await db.get(User, req.issue_claimed_by)
         raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中")
     req.issue_claimed_by = op.id
     req.issue_claimed_at = clock.now()
-    add_log(db, req, "ISSUE_CLAIM", op, note="已接单，准备开单")
+    await add_log(db, req, "ISSUE_CLAIM", op, note="已接单，准备开单")
     return req
 
 
-def release_issue(db: Session, op: User, req: Requisition) -> Requisition:
+async def release_issue(db: AsyncSession, op: User, req: Requisition) -> Requisition:
     """释放待开单申请的接单锁定，交回领料执行岗任务池。"""
     require_perm(op, "issue:claim")
     if not req.issue_claimed_by:
@@ -315,19 +326,19 @@ def release_issue(db: Session, op: User, req: Requisition) -> Requisition:
         raise forbid("只有当前接单人或系统管理员可释放接单")
     req.issue_claimed_by = None
     req.issue_claimed_at = None
-    add_log(db, req, "ISSUE_RELEASE", op, note="释放接单，交回待开单队列")
+    await add_log(db, req, "ISSUE_RELEASE", op, note="释放接单，交回待开单队列")
     return req
 
 
-def return_to_applicant(db: Session, op: User, req: Requisition, reason: str) -> Requisition:
+async def return_to_applicant(db: AsyncSession, op: User, req: Requisition, reason: str) -> Requisition:
     """领料执行岗退单：将已审核通过但无法开单（如缺料、料号停用、项目/数量有误）的申请打回申请人修改重提。"""
     require_perm(op, "issue:return_req")
     if req.status != "APPROVED":
         raise BizError("只能对已审核通过的申请执行退单")
-    if has_lines(db, req):
+    if await has_lines(db, req):
         raise BizError("该申请已生成领用行（已开单），不能退单；如需退回未签收错绑请先撤销绑定")
     if req.issue_claimed_by and req.issue_claimed_by != op.id and not is_admin(op):
-        claimer = db.get(User, req.issue_claimed_by)
+        claimer = await db.get(User, req.issue_claimed_by)
         raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中，请先联系其释放接单")
     note = (reason or "").strip()
     if not note:
@@ -338,31 +349,28 @@ def return_to_applicant(db: Session, op: User, req: Requisition, reason: str) ->
     req.return_note = note
     req.issue_claimed_by = None
     req.issue_claimed_at = None
-    close_todos(db, "req", req.id, ("ISSUE",))
-    add_log(db, req, "RETURN", op, note=note)
+    await close_todos(db, "req", req.id, ("ISSUE",))
+    await add_log(db, req, "RETURN", op, note=note)
     msg = f"领料申请 {req.no} 已被领料专员退单（{note}），请修改后重提"
-    notify(db, req.user_id, msg, "req", req.id)
+    await notify(db, req.user_id, msg, "req", req.id)
     if req.created_by != req.user_id:
-        notify(db, req.created_by, msg, "req", req.id)
+        await notify(db, req.created_by, msg, "req", req.id)
     return req
 
 
-def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
-    """修改未开单的领料申请；已通过（未开单）/ 已驳回 / 已退单 / 已撤回修改后重新进入待审核。"""
+async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Requisition:
+    """修改未开单且非已通过状态的领料申请；已驳回 / 已退单 / 已撤回修改后重新进入待审核。
+    已审核通过的申请禁止全员（含管理员）直接修改，须由领料专员退单打回后再修改重提。"""
     if not can_manage(op, req):
         raise forbid("无权修改该申请")
-    if has_lines(db, req):
+    if await has_lines(db, req):
         raise BizError("该申请已生成领用行（已开单），不能修改")
-    prev_claimer_id = req.issue_claimed_by
-    if prev_claimer_id and not is_admin(op):
-        claimer = db.get(User, prev_claimer_id)
-        raise BizError(
-            f"该申请已由领料专员 {claimer.name if claimer else ''} 接单开单中，如需修改请先联系其释放接单或退单"
-        )
-    user = db.get(User, req.user_id)
+    if req.status == "APPROVED":
+        raise BizError("该申请已通过审核，不能直接修改；如需改动请联系领料专员退单打回后再修改重提")
+    user = await db.get(User, req.user_id)
     if not user or not user.active:
         raise BizError("使用人不存在或已停用")
-    project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = _validate_fields(db, user, data)
+    project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = await _validate_fields(db, user, data)
     prev_status, prev_approver_id, prev_long_cycle = req.status, req.approver_id, req.long_cycle
     prev_note = req.return_note if prev_status == "RETURNED" else req.decision_note
 
@@ -374,19 +382,19 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
     req.long_cycle = long_cycle
     req.long_cycle_months = months
     req.items.clear()
-    db.flush()
+    await db.flush()
     for m, q in parsed_items:
         req.items.append(ReqItem(material_id=m.id, qty=q))
 
-    approver = default_approver(db, user)
+    approver = await default_approver(db, user)
     snap = {
         "project": project.code,
         "customer_code": customer_code,
         "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items],
     }
     if prev_status != "PENDING":
-        # 已通过（未开单）/ 已驳回 / 已退单 / 已撤回：修改后重置审核状态并重新计时，不能绕过审核
-        close_todos(db, "req", req.id, ("APPROVE", "ISSUE"))
+        # 已驳回 / 已退单 / 已撤回：修改后重置审核状态并重新计时，不能绕过审核
+        await close_todos(db, "req", req.id, ("APPROVE", "ISSUE"))
         req.status = "PENDING"
         req.approver_id = approver.id
         req.escalated_to_id = None
@@ -401,83 +409,72 @@ def update(db: Session, op: User, req: Requisition, data: dict) -> Requisition:
         req.issue_claimed_by = None
         req.issue_claimed_at = None
         req.created_at = clock.now()
-        db.flush()
+        await db.flush()
         status_zh = _STATUS_LABELS.get(prev_status, prev_status)
         resub_note = f"由「{status_zh}」修改并重提" + (f"（原意见：{prev_note}）" if prev_note else "")
-        add_log(db, req, "RESUBMIT", op, note=resub_note, snapshot=snap)
-        _push_approval(db, req, approver.id)
+        await add_log(db, req, "RESUBMIT", op, note=resub_note, snapshot=snap)
+        await _push_approval(db, req, approver.id)
         if op.id != req.user_id:
-            notify(db, req.user_id, f"{op.name} 修改并重新提交了领料申请 {req.no}", "req", req.id)
-        if prev_claimer_id and prev_claimer_id != op.id:
-            notify(db, prev_claimer_id, f"{op.name} 修改并重提了您接单中的领料申请 {req.no}，已自动释放接单", "req", req.id)
+            await notify(db, req.user_id, f"{op.name} 修改并重新提交了领料申请 {req.no}", "req", req.id)
     else:
         req.issue_claimed_by = None
         req.issue_claimed_at = None
-        add_log(db, req, "EDIT", op, note="修改待审核申请内容", snapshot=snap)
+        await add_log(db, req, "EDIT", op, note="修改待审核申请内容", snapshot=snap)
         if approver.id != prev_approver_id:
-            close_todos(db, "req", req.id, ("APPROVE",))
+            await close_todos(db, "req", req.id, ("APPROVE",))
             req.approver_id = approver.id
             req.escalated_to_id = None
             req.escalation = 0
-            db.flush()
-            _push_approval(db, req, approver.id)
+            await db.flush()
+            await _push_approval(db, req, approver.id)
         elif long_cycle != prev_long_cycle:
             base_title = f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}"
-            for t in db.scalars(
-                select(Todo).where(
-                    Todo.ref_type == "req", Todo.ref_id == req.id, Todo.kind == "APPROVE", Todo.state == "OPEN"
+            for t in (
+                await db.scalars(
+                    select(Todo).where(
+                        Todo.ref_type == "req", Todo.ref_id == req.id, Todo.kind == "APPROVE", Todo.state == "OPEN"
+                    )
                 )
-            ):
+            ).all():
                 if t.level == 1:
                     suffix = "【代理】" if (t.title or "").endswith("【代理】") else ""
                     t.title = base_title + suffix
         if op.id != req.user_id:
-            notify(db, req.user_id, f"{op.name} 修改了领料申请 {req.no}", "req", req.id)
-    db.flush()
+            await notify(db, req.user_id, f"{op.name} 修改了领料申请 {req.no}", "req", req.id)
+    await db.flush()
     return req
 
 
-def delete(db: Session, op: User, req: Requisition) -> None:
-    """删除未开单的领料申请（普通用户需未被接单锁定；系统管理员可直接删除并通知原接单人），并清理关联待办、通知与流转记录。"""
+async def delete(db: AsyncSession, op: User, req: Requisition) -> None:
+    """删除尚未通过首个审核节点的领料申请，并清理关联待办与流转记录。已通过审核节点后全员（含管理员）禁止删除。"""
     if not can_manage(op, req):
         raise forbid("无权删除该申请")
-    if has_lines(db, req):
+    if await has_lines(db, req):
         raise BizError("该申请已生成领用行（已开单），不能删除")
-    prev_claimer_id = req.issue_claimed_by
-    if prev_claimer_id and not is_admin(op):
-        claimer = db.get(User, prev_claimer_id)
-        raise BizError(
-            f"该申请已由领料专员 {claimer.name if claimer else ''} 接单开单中，如需删除请先联系其释放接单或退单"
-        )
-    req_no = req.no
-    close_todos(db, "req", req.id)
-    purge_todos(db, "req", req.id)
-    db.delete(req)
-    db.flush()
-    if prev_claimer_id and prev_claimer_id != op.id:
-        notify(db, prev_claimer_id, f"{op.name} 已删除您接单中的领料申请 {req_no}")
+    if passed_first_node(req):
+        raise BizError("该申请已通过审核节点，不能删除")
+    await close_todos(db, "req", req.id)
+    await purge_todos(db, "req", req.id)
+    await db.delete(req)
+    await db.flush()
 
 
-def can_cancel(db: Session, op: User, req: Requisition) -> bool:
-    if req.status == "PENDING":
-        return op.id in (req.user_id, req.created_by) or is_admin(op)
-    if req.status == "APPROVED" and not issue_done(db, req):
-        # 审核通过、还没开够的申请：本人、代申请人、领料专员、管理员可撤回剩余未开单部分（离职 / 调岗前清理用）
-        return op.id in (req.user_id, req.created_by) or has_perm(op, "issue:return_req")
-    return False
+async def can_cancel(db: AsyncSession, op: User, req: Requisition) -> bool:
+    """仅待审核且尚未通过首个审核节点的申请可撤回；第一个节点通过后全员（含管理员）禁止撤回。"""
+    return req.status == "PENDING" and not passed_first_node(req) and can_manage(op, req)
 
 
-def cancel(db: Session, op: User, req: Requisition) -> None:
-    if req.status not in ("PENDING", "APPROVED"):
-        raise BizError("只能撤回待审核或审核通过、还没开够单的申请")
-    if req.status == "APPROVED" and issue_done(db, req):
-        raise BizError("该申请已全部开单，不能撤回")
-    if not can_cancel(db, op, req):
+async def cancel(db: AsyncSession, op: User, req: Requisition) -> None:
+    if not can_manage(op, req) and not has_perm(op, "issue:return_req"):
         raise forbid()
-    part = req.status == "APPROVED" and has_lines(db, req)
-    # 审核通过、部分已开单的：已生成的领用行照常使用，只是剩余数量不再开单（之后的金蝶单不会再自动绑定）
+    if passed_first_node(req):
+        raise BizError("该申请已通过审核节点，不能撤回")
+    if req.status != "PENDING":
+        raise BizError("仅待审核状态的申请可撤回")
+    if not can_manage(op, req):
+        raise forbid()
     req.status = "CANCELLED"
     req.issue_claimed_by = None
     req.issue_claimed_at = None
-    close_todos(db, "req", req.id)
-    add_log(db, req, "CANCEL", op, note="撤回剩余未开单部分" if part else "撤回申请")
+    await close_todos(db, "req", req.id)
+    await add_log(db, req, "CANCEL", op, note="撤回申请")

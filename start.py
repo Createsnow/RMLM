@@ -122,12 +122,22 @@ def build_frontend() -> None:
 
 # ---------------------------------------------------------------- 启动前检查
 DB_CHECK = """
+import asyncio
 import sys
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 from app.core.config import settings
+
+async def _check():
+    eng = create_async_engine(settings.database_url)
+    try:
+        async with eng.connect() as c:
+            await c.execute(text("SELECT 1"))
+    finally:
+        await eng.dispose()
+
 try:
-    with create_engine(settings.database_url).connect() as c:
-        c.execute(text("SELECT 1"))
+    asyncio.run(_check())
 except Exception as e:
     print(f"  {type(e).__name__}: {str(e).splitlines()[0]}", file=sys.stderr)
     sys.exit(1)
@@ -163,6 +173,10 @@ def main() -> None:
     env = load_env()
     host = env.get("RMLM_HOST", "0.0.0.0")
     port = int(env.get("RMLM_PORT", "8000"))
+    try:
+        workers = max(1, int(env.get("RMLM_WORKERS", "2") or "2"))
+    except ValueError:
+        workers = 2
 
     ensure_backend()
     if args.mode == "rebuild" or not (Path(env["RMLM_STATIC_DIR"]) / "index.html").exists():
@@ -170,10 +184,10 @@ def main() -> None:
     check_db(env)
     check_port(host, port)
 
-    say(f"启动完成后浏览器打开 http://localhost:{port}  （Ctrl+C 停止）")
+    say(f"启动完成后浏览器打开 http://localhost:{port}  （workers={workers}，Ctrl+C 停止）")
     # 停止时最多等 10 秒让正在处理的请求结束
     cmd = [str(VENV_PY), "-m", "uvicorn", "app.main:app", "--host", host, "--port", str(port),
-           "--timeout-graceful-shutdown", "10"]
+           "--workers", str(workers), "--timeout-graceful-shutdown", "10"]
     if not WINDOWS:
         # 让 uvicorn 直接接管本进程：Ctrl+C / kill 由 uvicorn 自己优雅停机，不会留下占着端口的进程
         os.chdir(BACKEND)

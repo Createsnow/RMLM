@@ -14,7 +14,7 @@ from . import db as dbmod
 from .api.health import router as health_router
 from .core import scheduler
 from .core.config import check_jwt_secret, settings
-from .db.schema import ensure_schema
+from .db.schema import ensure_schema_async, mysql_schema_lock_async
 from .db.seed import seed_initial_data
 from .middleware import audit_middleware, request_id_middleware
 from .modules import ALL_MODULES
@@ -28,12 +28,13 @@ EXIT_GRACE_SECONDS = 5
 _watchdog: threading.Thread | None = None
 
 
-def init_db() -> None:
-    """启动时自动建缺失表并严格校验已存在表结构（单一建表源 V1__init.sql，无外键、无 ALTER 补列），
-    随后初始化种子数据并确保模块钩子已注册。
+async def init_db() -> None:
+    """启动时持 MySQL 命名锁自动建缺失表并严格校验已存在表结构（单一建表源 V1__init.sql，无外键、无 ALTER 补列），
+    随后在同一锁内初始化种子数据，避免多 worker 并发启动竞态，最后确保模块钩子已注册。
     """
-    ensure_schema(dbmod.engine)
-    seed_initial_data()
+    async with mysql_schema_lock_async(dbmod.engine):
+        await ensure_schema_async(dbmod.engine, hold_lock=False)
+        await seed_initial_data()
     run_module_startup_hooks(ALL_MODULES)
 
 
@@ -55,7 +56,7 @@ def arm_exit_watchdog(grace: float = EXIT_GRACE_SECONDS) -> None:
 @asynccontextmanager
 async def lifespan(_app):
     check_jwt_secret(settings.jwt_secret)
-    init_db()
+    await init_db()
     install_request_todo_hook()
     if settings.wecom_enabled:
         install_push_hook()
@@ -63,8 +64,8 @@ async def lifespan(_app):
         scheduler.start(jobs.tick_locked)
     yield
     if settings.enable_scheduler:
-        scheduler.stop()
-    dbmod.engine.dispose()
+        await scheduler.stop()
+    await dbmod.engine.dispose()
     arm_exit_watchdog()
 
 
@@ -130,7 +131,7 @@ if settings.static_dir.exists():
     app.mount("/assets", StaticFiles(directory=settings.static_dir / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
-    def spa(path: str):
+    async def spa(path: str):
         f = settings.static_dir / path
         if path and f.is_file() and settings.static_dir in f.resolve().parents:
             return FileResponse(f)

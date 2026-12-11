@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
@@ -19,21 +19,21 @@ router = APIRouter(prefix="/api")
 
 
 @router.post("/recon/run")
-def run_recon(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def run_recon(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "recon:run")
-    return recon.run(db)
+    return await recon.run(db)
 
 
 @router.get("/recon/diffs")
-def diffs(period: str = "", state: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def diffs(period: str = "", state: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "recon:view")
     stmt = select(ReconDiff).order_by(ReconDiff.id.desc())
     if period:
         stmt = stmt.where(ReconDiff.period == period)
     if state:
         stmt = stmt.where(ReconDiff.state == state)
-    names = {u.id: u.name for u in db.scalars(select(User))}
-    mats = {m.id: m for m in db.scalars(select(Material))}
+    names = {u.id: u.name for u in (await db.scalars(select(User))).all()}
+    mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
     return [
         {
             "id": d.id, "key": d.key, "period": d.period, "kind": d.kind, "kind_name": KIND_NAMES.get(d.kind, d.kind),
@@ -44,13 +44,13 @@ def diffs(period: str = "", state: str = "", user: User = Depends(current_user),
             "method_ref": d.method_ref, "note": d.note, "state": d.state, "escalation": d.escalation,
             "created_at": s(d.created_at), "resolved_at": s(d.resolved_at),
         }
-        for d in db.scalars(stmt)
+        for d in (await db.scalars(stmt)).all()
     ]
 
 
 @router.post("/recon/diffs/{did}/claim")
-def claim(did: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    recon.claim(db, user, get_or_404(db, ReconDiff, did, "差异"))
+async def claim(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    await recon.claim(db, user, await get_or_404(db, ReconDiff, did, "差异"))
     return {"ok": True}
 
 
@@ -62,24 +62,24 @@ class ResolveIn(BaseModel):
 
 
 @router.post("/recon/diffs/{did}/resolve")
-def resolve(did: int, body: ResolveIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    d = recon.resolve(db, user, get_or_404(db, ReconDiff, did, "差异"), body.reason_code, body.method, body.ref, body.note)
+async def resolve(did: int, body: ResolveIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    d = await recon.resolve(db, user, await get_or_404(db, ReconDiff, did, "差异"), body.reason_code, body.method, body.ref, body.note)
     return {"ok": True, "state": d.state}
 
 
 @router.get("/recon/summary")
-def recon_summary(period: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def recon_summary(period: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "recon:view")
-    return recon.summary(db, period)
+    return await recon.summary(db, period)
 
 
 @router.get("/recon/periods")
-def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = list_period_closes(db)
-    diff_periods = set(db.scalars(select(ReconDiff.period).distinct()))
+async def periods(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    rows = await list_period_closes(db)
+    diff_periods = set((await db.scalars(select(ReconDiff.period).distinct())).all())
     unposted_by_period: dict[str, int] = {}
     posted_by_period: dict[str, int] = {}
-    for doc in db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ")):
+    for doc in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all():
         if not doc.erp_approved:
             continue
         dp = period_of(doc.doc_date)
@@ -96,7 +96,7 @@ def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
         months.add(f"{y}-{m:02d}")
     out = []
     for p in sorted(months, reverse=True):
-        open_cnt = len([d for d in db.scalars(select(ReconDiff).where(ReconDiff.period == p, ReconDiff.diff != 0))])
+        open_cnt = len((await db.scalars(select(ReconDiff).where(ReconDiff.period == p, ReconDiff.diff != 0))).all())
         pc = rows.get(p)
         out.append({
             "period": p, "closed": bool(pc and pc.get("closed")),
@@ -108,94 +108,94 @@ def periods(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 
 @router.post("/recon/close/{period}")
-def close(period: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    pc = recon.close_period(db, user, period)
+async def close(period: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    pc = await recon.close_period(db, user, period)
     return {"period": pc["period"], "closed": pc["closed"]}
 
 
 @router.get("/recon/card-push/settings")
-def get_recon_card_push_settings(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def get_recon_card_push_settings(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "recon:view")
-    return wecom.recon_card_status(db)
+    return await wecom.recon_card_status(db)
 
 
 @router.put("/recon/card-push/settings")
-def save_recon_card_push_settings(
+async def save_recon_card_push_settings(
     body: dict = Body(...),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
-    wecom.save_recon_card_config(db, user.id, body)
-    return wecom.recon_card_status(db)
+    await wecom.save_recon_card_config(db, user.id, body)
+    return await wecom.recon_card_status(db)
 
 
 @router.post("/recon/card-push/preview")
-def preview_recon_card_push(
+async def preview_recon_card_push(
     body: dict | None = Body(default=None),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
     draft = body if isinstance(body, dict) and body else None
-    return wecom.preview_recon_card_digest(db, draft_config=draft)
+    return await wecom.preview_recon_card_digest(db, draft_config=draft)
 
 
 @router.post("/recon/card-push/send-now")
-def send_recon_card_push_now(
+async def send_recon_card_push_now(
     body: dict | None = Body(default=None),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
     draft = body if isinstance(body, dict) and body else None
-    result = wecom.send_recon_card_digest(db, force=True, draft_config=draft)
-    return {"result": result, "status": wecom.recon_card_status(db)}
+    result = await wecom.send_recon_card_digest(db, force=True, draft_config=draft)
+    return {"result": result, "status": await wecom.recon_card_status(db)}
 
 
 @router.get("/wecom/card-policy")
-def get_wecom_card_policy(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def get_wecom_card_policy(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:sync_settings")
-    return wecom.card_policy_status(db)
+    return await wecom.card_policy_status(db)
 
 
 @router.put("/wecom/card-policy")
-def save_wecom_card_policy(
+async def save_wecom_card_policy(
     body: dict = Body(...),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
-    return wecom.save_card_policy(db, user.id, body)
+    return await wecom.save_card_policy(db, user.id, body)
 
 
 @router.post("/wecom/card-policy/preview")
-def preview_wecom_card_policy(
+async def preview_wecom_card_policy(
     body: dict = Body(...),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
     channel = str((body or {}).get("channel") or "").strip()
     draft = body.get("config") if isinstance(body.get("config"), dict) and body.get("config") else None
-    return wecom.preview_card_policy_digest(db, channel, draft_config=draft)
+    return await wecom.preview_card_policy_digest(db, channel, draft_config=draft)
 
 
 @router.post("/wecom/card-policy/send-now")
-def send_wecom_card_policy_now(
+async def send_wecom_card_policy_now(
     body: dict = Body(...),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
     channel = str((body or {}).get("channel") or "").strip()
     draft = body.get("config") if isinstance(body.get("config"), dict) and body.get("config") else None
-    result = wecom.send_card_policy_digest(db, channel, force=True, draft_config=draft)
-    return {"result": result, "status": wecom.card_policy_status(db)}
+    result = await wecom.send_card_policy_digest(db, channel, force=True, draft_config=draft)
+    return {"result": result, "status": await wecom.card_policy_status(db)}
 
 
 @router.post("/wecom/card-policy/clear-queue")
-def clear_wecom_card_policy_queue(user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def clear_wecom_card_policy_queue(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:sync_settings")
-    cleanup = wecom.clear_card_policy_queue(db)
-    return {"cleanup": cleanup, "status": wecom.card_policy_status(db)}
+    cleanup = await wecom.clear_card_policy_queue(db)
+    return {"cleanup": cleanup, "status": await wecom.card_policy_status(db)}

@@ -1,5 +1,6 @@
 """待办问题收尾：金蝶反审核 / 作废进差异池并提醒领料专员；扫已拆分的原码提示扫新码；结存为 0 不能接收转交；
 跨单标记按实际摊到的事件判断；分批到货时第二张领料单也能自动生成领用行。"""
+import asyncio
 from datetime import datetime
 
 import pytest
@@ -36,10 +37,13 @@ def _ll(no, remark, qty, erp_doc_status="C", erp_cancel_status="A", modified=dat
 
 
 def _sync(reader):
-    with dbmod.SessionLocal() as db:
-        out = doc_sync.sync_docs(db, reader=reader)
-        db.commit()
-    return out
+    async def _run():
+        async with dbmod.SessionLocal() as db:
+            out = await doc_sync.sync_docs(db, reader=reader)
+            await db.commit()
+            return out
+
+    return asyncio.run(_run())
 
 
 def _diffs(org, no):

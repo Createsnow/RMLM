@@ -6,7 +6,7 @@ from datetime import datetime
 import logging
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
 from ...core.config import settings
@@ -39,9 +39,9 @@ def _parse_dt(raw: str | None) -> datetime | None:
         return None
 
 
-def load_depts_cache(db: Session) -> list[CachedDept]:
+async def load_depts_cache(db: AsyncSession) -> list[CachedDept]:
     """读取缓存的企微部门树，按 sort_order 降序、id 升序排列。"""
-    raw = kv_get(db, DEPTS_CACHE_KEY)
+    raw = await kv_get(db, DEPTS_CACHE_KEY)
     if not isinstance(raw, list):
         return []
     out: list[CachedDept] = []
@@ -103,7 +103,7 @@ def extract_emp_no(info: dict) -> str | None:
     return None
 
 
-def expand_tags(
+async def expand_tags(
     client: WeComClient,
     scope_users: list[str],
     scope_depts: list[int],
@@ -113,7 +113,7 @@ def expand_tags(
     depts = list(scope_depts)
     for tid in scope_tags:
         try:
-            t_users, t_parties = client.tag_users(tid)
+            t_users, t_parties = await client.tag_users(tid)
         except WeComError as e:
             if e.code == NO_PRIVILEGE:
                 log.warning("wecom tag/get %s skipped (60011)", tid)
@@ -124,13 +124,13 @@ def expand_tags(
     return list(dict.fromkeys(users)), list(dict.fromkeys(depts))
 
 
-def collect_depts(client: WeComClient, scope_depts: list[int], include_children: bool = True) -> dict[int, dict]:
+async def collect_depts(client: WeComClient, scope_depts: list[int], include_children: bool = True) -> dict[int, dict]:
     """拉取指定部门节点（可选含子部门）的部门架构，不拉取成员详情。"""
     dept_map: dict[int, dict] = {}
     for did in scope_depts:
         if include_children:
             try:
-                rows = client.list_departments(did)
+                rows = await client.list_departments(did)
             except WeComError as e:
                 if e.code == NO_PRIVILEGE:
                     log.warning("wecom list_departments %s skipped (60011)", did)
@@ -141,7 +141,7 @@ def collect_depts(client: WeComClient, scope_depts: list[int], include_children:
                 if cur is None or (cur["name"].startswith("部门 ") and not d["name"].startswith("部门 ")):
                     dept_map[d["id"]] = d
         if did not in dept_map:
-            single = client.get_department(did)
+            single = await client.get_department(did)
             if single:
                 dept_map[did] = single
     return dept_map
@@ -208,7 +208,7 @@ def _merge_member_rows(member_map: dict[str, dict], rows: list[dict], fallback_d
                 member_map[uid]["department"] = depts
 
 
-def collect_members(
+async def collect_members(
     client: WeComClient,
     scope_depts: list[int],
     dept_map: dict[int, dict],
@@ -224,7 +224,7 @@ def collect_members(
         covered: set[int] = set()
         for rid in roots:
             sub_ids = _subtree_ids(rid, dept_map) & set(all_depts)
-            rows = client.department_users_recursive(rid)
+            rows = await client.department_users_recursive(rid)
             if rows:
                 if rid not in dept_map:
                     dept_map[rid] = {"id": rid, "name": f"部门 {rid}", "parentid": 0, "order": 0}
@@ -232,19 +232,19 @@ def collect_members(
                 covered |= sub_ids
             else:
                 for did in sorted(sub_ids):
-                    d_rows = client.department_users(did)
+                    d_rows = await client.department_users(did)
                     if d_rows and did not in dept_map:
                         dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
                     _merge_member_rows(member_map, d_rows, fallback_dept=did)
                     covered.add(did)
         for did in sorted(set(all_depts) - covered):
-            d_rows = client.department_users(did)
+            d_rows = await client.department_users(did)
             if d_rows and did not in dept_map:
                 dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
             _merge_member_rows(member_map, d_rows, fallback_dept=did)
     else:
         for did in all_depts:
-            rows = client.department_users(did)
+            rows = await client.department_users(did)
             if rows and did not in dept_map:
                 dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
             _merge_member_rows(member_map, rows, fallback_dept=did)
@@ -252,20 +252,20 @@ def collect_members(
     for uid in scope_users:
         if uid in member_map:
             continue
-        flag, info = fetch_user(client, uid)
+        flag, info = await fetch_user(client, uid)
         if flag != "OK" or info is None:
             continue
         member_map[uid] = info
         for d in info.get("department") or []:
             if str(d).isdigit() and int(d) not in dept_map:
-                detail = client.get_department(int(d))
+                detail = await client.get_department(int(d))
                 if detail:
                     dept_map[detail["id"]] = detail
     return member_map
 
 
-def save_depts_cache(
-    db: Session,
+async def save_depts_cache(
+    db: AsyncSession,
     dept_map: dict[int, dict],
     *,
     replace_depts: bool,
@@ -274,7 +274,7 @@ def save_depts_cache(
     """更新企微部门树缓存（存 sys_setting key=wecom_depts）；保留未涉及部门的 members_synced_at 时间戳。"""
     now = clock.now()
     synced_set = mark_members_synced or set()
-    existing_depts = {d.id: d for d in load_depts_cache(db)}
+    existing_depts = {d.id: d for d in await load_depts_cache(db)}
     merged: dict[int, CachedDept] = {} if replace_depts else dict(existing_depts)
     for did, d in dept_map.items():
         prev = existing_depts.get(did)
@@ -298,11 +298,11 @@ def save_depts_cache(
         }
         for d in sorted(merged.values(), key=lambda x: (-x.sort_order, x.id))
     ]
-    kv_set(db, DEPTS_CACHE_KEY, payload)
+    await kv_set(db, DEPTS_CACHE_KEY, payload)
 
 
-def save_members_cache(
-    db: Session,
+async def save_members_cache(
+    db: AsyncSession,
     member_map: dict[str, dict],
     *,
     replace_all: bool,
@@ -310,7 +310,7 @@ def save_members_cache(
 ) -> None:
     """写入企微成员目录缓存（绝不自动新建系统账号）。"""
     now = clock.now()
-    existing_members = {m.userid: m for m in db.scalars(select(WeComMember))}
+    existing_members = {m.userid: m for m in (await db.scalars(select(WeComMember))).all()}
     for uid, info in member_map.items():
         name = (info.get("name") or "").strip() or uid
         emp_no = extract_emp_no(info)
@@ -376,4 +376,4 @@ def save_members_cache(
                     row.main_dept_id = remaining[0]
             else:
                 row.in_scope = False
-    db.flush()
+    await db.flush()

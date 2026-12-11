@@ -2,7 +2,7 @@
 from decimal import Decimal
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.serial import s
 from ...core.config import settings
@@ -13,35 +13,36 @@ from ...platform.policies import has_perm
 from .services import requisition as reqsvc
 
 
-def req_out(db: Session, r: Requisition, viewer: User | None = None, detail: bool = False) -> dict:
+async def req_out(db: AsyncSession, r: Requisition, viewer: User | None = None, detail: bool = False) -> dict:
     user_cache: dict[int, str | None] = {}
 
-    def users(uid: int | None) -> str | None:
+    async def users(uid: int | None) -> str | None:
         if not uid:
             return None
         if uid not in user_cache:
-            u = db.get(User, uid)
+            u = await db.get(User, uid)
             user_cache[uid] = u.name if u else None
         return user_cache[uid]
 
-    p = db.get(Project, r.project_id)
-    has_lines = reqsvc.has_lines(db, r)
+    p = await db.get(Project, r.project_id)
+    has_lines = await reqsvc.has_lines(db, r)
     can_unbind_perm = viewer is not None and has_perm(viewer, "issue:unbind")
     over_pct = Decimal(settings.over_issue_pct)
 
     d = {
-        "id": r.id, "no": r.no, "user_id": r.user_id, "user": users(r.user_id), "created_by_id": r.created_by,
-        "created_by": users(r.created_by), "project_id": r.project_id,
+        "id": r.id, "no": r.no, "user_id": r.user_id, "user": await users(r.user_id), "created_by_id": r.created_by,
+        "created_by": await users(r.created_by), "project_id": r.project_id,
         "project": p.code, "project_name": p.name, "customer_code": r.customer_code, "reason_code": r.reason_code,
         "remark": r.remark, "expected_return": s(r.expected_return), "long_cycle": r.long_cycle,
         "long_cycle_months": r.long_cycle_months,
-        "status": r.status, "has_lines": has_lines, "approver": users(r.approver_id),
-        "escalated_to": users(r.escalated_to_id),
-        "escalation": r.escalation, "decided_by": users(r.decided_by), "decided_as": r.decided_as,
+        "status": r.status, "has_lines": has_lines, "passed_first_node": reqsvc.passed_first_node(r),
+        "approver": await users(r.approver_id),
+        "escalated_to": await users(r.escalated_to_id),
+        "escalation": r.escalation, "decided_by": await users(r.decided_by), "decided_as": r.decided_as,
         "decided_at": s(r.decided_at), "decision_note": r.decision_note,
-        "issue_claimed_by_id": r.issue_claimed_by, "issue_claimed_by": users(r.issue_claimed_by),
+        "issue_claimed_by_id": r.issue_claimed_by, "issue_claimed_by": await users(r.issue_claimed_by),
         "issue_claimed_at": s(r.issue_claimed_at),
-        "returned_by": users(r.returned_by), "returned_at": s(r.returned_at), "return_note": r.return_note,
+        "returned_by": await users(r.returned_by), "returned_at": s(r.returned_at), "return_note": r.return_note,
         "created_at": s(r.created_at),
     }
 
@@ -49,18 +50,18 @@ def req_out(db: Session, r: Requisition, viewer: User | None = None, detail: boo
     erp_doc_cache: dict[int, ErpDoc | None] = {}
     bound_docs_map: dict[int, dict] = {}
 
-    def get_erp_line(eid: int | None) -> ErpLine | None:
+    async def get_erp_line(eid: int | None) -> ErpLine | None:
         if not eid:
             return None
         if eid not in erp_line_cache:
-            erp_line_cache[eid] = db.get(ErpLine, eid)
+            erp_line_cache[eid] = await db.get(ErpLine, eid)
         return erp_line_cache[eid]
 
-    def get_erp_doc(did: int | None) -> ErpDoc | None:
+    async def get_erp_doc(did: int | None) -> ErpDoc | None:
         if not did:
             return None
         if did not in erp_doc_cache:
-            erp_doc_cache[did] = db.get(ErpDoc, did)
+            erp_doc_cache[did] = await db.get(ErpDoc, did)
         return erp_doc_cache[did]
 
     d["items"] = []
@@ -70,26 +71,28 @@ def req_out(db: Session, r: Requisition, viewer: User | None = None, detail: boo
     all_items_done = True
 
     for it in r.items:
-        m = db.get(Material, it.material_id)
+        m = await db.get(Material, it.material_id)
         lines = list(
-            db.scalars(
-                select(LedgerLine)
-                .where(LedgerLine.req_item_id == it.id, LedgerLine.level == 1)
-                .order_by(LedgerLine.id)
-            )
+            (
+                await db.scalars(
+                    select(LedgerLine)
+                    .where(LedgerLine.req_item_id == it.id, LedgerLine.level == 1)
+                    .order_by(LedgerLine.id)
+                )
+            ).all()
         )
         seen_erp_ids: set[int] = set()
         issued = D(0)
         line_rows = []
         for l in lines:
-            eln = get_erp_line(l.erp_line_id)
-            doc = get_erp_doc(eln.doc_id) if eln else None
+            eln = await get_erp_line(l.erp_line_id)
+            doc = await get_erp_doc(eln.doc_id) if eln else None
             if eln and eln.id not in seen_erp_ids:
                 seen_erp_ids.add(eln.id)
                 issued += D(eln.qty)
             can_unbind = bool(
                 can_unbind_perm and l.level == 1 and not l.signed and not l.voided
-                and db.scalar(select(Event.id).where(Event.line_id == l.id).limit(1)) is None
+                and await db.scalar(select(Event.id).where(Event.line_id == l.id).limit(1)) is None
             )
             if not l.signed and not l.voided:
                 unsigned_line_count += 1
@@ -200,19 +203,19 @@ def req_out(db: Session, r: Requisition, viewer: User | None = None, detail: boo
     d["bound_docs"] = bound_docs
 
     if viewer is not None:
-        d["can_approve"] = r.status == "PENDING" and reqsvc.approver_capacity(db, viewer, r) is not None
-        d["can_cancel"] = reqsvc.can_cancel(db, viewer, r)
-        d["can_edit"] = reqsvc.can_edit(db, viewer, r)
-        d["can_delete"] = reqsvc.can_delete(db, viewer, r)
-        d["can_claim_issue"] = reqsvc.can_claim_issue(db, viewer, r)
-        d["can_release_issue"] = reqsvc.can_release_issue(db, viewer, r)
-        d["can_return_req"] = reqsvc.can_return_req(db, viewer, r)
+        d["can_approve"] = r.status == "PENDING" and await reqsvc.approver_capacity(db, viewer, r) is not None
+        d["can_cancel"] = await reqsvc.can_cancel(db, viewer, r)
+        d["can_edit"] = await reqsvc.can_edit(db, viewer, r)
+        d["can_delete"] = await reqsvc.can_delete(db, viewer, r)
+        d["can_claim_issue"] = await reqsvc.can_claim_issue(db, viewer, r)
+        d["can_release_issue"] = await reqsvc.can_release_issue(db, viewer, r)
+        d["can_return_req"] = await reqsvc.can_return_req(db, viewer, r)
     if detail:
         d["logs"] = [{
             "id": lg.get("id", idx),
             "action": lg["action"],
             "action_name": reqsvc.REQ_LOG_ACTIONS.get(lg["action"], lg["action"]),
-            "operator": users(lg.get("operator_id")) or "系统",
+            "operator": await users(lg.get("operator_id")) or "系统",
             "note": lg.get("note"),
             "snapshot": lg.get("snapshot"),
             "created_at": lg.get("created_at"),

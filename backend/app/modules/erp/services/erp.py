@@ -4,6 +4,7 @@
 使用人直接签收，不需要人工导入。手工录入 / Excel 导入只作应急兜底（接口未通或故障时）。
 主数据：物料已接金蝶 WebAPI（master_sync.py）；项目档案的表单待确认。
 """
+import asyncio
 import re
 from datetime import date, datetime
 from decimal import Decimal
@@ -11,7 +12,7 @@ from typing import Protocol
 
 from openpyxl import load_workbook
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....api.serial import s
 from ....core import clock
@@ -45,19 +46,19 @@ class ErpReader(Protocol):
     def fetch_materials(self, since: datetime | None = None) -> list[dict]: ...
 
 
-def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -> ErpDoc:
+async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = "MANUAL") -> ErpDoc:
     if op is not None:
         require_perm(op, "erp:manage")
     no = (data.get("no") or "").strip()
     if not no:
         raise BizError("单据号必填")
-    if db.scalar(select(ErpDoc.id).where(ErpDoc.no == no)):
+    if await db.scalar(select(ErpDoc.id).where(ErpDoc.no == no)):
         raise BizError(f"单据 {no} 已存在")
     dtype = data.get("doc_type")
     if dtype not in DOC_TYPES:
         raise BizError("单据类型不正确")
     ddate = date.fromisoformat(str(data.get("doc_date") or clock.today()))
-    if period_closed(db, ddate):
+    if await period_closed(db, ddate):
         raise BizError(f"{ddate:%Y-%m} 已关账，不能再录入该月单据")
     doc_status = (str(data.get("erp_doc_status") or "").strip().upper()) or ("C" if source != "API" else None)
     cancel_status = (str(data.get("erp_cancel_status") or "").strip().upper()) or ("A" if source != "API" else None)
@@ -81,7 +82,7 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
                  remark=data.get("remark"), ref_doc_no=data.get("ref_doc_no"), source=source,
                  created_by=op.id if op else None)
     if dtype == "TZ":
-        if not doc.ref_doc_no or not db.scalar(select(ErpDoc.id).where(ErpDoc.no == doc.ref_doc_no)):
+        if not doc.ref_doc_no or not await db.scalar(select(ErpDoc.id).where(ErpDoc.no == doc.ref_doc_no)):
             raise BizError("调整单必须填写被调整的原单号")
     lines = data.get("lines") or []
     if not lines:
@@ -92,7 +93,7 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
         if line_no in seen:
             raise BizError(f"行号 {line_no} 重复")
         seen.add(line_no)
-        m = db.scalar(select(Material).where(Material.code == str(ln.get("material_code") or "").strip()))
+        m = await db.scalar(select(Material).where(Material.code == str(ln.get("material_code") or "").strip()))
         if not m:
             raise BizError(f"第 {line_no} 行物料编码不存在：{ln.get('material_code')}")
         q = D(ln.get("qty"))
@@ -105,13 +106,13 @@ def save_doc(db: Session, op: User | None, data: dict, source: str = "MANUAL") -
         if price not in (None, "") and dtype in ("LL", "AB"):
             m.unit_price = price  # 同步 ERP 单价
     db.add(doc)
-    db.flush()
-    after_doc_change(db, doc)
+    await db.flush()
+    await after_doc_change(db, doc)
     return doc
 
 
-def set_erp_status(
-    db: Session,
+async def set_erp_status(
+    db: AsyncSession,
     op: User,
     doc: ErpDoc,
     erp_doc_status: str,
@@ -127,20 +128,20 @@ def set_erp_status(
         raise BizError(f"金蝶单据状态不正确：{erp_doc_status}")
     if cancel not in CANCEL_STATUS_NAMES:
         raise BizError(f"金蝶作废状态不正确：{erp_cancel_status}")
-    if (doc.erp_doc_status != st or doc.erp_cancel_status != cancel) and period_closed(db, doc.doc_date):
+    if (doc.erp_doc_status != st or doc.erp_cancel_status != cancel) and await period_closed(db, doc.doc_date):
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再修改该月单据的金蝶状态，请开具调整单")
     doc.erp_doc_status = st
     doc.erp_cancel_status = cancel
-    after_doc_change(db, doc)
+    await after_doc_change(db, doc)
     return doc
 
 
-def set_posted(db: Session, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
+async def set_posted(db: AsyncSession, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
     """确认或撤回本系统 ERP 单据过账状态（仅对账专员或系统管理员）。"""
     require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
     if posted and not doc.erp_approved:
         raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，不能确认过账")
-    if doc.posted != posted and period_closed(db, doc.doc_date):
+    if doc.posted != posted and await period_closed(db, doc.doc_date):
         # 关账后该月单据不能再变（同录入、金蝶同步的口径），否则已关账月份冒出新差异
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请开具调整单")
     doc.posted = posted
@@ -150,44 +151,45 @@ def set_posted(db: Session, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
     else:
         doc.posted_by = None
         doc.posted_at = None
-    after_doc_change(db, doc)
+    await after_doc_change(db, doc)
     return doc
 
 
-def set_posted_batch(db: Session, op: User, doc_ids: list[int], posted: bool) -> list[ErpDoc]:
+async def set_posted_batch(db: AsyncSession, op: User, doc_ids: list[int], posted: bool) -> list[ErpDoc]:
     """批量确认或撤回 ERP 单据过账状态（整批原子生效，任一单据不符合条件则全部回滚）。"""
     require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
     unique_ids = list(dict.fromkeys(int(i) for i in doc_ids))
     if not unique_ids:
         raise BizError("请至少选择一张单据")
     updated: list[ErpDoc] = []
-    with db.begin_nested():
+    async with db.begin_nested():
         for did in unique_ids:
-            doc = db.get(ErpDoc, did)
+            doc = await db.get(ErpDoc, did)
             if not doc:
                 raise BizError(f"单据 #{did} 不存在", 404)
-            updated.append(set_posted(db, op, doc, posted))
+            updated.append(await set_posted(db, op, doc, posted))
     return updated
 
 
-def after_doc_change(db: Session, doc: ErpDoc) -> None:
+async def after_doc_change(db: AsyncSession, doc: ErpDoc) -> None:
     if doc.doc_type in ("LL", "AB"):
-        for ln in doc.lines:
-            for line in list(db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1))):
+        doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all())
+        for ln in doc_lines:
+            for line in (await db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1))).all():
                 if doc.erp_approved and not line.signed:
-                    add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
+                    await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
 
 
-def finance_approve(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
+async def finance_approve(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
     require_perm(op, "erp:finance_approve")
     if doc.doc_type != "TZ":
         raise BizError("只有调整单需要关账复核员复核")
     doc.finance_approved, doc.finance_by = True, op.id
-    close_todos(db, "erpdoc", doc.id)
+    await close_todos(db, "erpdoc", doc.id)
     return doc
 
 
-def warehouse_receive(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
+async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
     require_perm(op, "wh:receive")
     if doc.doc_type not in ("TL", "BF"):
         raise BizError("只有退料单 / 报废单需要确认实物")
@@ -200,37 +202,37 @@ def warehouse_receive(db: Session, op: User, doc: ErpDoc) -> ErpDoc:
 REQ_NO = re.compile(r"REQ-\d{8}-\d{4}")
 
 
-def suggestions(db: Session) -> list[dict]:
+async def suggestions(db: AsyncSession) -> list[dict]:
     """自动匹配：领料专员开金蝶单时在备注里写中台申请号，系统按申请号 + 物料给出绑定建议。"""
     out = []
-    docs = db.scalars(select(ErpDoc).where(ErpDoc.doc_type.in_(("LL", "AB"))).order_by(ErpDoc.id.desc()))
+    docs = (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type.in_(("LL", "AB"))).order_by(ErpDoc.id.desc()))).all()
     user_cache: dict[int, str | None] = {}
     proj_cache: dict[int, Project | None] = {}
     mat_cache: dict[int, Material | None] = {}
 
-    def uname(uid: int | None) -> str | None:
+    async def uname(uid: int | None) -> str | None:
         if not uid:
             return None
         if uid not in user_cache:
-            u = db.get(User, uid)
+            u = await db.get(User, uid)
             user_cache[uid] = u.name if u else None
         return user_cache[uid]
 
-    def proj(pid: int) -> Project | None:
+    async def proj(pid: int) -> Project | None:
         if pid not in proj_cache:
-            proj_cache[pid] = db.get(Project, pid)
+            proj_cache[pid] = await db.get(Project, pid)
         return proj_cache[pid]
 
-    def mat(mid: int) -> Material | None:
+    async def mat(mid: int) -> Material | None:
         if mid not in mat_cache:
-            mat_cache[mid] = db.get(Material, mid)
+            mat_cache[mid] = await db.get(Material, mid)
         return mat_cache[mid]
 
     for doc in docs:
         nos = REQ_NO.findall(doc.remark or "")
         if not nos:
             continue
-        reqs = list(db.scalars(select(Requisition).where(Requisition.no.in_(nos))))
+        reqs = list((await db.scalars(select(Requisition).where(Requisition.no.in_(nos)))).all())
         status_name = (
             DOC_STATUS_NAMES.get(doc.erp_doc_status, doc.erp_doc_status)
             if doc.erp_doc_status else None
@@ -239,20 +241,21 @@ def suggestions(db: Session) -> list[dict]:
             CANCEL_STATUS_NAMES.get(doc.erp_cancel_status, doc.erp_cancel_status)
             if doc.erp_cancel_status else None
         )
-        for ln in doc.lines:
+        doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id).order_by(ErpLine.line_no))).all())
+        for ln in doc_lines:
             if D(ln.qty) <= 0:
                 continue
-            if db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)):
+            if await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)):
                 continue
-            m = mat(ln.material_id)
+            m = await mat(ln.material_id)
             for r in reqs:
                 if r.status != "APPROVED":
                     continue  # 待审核、已驳回、已退单、已撤回的申请不能开单，不作为建议
-                p = proj(r.project_id)
+                p = await proj(r.project_id)
                 for it in r.items:
                     if it.material_id != ln.material_id:
                         continue
-                    issued = issued_qty(db, it)
+                    issued = await issued_qty(db, it)
                     if issued >= D(it.qty) or issued + D(ln.qty) > issue_limit(it):
                         continue  # 已开够或这张单会超出申请数量：不作为建议
                     rem = max(D(0), D(it.qty) - issued)
@@ -273,10 +276,10 @@ def suggestions(db: Session) -> list[dict]:
                         "req_id": r.id,
                         "req_item_id": it.id,
                         "req_no": r.no,
-                        "req_user": uname(r.user_id),
+                        "req_user": await uname(r.user_id),
                         "req_project": p.code if p else None,
                         "issue_claimed_by_id": r.issue_claimed_by,
-                        "issue_claimed_by": uname(r.issue_claimed_by),
+                        "issue_claimed_by": await uname(r.issue_claimed_by),
                         "material_code": m.code if m else None,
                         "material": m.name if m else None,
                         "spec": m.spec if m else None,
@@ -297,21 +300,23 @@ def issue_limit(item: ReqItem) -> Decimal:
     return D(D(item.qty) * (1 + Decimal(settings.over_issue_pct) / 100))
 
 
-def line_bound(db: Session, erp_line_id: int) -> bool:
-    return db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp_line_id).limit(1)) is not None
+async def line_bound(db: AsyncSession, erp_line_id: int) -> bool:
+    return await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp_line_id).limit(1)) is not None
 
 
-def auto_bind(db: Session) -> int:
+async def auto_bind(db: AsyncSession) -> int:
     """自动生成领用行：金蝶拉来的（或导入的）领料单（不限金蝶审核状态），备注里写了申请号，
     且该单据行在这些申请里恰好对上一条同物料、审核通过、还没开单的明细，就直接绑定。
     对不上（没写申请号、申请未审核、同物料多条候选）的留给领料专员手工绑定，
     超过 24 小时由每 15 分钟的巡检对已审核未绑定单据派"ERP 有单无明细"待办。返回本次绑定的行数。"""
     bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
-    rows = db.execute(
-        select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
-        .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source.in_(AUTO_SOURCES),
-               ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
-        .order_by(ErpDoc.id, ErpLine.line_no)
+    rows = (
+        await db.execute(
+            select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+            .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source.in_(AUTO_SOURCES),
+                   ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
+            .order_by(ErpDoc.id, ErpLine.line_no)
+        )
     ).all()
     n = 0
     for ln, doc in rows:
@@ -319,40 +324,40 @@ def auto_bind(db: Session) -> int:
         if not nos:
             continue
         cands = []
-        for r in db.scalars(select(Requisition).where(Requisition.no.in_(nos))):
+        for r in (await db.scalars(select(Requisition).where(Requisition.no.in_(nos)))).all():
             if r.status != "APPROVED":
                 continue
             for it in r.items:
                 if it.material_id != ln.material_id:
                     continue
-                issued = issued_qty(db, it)
+                issued = await issued_qty(db, it)
                 if issued >= D(it.qty):
                     continue  # 已开够申请数量；分批到货没开够的，下一张单仍可自动绑定
                 if issued + D(ln.qty) > issue_limit(it):
                     continue  # 这张单超出申请剩余数量：不自动绑定，24 小时后派"ERP 有单无明细"由领料专员核对
                 cands.append(it)
         if len(cands) == 1:
-            _bind(db, None, cands[0], ln)
+            await _bind(db, None, cands[0], ln)
             n += 1
-    db.flush()
+    await db.flush()
     return n
 
 
-def bind(db: Session, op: User, req_item_id: int, erp_line_id: int) -> LedgerLine:
+async def bind(db: AsyncSession, op: User, req_item_id: int, erp_line_id: int) -> LedgerLine:
     """领料专员手工绑定：自动匹配不上（备注没写申请号、同一物料有多条候选）时用。"""
     require_perm(op, "issue:bind")
-    item = db.get(ReqItem, req_item_id)
-    erp = db.get(ErpLine, erp_line_id)
+    item = await db.get(ReqItem, req_item_id)
+    erp = await db.get(ErpLine, erp_line_id)
     if not item or not erp:
         raise BizError("申请明细或 ERP 单据行不存在")
-    req = item.req
+    req = await db.get(Requisition, item.req_id)
     if req.issue_claimed_by and req.issue_claimed_by != op.id and not is_admin(op):
-        claimer = db.get(User, req.issue_claimed_by)
+        claimer = await db.get(User, req.issue_claimed_by)
         raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中")
-    return _bind(db, op, item, erp)
+    return await _bind(db, op, item, erp)
 
 
-def bind_batch(db: Session, op: User, pairs: list[tuple[int, int]]) -> list[LedgerLine]:
+async def bind_batch(db: AsyncSession, op: User, pairs: list[tuple[int, int]]) -> list[LedgerLine]:
     """领料专员批量绑定（支持一次将多张 ERP 领料单的多个单据行绑定到一条或多条申请明细；整批原子生效）。"""
     require_perm(op, "issue:bind")
     if not pairs:
@@ -363,22 +368,23 @@ def bind_batch(db: Session, op: User, pairs: list[tuple[int, int]]) -> list[Ledg
             raise BizError("同一条 ERP 单据行不能重复绑定")
         seen_erp.add(erp_line_id)
     created: list[LedgerLine] = []
-    with db.begin_nested():
+    async with db.begin_nested():
         for req_item_id, erp_line_id in pairs:
-            created.append(bind(db, op, req_item_id, erp_line_id))
+            created.append(await bind(db, op, req_item_id, erp_line_id))
     return created
 
 
-def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLine:
+async def _bind(db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLine:
     """把审核通过的申请明细绑定到金蝶领料单行（一物一行），生成领用行。op 为空表示系统自动绑定。"""
-    req = item.req
-    if erp.doc.doc_type not in ("LL", "AB"):
+    req = await db.get(Requisition, item.req_id)
+    doc = await db.get(ErpDoc, erp.doc_id)
+    if doc.doc_type not in ("LL", "AB"):
         raise BizError("只能绑定领料出库单 / A 转 B 单")
     if D(erp.qty) <= 0:
         raise BizError("该 ERP 单据行数量为 0（可能已在金蝶删除），不能绑定")
     if erp.material_id != item.material_id:
         raise BizError("ERP 单据行的物料与申请不一致")
-    if db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp.id)):
+    if await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp.id)):
         raise BizError("该 ERP 单据行已绑定（一物一行）")
     if req.status == "CANCELLED":
         raise BizError(f"申请 {req.no} 已撤回，不能再开单")
@@ -386,7 +392,7 @@ def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLi
         raise BizError(f"申请 {req.no} 已退单，请待申请人修改重提并重新审核后再开单")
     if req.status != "APPROVED":
         raise BizError("申请未经直属上级审核，不能开单")
-    issued = issued_qty(db, item)
+    issued = await issued_qty(db, item)
     if issued >= D(item.qty):
         raise BizError(f"申请 {req.no} 的这项物料已开够申请数量 {D(item.qty)}，不能再绑定")
     rest = issue_limit(item) - issued
@@ -394,27 +400,27 @@ def _bind(db: Session, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLi
         pct = f"（含允许超出 {settings.over_issue_pct}%）" if settings.over_issue_pct else ""
         raise BizError(f"单据行数量 {D(erp.qty)} 超过申请剩余可开数量 {rest}{pct}：请在金蝶核对开单数量，"
                        f"或由申请人补提申请")
-    line = ledger_api.create_line(db, op, req, item, qty=erp.qty, erp_line=erp)
-    close_todos(db, "erpline", erp.id)
-    reqsvc.close_issue_if_done(db, req)
+    line = await ledger_api.create_line(db, op, req, item, qty=erp.qty, erp_line=erp)
+    await close_todos(db, "erpline", erp.id)
+    await reqsvc.close_issue_if_done(db, req)
     src_note = "系统自动绑定" if op is None else "手工绑定"
-    reqsvc.add_log(
+    await reqsvc.add_log(
         db,
         req,
         "BIND",
         op,
-        note=f"{src_note} {erp.doc.no} 第 {erp.line_no} 行 → {line.code}（数量 {D(erp.qty)}）",
-        snapshot={"doc_no": erp.doc.no, "line_no": erp.line_no, "line_code": line.code, "qty": str(D(erp.qty))},
+        note=f"{src_note} {doc.no} 第 {erp.line_no} 行 → {line.code}（数量 {D(erp.qty)}）",
+        snapshot={"doc_no": doc.no, "line_no": erp.line_no, "line_code": line.code, "qty": str(D(erp.qty))},
     )
-    if erp.doc.erp_approved:
-        add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id)
+    if doc.erp_approved:
+        await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id)
     return line
 
 
-def unbind(db: Session, op: User, line_id: int, reason: str = "") -> dict:
+async def unbind(db: AsyncSession, op: User, line_id: int, reason: str = "") -> dict:
     """撤销尚未签收的一级领用行绑定（错绑重配用）。已签收或已发生流转记录的领用行不可撤绑，须走冲销流程。"""
     require_perm(op, "issue:unbind")
-    line = db.get(LedgerLine, line_id)
+    line = await db.get(LedgerLine, line_id)
     if not line:
         raise BizError("领用行不存在", 404)
     if line.level != 1:
@@ -423,36 +429,37 @@ def unbind(db: Session, op: User, line_id: int, reason: str = "") -> dict:
         raise BizError("该领用行已签收，不能撤销绑定；如登记有误请走冲销流程")
     if line.voided:
         raise BizError("该领用行已作废")
-    if db.scalar(select(Event.id).where(Event.line_id == line.id).limit(1)):
+    if await db.scalar(select(Event.id).where(Event.line_id == line.id).limit(1)):
         raise BizError("该领用行已有流转记录，不能撤销绑定")
-    if db.scalar(select(LedgerLine.id).where(LedgerLine.parent_id == line.id).limit(1)):
+    if await db.scalar(select(LedgerLine.id).where(LedgerLine.parent_id == line.id).limit(1)):
         raise BizError("该领用行已拆分，不能撤销绑定")
     doc_no = None
     doc_line_no = None
     if line.erp_line_id:
-        eln = db.get(ErpLine, line.erp_line_id)
+        eln = await db.get(ErpLine, line.erp_line_id)
         if eln:
-            doc = eln.doc
-            if period_closed(db, doc.doc_date):
+            doc = await db.get(ErpDoc, eln.doc_id)
+            if doc and await period_closed(db, doc.doc_date):
                 raise BizError(f"关联 ERP 单据 {doc.no} 所在月份 {doc.doc_date:%Y-%m} 已关账，不能撤销绑定")
-            doc_no, doc_line_no = doc.no, eln.line_no
+            if doc:
+                doc_no, doc_line_no = doc.no, eln.line_no
 
-    req = db.get(Requisition, line.requisition_id)
+    req = await db.get(Requisition, line.requisition_id)
     line_code = line.code
     holder_id = line.holder_id
     note_txt = (reason or "").strip()
 
-    close_todos(db, "line", line.id)
-    purge_todos(db, "line", line.id)
-    ledger_api.delete_unsigned_line(db, line)
+    await close_todos(db, "line", line.id)
+    await purge_todos(db, "line", line.id)
+    await ledger_api.delete_unsigned_line(db, line)
 
     if req:
         doc_desc = f"（{doc_no} 第 {doc_line_no} 行）" if doc_no else ""
         log_note = f"撤销未签收领用行 {line_code}{doc_desc}" + (f"：{note_txt}" if note_txt else "")
-        reqsvc.add_log(db, req, "UNBIND", op, note=log_note, snapshot={"line_code": line_code, "doc_no": doc_no})
+        await reqsvc.add_log(db, req, "UNBIND", op, note=log_note, snapshot={"line_code": line_code, "doc_no": doc_no})
         if req.status == "APPROVED":
-            reqsvc.push_issue(db, req)
-        notify(
+            await reqsvc.push_issue(db, req)
+        await notify(
             db,
             holder_id,
             f"{op.name} 撤销了未签收领用行 {line_code} 的开单绑定" + (f"（{note_txt}）" if note_txt else ""),
@@ -462,44 +469,53 @@ def unbind(db: Session, op: User, line_id: int, reason: str = "") -> dict:
     return {"ok": True, "line_code": line_code, "req_id": req.id if req else None, "doc_no": doc_no}
 
 
-def unbind_batch(db: Session, op: User, line_ids: list[int], reason: str = "") -> list[dict]:
+async def unbind_batch(db: AsyncSession, op: User, line_ids: list[int], reason: str = "") -> list[dict]:
     """批量撤销尚未签收的一级领用行绑定（整批原子生效，任一行不符合条件则全部回滚）。"""
     require_perm(op, "issue:unbind")
     unique_ids = list(dict.fromkeys(int(i) for i in line_ids))
     if not unique_ids:
         raise BizError("请至少选择一条要撤销绑定的领用行")
     results: list[dict] = []
-    with db.begin_nested():
+    async with db.begin_nested():
         for lid in unique_ids:
-            results.append(unbind(db, op, lid, reason))
+            results.append(await unbind(db, op, lid, reason))
     return results
 
 
 # ------------------------------------------------------------------ Excel 导入
-def import_docs_xlsx(db: Session, op: User, fileobj) -> int:
+def _parse_docs_xlsx(fileobj) -> dict[str, dict]:
+    wb = load_workbook(fileobj, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        docs: dict[str, dict] = {}
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            if not row or not row[0]:
+                continue
+            no = str(row[0]).strip()
+            approved = str(row[3]).strip() in ("是", "1", "Y", "y", "True", "true")
+            d = docs.setdefault(no, {
+                "no": no, "doc_type": str(row[1]).strip(),
+                "doc_date": (row[2].date().isoformat() if hasattr(row[2], "date") else str(row[2])),
+                "erp_doc_status": "C" if approved else "A",
+                "erp_cancel_status": "A",
+                "remark": row[4], "ref_doc_no": row[5], "lines": [],
+            })
+            d["lines"].append({"line_no": row[6], "material_code": row[7], "qty": row[8], "unit_price": row[9],
+                               "project_code": row[10], "ref_line_no": row[11] if len(row) > 11 else None})
+        return docs
+    finally:
+        wb.close()
+
+
+async def import_docs_xlsx(db: AsyncSession, op: User, fileobj) -> int:
     """应急兜底（金蝶接口未通或故障时）。列：单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号"""
     require_perm(op, "erp:manage")
-    ws = load_workbook(fileobj, read_only=True, data_only=True).active
-    docs: dict[str, dict] = {}
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        if not row or not row[0]:
-            continue
-        no = str(row[0]).strip()
-        approved = str(row[3]).strip() in ("是", "1", "Y", "y", "True", "true")
-        d = docs.setdefault(no, {
-            "no": no, "doc_type": str(row[1]).strip(),
-            "doc_date": (row[2].date().isoformat() if hasattr(row[2], "date") else str(row[2])),
-            "erp_doc_status": "C" if approved else "A",
-            "erp_cancel_status": "A",
-            "remark": row[4], "ref_doc_no": row[5], "lines": [],
-        })
-        d["lines"].append({"line_no": row[6], "material_code": row[7], "qty": row[8], "unit_price": row[9],
-                           "project_code": row[10], "ref_line_no": row[11] if len(row) > 11 else None})
+    docs = await asyncio.to_thread(_parse_docs_xlsx, fileobj)
     for d in docs.values():
-        save_doc(db, op, d, source="IMPORT")
-    auto_bind(db)
+        await save_doc(db, op, d, source="IMPORT")
+    await auto_bind(db)
     return len(docs)
 
 
-def valid_doc_type(db: Session, t: str) -> bool:
-    return t in dict_codes(db, "DOC_TYPE")
+async def valid_doc_type(db: AsyncSession, t: str) -> bool:
+    return t in await dict_codes(db, "DOC_TYPE")

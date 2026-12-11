@@ -1,7 +1,7 @@
 """公共接口输出序列化原语（零业务模块依赖）。"""
 from decimal import Decimal
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
 from ..core.errors import BizError, not_found
@@ -17,7 +17,7 @@ def s(v):
     return v
 
 
-def user_out(u: User | None, db: Session | None = None) -> dict | None:
+async def user_out(u: User | None, db: AsyncSession | None = None) -> dict | None:
     if u is None:
         return None
     d = {
@@ -27,17 +27,18 @@ def user_out(u: User | None, db: Session | None = None) -> dict | None:
         "wecom_userid": u.wecom_userid,
     }
     if db is not None:
-        d["manager_name"] = u.manager.name if u.manager else None
-        d["is_manager"] = is_manager(db, u)
+        mgr = await db.get(User, u.manager_id) if u.manager_id else None
+        d["manager_name"] = mgr.name if mgr else None
+        d["is_manager"] = await is_manager(db, u)
         d["role_names"] = [ROLES.get(r, r) for r in sorted(u.role_set)]
     return d
 
 
-def check_photos(db: Session, ids, user: User) -> list[int]:
+async def check_photos(db: AsyncSession, ids, user: User) -> list[int]:
     """登记时引用的照片必须存在，且是本人上传的（代登时是代登人自己拍的）：不能拿别人的照片当证据。"""
     ids = [int(i) for i in (ids or [])]
     for i in ids:
-        p = db.get(Photo, i)
+        p = await db.get(Photo, i)
         if not p:
             raise BizError("照片不存在，请重新上传")
         if p.uploader_id != user.id:
@@ -45,8 +46,8 @@ def check_photos(db: Session, ids, user: User) -> list[int]:
     return ids
 
 
-def get_or_404(db: Session, model, ident, what: str = "记录"):
-    obj = db.get(model, ident)
+async def get_or_404(db: AsyncSession, model, ident, what: str = "记录"):
+    obj = await db.get(model, ident)
     if obj is None:
         raise not_found(what)
     return obj

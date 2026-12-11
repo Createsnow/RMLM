@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
@@ -21,17 +21,17 @@ from .services import jobs
 router = APIRouter(prefix="/api")
 
 
-def _find_dict_change(db: Session, cid: int) -> dict | None:
-    return next((c for c in dict_changes_store(db)["items"] if c.get("id") == cid), None)
+async def _find_dict_change(db: AsyncSession, cid: int) -> dict | None:
+    return next((c for c in (await dict_changes_store(db))["items"] if c.get("id") == cid), None)
 
 
 @router.get("/todos")
-def todos(
+async def todos(
     state: str = "OPEN",
     scope: str = "mine",
     user_id: int | None = None,
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     if scope not in ("mine", "all"):
         raise BizError("scope 参数不正确")
@@ -46,9 +46,9 @@ def todos(
         stmt = stmt.where(Todo.user_id == user.id)
     if state != "ALL":
         stmt = stmt.where(Todo.state == state)
-    rows = list(db.scalars(stmt))
+    rows = list((await db.scalars(stmt)).all())
     uids = {t.user_id for t in rows}
-    names = {u.id: u.name for u in db.scalars(select(User).where(User.id.in_(uids)))} if uids else {}
+    names = {u.id: u.name for u in (await db.scalars(select(User).where(User.id.in_(uids)))).all()} if uids else {}
     return [
         {
             "id": t.id, "user_id": t.user_id, "user_name": names.get(t.user_id),
@@ -62,11 +62,13 @@ def todos(
 
 
 @router.get("/todos/count")
-def todo_count(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = db.execute(
-        select(Todo.kind, Todo.is_notice, func.count())
-        .where(Todo.user_id == user.id, Todo.state == "OPEN")
-        .group_by(Todo.kind, Todo.is_notice)
+async def todo_count(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    rows = (
+        await db.execute(
+            select(Todo.kind, Todo.is_notice, func.count())
+            .where(Todo.user_id == user.id, Todo.state == "OPEN")
+            .group_by(Todo.kind, Todo.is_notice)
+        )
     ).all()
     by_kind: dict[str, int] = {}
     for kind, is_notice, n in rows:
@@ -76,73 +78,73 @@ def todo_count(user: User = Depends(current_user), db: Session = Depends(get_db)
 
 
 @router.post("/todos/{tid}/read")
-def read_notice(tid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    t = get_or_404(db, Todo, tid)
+async def read_notice(tid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    t = await get_or_404(db, Todo, tid)
     if t.user_id != user.id and not is_admin(user):
         raise forbid()
     if not t.is_notice:
         raise BizError("待办事项需完成对应操作后自动关闭")
-    close_todo(db, t)
+    await close_todo(db, t)
     return {"ok": True}
 
 
 @router.post("/todos/{tid}/close")
-def close_any_todo(tid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def close_any_todo(tid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     if not is_admin(user):
         raise forbid("仅系统管理员可强制关闭待办事项")
-    t = get_or_404(db, Todo, tid, "待办")
-    close_todo(db, t)
+    t = await get_or_404(db, Todo, tid, "待办")
+    await close_todo(db, t)
     return {"ok": True}
 
 
-def _can_sync_wecom_todo(db: Session, user: User, t: Todo) -> bool:
+async def _can_sync_wecom_todo(db: AsyncSession, user: User, t: Todo) -> bool:
     if t.user_id == user.id or is_admin(user):
         return True
     if t.ref_type == "req" and t.ref_id:
-        r = db.get(Requisition, t.ref_id)
+        r = await db.get(Requisition, t.ref_id)
         return bool(
             r and (user.id in (r.user_id, r.created_by, r.approver_id, r.decided_by, r.escalated_to_id)
                    or has_perm(user, "issue:view", "req:approve"))
         )
     if t.ref_type == "line" and t.ref_id:
-        ln = db.get(LedgerLine, t.ref_id)
-        return bool(ln and can_view_line(db, user, ln))
+        ln = await db.get(LedgerLine, t.ref_id)
+        return bool(ln and await can_view_line(db, user, ln))
     if t.ref_type == "event" and t.ref_id:
-        ev = db.get(Event, t.ref_id)
+        ev = await db.get(Event, t.ref_id)
         if not ev:
             return False
         if user.id in (ev.operator_id, ev.holder_id, ev.to_user_id):
             return True
-        ln = db.get(LedgerLine, ev.line_id)
-        return bool(ln and can_view_line(db, user, ln))
+        ln = await db.get(LedgerLine, ev.line_id)
+        return bool(ln and await can_view_line(db, user, ln))
     if t.ref_type == "diff":
         return has_perm(user, "recon:view")
     if t.ref_type in ("erpline", "erpdoc"):
         return has_perm(user, "erp:view")
     if t.ref_type == "dictchange" and t.ref_id:
-        dc = _find_dict_change(db, t.ref_id)
+        dc = await _find_dict_change(db, t.ref_id)
         return bool(dc and (dc.get("requested_by") == user.id or has_perm(user, "dict:approve")))
     if t.ref_type == "user" and t.ref_id:
-        vis = visible_user_ids(db, user)
+        vis = await visible_user_ids(db, user)
         return vis is None or t.ref_id in vis
     return False
 
 
 @router.get("/wecom/jssdk/signature")
-def wecom_jssdk_signature(url: str, type: str = "both", user: User = Depends(current_user)):
+async def wecom_jssdk_signature(url: str, type: str = "both", user: User = Depends(current_user)):
     try:
-        return wecom.jssdk_signature(url, kind=type)
+        return await wecom.jssdk_signature(url, kind=type)
     except wecom.WeComError as e:
         raise BizError(str(e), 502)
 
 
 @router.get("/wecom/todos/drafts")
-def wecom_todo_drafts(
+async def wecom_todo_drafts(
     ids: str = "",
     ref_type: str = "",
     ref_id: int | None = None,
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     if not settings.wecom_enabled:
         return {"enabled": False, "drafts": [], "fallback_todo_ids": []}
@@ -155,32 +157,36 @@ def wecom_todo_drafts(
         parsed = list(dict.fromkeys(parsed))[:500]
         if not parsed:
             return {"enabled": True, "drafts": [], "fallback_todo_ids": []}
-        rows = list(db.scalars(select(Todo).where(Todo.id.in_(parsed)).order_by(Todo.id)))
+        rows = list((await db.scalars(select(Todo).where(Todo.id.in_(parsed)).order_by(Todo.id))).all())
     elif ref_type.strip() and ref_id is not None:
         rows = list(
-            db.scalars(
-                select(Todo).where(
-                    Todo.ref_type == ref_type.strip(),
-                    Todo.ref_id == ref_id,
-                    Todo.state == "OPEN",
-                    Todo.is_notice.is_(False),
-                    Todo.wecom_todo_id.is_(None),
-                ).order_by(Todo.id)
-            )
+            (
+                await db.scalars(
+                    select(Todo).where(
+                        Todo.ref_type == ref_type.strip(),
+                        Todo.ref_id == ref_id,
+                        Todo.state == "OPEN",
+                        Todo.is_notice.is_(False),
+                        Todo.wecom_todo_id.is_(None),
+                    ).order_by(Todo.id)
+                )
+            ).all()
         )
     else:
         rows = list(
-            db.scalars(
-                select(Todo).where(
-                    Todo.user_id == user.id,
-                    Todo.state == "OPEN",
-                    Todo.is_notice.is_(False),
-                    Todo.wecom_todo_id.is_(None),
-                ).order_by(Todo.id.desc()).limit(50)
-            )
+            (
+                await db.scalars(
+                    select(Todo).where(
+                        Todo.user_id == user.id,
+                        Todo.state == "OPEN",
+                        Todo.is_notice.is_(False),
+                        Todo.wecom_todo_id.is_(None),
+                    ).order_by(Todo.id.desc()).limit(50)
+                )
+            ).all()
         )
-    allowed = [t for t in rows if _can_sync_wecom_todo(db, user, t)]
-    drafts, overflow_ids = wecom.partition_todo_drafts(db, allowed)
+    allowed = [t for t in rows if await _can_sync_wecom_todo(db, user, t)]
+    drafts, overflow_ids = await wecom.partition_todo_drafts(db, allowed)
     return {"enabled": True, "drafts": drafts, "fallback_todo_ids": overflow_ids}
 
 
@@ -190,16 +196,17 @@ class WeComTodoBindIn(BaseModel):
 
 
 @router.post("/wecom/todos/bind")
-def wecom_todo_bind(body: WeComTodoBindIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_todo_bind(body: WeComTodoBindIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:500]
     if not tids:
         raise BizError("请指定要绑定的站内待办")
-    rows = list(db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id)))
+    rows = list((await db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id))).all())
     if not rows:
         raise not_found("待办")
-    if any(not _can_sync_wecom_todo(db, user, t) for t in rows):
-        raise forbid()
-    return wecom.bind_wecom_todo(db, rows, body.wecom_todo_id)
+    for t in rows:
+        if not await _can_sync_wecom_todo(db, user, t):
+            raise forbid()
+    return await wecom.bind_wecom_todo(db, rows, body.wecom_todo_id)
 
 
 class WeComTodoFallbackIn(BaseModel):
@@ -207,54 +214,58 @@ class WeComTodoFallbackIn(BaseModel):
 
 
 @router.post("/wecom/todos/fallback")
-def wecom_todo_fallback(body: WeComTodoFallbackIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def wecom_todo_fallback(body: WeComTodoFallbackIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     tids = list(dict.fromkeys(int(i) for i in (body.todo_ids or [])))[:500]
     if not tids:
         return {"ok": True, "queued": 0}
-    rows = list(db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id)))
+    rows = list((await db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id))).all())
     if not rows:
         return {"ok": True, "queued": 0}
-    if any(not _can_sync_wecom_todo(db, user, t) for t in rows):
-        raise forbid()
-    return wecom.fallback_push_todos(db, rows)
+    for t in rows:
+        if not await _can_sync_wecom_todo(db, user, t):
+            raise forbid()
+    return await wecom.fallback_push_todos(db, rows)
 
 
-def _can_view_photo(db: Session, user: User, p: Photo) -> bool:
-    if p.uploader_id == user.id or visible_user_ids(db, user) is None:
+async def _can_view_photo(db: AsyncSession, user: User, p: Photo) -> bool:
+    if p.uploader_id == user.id or await visible_user_ids(db, user) is None:
         return True
-    line_ids = set(db.scalars(select(Event.line_id).where(func.json_contains(Event.photos, str(p.id)) == 1)))
-    return any(can_view_line(db, user, l) for l in db.scalars(select(LedgerLine).where(LedgerLine.id.in_(line_ids or {0}))))
+    line_ids = set((await db.scalars(select(Event.line_id).where(func.json_contains(Event.photos, str(p.id)) == 1))).all())
+    for l in (await db.scalars(select(LedgerLine).where(LedgerLine.id.in_(line_ids or {0})))).all():
+        if await can_view_line(db, user, l):
+            return True
+    return False
 
 
 @router.post("/photos")
-async def upload_photo(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
-    p = save_photo(db, user, await file.read())
+async def upload_photo(file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    p = await save_photo(db, user, await file.read())
     return {"id": p.id, "size": p.size}
 
 
 @router.get("/photos/{pid}")
-def get_photo(pid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    p = get_or_404(db, Photo, pid, "照片")
-    if not _can_view_photo(db, user, p):
+async def get_photo(pid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    p = await get_or_404(db, Photo, pid, "照片")
+    if not await _can_view_photo(db, user, p):
         raise forbid("无权查看该照片")
     return FileResponse(settings.photo_dir / p.path, media_type="image/jpeg")
 
 
 @router.get("/audit")
-def audit(limit: int = 200, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def audit(limit: int = 200, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:audit")
-    names = {u.id: u.name for u in db.scalars(select(User))}
+    names = {u.id: u.name for u in (await db.scalars(select(User))).all()}
     return [
         {
             "id": a.id, "user": names.get(a.user_id), "method": a.method, "path": a.path,
             "status": a.status, "body": a.body, "ip": a.ip, "at": s(a.at),
         }
-        for a in db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(min(limit, 1000)))
+        for a in (await db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(min(limit, 1000)))).all()
     ]
 
 
 @router.post("/admin/jobs/{name}")
-def run_job(name: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def run_job(name: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:audit")
     fn = {
         "tick": jobs.tick, "quarter_hour": jobs.quarter_hour, "daily": jobs.daily,
@@ -262,4 +273,4 @@ def run_job(name: str, user: User = Depends(current_user), db: Session = Depends
     }.get(name)
     if not fn:
         raise not_found("任务")
-    return fn(db)
+    return await fn(db)

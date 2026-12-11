@@ -8,12 +8,13 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....core.config import settings
@@ -25,6 +26,10 @@ log = logging.getLogger("rmlm.sync")
 
 JOB = "k3_material"
 OVERLAP = timedelta(minutes=10)
+
+
+async def _maybe(val):
+    return await val if inspect.isawaitable(val) else val
 
 
 def make_reader():
@@ -40,12 +45,12 @@ def _cut(v: str | None, n: int) -> str | None:
     return v[:n] if v else v
 
 
-def _job(db: Session) -> JobState:
-    return get_job(db, JOB) or JobState(name=JOB)
+async def _job(db: AsyncSession) -> JobState:
+    return await get_job(db, JOB) or JobState(name=JOB)
 
 
-def status(db: Session) -> dict:
-    jr = get_job(db, JOB)
+async def status(db: AsyncSession) -> dict:
+    jr = await get_job(db, JOB)
     return {
         "configured": settings.k3_enabled,
         "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
@@ -54,7 +59,7 @@ def status(db: Session) -> dict:
     }
 
 
-def apply_materials(db: Session, rows: list[dict], *, include_forbidden: bool = False) -> dict:
+async def apply_materials(db: AsyncSession, rows: list[dict], *, include_forbidden: bool = False) -> dict:
     """把金蝶物料行写进中台物料表，返回统计。
 
     include_forbidden=True 用于单据同步按编码自动补齐：历史单据引用到的已禁用物料也一并建入并置停用，
@@ -68,7 +73,10 @@ def apply_materials(db: Session, rows: list[dict], *, include_forbidden: bool = 
             prev = by_code.get(code)
             if prev is None or (r.get("modified_at") or datetime.min) >= (prev.get("modified_at") or datetime.min):
                 by_code[code] = r
-    existing = {m.code: m for m in db.scalars(select(Material).where(Material.code.in_(list(by_code) or [""])))}
+    existing = {
+        m.code: m
+        for m in (await db.scalars(select(Material).where(Material.code.in_(list(by_code) or [""])))).all()
+    }
     for code, r in by_code.items():
         m = existing.get(code)
         if m is None:
@@ -89,13 +97,13 @@ def apply_materials(db: Session, rows: list[dict], *, include_forbidden: bool = 
             stats["disabled" if not active else "enabled"] += 1
         m.active = active
         m.synced_at = now
-    db.flush()
+    await db.flush()
     return stats
 
 
-def sync_materials(db: Session, full: bool = False, reader=None) -> dict:
+async def sync_materials(db: AsyncSession, full: bool = False, reader=None) -> dict:
     """拉取并写入。full=True 时忽略水位全量拉取。"""
-    jr = _job(db)
+    jr = await _job(db)
     since = None
     if not full and jr.last_key:
         try:
@@ -105,11 +113,11 @@ def sync_materials(db: Session, full: bool = False, reader=None) -> dict:
     own = reader is None
     reader = reader or make_reader()
     try:
-        rows = reader.fetch_materials(since)
+        rows = await _maybe(reader.fetch_materials(since))
     finally:
         if own and hasattr(reader, "close"):
-            reader.close()
-    stats = apply_materials(db, rows)
+            await _maybe(reader.close())
+    stats = await apply_materials(db, rows)
     marks = [r["modified_at"] for r in rows if r.get("modified_at")]
     if marks:
         jr.last_key = max(marks).isoformat(timespec="seconds")
@@ -119,19 +127,19 @@ def sync_materials(db: Session, full: bool = False, reader=None) -> dict:
     stats["since"] = since.isoformat(sep=" ", timespec="seconds") if since else None
     jr.last_run_at = clock.now()
     jr.last_result = json.dumps(stats, ensure_ascii=False)
-    put_job(db, jr)
+    await put_job(db, jr)
     return stats
 
 
-def daily_sync(db: Session) -> dict | None:
+async def daily_sync(db: AsyncSession) -> dict | None:
     """每日定时任务调用：没配置就跳过；失败不影响其他任务，通知管理员。"""
     if not settings.k3_enabled:
         return None
     try:
-        with db.begin_nested():
-            return sync_materials(db)
+        async with db.begin_nested():
+            return await sync_materials(db)
     except Exception as e:  # noqa: BLE001  接口失败只记录，不中断每日任务
         log.exception("material sync failed")
-        for a in users_with_role(db, "ADMIN"):
-            add_todo(db, a.id, "SYNC_FAIL", f"金蝶物料同步失败：{str(e)[:180]}", "job", 0, dedupe=True)
+        for a in await users_with_role(db, "ADMIN"):
+            await add_todo(db, a.id, "SYNC_FAIL", f"金蝶物料同步失败：{str(e)[:180]}", "job", 0, dedupe=True)
         return {"error": str(e)[:200]}

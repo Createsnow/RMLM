@@ -5,7 +5,7 @@ from decimal import Decimal
 import json
 
 from sqlalchemy import and_, delete, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import clock
 from ..db.models import DictItem, Sequence, SysSetting, Todo, User
@@ -23,30 +23,30 @@ def qs(v) -> str:
     return "0" if t in ("-0", "") else t
 
 
-def next_seq(db: Session, name: str) -> int:
-    row = db.execute(select(Sequence).where(Sequence.name == name).with_for_update()).scalar_one_or_none()
+async def next_seq(db: AsyncSession, name: str) -> int:
+    row = (await db.execute(select(Sequence).where(Sequence.name == name).with_for_update())).scalar_one_or_none()
     if row is None:
         row = Sequence(name=name, value=0)
         db.add(row)
-        db.flush()
+        await db.flush()
     row.value += 1
-    db.flush()
+    await db.flush()
     return row.value
 
 
-def new_code(db: Session) -> str:
+async def new_code(db: AsyncSession) -> str:
     """本系统发的临时物料码（未配置仓储接口时使用）。"""
-    return f"RM{next_seq(db, 'code'):08d}"
+    return f"RM{await next_seq(db, 'code'):08d}"
 
 
-def new_line_no(db: Session) -> str:
+async def new_line_no(db: AsyncSession) -> str:
     """签收前的领用行内部编号（已接仓储时用；签收扫码后换成仓储条码）。"""
-    return f"LN{next_seq(db, 'line'):08d}"
+    return f"LN{await next_seq(db, 'line'):08d}"
 
 
-def new_no(db: Session, prefix: str) -> str:
+async def new_no(db: AsyncSession, prefix: str) -> str:
     day = clock.today().strftime("%Y%m%d")
-    return f"{prefix}-{day}-{next_seq(db, prefix + day):04d}"
+    return f"{prefix}-{day}-{await next_seq(db, prefix + day):04d}"
 
 
 def period_of(d: date | datetime) -> str:
@@ -65,20 +65,20 @@ def add_months(d: date, months: int) -> date:
     return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
 
 
-def dict_codes(db: Session, dict_type: str, active_only: bool = True) -> dict[str, str]:
+async def dict_codes(db: AsyncSession, dict_type: str, active_only: bool = True) -> dict[str, str]:
     q = select(DictItem).where(DictItem.dict_type == dict_type)
     if active_only:
         q = q.where(DictItem.active.is_(True))
-    return {d.code: d.name for d in db.scalars(q)}
+    return {d.code: d.name for d in (await db.scalars(q)).all()}
 
 
 # ------------------------------------------------------------------ 统一键值与定时任务状态（sys_setting）
 JOB_PREFIX = "job:"
 
 
-def kv_get(db: Session, key: str, default=None):
+async def kv_get(db: AsyncSession, key: str, default=None):
     """读取 sys_setting 中以 JSON 存储的值；不存在或解析失败返回 default。"""
-    row = db.get(SysSetting, key)
+    row = await db.get(SysSetting, key)
     if row is None or not row.value:
         return default
     try:
@@ -87,15 +87,15 @@ def kv_get(db: Session, key: str, default=None):
         return default
 
 
-def kv_set(db: Session, key: str, value, *, updated_by: int | None = None) -> SysSetting:
+async def kv_set(db: AsyncSession, key: str, value, *, updated_by: int | None = None) -> SysSetting:
     """将 JSON 可序列化值写入 sys_setting（有则更新，无则新建）。"""
-    return setting_set(db, key, json.dumps(value, ensure_ascii=False), updated_by=updated_by)
+    return await setting_set(db, key, json.dumps(value, ensure_ascii=False), updated_by=updated_by)
 
 
-def setting_set(db: Session, key: str, raw_value: str, *, updated_by: int | None = None) -> SysSetting:
+async def setting_set(db: AsyncSession, key: str, raw_value: str, *, updated_by: int | None = None) -> SysSetting:
     """将原始字符串值写入 sys_setting（统一收口 sys_setting 写入入口）。"""
     now = clock.now()
-    row = db.get(SysSetting, key)
+    row = await db.get(SysSetting, key)
     if row is None:
         row = SysSetting(key=key, value=raw_value, updated_by=updated_by, updated_at=now)
         db.add(row)
@@ -103,14 +103,15 @@ def setting_set(db: Session, key: str, raw_value: str, *, updated_by: int | None
         row.value = raw_value
         row.updated_by = updated_by
         row.updated_at = now
-    db.flush()
+    await db.flush()
     return row
 
 
-def kv_list(db: Session, prefix: str) -> dict[str, object]:
+async def kv_list(db: AsyncSession, prefix: str) -> dict[str, object]:
     """按前缀读取 sys_setting 中的 JSON 值，返回 {去掉前缀后的子键: 反序列化值}。"""
     out: dict[str, object] = {}
-    for row in db.scalars(select(SysSetting).where(SysSetting.key.like(f"{prefix}%")).order_by(SysSetting.key)):
+    rows = (await db.scalars(select(SysSetting).where(SysSetting.key.like(f"{prefix}%")).order_by(SysSetting.key))).all()
+    for row in rows:
         sub = row.key[len(prefix):]
         try:
             out[sub] = json.loads(row.value) if row.value else None
@@ -128,8 +129,8 @@ class JobState:
     last_result: str | None = None
 
 
-def get_job(db: Session, name: str) -> JobState | None:
-    data = kv_get(db, f"{JOB_PREFIX}{name}")
+async def get_job(db: AsyncSession, name: str) -> JobState | None:
+    data = await kv_get(db, f"{JOB_PREFIX}{name}")
     if not isinstance(data, dict):
         return None
     raw_at = data.get("last_run_at")
@@ -147,8 +148,8 @@ def get_job(db: Session, name: str) -> JobState | None:
     )
 
 
-def put_job(db: Session, jr: JobState) -> JobState:
-    kv_set(
+async def put_job(db: AsyncSession, jr: JobState) -> JobState:
+    await kv_set(
         db,
         f"{JOB_PREFIX}{jr.name}",
         {
@@ -160,27 +161,27 @@ def put_job(db: Session, jr: JobState) -> JobState:
     return jr
 
 
-def save_job(
-    db: Session,
+async def save_job(
+    db: AsyncSession,
     name: str,
     *,
     last_run_at: datetime | None = None,
     last_key: str | None = None,
     last_result: str | None = None,
 ) -> JobState:
-    cur = get_job(db, name) or JobState(name=name)
+    cur = await get_job(db, name) or JobState(name=name)
     if last_run_at is not None:
         cur.last_run_at = last_run_at
     if last_key is not None:
         cur.last_key = last_key
     if last_result is not None:
         cur.last_result = last_result
-    return put_job(db, cur)
+    return await put_job(db, cur)
 
 
 # ------------------------------------------------------------------ 待办与通知
-def add_todo(
-    db: Session,
+async def add_todo(
+    db: AsyncSession,
     user_id: int,
     kind: str,
     title: str,
@@ -194,7 +195,7 @@ def add_todo(
     dedupe: bool = False,
 ) -> Todo | None:
     if dedupe:
-        exists = db.scalar(
+        exists = await db.scalar(
             select(Todo.id).where(
                 Todo.user_id == user_id, Todo.kind == kind, Todo.ref_type == ref_type,
                 Todo.ref_id == ref_id, Todo.state == "OPEN",
@@ -209,49 +210,49 @@ def add_todo(
         due_at=due_at, is_notice=notice, level=level, parent_id=parent_id,
     )
     db.add(t)
-    db.flush()
-    emit_todo_created(db, t)
+    await db.flush()
+    await emit_todo_created(db, t)
     return t
 
 
-def notify(db: Session, user_id: int, title: str, ref_type: str | None = None, ref_id: int | None = None) -> None:
-    add_todo(db, user_id, "NOTICE", title, ref_type, ref_id, notice=True)
+async def notify(db: AsyncSession, user_id: int, title: str, ref_type: str | None = None, ref_id: int | None = None) -> None:
+    await add_todo(db, user_id, "NOTICE", title, ref_type, ref_id, notice=True)
 
 
-def close_todos(db: Session, ref_type: str, ref_id: int, kinds: tuple[str, ...] | None = None) -> None:
+async def close_todos(db: AsyncSession, ref_type: str, ref_id: int, kinds: tuple[str, ...] | None = None) -> None:
     cond = [Todo.ref_type == ref_type, Todo.ref_id == ref_id, Todo.state == "OPEN"]
     if kinds:
         cond.append(Todo.kind.in_(kinds))
-    ids = list(db.scalars(select(Todo.id).where(*cond)))
+    ids = list((await db.scalars(select(Todo.id).where(*cond))).all())
     if not ids:
         return
-    db.execute(update(Todo).where(Todo.id.in_(ids)).values(state="DONE", done_at=clock.now()))
-    emit_todos_closed(db, ids)
+    await db.execute(update(Todo).where(Todo.id.in_(ids)).values(state="DONE", done_at=clock.now()))
+    await emit_todos_closed(db, ids)
 
 
-def close_todo(db: Session, t: Todo, done_at: datetime | None = None) -> None:
+async def close_todo(db: AsyncSession, t: Todo, done_at: datetime | None = None) -> None:
     if t.state != "OPEN":
         return
     t.state, t.done_at = "DONE", done_at or clock.now()
-    db.flush()
-    emit_todos_closed(db, [t.id])
+    await db.flush()
+    await emit_todos_closed(db, [t.id])
 
 
-def purge_todos(db: Session, ref_type: str, ref_id: int) -> None:
+async def purge_todos(db: AsyncSession, ref_type: str, ref_id: int) -> None:
     """删除关联对象（如已删申请或已撤绑未签收行）的待办；等待向企微销项的仅解除关联引用。"""
-    for t in list(db.scalars(select(Todo).where(Todo.ref_type == ref_type, Todo.ref_id == ref_id))):
+    for t in list((await db.scalars(select(Todo).where(Todo.ref_type == ref_type, Todo.ref_id == ref_id))).all()):
         if t.wecom_todo_id and t.wecom_todo_state == "CLOSING":
             t.ref_type = None
             t.ref_id = None
         else:
-            db.delete(t)
+            await db.delete(t)
 
 
-def delete_user_todos(db: Session, uid: int) -> None:
+async def delete_user_todos(db: AsyncSession, uid: int) -> None:
     """删除尚未产生业务记录的账号名下全部待办与通知。"""
-    db.execute(delete(Todo).where(or_(Todo.user_id == uid, and_(Todo.ref_type == "user", Todo.ref_id == uid))))
+    await db.execute(delete(Todo).where(or_(Todo.user_id == uid, and_(Todo.ref_type == "user", Todo.ref_id == uid))))
 
 
-def users_with_role(db: Session, role: str) -> list[User]:
-    return [u for u in db.scalars(select(User).where(User.active.is_(True), User.roles.like(f"%{role}%")))
-            if role in u.role_set]
+async def users_with_role(db: AsyncSession, role: str) -> list[User]:
+    rows = (await db.scalars(select(User).where(User.active.is_(True), User.roles.like(f"%{role}%")))).all()
+    return [u for u in rows if role in u.role_set]

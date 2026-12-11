@@ -8,13 +8,15 @@
        └─ 领料专员 keeper
     关账复核员 fin、系统管理员 admin、admin2
 """
+import asyncio
 import io
 import os
 import tempfile
 from datetime import datetime
 
 os.environ.setdefault("RMLM_DATABASE_URL",
-                      "mysql+pymysql://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4")
+                      "mysql+asyncmy://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4")
+os.environ.setdefault("RMLM_DB_NULL_POOL", "1")
 os.environ["RMLM_SCHEDULER"] = "0"
 os.environ.setdefault("RMLM_STATIC_DIR", "__test_no_static__")
 os.environ.setdefault("RMLM_JWT_SECRET", "test-only-secret-0123456789abcdef")
@@ -32,34 +34,44 @@ from app.db.models import Location, Material, Project, User
 from app.core.security import hash_password
 
 PW = "Passw0rd!"
+_PW_HASH = hash_password(PW)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _schema():
     from sqlalchemy import inspect
 
-    with dbmod.engine.begin() as conn:
-        insp = inspect(conn)
-        for vname in insp.get_view_names():
-            conn.execute(text(f"DROP VIEW IF EXISTS `{vname}`"))
-        for name in insp.get_table_names():
-            if not name.startswith("sqlite_"):
-                conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
-    init_db()
+    async def _setup() -> None:
+        def _drop_all(sync_conn) -> None:
+            insp = inspect(sync_conn)
+            for vname in insp.get_view_names():
+                sync_conn.execute(text(f"DROP VIEW IF EXISTS `{vname}`"))
+            for name in insp.get_table_names():
+                if not name.startswith("sqlite_"):
+                    sync_conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
+
+        async with dbmod.engine.begin() as conn:
+            await conn.run_sync(_drop_all)
+        await init_db()
+
+    asyncio.run(_setup())
     yield
 
 
 @pytest.fixture(autouse=True)
 def _clean():
-    with dbmod.engine.begin() as conn:
-        if dbmod.engine.dialect.name == "mysql":
-            for t in reversed(dbmod.Base.metadata.sorted_tables):
-                if t.name != "dict_item":
-                    conn.execute(text(f"DELETE FROM `{t.name}`"))
-        else:
-            for t in reversed(dbmod.Base.metadata.sorted_tables):
-                if t.name != "dict_item":
-                    conn.execute(t.delete())
+    async def _clear() -> None:
+        async with dbmod.engine.begin() as conn:
+            if dbmod.engine.dialect.name == "mysql":
+                for t in reversed(dbmod.Base.metadata.sorted_tables):
+                    if t.name != "dict_item":
+                        await conn.execute(text(f"DELETE FROM `{t.name}`"))
+            else:
+                for t in reversed(dbmod.Base.metadata.sorted_tables):
+                    if t.name != "dict_item":
+                        await conn.execute(t.delete())
+
+    asyncio.run(_clear())
     clock.set_now(datetime(2026, 11, 2, 9, 0, 0))
     yield
     clock.set_now(None)
@@ -108,48 +120,54 @@ def api():
 
 @pytest.fixture
 def org(api):
-    with dbmod.SessionLocal() as db:
-        db.execute(text("DELETE FROM users"))
+    async def _seed() -> None:
+        async with dbmod.SessionLocal() as db:
+            await db.execute(text("DELETE FROM users"))
 
-        def mk(username, name, roles="USER", manager=None):
-            u = User(username=username, name=name, roles=roles, password_hash=hash_password(PW),
-                     manager_id=manager.id if manager else None)
-            db.add(u)
-            db.flush()
-            return u
+            async def mk(username, name, roles="USER", manager=None):
+                u = User(username=username, name=name, roles=roles, password_hash=_PW_HASH,
+                         manager_id=manager.id if manager else None)
+                db.add(u)
+                await db.flush()
+                return u
 
-        vp = mk("vp", "副总", "USER,MANAGER")
-        head = mk("head", "负责人", "USER,MANAGER", vp)
-        lead_a = mk("lead_a", "组长甲", "USER", head)
-        lead_b = mk("lead_b", "组长乙", "USER", head)
-        a1 = mk("a1", "组员甲一", "USER", lead_a)
-        a2 = mk("a2", "组员甲二", "USER", lead_a)
-        b1 = mk("b1", "组员乙一", "USER", lead_b)
-        keeper = mk("keeper", "领料员", "USER,KEEPER,RECON", head)
-        mk("fin", "关账复核员", "USER,FINANCE")
-        mk("admin", "管理员", "USER,ADMIN")
-        mk("admin2", "管理员二", "USER,ADMIN")
-        db.add_all([
-            Project(code="PDJ001", name="测试项目一"),
-            Project(code="PDJ999", name="已结项项目", closed=True),
-            Material(code="M-CABLE", name="室内光缆", spec="12芯", unit="米", unit_price=2.5),
-            Material(code="M-MPO", name="MPO 散件", spec="母头", unit="套", unit_price=30),
-            Location(code="LOC-A3", name="A栋3楼工具柜3", kind="STOCK"),
-            Location(code="LOC-B4", name="B栋4F产线3号工位", kind="STATION"),
-            Location(code="BOX-1", name="报废箱1", kind="SCRAP_BOX"),
-        ])
-        db.commit()
+            vp = await mk("vp", "副总", "USER,MANAGER")
+            head = await mk("head", "负责人", "USER,MANAGER", vp)
+            lead_a = await mk("lead_a", "组长甲", "USER", head)
+            lead_b = await mk("lead_b", "组长乙", "USER", head)
+            a1 = await mk("a1", "组员甲一", "USER", lead_a)
+            a2 = await mk("a2", "组员甲二", "USER", lead_a)
+            b1 = await mk("b1", "组员乙一", "USER", lead_b)
+            keeper = await mk("keeper", "领料员", "USER,KEEPER,RECON", head)
+            await mk("fin", "关账复核员", "USER,FINANCE")
+            await mk("admin", "管理员", "USER,ADMIN")
+            await mk("admin2", "管理员二", "USER,ADMIN")
+            db.add_all([
+                Project(code="PDJ001", name="测试项目一"),
+                Project(code="PDJ999", name="已结项项目", closed=True),
+                Material(code="M-CABLE", name="室内光缆", spec="12芯", unit="米", unit_price=2.5),
+                Material(code="M-MPO", name="MPO 散件", spec="母头", unit="套", unit_price=30),
+                Location(code="LOC-A3", name="A栋3楼工具柜3", kind="STOCK"),
+                Location(code="LOC-B4", name="B栋4F产线3号工位", kind="STATION"),
+                Location(code="BOX-1", name="报废箱1", kind="SCRAP_BOX"),
+            ])
+            await db.commit()
+
+    asyncio.run(_seed())
     return api
 
 
 def ids(db_model, **filters):
-    with dbmod.SessionLocal() as db:
-        from sqlalchemy import select
+    async def _q():
+        async with dbmod.SessionLocal() as db:
+            from sqlalchemy import select
 
-        q = select(db_model)
-        for k, v in filters.items():
-            q = q.where(getattr(db_model, k) == v)
-        return db.scalar(q)
+            q = select(db_model)
+            for k, v in filters.items():
+                q = q.where(getattr(db_model, k) == v)
+            return await db.scalar(q)
+
+    return asyncio.run(_q())
 
 
 @pytest.fixture

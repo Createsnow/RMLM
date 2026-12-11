@@ -1,4 +1,5 @@
 """领料申请修改、删除、批量删除及列表检索规则测试。"""
+import asyncio
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -63,11 +64,14 @@ def test_edit_pending_requisition_and_permissions(org, ref):
     assert updated["created_at"] == old_created_at
     assert [(it["material_code"], it["qty"]) for it in updated["items"]] == [("M-CABLE", "15"), ("M-MPO", "3")]
 
-    with dbmod.SessionLocal() as db:
-        todos = list(db.scalars(select(Todo).where(
-            Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "APPROVE", Todo.state == "OPEN"
-        )))
-        assert len(todos) == 1 and "长周期" in todos[0].title
+    async def _check_approve_todo():
+        async with dbmod.SessionLocal() as db:
+            todos = list((await db.scalars(select(Todo).where(
+                Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "APPROVE", Todo.state == "OPEN"
+            ))).all())
+            assert len(todos) == 1 and "长周期" in todos[0].title
+
+    asyncio.run(_check_approve_todo())
 
     # 参数校验与创建一致
     assert org.put("a1", f"/api/requisitions/{rid}", _edit_body(ref, remark="  ")).status_code == 400
@@ -108,26 +112,60 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
     resub_can = org.ok(org.put("a1", f"/api/requisitions/{r_can['id']}", _edit_body(ref, remark="撤回后重提")))
     assert resub_can["status"] == "PENDING"
 
-    # 3. 已通过（未开单）修改后重置为待审核：关闭领料专员待开单待办，重新给上级派审核待办，且未重审前不能绑定 ERP 单
+    # 3. 已通过（未开单）：一经通过首个审核节点，全员（含管理员）禁止直接修改、撤回、删除；
+    #    必须由领料专员退单打回（RETURNED）后，申请人才能修改重提回 PENDING，且仍永久保留「已过审禁删/禁撤」约束
     r_app = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{r_app['id']}/decide", {"approve": True}))
-    with dbmod.SessionLocal() as db:
-        issue_todos = list(db.scalars(select(Todo).where(
-            Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "ISSUE", Todo.state == "OPEN"
-        )))
-        assert len(issue_todos) == 1
+
+    async def _check_issue_todos():
+        async with dbmod.SessionLocal() as db:
+            issue_todos = list((await db.scalars(select(Todo).where(
+                Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "ISSUE", Todo.state == "OPEN"
+            ))).all())
+            assert len(issue_todos) == 1
+
+    asyncio.run(_check_issue_todos())
+
+    for who in ("a1", "admin"):
+        d_app = org.ok(org.get(who, f"/api/requisitions/{r_app['id']}"))
+        assert d_app["passed_first_node"] is True
+        assert d_app["can_edit"] is False and d_app["can_delete"] is False and d_app["can_cancel"] is False
+        r_put = org.put(who, f"/api/requisitions/{r_app['id']}", _edit_body(
+            ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 20}]
+        ))
+        assert r_put.status_code == 400 and "退单打回" in r_put.json()["detail"]
+        r_can_try = org.post(who, f"/api/requisitions/{r_app['id']}/cancel")
+        assert r_can_try.status_code == 400 and "通过审核节点" in r_can_try.json()["detail"]
+
+    # 领料专员退单打回后，关闭待开单待办；退单态允许修改重提，但仍禁止删除或撤回
+    org.ok(org.post("keeper", f"/api/requisitions/{r_app['id']}/return", {"reason": "数量需调整"}))
+    d_ret = org.ok(org.get("a1", f"/api/requisitions/{r_app['id']}"))
+    assert d_ret["status"] == "RETURNED" and d_ret["passed_first_node"] is True
+    assert d_ret["can_edit"] is True and d_ret["can_delete"] is False and d_ret["can_cancel"] is False
+    assert org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h("a1")).status_code == 400
+    assert org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h("admin")).status_code == 400
 
     resub_app = org.ok(org.put("a1", f"/api/requisitions/{r_app['id']}", _edit_body(
         ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 20}]
     )))
     assert resub_app["status"] == "PENDING" and resub_app["decided_by"] is None
-    with dbmod.SessionLocal() as db:
-        assert db.scalar(select(Todo.id).where(
-            Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "ISSUE", Todo.state == "OPEN"
-        )) is None
-        assert db.scalar(select(Todo.id).where(
-            Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "APPROVE", Todo.state == "OPEN"
-        )) is not None
+    assert resub_app["passed_first_node"] is True
+    assert resub_app["can_edit"] is True and resub_app["can_delete"] is False and resub_app["can_cancel"] is False
+    # 退单重提后处于 PENDING，因历史上已通过首个审核节点，仍禁止撤回或删除（含管理员）
+    for who in ("a1", "admin"):
+        assert org.post(who, f"/api/requisitions/{r_app['id']}/cancel").status_code == 400
+        assert org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h(who)).status_code == 400
+
+    async def _check_after_resub():
+        async with dbmod.SessionLocal() as db:
+            assert await db.scalar(select(Todo.id).where(
+                Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "ISSUE", Todo.state == "OPEN"
+            )) is None
+            assert await db.scalar(select(Todo.id).where(
+                Todo.ref_type == "req", Todo.ref_id == r_app["id"], Todo.kind == "APPROVE", Todo.state == "OPEN"
+            )) is not None
+
+    asyncio.run(_check_after_resub())
 
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 20}], remark=r_app["no"])
     r_bind = org.post("keeper", "/api/erp/bind", {
@@ -136,15 +174,20 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
     assert r_bind.status_code == 400 and "审核" in r_bind.json()["detail"]
 
     # 冻结账号不可修改/重提
-    with dbmod.SessionLocal() as db:
-        db.get(User, ref.user("a1")).frozen = True
-        db.commit()
+    a1_uid = ref.user("a1")
+
+    async def _freeze_a1():
+        async with dbmod.SessionLocal() as db:
+            (await db.get(User, a1_uid)).frozen = True
+            await db.commit()
+
+    asyncio.run(_freeze_a1())
     r_frz = org.put("a1", f"/api/requisitions/{r_app['id']}", _edit_body(ref))
     assert r_frz.status_code == 400 and "冻结" in r_frz.json()["detail"]
 
 
 def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypatch):
-    # 1. 删除待审核、已驳回、已撤回、已通过（未开单）的申请，同时清理明细和站内待办
+    # 1. 未通过首个审核节点的待审核、已驳回、已撤回申请可删除；已通过首个审核节点的申请（即使未开单）禁止全员删除
     r_pen = make_req(org, ref, who="a1")
     r_app = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{r_app['id']}/decide", {"approve": True}))
@@ -153,37 +196,53 @@ def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypat
     r_can = make_req(org, ref, who="a1")
     org.ok(org.post("a1", f"/api/requisitions/{r_can['id']}/cancel"))
 
-    for req in (r_pen, r_app, r_rej, r_can):
+    for who in ("a1", "admin"):
+        r_del_app = org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h(who))
+        assert r_del_app.status_code == 400 and "通过审核节点" in r_del_app.json()["detail"]
+
+    for req in (r_pen, r_rej, r_can):
         assert org.ok(org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1"))) == {"ok": True}
         assert org.get("a1", f"/api/requisitions/{req['id']}").status_code == 404
-        with dbmod.SessionLocal() as db:
-            assert db.get(Requisition, req["id"]) is None
-            assert db.scalar(select(ReqItem.id).where(ReqItem.req_id == req["id"])) is None
-            assert db.scalar(select(Todo.id).where(Todo.ref_type == "req", Todo.ref_id == req["id"])) is None
+        async def _verify_deleted(req_id=req["id"]):
+            async with dbmod.SessionLocal() as db:
+                assert await db.get(Requisition, req_id) is None
+                assert await db.scalar(select(ReqItem.id).where(ReqItem.req_id == req_id)) is None
+                assert await db.scalar(select(Todo.id).where(Todo.ref_type == "req", Todo.ref_id == req_id)) is None
+
+        asyncio.run(_verify_deleted())
 
     # 2. 已绑定企微原生待办的记录在删除申请时转为 CLOSING 并解除 ref_id，保证后台能向企微销项
     monkeypatch.setattr(settings, "wecom_corp_id", "ww_test")
     monkeypatch.setattr(settings, "wecom_agent_id", 1000001)
     monkeypatch.setattr(settings, "wecom_secret", "sec_test")
     r_wx = make_req(org, ref, who="a1")
-    with dbmod.SessionLocal() as db:
-        t = db.scalar(select(Todo).where(
-            Todo.ref_type == "req", Todo.ref_id == r_wx["id"], Todo.kind == "APPROVE", Todo.state == "OPEN"
-        ))
-        assert t is not None
-        tid = t.id
-        t.wecom_todo_id = "wx_todo_req_del_1"
-        t.wecom_todo_state = "OPEN"
-        db.commit()
+
+    async def _bind_wx_todo():
+        async with dbmod.SessionLocal() as db:
+            t = await db.scalar(select(Todo).where(
+                Todo.ref_type == "req", Todo.ref_id == r_wx["id"], Todo.kind == "APPROVE", Todo.state == "OPEN"
+            ))
+            assert t is not None
+            t_id = t.id
+            t.wecom_todo_id = "wx_todo_req_del_1"
+            t.wecom_todo_state = "OPEN"
+            await db.commit()
+            return t_id
+
+    tid = asyncio.run(_bind_wx_todo())
 
     assert org.ok(org.c.delete(f"/api/requisitions/{r_wx['id']}", headers=org._h("a1"))) == {"ok": True}
-    with dbmod.SessionLocal() as db:
-        assert db.get(Requisition, r_wx["id"]) is None
-        t = db.get(Todo, tid)
-        assert t is not None
-        assert t.state == "DONE"
-        assert t.wecom_todo_state == "CLOSING"
-        assert t.ref_type is None and t.ref_id is None
+
+    async def _check_wx_closing():
+        async with dbmod.SessionLocal() as db:
+            assert await db.get(Requisition, r_wx["id"]) is None
+            t = await db.get(Todo, tid)
+            assert t is not None
+            assert t.state == "DONE"
+            assert t.wecom_todo_state == "CLOSING"
+            assert t.ref_type is None and t.ref_id is None
+
+    asyncio.run(_check_wx_closing())
 
 
 def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
@@ -200,21 +259,19 @@ def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
 
     for who in ("a1", "admin"):
         detail = org.ok(org.get(who, f"/api/requisitions/{req['id']}"))
-        assert detail["has_lines"] is True
-        assert detail["can_edit"] is False and detail["can_delete"] is False
-        assert detail["can_cancel"] is True  # 仍可撤回未开单部分
+        assert detail["has_lines"] is True and detail["passed_first_node"] is True
+        assert detail["can_edit"] is False and detail["can_delete"] is False and detail["can_cancel"] is False
         r_put = org.put(who, f"/api/requisitions/{req['id']}", _edit_body(ref))
         assert r_put.status_code == 400 and "已开单" in r_put.json()["detail"]
         r_del = org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h(who))
         assert r_del.status_code == 400 and "已开单" in r_del.json()["detail"]
+        r_can = org.post(who, f"/api/requisitions/{req['id']}/cancel")
+        assert r_can.status_code == 400 and "通过审核节点" in r_can.json()["detail"]
 
-    # 撤回未开单部分后，因已存在领用行，依然不可修改或删除
-    org.ok(org.post("a1", f"/api/requisitions/{req['id']}/cancel"))
-    assert org.put("a1", f"/api/requisitions/{req['id']}", _edit_body(ref)).status_code == 400
-    assert org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1")).status_code == 400
     # 无权人员仍返回 403
     assert org.put("a2", f"/api/requisitions/{req['id']}", _edit_body(ref)).status_code == 403
     assert org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a2")).status_code == 403
+    assert org.post("a2", f"/api/requisitions/{req['id']}/cancel").status_code == 403
 
 
 def test_batch_delete_and_list_search(org, ref):
@@ -244,12 +301,17 @@ def test_batch_delete_and_list_search(org, ref):
     assert "无权" in skip_map[r3["id"]]
     assert org.get("a1", f"/api/requisitions/{r1['id']}").status_code == 404
 
-    # 管理员批量删除：可删他人的未开单申请，跳过已开单申请
-    res_admin = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [r2["id"], r3["id"]]}))
+    # 管理员批量删除：可删他人的未过审申请，跳过已开单与已通过审核节点的申请
+    r4_app = make_req(org, ref, who="a1", remark="已过审未开单不可批删")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r4_app['id']}/decide", {"approve": True}))
+    res_admin = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [r2["id"], r3["id"], r4_app["id"]]}))
     assert res_admin["deleted"] == 1
-    assert len(res_admin["skipped"]) == 1 and res_admin["skipped"][0]["id"] == r2["id"]
+    adm_skips = {s["id"]: s["reason"] for s in res_admin["skipped"]}
+    assert set(adm_skips) == {r2["id"], r4_app["id"]}
+    assert "通过审核节点" in adm_skips[r4_app["id"]]
     assert org.get("admin", f"/api/requisitions/{r3['id']}").status_code == 404
     assert org.get("admin", f"/api/requisitions/{r2['id']}").status_code == 200
+    assert org.get("admin", f"/api/requisitions/{r4_app['id']}").status_code == 200
 
 
 def test_customer_code_filled_by_applicant_not_project(org, ref):

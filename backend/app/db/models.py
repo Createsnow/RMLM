@@ -169,6 +169,7 @@ class Requisition(Base):
         primaryjoin="Requisition.id == foreign(ReqItem.req_id)",
         back_populates="req",
         cascade="all, delete-orphan",
+        lazy="selectin",
     )
 
 
@@ -219,6 +220,7 @@ class ErpDoc(Base):
         primaryjoin="ErpDoc.id == foreign(ErpLine.doc_id)",
         back_populates="doc",
         cascade="all, delete-orphan",
+        lazy="selectin",
     )
 
 
@@ -278,6 +280,7 @@ class LedgerLine(Base):
         primaryjoin="LedgerLine.id == foreign(Event.line_id)",
         back_populates="line",
         order_by="Event.id",
+        lazy="selectin",
     )
 
 

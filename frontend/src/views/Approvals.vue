@@ -1,88 +1,292 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head"><h2>待我审核</h2><span class="sub">4 小时未审会提醒，24 小时未审自动升级给您的上级</span></div>
-    <div class="card">
-      <h3>领料申请（{{ reqs.length }}）</h3>
-      <div v-for="r in reqs" :key="r.id" class="row" @click="$router.push(`${p}/req/${r.id}`)">
-        <div class="grow">
-          <b>{{ r.user }}</b> · {{ r.project }}<span v-if="r.customer_code"> · 客户 {{ r.customer_code }}</span> · {{ dictName('REASON', r.reason_code) }}
-          <el-tag v-if="r.long_cycle" size="small">长周期 {{ r.long_cycle_months }} 月</el-tag>
-          <el-tag v-if="r.escalated_to" type="warning" size="small">升级</el-tag>
-          <div class="muted">{{ r.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，') }} · {{ r.remark }}</div>
-          <div class="muted">{{ r.no }} · {{ r.created_at }}</div>
-        </div>
-        <div class="btns" @click.stop>
-          <el-button type="primary" size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="decide(r, true)">同意</el-button>
-          <el-button size="small" :disabled="busyReqId === r.id" @click="$router.push(`${p}/req/${r.id}`)">详情</el-button>
-        </div>
+    <div v-if="!mobile" class="page-head">
+      <div class="head-title">
+        <h2>待我审核</h2>
+        <span class="sub">4 小时未审自动提醒，24 小时未审自动升级给您的直属上级；审核通过后申请即锁定不可直接删改</span>
       </div>
-      <el-empty v-if="!reqs.length" description="没有待审核的申请" :image-size="60" />
-    </div>
-    <div class="card">
-      <h3>续期 / 改归还日申请（{{ lineReqs.length }}）</h3>
-      <div v-for="e in lineReqs" :key="e.id" class="row">
-        <div class="grow">
-          <b>{{ e.operator }}</b> · {{ e.etype === 'RENEW' ? `长周期续期 ${e.extra.months} 个月` : `改归还日 → ${e.extra.new_date}` }}
-          <div class="muted"><router-link :to="`${p}/line/${e.line_id}`" class="mono">{{ e.code }}</router-link> · 原归还日 {{ e.due_date }} · {{ e.reason }}</div>
-        </div>
-        <div class="btns">
-          <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
-          <el-button size="small" type="danger" plain :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, false)">驳回</el-button>
-        </div>
+      <div class="head-actions">
+        <el-button size="small" :loading="loading" @click="load">
+          <el-icon v-if="!loading"><Refresh /></el-icon>刷新
+        </el-button>
       </div>
-      <el-empty v-if="!lineReqs.length" description="暂无" :image-size="60" />
     </div>
+
+    <el-tabs v-model="tab" class="page-tabs">
+      <el-tab-pane name="reqs">
+        <template #label>
+          <span class="tab-lbl">领料申请 <span class="tab-cnt" :class="{ active: reqs.length }">{{ reqs.length }}</span></span>
+        </template>
+
+        <!-- PC 表格 -->
+        <div v-if="!mobile" class="table-card" v-loading="loading">
+          <el-table :data="reqs" row-key="id" empty-text="当前没有待审核的领料申请" style="cursor: pointer" @row-click="onReqRowClick">
+            <el-table-column type="expand">
+              <template #default="{ row }">
+                <div class="expand-wrap">
+                  <div class="expand-title">
+                    <span>申请物料明细（{{ row.items.length }} 项）</span>
+                    <span class="muted">预计归还日：{{ row.expected_return }}</span>
+                  </div>
+                  <el-table :data="row.items" size="small" border>
+                    <el-table-column label="物料编码" width="150">
+                      <template #default="{ row: it }"><span class="mono">{{ it.material_code }}</span></template>
+                    </el-table-column>
+                    <el-table-column prop="material" label="物料名称" min-width="150" />
+                    <el-table-column label="规格型号" min-width="150">
+                      <template #default="{ row: it }"><span class="muted">{{ it.spec || '—' }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="申请数量" width="100" align="right">
+                      <template #default="{ row: it }"><b class="num">{{ it.qty }}</b> {{ it.unit }}</template>
+                    </el-table-column>
+                  </el-table>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="申请号" width="165">
+              <template #default="{ row }">
+                <div class="cell-stack">
+                  <span class="mono cell-main">{{ row.no }}</span>
+                  <div v-if="row.long_cycle || row.escalated_to" class="tag-group" style="margin-top: 2px">
+                    <el-tag v-if="row.long_cycle" size="small" effect="plain">长周期 {{ row.long_cycle_months }}月</el-tag>
+                    <el-tag v-if="row.escalated_to" size="small" type="warning">已升级</el-tag>
+                  </div>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="user" label="申请人" width="88" />
+            <el-table-column label="项目" width="145" show-overflow-tooltip>
+              <template #default="{ row }">
+                <div class="cell-stack">
+                  <span class="mono cell-main">{{ row.project }}</span>
+                  <span v-if="row.project_name" class="cell-sub">{{ row.project_name }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="客户代码" width="95">
+              <template #default="{ row }"><span class="mono">{{ row.customer_code || '—' }}</span></template>
+            </el-table-column>
+            <el-table-column label="领料原因" width="115" show-overflow-tooltip>
+              <template #default="{ row }">{{ dictName('REASON', row.reason_code) }}</template>
+            </el-table-column>
+            <el-table-column label="物料汇总" min-width="170">
+              <template #default="{ row }">
+                <div class="mat-summary">
+                  <span class="count-pill">{{ row.items.length }} 项</span>
+                  <span v-if="row.items.length" class="mat-first" :title="row.items.map(i => `${i.material}×${i.qty}${i.unit}`).join('，')">
+                    {{ row.items[0].material }} × {{ row.items[0].qty }}{{ row.items[0].unit }}
+                  </span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="remark" label="用途备注" min-width="150" show-overflow-tooltip />
+            <el-table-column label="提交时间" width="148">
+              <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
+            </el-table-column>
+            <el-table-column label="审核操作" width="205" fixed="right" align="center">
+              <template #default="{ row }">
+                <div class="tag-group" @click.stop>
+                  <el-button type="primary" size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="decide(row, true)">同意</el-button>
+                  <el-button type="danger" plain size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="rejectReq(row)">驳回</el-button>
+                  <el-button size="small" link @click="$router.push(`${p}/req/${row.id}`)">详情</el-button>
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <!-- 移动端结构化卡片 -->
+        <div v-else v-loading="loading">
+          <div v-for="r in reqs" :key="r.id" class="m-card" @click="$router.push(`${p}/req/${r.id}`)">
+            <div class="m-card-head">
+              <span class="mono" style="font-weight: 700">{{ r.no }}</span>
+              <div class="tag-group">
+                <el-tag v-if="r.long_cycle" size="small">长周期 {{ r.long_cycle_months }}月</el-tag>
+                <el-tag v-if="r.escalated_to" type="warning" size="small">已升级</el-tag>
+              </div>
+            </div>
+            <div class="m-kv-grid">
+              <div class="m-kv"><span class="k">申请人</span><span class="v">{{ r.user }}</span></div>
+              <div class="m-kv"><span class="k">项目</span><span class="v mono">{{ r.project }}</span></div>
+              <div class="m-kv"><span class="k">原因</span><span class="v">{{ dictName('REASON', r.reason_code) }}</span></div>
+              <div class="m-kv"><span class="k">客户代码</span><span class="v mono">{{ r.customer_code || '—' }}</span></div>
+              <div class="m-kv full">
+                <span class="k">申请物料（{{ r.items.length }} 项）</span>
+                <span class="v">{{ r.items.map(i => `${i.material} × ${i.qty}${i.unit}`).join('；') }}</span>
+              </div>
+              <div v-if="r.remark" class="m-kv full"><span class="k">备注</span><span class="v muted">{{ r.remark }}</span></div>
+            </div>
+            <div class="m-card-foot">
+              <span class="muted">{{ r.created_at }}</span>
+              <div class="tag-group" @click.stop>
+                <el-button type="primary" size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="decide(r, true)">同意</el-button>
+                <el-button type="danger" plain size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="rejectReq(r)">驳回</el-button>
+                <el-button size="small" @click="$router.push(`${p}/req/${r.id}`)">详情</el-button>
+              </div>
+            </div>
+          </div>
+          <el-empty v-if="!reqs.length" description="没有待审核的领料申请" :image-size="60" />
+        </div>
+      </el-tab-pane>
+
+      <el-tab-pane name="lineReqs">
+        <template #label>
+          <span class="tab-lbl">续期 / 改归还日 <span class="tab-cnt" :class="{ active: lineReqs.length }">{{ lineReqs.length }}</span></span>
+        </template>
+
+        <div v-if="!mobile" class="table-card" v-loading="loading">
+          <el-table :data="lineReqs" empty-text="当前没有待审核的续期 / 改归还日申请">
+            <el-table-column label="申请类型" width="125">
+              <template #default="{ row }">
+                <el-tag :type="row.etype === 'RENEW' ? 'primary' : 'warning'" size="small" effect="plain">
+                  {{ row.etype === 'RENEW' ? '长周期续期' : '改归还日' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="物料码" width="145">
+              <template #default="{ row }">
+                <router-link :to="`${p}/line/${row.line_id}`" class="mono">{{ row.code }}</router-link>
+              </template>
+            </el-table-column>
+            <el-table-column prop="operator" label="申请人" width="90" />
+            <el-table-column label="原归还日" width="115">
+              <template #default="{ row }"><span class="num">{{ row.due_date }}</span></template>
+            </el-table-column>
+            <el-table-column label="申请变更" width="145">
+              <template #default="{ row }">
+                <b class="num" style="color: var(--brand)">
+                  {{ row.etype === 'RENEW' ? `续期 ${row.extra.months} 个月` : `改至 ${row.extra.new_date}` }}
+                </b>
+              </template>
+            </el-table-column>
+            <el-table-column prop="reason" label="申请原因" min-width="200" show-overflow-tooltip />
+            <el-table-column label="审核操作" width="155" fixed="right" align="center">
+              <template #default="{ row }">
+                <el-button type="primary" size="small" :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, true)">同意</el-button>
+                <el-button size="small" type="danger" plain :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, false)">驳回</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <div v-else v-loading="loading">
+          <div v-for="e in lineReqs" :key="e.id" class="m-card">
+            <div class="m-card-head">
+              <router-link :to="`${p}/line/${e.line_id}`" class="mono" style="font-weight: 700">{{ e.code }}</router-link>
+              <el-tag :type="e.etype === 'RENEW' ? 'primary' : 'warning'" size="small">
+                {{ e.etype === 'RENEW' ? `续期 ${e.extra.months} 个月` : `改至 ${e.extra.new_date}` }}
+              </el-tag>
+            </div>
+            <div class="m-kv-grid">
+              <div class="m-kv"><span class="k">申请人</span><span class="v">{{ e.operator }}</span></div>
+              <div class="m-kv"><span class="k">原归还日</span><span class="v num">{{ e.due_date }}</span></div>
+              <div class="m-kv full"><span class="k">原因</span><span class="v">{{ e.reason }}</span></div>
+            </div>
+            <div class="m-card-foot">
+              <span class="muted">行申请</span>
+              <div class="tag-group">
+                <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
+                <el-button size="small" type="danger" plain :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, false)">驳回</el-button>
+              </div>
+            </div>
+          </div>
+          <el-empty v-if="!lineReqs.length" description="暂无续期 / 改归还日申请" :image-size="60" />
+        </div>
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
 <script setup>
 import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
 
 const route = useRoute()
+const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
 const p = computed(() => mobile.value ? '/m' : '')
+
+const tab = ref('reqs')
+const loading = ref(false)
 const reqs = ref([])
 const lineReqs = ref([])
 const busyReqId = ref(null)
 const busyLineId = ref(null)
+
 async function load() {
-  reqs.value = await api.get('/api/requisitions?scope=approve')
-  lineReqs.value = await api.get('/api/line-requests')
+  loading.value = true
+  try {
+    const [rList, lList] = await Promise.all([
+      api.get('/api/requisitions?scope=approve'),
+      api.get('/api/line-requests')
+    ])
+    reqs.value = rList
+    lineReqs.value = lList
+    if (!rList.length && lList.length && tab.value === 'reqs') tab.value = 'lineReqs'
+  } finally { loading.value = false }
 }
-async function decide(r, approve) {
+
+function onReqRowClick(row, col) {
+  if (col?.type === 'expand') return
+  router.push(`${p.value}/req/${row.id}`)
+}
+
+async function decide(r, approve, note = '') {
   if (busyReqId.value !== null) return
   busyReqId.value = r.id
   try {
-    await api.post(`/api/requisitions/${r.id}/decide`, { approve })
-    ElMessage.success('已同意')
+    await api.post(`/api/requisitions/${r.id}/decide`, { approve, note: note || null })
+    ElMessage.success(approve ? '已同意' : '已驳回')
     await load()
-  } finally {
-    busyReqId.value = null
-  }
+  } finally { busyReqId.value = null }
 }
+
+async function rejectReq(r) {
+  let note = ''
+  try {
+    const res = await ElMessageBox.prompt('请填写驳回原因（必填）', `驳回申请 ${r.no}`, {
+      confirmButtonText: '确认驳回',
+      inputPlaceholder: '如：数量过多、项目有误等',
+      inputValidator: v => (v || '').trim() ? true : '请填写驳回原因'
+    })
+    note = res.value
+  } catch { return }
+  await decide(r, false, note)
+}
+
 async function decideLine(e, approve) {
   if (busyLineId.value !== null) return
   let note = ''
-  if (!approve) note = (await ElMessageBox.prompt('驳回原因', '驳回')).value
+  if (!approve) {
+    try {
+      const res = await ElMessageBox.prompt('请填写驳回原因', '驳回', {
+        inputValidator: v => (v || '').trim() ? true : '请填写驳回原因'
+      })
+      note = res.value
+    } catch { return }
+  }
   busyLineId.value = e.id
   try {
     await api.post(`/api/line-requests/${e.id}/decide`, { approve, note })
     ElMessage.success('已处理')
     await load()
-  } finally {
-    busyLineId.value = null
-  }
+  } finally { busyLineId.value = null }
 }
 useRefresh(load)
 </script>
 
 <style scoped>
-.row { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); cursor: pointer; font-size: 13.5px; }
-.grow { flex: 1; }
-.btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab-lbl { display: inline-flex; align-items: center; gap: 6px; }
+.tab-cnt {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 6px; border-radius: 9px;
+  background: #edf2f9; color: var(--ink2); font-size: 11px; font-weight: 700;
+}
+.tab-cnt.active { background: #fee2e2; color: #c0392b; }
+.mat-summary { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mat-first { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 </style>

@@ -51,7 +51,7 @@ async def audit_middleware(request: Request, call_next):
             except Exception:
                 uid = None
         try:
-            with dbmod.SessionLocal() as db:
+            async with dbmod.SessionLocal() as db:
                 db.add(
                     AuditLog(
                         user_id=uid,
@@ -62,7 +62,7 @@ async def audit_middleware(request: Request, call_next):
                         ip=request.client.host if request.client else None,
                     )
                 )
-                db.commit()
+                await db.commit()
         except Exception:  # 审计失败不影响业务
             log.exception("audit log failed")
     return response

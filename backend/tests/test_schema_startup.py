@@ -1,6 +1,7 @@
 """服务启动自动建表与已存在表严格结构检查测试。"""
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
@@ -267,7 +268,7 @@ def test_app_lifespan_refuses_to_start_when_existing_table_is_invalid(tmp_path):
             with TestClient(app):
                 pass
     finally:
-        dbmod.engine.dispose()
+        asyncio.run(dbmod.engine.dispose())
         dbmod.engine = orig_engine
         dbmod.SessionLocal.configure(bind=orig_engine)
 

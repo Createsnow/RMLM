@@ -1,6 +1,6 @@
 """岗位（角色）判定、权限点校验、汇报链查询与代登校验（最底层权限原语，无上层业务依赖）。"""
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
 from ...core.errors import forbid
@@ -68,26 +68,26 @@ def require_role(user: User, *roles: str) -> None:
         raise forbid(f"仅{names}可执行此操作")
 
 
-def direct_reports(db: Session, uid: int) -> list[User]:
-    return list(db.scalars(select(User).where(User.manager_id == uid, User.active.is_(True))))
+async def direct_reports(db: AsyncSession, uid: int) -> list[User]:
+    return list((await db.scalars(select(User).where(User.manager_id == uid, User.active.is_(True)))).all())
 
 
-def descendants(db: Session, uid: int) -> set[int]:
+async def descendants(db: AsyncSession, uid: int) -> set[int]:
     result: set[int] = set()
     frontier = [uid]
     while frontier:
-        ids = list(db.scalars(select(User.id).where(User.manager_id.in_(frontier))))
+        ids = list((await db.scalars(select(User.id).where(User.manager_id.in_(frontier)))).all())
         ids = [i for i in ids if i not in result]
         result.update(ids)
         frontier = ids
     return result
 
 
-def ancestors(db: Session, user: User) -> list[User]:
+async def ancestors(db: AsyncSession, user: User) -> list[User]:
     chain, seen = [], {user.id}
     cur = user.manager_id
     while cur and cur not in seen:
-        u = db.get(User, cur)
+        u = await db.get(User, cur)
         if not u:
             break
         chain.append(u)
@@ -96,15 +96,15 @@ def ancestors(db: Session, user: User) -> list[User]:
     return chain
 
 
-def is_manager(db: Session, user: User) -> bool:
-    return bool(db.scalar(select(User.id).where(User.manager_id == user.id).limit(1)))
+async def is_manager(db: AsyncSession, user: User) -> bool:
+    return bool(await db.scalar(select(User.id).where(User.manager_id == user.id).limit(1)))
 
 
 def same_group(a: User, b: User) -> bool:
     return a.manager_id is not None and a.manager_id == b.manager_id
 
 
-def proxy_check(db: Session, op: User, holder: User) -> bool:
+def proxy_check(db: AsyncSession, op: User, holder: User) -> bool:
     """代登校验。返回 True 表示本次为代登（需留痕并通知持有人）。
 
     代登范围：同组成员、持有人的直属上级、具备代录权限的岗位（领料专员）。
