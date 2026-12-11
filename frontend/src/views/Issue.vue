@@ -1,12 +1,15 @@
 <template>
   <div class="issue-page">
-    <!-- 顶栏 -->
-    <div class="page-head">
-      <div class="head-title">
+    <!-- 极简顶栏 -->
+    <header class="page-head">
+      <div class="head-left">
         <h2>出库开单</h2>
-        <span class="sub">
-          一条多物料申请可绑定多张 ERP 领料单（支持同物料分批跨单补齐）；接单锁定防撞车，支持按单批量绑定与错绑撤绑
-        </span>
+        <el-tooltip
+          placement="bottom-start"
+          content="须先接单锁定后再绑定 ERP 领料单；支持多单分批绑定补齐与错绑撤绑；金蝶备注写申请号可自动匹配"
+        >
+          <el-icon class="help-ic"><QuestionFilled /></el-icon>
+        </el-tooltip>
       </div>
       <div class="head-actions">
         <el-tooltip
@@ -15,82 +18,80 @@
           placement="bottom"
         >
           <el-button size="small" :loading="syncing" @click="doSyncK3">
-            <el-icon v-if="!syncing"><Download /></el-icon>同步金蝶领料单
+            <el-icon v-if="!syncing"><Download /></el-icon>同步金蝶
           </el-button>
         </el-tooltip>
         <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp?tab=issue')">
-          <el-icon><Document /></el-icon>ERP 开单数据
+          <el-icon><Document /></el-icon>ERP 数据
         </el-button>
-        <el-button size="small" :loading="loading" @click="load">
-          <el-icon v-if="!loading"><Refresh /></el-icon>刷新
-        </el-button>
+        <el-tooltip content="刷新数据" placement="bottom">
+          <el-button size="small" :loading="loading" @click="load">
+            <el-icon v-if="!loading"><Refresh /></el-icon>
+          </el-button>
+        </el-tooltip>
       </div>
-    </div>
+    </header>
 
-    <!-- 紧凑指标概览条（点击直达对应队列/面板） -->
-    <div class="kpi-strip">
-      <button type="button" class="kpi-pill" :class="{ on: queueTab === 'pending' }" @click="switchQueue('pending')">
-        <div class="kp-v b">{{ pendingReqs.length }}</div>
-        <div class="kp-meta">
-          <div class="kp-l">待开单申请</div>
-          <div class="kp-s">待接 {{ unclaimedPendingCount }} · 部分已开 {{ partialPendingCount }}</div>
-        </div>
+    <!-- 轻量单行概览条（一条白底细分隔，去除多框重感与说明废话） -->
+    <div class="stat-bar">
+      <button type="button" class="stat-item" :class="{ active: queueTab === 'pending' }" @click="switchQueue('pending')">
+        <span class="st-label">待开单申请</span>
+        <span class="st-val b num">{{ pendingReqs.length }}</span>
+        <span class="st-note">待接 {{ unclaimedPendingCount }} · 部分 {{ partialPendingCount }}</span>
       </button>
-      <button type="button" class="kpi-pill" @click="switchQueue('pending')">
-        <div class="kp-v a">{{ pendingItemCount }}</div>
-        <div class="kp-meta">
-          <div class="kp-l">待开物料项</div>
-          <div class="kp-s">未绑 ERP 单 {{ unboundDocsCount }} 张</div>
-        </div>
+      <div class="stat-divider" />
+      <button type="button" class="stat-item" @click="switchQueue('pending')">
+        <span class="st-label">待开物料</span>
+        <span class="st-val a num">{{ pendingItemCount }}</span>
+        <span class="st-note">未绑 ERP 单 {{ unboundDocsCount }}</span>
       </button>
+      <div class="stat-divider" />
       <button
         type="button"
-        class="kpi-pill"
+        class="stat-item"
         :class="{ highlight: sug.length > 0 }"
         @click="sugExpanded = !sugExpanded"
       >
-        <div class="kp-v" :class="sug.length ? 'b' : ''">{{ sug.length }}</div>
-        <div class="kp-meta">
-          <div class="kp-l">自动匹配建议</div>
-          <div class="kp-s">{{ sug.length ? `可一键绑定 ${safeAllSugs.length} 条` : '备注写申请号自动匹配' }}</div>
-        </div>
+        <span class="st-label">自动匹配</span>
+        <span class="st-val num" :class="sug.length ? 'b' : 'muted-v'">{{ sug.length }}</span>
+        <span class="st-note">{{ sug.length ? `可一键绑 ${safeAllSugs.length} 条` : '暂无建议' }}</span>
       </button>
-      <button type="button" class="kpi-pill" :class="{ on: queueTab === 'unsigned' }" @click="switchQueue('unsigned')">
-        <div class="kp-v g">{{ totalUnsignedLines }}</div>
-        <div class="kp-meta">
-          <div class="kp-l">已绑待签收行</div>
-          <div class="kp-s">涉及 {{ unsignedReqs.length }} 条申请（错绑可撤）</div>
-        </div>
+      <div class="stat-divider" />
+      <button type="button" class="stat-item" :class="{ active: queueTab === 'unsigned' }" @click="switchQueue('unsigned')">
+        <span class="st-label">已绑待签</span>
+        <span class="st-val num" :class="totalUnsignedLines ? 'g' : 'muted-v'">{{ totalUnsignedLines }}</span>
+        <span class="st-note">{{ unsignedReqs.length }} 条申请</span>
       </button>
     </div>
 
-    <!-- 外部受让待认领（仅存在时展示，可折叠） -->
-    <div v-if="ext.length" class="card compact-card warn-card">
-      <div class="sec-head" @click="extExpanded = !extExpanded">
-        <el-tag type="warning" size="small">外部受让待认领 {{ ext.length }}</el-tag>
-        <span class="muted">受让人不在通讯录；指派到系统账号后由受让人确认，确认前持有人不变</span>
+    <!-- 外部受让待认领（仅存在时展示） -->
+    <div v-if="ext.length" class="card banner-card warn-card">
+      <div class="banner-head" @click="extExpanded = !extExpanded">
+        <span class="banner-dot warn" />
+        <span class="banner-title">外部受让待认领</span>
+        <span class="count-pill warn">{{ ext.length }}</span>
+        <span class="banner-desc">指派到系统账号后由受让人确认</span>
         <span class="grow" />
         <el-button link size="small" type="primary">{{ extExpanded ? '收起' : '展开处理' }}</el-button>
       </div>
-      <el-table v-show="extExpanded" :data="ext" size="small" border style="margin-top: 10px">
+      <el-table v-show="extExpanded" :data="ext" size="small" style="margin-top: 10px">
         <el-table-column label="物料码" width="135">
           <template #default="{ row }">
             <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
           </template>
         </el-table-column>
-        <el-table-column label="物料名称" min-width="140" show-overflow-tooltip>
+        <el-table-column label="物料名称" min-width="150" show-overflow-tooltip>
           <template #default="{ row }">{{ row.line.material }}</template>
         </el-table-column>
-        <el-table-column label="当前结存" width="95" align="right">
+        <el-table-column label="结存" width="95" align="right">
           <template #default="{ row }"><span class="num">{{ row.line.balance }} {{ row.line.unit }}</span></template>
         </el-table-column>
         <el-table-column label="持有人" width="84">
           <template #default="{ row }">{{ row.line.holder }}</template>
         </el-table-column>
-        <el-table-column prop="external" label="外部受让人" width="130" />
+        <el-table-column prop="external" label="外部受让人" width="120" />
         <el-table-column prop="reason" label="原因" min-width="120" show-overflow-tooltip />
-        <el-table-column prop="created_at" label="登记时间" width="145" />
-        <el-table-column label="指派到账号" width="275" fixed="right">
+        <el-table-column label="指派账号" width="265">
           <template #default="{ row }">
             <div style="display: flex; gap: 6px">
               <RemoteSelect v-model="assign[row.event_id]" kind="user" :exclude="[row.line.holder_id]" />
@@ -101,11 +102,13 @@
       </el-table>
     </div>
 
-    <!-- 自动匹配建议面板（仅存在时展示，支持一键批量应用） -->
-    <div v-if="sug.length" class="card compact-card sug-card">
-      <div class="sec-head">
-        <el-tag type="primary" size="small">自动匹配建议 {{ sug.length }}</el-tag>
-        <span class="muted">金蝶单据备注命中申请号且物料匹配，可一键批量绑定或逐条确认</span>
+    <!-- 自动匹配建议（仅存在时展示） -->
+    <div v-if="sug.length" class="card banner-card sug-card">
+      <div class="banner-head" @click="sugExpanded = !sugExpanded">
+        <span class="banner-dot primary" />
+        <span class="banner-title">自动匹配建议</span>
+        <span class="count-pill">{{ sug.length }}</span>
+        <span class="banner-desc">备注命中申请号且物料一致</span>
         <span class="grow" />
         <el-button
           v-if="hasPerm('issue:bind') && safeAllSugs.length"
@@ -113,13 +116,13 @@
           type="primary"
           :loading="batchSugBusy"
           @click.stop="bindSuggestions(safeAllSugs)"
-        >一键绑定全部建议 ({{ safeAllSugs.length }})</el-button>
-        <el-button link size="small" type="primary" @click="sugExpanded = !sugExpanded">
-          {{ sugExpanded ? '收起' : '展开明细' }}
+        >一键绑定全部 ({{ safeAllSugs.length }})</el-button>
+        <el-button link size="small" type="primary" @click.stop="sugExpanded = !sugExpanded">
+          {{ sugExpanded ? '收起' : '展开' }}
         </el-button>
       </div>
-      <el-table v-show="sugExpanded" :data="sug" size="small" border style="margin-top: 10px" max-height="260">
-        <el-table-column label="申请号" width="165">
+      <el-table v-show="sugExpanded" :data="sug" size="small" style="margin-top: 10px" max-height="240">
+        <el-table-column label="申请号" width="160">
           <template #default="{ row }">
             <a href="#" class="mono req-link" @click.prevent="focusReq(row.req_id)">{{ row.req_no }}</a>
           </template>
@@ -140,96 +143,91 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="申请 / 待开" width="105" align="right">
+        <el-table-column label="待开 / 申请" width="115" align="right">
           <template #default="{ row }">
-            <span class="num">{{ row.req_qty }} / <b>{{ row.remaining_qty }}</b></span>
+            <span class="num"><b>{{ row.remaining_qty }}</b> / {{ row.req_qty }}</span>
           </template>
         </el-table-column>
         <el-table-column label="ERP 单据" width="185">
           <template #default="{ row }">
             <div class="cell-stack">
-              <span class="mono cell-main">{{ row.erp_doc_no }} <span class="muted">#{{ row.erp_line_no }}</span></span>
+              <span class="mono cell-main">{{ row.erp_doc_no }} #{{ row.erp_line_no }}</span>
               <span v-if="row.erp_doc_date" class="cell-sub num">{{ row.erp_doc_date }}</span>
             </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="金蝶状态" width="95">
-          <template #default="{ row }">
-            <el-tag v-if="row.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
-            <el-tag
-              v-else-if="row.erp_doc_status_name"
-              size="small"
-              :type="row.erp_doc_status === 'C' ? 'success' : 'warning'"
-              effect="plain"
-            >{{ row.erp_doc_status_name }}</el-tag>
-            <span v-else class="muted">—</span>
           </template>
         </el-table-column>
         <el-table-column label="ERP 数量" width="95" align="right">
           <template #default="{ row }"><b class="num">{{ row.qty }}</b> {{ row.unit || '' }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="105" align="center" fixed="right">
+        <el-table-column label="操作" width="90" align="center">
           <template #default="{ row }">
             <el-button
-              v-if="hasPerm('issue:bind')"
+              v-if="row.issue_claimed_by_id === store.user?.id && hasPerm('issue:bind')"
               size="small"
               type="primary"
-              :disabled="isSugLocked(row)"
+              link
               @click="bindSingle(row.req_item_id, row.erp_line_id)"
             >绑定</el-button>
-            <div v-if="ambiguousErpLineIds.has(row.erp_line_id)" class="muted" style="font-size: 11px">多候选</div>
+            <el-button
+              v-else-if="!row.issue_claimed_by_id && hasPerm('issue:claim')"
+              size="small"
+              type="primary"
+              link
+              @click="doClaimById(row.req_id, row.req_no)"
+            >先接单</el-button>
+            <span v-else class="muted">{{ row.issue_claimed_by ? '他人处理' : '待接单' }}</span>
           </template>
         </el-table-column>
       </el-table>
     </div>
 
-    <!-- 主从分栏工作台：左侧申请队列 + 右侧当前申请多单绑定工作区 -->
+    <!-- 经典左右分栏主工作台：左侧清爽队列 + 右侧通透统一作业卡 -->
     <div class="workbench" v-loading="loading">
-      <!-- 左侧：申请队列 -->
-      <aside class="queue-pane card">
+      <!-- 左侧：轻量申请队列 -->
+      <aside class="queue-pane">
         <div class="q-tabs">
           <button
             type="button"
             class="q-tab"
             :class="{ on: queueTab === 'pending' }"
             @click="switchQueue('pending')"
-          >待开单 <b>{{ pendingReqs.length }}</b></button>
+          >待开单 <span class="q-cnt">{{ pendingReqs.length }}</span></button>
           <button
             type="button"
             class="q-tab"
             :class="{ on: queueTab === 'unsigned' }"
             @click="switchQueue('unsigned')"
-          >已开待签 <b>{{ unsignedReqs.length }}</b></button>
+          >待签收 <span class="q-cnt">{{ unsignedReqs.length }}</span></button>
           <button
             type="button"
             class="q-tab"
             :class="{ on: queueTab === 'all' }"
             @click="switchQueue('all')"
-          >全部 <b>{{ reqs.length }}</b></button>
-        </div>
-
-        <div v-if="queueTab === 'pending'" class="q-subfilters">
-          <button type="button" class="sf-pill" :class="{ on: subFilter === 'all' }" @click="subFilter = 'all'">全部</button>
-          <button type="button" class="sf-pill" :class="{ on: subFilter === 'unclaimed' }" @click="subFilter = 'unclaimed'">
-            待接单 {{ unclaimedPendingCount }}
-          </button>
-          <button type="button" class="sf-pill" :class="{ on: subFilter === 'mine' }" @click="subFilter = 'mine'">
-            我接单 {{ myClaimedPendingCount }}
-          </button>
-          <button type="button" class="sf-pill" :class="{ on: subFilter === 'partial' }" @click="subFilter = 'partial'">
-            部分已开 {{ partialPendingCount }}
-          </button>
+          >全部 <span class="q-cnt">{{ reqs.length }}</span></button>
         </div>
 
         <el-input
           v-model="q"
           size="small"
           clearable
-          placeholder="搜申请号 / 使用人 / 项目 / 物料 / ERP单号"
+          placeholder="搜索单号、使用人、项目、物料"
           class="q-search"
         >
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
+
+        <div v-if="queueTab === 'pending'" class="q-filters">
+          <button type="button" class="qf-btn" :class="{ on: subFilter === 'all' }" @click="subFilter = 'all'">全部</button>
+          <button type="button" class="qf-btn" :class="{ on: subFilter === 'unclaimed' }" @click="subFilter = 'unclaimed'">
+            待接 {{ unclaimedPendingCount }}
+          </button>
+          <button type="button" class="qf-btn" :class="{ on: subFilter === 'mine' }" @click="subFilter = 'mine'">
+            我的 {{ myClaimedPendingCount }}
+          </button>
+          <button type="button" class="qf-btn" :class="{ on: subFilter === 'partial' }" @click="subFilter = 'partial'">
+            部分 {{ partialPendingCount }}
+          </button>
+        </div>
 
         <div class="q-list">
           <div
@@ -239,344 +237,406 @@
             :class="{ active: selectedReq?.id === r.id }"
             @click="selectReq(r.id)"
           >
-            <div class="qi-top">
+            <!-- 第 1 行：申请号 + 轻量状态点 -->
+            <div class="qi-row1">
               <span class="mono qi-no">{{ r.no }}</span>
-              <el-tag
+              <span
                 v-if="r.issue_claimed_by && !r.issue_done"
-                size="small"
-                :type="r.issue_claimed_by_id === store.user?.id ? 'success' : 'warning'"
-                effect="light"
-              >{{ r.issue_claimed_by_id === store.user?.id ? '我处理中' : `${r.issue_claimed_by} 处理中` }}</el-tag>
-              <span v-else-if="!r.issue_done" class="tag-idle">待接单</span>
-              <el-tag v-else size="small" type="success" effect="plain">已开齐</el-tag>
-              <span v-if="sugCountByReq[r.id]" class="sug-dot" :title="`有 ${sugCountByReq[r.id]} 条自动匹配建议`">
-                建议 {{ sugCountByReq[r.id] }}
+                class="st-dot-txt"
+                :class="r.issue_claimed_by_id === store.user?.id ? 'ok' : 'warn'"
+              >
+                <i />{{ r.issue_claimed_by_id === store.user?.id ? '我处理中' : r.issue_claimed_by }}
+              </span>
+              <span v-else-if="!r.issue_done" class="st-dot-txt idle">
+                <i />待接单
+              </span>
+              <span v-else class="st-dot-txt ok">
+                <i />已开齐
               </span>
             </div>
 
-            <div class="qi-meta">
-              <b>{{ r.user }}</b> · <span class="mono">{{ r.project }}</span>
-              <span v-if="r.project_name" class="muted"> {{ r.project_name }}</span>
-              <span v-if="r.customer_code" class="muted"> · 客 {{ r.customer_code }}</span>
+            <!-- 第 2 行：使用人 · 项目编码（干净留白，绝不粘连） -->
+            <div class="qi-row2">
+              <span class="qi-user">{{ r.user }}</span>
+              <span class="qi-sep">·</span>
+              <span class="mono qi-proj">{{ r.project || '—' }}</span>
+              <span v-if="sugCountByReq[r.id]" class="sug-dot">建议 {{ sugCountByReq[r.id] }}</span>
             </div>
 
-            <!-- 进度与已绑 ERP 单数量 -->
-            <div class="qi-prog">
-              <div class="prog-bar">
+            <!-- 第 3 行：极简进度条 + 项数 -->
+            <div class="qi-row3">
+              <div class="prog-track">
                 <div
                   class="prog-fill"
                   :class="{ done: r.issue_done, partial: !r.issue_done && r.has_lines }"
                   :style="{ width: `${reqProgressPct(r)}%` }"
                 />
               </div>
-              <span class="prog-txt num">
+              <span class="qi-prog-num num">
                 {{ r.issued_item_count ?? 0 }}/{{ r.total_item_count ?? r.items.length }} 项
               </span>
-              <span v-if="r.bound_docs?.length" class="doc-cnt-badge">
-                已绑 {{ r.bound_docs.length }} 单
+              <span v-if="r.bound_docs?.length" class="qi-doc-cnt num">
+                {{ r.bound_docs.length }} 单
               </span>
-            </div>
-
-            <div v-if="r.bound_docs?.length" class="qi-docs mono">
-              {{ r.bound_docs.map(d => d.no).join(' · ') }}
-            </div>
-            <div v-else class="qi-mats muted">
-              {{ r.items.map(it => `${it.material}×${it.qty}${it.unit}`).join('，') }}
             </div>
           </div>
 
           <el-empty
             v-if="!filteredQueue.length"
-            :description="queueTab === 'pending' && !q ? '当前没有待开单的领料申请' : '没有符合条件的领料申请'"
-            :image-size="56"
+            :description="queueTab === 'pending' && !q ? '暂无待开单申请' : '无匹配申请'"
+            :image-size="48"
+            class="q-empty"
           >
-            <el-button v-if="queueTab === 'pending' && !q && unsignedReqs.length" size="small" @click="switchQueue('unsigned')">
-              查看已开待签 ({{ unsignedReqs.length }})
+            <el-button v-if="queueTab === 'pending' && !q && unsignedReqs.length" size="small" link type="primary" @click="switchQueue('unsigned')">
+              查看待签收 ({{ unsignedReqs.length }})
             </el-button>
           </el-empty>
         </div>
       </aside>
 
-      <!-- 右侧：选中申请的多单开单与绑定详情 -->
-      <section class="detail-pane">
+      <!-- 右侧：通透统一开单工作区（单卡分区分层，告别三卡堆叠与密密麻麻） -->
+      <section class="workspace-card">
         <template v-if="selectedReq">
-          <!-- 1. 申请头信息与快捷操作 -->
-          <div class="card req-head-card">
-            <div class="rh-top">
-              <div class="rh-title">
-                <router-link :to="`/req/${selectedReq.id}`" class="mono rh-no">{{ selectedReq.no }}</router-link>
-                <el-button link type="primary" size="small" class="copy-btn" @click="doCopy(selectedReq.no, '申请号')">
-                  <el-icon><CopyDocument /></el-icon>复制单号
+          <!-- 区 1：简洁单号头 + 聚焦主操作 + 更多菜单 -->
+          <div class="ws-head">
+            <div class="ws-title">
+              <router-link :to="`/req/${selectedReq.id}`" class="mono ws-no">{{ selectedReq.no }}</router-link>
+              <el-tooltip content="复制申请号">
+                <el-button link class="copy-ic-btn" @click="doCopy(selectedReq.no, '申请号')">
+                  <el-icon><CopyDocument /></el-icon>
                 </el-button>
-                <el-tag :type="reqIssueTag(selectedReq).type" size="small">
-                  {{ reqIssueTag(selectedReq).label }}
-                </el-tag>
-                <el-tag v-if="selectedReq.long_cycle" size="small" effect="plain">
-                  长周期 {{ selectedReq.long_cycle_months }} 月
-                </el-tag>
-                <el-tag
-                  v-if="selectedReq.issue_claimed_by && !selectedReq.issue_done"
-                  size="small"
-                  :type="selectedReq.issue_claimed_by_id === store.user?.id ? 'success' : 'warning'"
-                  effect="plain"
-                >{{ selectedReq.issue_claimed_by }} 处理中</el-tag>
-              </div>
-              <div class="rh-actions">
-                <el-button v-if="selectedReq.can_claim_issue" size="small" @click="doClaim(selectedReq)">接单</el-button>
-                <el-button v-if="selectedReq.can_release_issue" size="small" type="warning" plain @click="doRelease(selectedReq)">
-                  释放接单
-                </el-button>
-                <el-button
-                  v-if="hasPerm('issue:bind') && !selectedReq.issue_done"
-                  size="small"
-                  type="primary"
-                  :disabled="lockedByOther(selectedReq)"
-                  @click="batchDlg = true"
-                >
-                  <el-icon><Connection /></el-icon>按 ERP 订单批量绑定
-                </el-button>
-                <el-button v-if="selectedReq.can_return_req" size="small" type="danger" plain @click="doReturn(selectedReq)">
-                  退单打回
-                </el-button>
-              </div>
-            </div>
+              </el-tooltip>
 
-            <el-alert
-              v-if="lockedByOther(selectedReq)"
-              type="warning"
-              show-icon
-              :closable="false"
-              style="margin-top: 10px"
-              :title="`该申请已由 ${selectedReq.issue_claimed_by} 接单处理中，当前无法绑定或退单；如需协助请联系其释放接单。`"
-            />
-
-            <div class="meta-grid">
-              <div class="mg-cell">
-                <span class="mg-k">使用人</span>
-                <span class="mg-v">
-                  <b>{{ selectedReq.user }}</b>
-                  <span v-if="selectedReq.created_by && selectedReq.created_by !== selectedReq.user" class="muted">
-                    （{{ selectedReq.created_by }} 代提）
-                  </span>
-                </span>
-              </div>
-              <div class="mg-cell">
-                <span class="mg-k">项目</span>
-                <span class="mg-v copy-cell">
-                  <span class="mono">{{ selectedReq.project }}</span>
-                  <el-button link type="primary" size="small" class="copy-btn" title="复制项目编码" @click="doCopy(selectedReq.project, '项目编码')">
-                    <el-icon><CopyDocument /></el-icon>
-                  </el-button>
-                  <span v-if="selectedReq.project_name" class="muted">{{ selectedReq.project_name }}</span>
-                </span>
-              </div>
-              <div class="mg-cell">
-                <span class="mg-k">客户代码</span>
-                <span class="mg-v copy-cell">
-                  <span class="mono">{{ selectedReq.customer_code || '—' }}</span>
-                  <el-button
-                    v-if="selectedReq.customer_code"
-                    link
-                    type="primary"
-                    size="small"
-                    class="copy-btn"
-                    title="复制客户代码"
-                    @click="doCopy(selectedReq.customer_code, '客户代码')"
-                  ><el-icon><CopyDocument /></el-icon></el-button>
-                </span>
-              </div>
-              <div class="mg-cell">
-                <span class="mg-k">领料原因</span>
-                <span class="mg-v">{{ dictName('REASON', selectedReq.reason_code) }}</span>
-              </div>
-              <div class="mg-cell">
-                <span class="mg-k">预计归还</span>
-                <span class="mg-v num">{{ selectedReq.expected_return }}</span>
-              </div>
-              <div class="mg-cell">
-                <span class="mg-k">审核通过</span>
-                <span class="mg-v muted">{{ selectedReq.decided_by || '—' }}<template v-if="selectedReq.decided_at"> · {{ selectedReq.decided_at }}</template></span>
-              </div>
-              <div class="mg-cell span-all">
-                <span class="mg-k">明细备注</span>
-                <span class="mg-v">
-                  {{ selectedReq.remark || '—' }}
-                  <el-button
-                    v-if="selectedReq.remark"
-                    link
-                    type="primary"
-                    size="small"
-                    class="copy-btn"
-                    style="margin-left: 4px"
-                    @click="doCopy(selectedReq.remark, '领料备注')"
-                  ><el-icon><CopyDocument /></el-icon>复制</el-button>
-                </span>
-              </div>
-            </div>
-
-            <!-- 本申请自动匹配建议快捷条 -->
-            <div v-if="selectedReqSugs.length" class="req-sug-bar">
-              <el-icon color="#1b65d4"><MagicStick /></el-icon>
-              <span>
-                检测到 <b>{{ selectedReqSugs.length }}</b> 条备注命中本申请的未绑定 ERP 单据行（来自
-                <b>{{ selectedReqSugDocNos.length }}</b> 张单：<span class="mono">{{ selectedReqSugDocNos.join('、') }}</span>）
+              <span class="status-pill" :class="reqIssuePill(selectedReq).cls">
+                {{ reqIssuePill(selectedReq).label }}
               </span>
-              <span class="grow" />
+
+              <span
+                v-if="selectedReq.issue_claimed_by && !selectedReq.issue_done"
+                class="handler-chip"
+                :class="selectedReq.issue_claimed_by_id === store.user?.id ? 'mine' : 'other'"
+              >
+                <i />{{ selectedReq.issue_claimed_by }} 处理中
+              </span>
+
+              <span v-if="selectedReq.long_cycle" class="cycle-chip">
+                长周期 {{ selectedReq.long_cycle_months }}月
+              </span>
+            </div>
+
+            <div class="ws-actions">
               <el-button
-                v-if="hasPerm('issue:bind') && safeSelectedReqSugs.length"
+                v-if="!selectedReq.issue_done && !selectedReq.issue_claimed_by && selectedReq.can_claim_issue"
                 size="small"
                 type="primary"
-                :loading="batchSugBusy"
-                :disabled="lockedByOther(selectedReq)"
-                @click="bindSuggestions(safeSelectedReqSugs)"
-              >一键绑定 ({{ safeSelectedReqSugs.length }} 条)</el-button>
+                @click="doClaim(selectedReq)"
+              >接单开单</el-button>
+
+              <el-button
+                v-else-if="!selectedReq.issue_done && claimedByOther(selectedReq) && selectedReq.can_claim_issue"
+                size="small"
+                type="primary"
+                plain
+                @click="doClaim(selectedReq)"
+              >接管此单</el-button>
+
+              <el-button
+                v-else-if="canBindReq(selectedReq)"
+                size="small"
+                type="primary"
+                @click="batchDlg = true"
+              >
+                <el-icon><Connection /></el-icon>按单批量绑定
+              </el-button>
+
+              <el-dropdown trigger="click" placement="bottom-end" @command="onMoreAction">
+                <el-button size="small" class="more-btn">
+                  <el-icon><MoreFilled /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="detail">查看申请详情</el-dropdown-item>
+                    <el-dropdown-item v-if="selectedReq.can_release_issue" command="release">
+                      释放接单
+                    </el-dropdown-item>
+                    <el-dropdown-item v-if="selectedReq.can_return_req" command="return" divided class="danger-item">
+                      退单打回
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
           </div>
 
-          <!-- 2. 已绑定 ERP 订单汇总区（多单关联清晰可见） -->
-          <div class="card">
-            <div class="sec-title-row">
-              <h3>
-                已绑定 ERP 订单
-                <span class="muted">
-                  （共 {{ selectedReq.bound_docs?.length || 0 }} 张单 · {{ selectedReqTotalLines }} 条领用行）
-                </span>
-              </h3>
-              <span class="grow" />
-              <span v-if="!selectedReq.issue_done" class="muted">可继续绑定更多 ERP 领料单补齐剩余物料</span>
-            </div>
+          <!-- 先接单再绑定提示（未接单或他人处理中时显示单行轻量提醒） -->
+          <div v-if="!selectedReq.issue_done && !selectedReq.issue_claimed_by" class="ws-gate-bar">
+            <el-icon><InfoFilled /></el-icon>
+            <span>请先接单锁定后再绑定 ERP 领料单。</span>
+          </div>
+          <div v-else-if="!selectedReq.issue_done && claimedByOther(selectedReq)" class="ws-alert">
+            <el-icon><WarningFilled /></el-icon>
+            <span v-if="selectedReq.can_claim_issue">
+              该申请由 {{ selectedReq.issue_claimed_by }} 处理中，须先「接管此单」后方可绑定。
+            </span>
+            <span v-else>
+              该申请由 {{ selectedReq.issue_claimed_by }} 处理中，暂不可绑定或退单；如需协助请联系其释放接单。
+            </span>
+          </div>
 
-            <div v-if="selectedReq.bound_docs?.length" class="bound-doc-grid">
-              <div v-for="doc in selectedReq.bound_docs" :key="doc.id" class="bdoc-card">
-                <div class="bdoc-head">
-                  <span class="copy-cell">
-                    <span class="mono bdoc-no">{{ doc.no }}</span>
-                    <el-button link type="primary" size="small" class="copy-btn" title="复制 ERP 单号" @click="doCopy(doc.no, 'ERP 单号')">
-                      <el-icon><CopyDocument /></el-icon>
-                    </el-button>
-                  </span>
-                  <el-tag size="small" effect="plain" type="info">{{ doc.doc_type === 'AB' ? 'A转B' : '领料单' }}</el-tag>
-                  <el-tag v-if="doc.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
-                  <el-tag
-                    v-else-if="doc.erp_doc_status_name"
-                    size="small"
-                    :type="doc.erp_doc_status === 'C' ? 'success' : 'warning'"
-                    effect="plain"
-                  >{{ doc.erp_doc_status_name }}</el-tag>
-                  <el-tag v-else size="small" :type="doc.erp_approved ? 'success' : 'info'" effect="plain">
-                    {{ doc.erp_approved ? '已审核' : '未审核' }}
-                  </el-tag>
-                  <span class="grow" />
-                  <span class="muted num">{{ doc.doc_date }}</span>
-                </div>
-                <div class="bdoc-sub muted">
-                  对应 {{ doc.erp_line_count }} 单据行 · 签收 {{ doc.signed_count }}/{{ doc.line_count }}
-                </div>
-                <div class="bdoc-lines">
-                  <div v-for="bi in doc.items" :key="bi.line_id" class="bdoc-ln">
-                    <span class="muted mono">#{{ bi.erp_line_no || '?' }}</span>
-                    <span class="bdoc-mat" :title="`${bi.material_code} ${bi.material}`">{{ bi.material }}</span>
-                    <b class="num">{{ bi.qty }} {{ bi.unit }}</b>
-                    <router-link :to="`/line/${bi.line_id}`" class="mono bdoc-code">{{ bi.line_code }}</router-link>
-                    <el-tag size="small" :type="bi.signed ? 'success' : 'info'" effect="plain">
-                      {{ bi.signed ? '已签' : '待签' }}
-                    </el-tag>
-                  </div>
-                </div>
-                <div v-if="doc.unbindable_line_ids?.length" class="bdoc-foot">
-                  <el-button
-                    size="small"
-                    link
-                    type="danger"
-                    @click="doUnbindDoc(doc)"
-                  >撤销此单未签绑定 ({{ doc.unbindable_line_ids.length }} 行)</el-button>
-                </div>
+          <!-- 本申请命中自动匹配建议（仅存在时显示） -->
+          <div v-if="selectedReqSugs.length" class="ws-sug-bar">
+            <el-icon color="#1b65d4"><MagicStick /></el-icon>
+            <span>
+              命中 <b>{{ selectedReqSugs.length }}</b> 条未绑定 ERP 单据行（<span class="mono">{{ selectedReqSugDocNos.join('、') }}</span>）
+            </span>
+            <span class="grow" />
+            <el-button
+              v-if="canBindReq(selectedReq) && safeSelectedReqSugs.length"
+              size="small"
+              type="primary"
+              :loading="batchSugBusy"
+              @click="bindSuggestions(safeSelectedReqSugs)"
+            >一键绑定 ({{ safeSelectedReqSugs.length }})</el-button>
+            <el-button
+              v-else-if="!selectedReq.issue_done && selectedReq.can_claim_issue"
+              size="small"
+              type="primary"
+              plain
+              @click="doClaim(selectedReq)"
+            >{{ selectedReq.issue_claimed_by ? '先接管' : '先接单' }}</el-button>
+          </div>
+
+          <!-- 区 2：无格线宽松 4 列基础信息（按字段长度分配列宽，项目名称与备注放宽不截断） -->
+          <div class="meta-band">
+            <div class="kv">
+              <div class="kv-k">使用人</div>
+              <div class="kv-v">
+                <b>{{ selectedReq.user }}</b>
+                <span v-if="selectedReq.created_by && selectedReq.created_by !== selectedReq.user" class="kv-sub">
+                  {{ selectedReq.created_by }}代提
+                </span>
               </div>
             </div>
 
-            <div v-else class="empty-bound muted">
-              尚未绑定任何 ERP 领料单。在金蝶开单（可按仓库/批次拆成多张单）时备注填写
-              <b class="mono">{{ selectedReq.no }}</b> 可自动匹配，或点击右上角「按 ERP 订单批量绑定」/ 下方物料行「绑定单行」。
+            <div class="kv">
+              <div class="kv-k">客户代码</div>
+              <div class="kv-v kv-copy">
+                <span class="mono">{{ selectedReq.customer_code || '—' }}</span>
+                <el-button
+                  v-if="selectedReq.customer_code"
+                  link
+                  class="copy-ic-btn hover-copy"
+                  title="复制客户代码"
+                  @click="doCopy(selectedReq.customer_code, '客户代码')"
+                ><el-icon><CopyDocument /></el-icon></el-button>
+              </div>
+            </div>
+
+            <div class="kv">
+              <div class="kv-k">项目编码</div>
+              <div class="kv-v kv-copy">
+                <span class="mono">{{ selectedReq.project || '—' }}</span>
+                <el-button
+                  v-if="selectedReq.project"
+                  link
+                  class="copy-ic-btn hover-copy"
+                  title="复制项目编码"
+                  @click="doCopy(selectedReq.project, '项目编码')"
+                ><el-icon><CopyDocument /></el-icon></el-button>
+              </div>
+            </div>
+
+            <div class="kv">
+              <div class="kv-k">项目名称</div>
+              <div class="kv-v kv-copy">
+                <el-tooltip v-if="selectedReq.project_name" :content="selectedReq.project_name" placement="top" :show-after="400">
+                  <span class="kv-ellipsis">{{ selectedReq.project_name }}</span>
+                </el-tooltip>
+                <span v-else class="muted">—</span>
+                <el-button
+                  v-if="selectedReq.project_name"
+                  link
+                  class="copy-ic-btn hover-copy"
+                  title="复制项目名称"
+                  @click="doCopy(selectedReq.project_name, '项目名称')"
+                ><el-icon><CopyDocument /></el-icon></el-button>
+              </div>
+            </div>
+
+            <div class="kv">
+              <div class="kv-k">领料原因</div>
+              <div class="kv-v">{{ dictName('REASON', selectedReq.reason_code) }}</div>
+            </div>
+
+            <div class="kv">
+              <div class="kv-k">预计归还</div>
+              <div class="kv-v num nowrap">{{ selectedReq.expected_return || '—' }}</div>
+            </div>
+
+            <div class="kv">
+              <div class="kv-k">审核通过</div>
+              <div class="kv-v">
+                <span class="nowrap">{{ selectedReq.decided_by || '—' }}</span>
+                <el-tooltip v-if="selectedReq.decided_at" :content="selectedReq.decided_at" placement="top">
+                  <span class="kv-sub num nowrap">{{ shortTime(selectedReq.decided_at) }}</span>
+                </el-tooltip>
+              </div>
+            </div>
+
+            <div class="kv">
+              <div class="kv-k">领料备注</div>
+              <div class="kv-v kv-copy">
+                <el-tooltip v-if="selectedReq.remark" :content="selectedReq.remark" placement="top" :show-after="400">
+                  <span class="kv-ellipsis">{{ selectedReq.remark }}</span>
+                </el-tooltip>
+                <span v-else class="muted">—</span>
+                <el-button
+                  v-if="selectedReq.remark"
+                  link
+                  class="copy-ic-btn hover-copy"
+                  title="复制领料备注"
+                  @click="doCopy(selectedReq.remark, '领料备注')"
+                ><el-icon><CopyDocument /></el-icon></el-button>
+              </div>
             </div>
           </div>
 
-          <!-- 3. 物料明细与多单绑定进度表 -->
-          <div class="card">
-            <div class="sec-title-row">
-              <h3>
-                物料明细与开单进度
-                <span class="muted">
-                  （共 {{ selectedReq.items.length }} 项 · 已开齐 {{ selectedReq.issued_item_count ?? 0 }} 项 · 待开
-                  {{ selectedReq.items.length - (selectedReq.issued_item_count ?? 0) }} 项）
+          <!-- 区 3：轻量页签（物料明细 / 已绑 ERP 单），消除双份重复堆叠 -->
+          <div class="ws-body">
+            <div class="ws-tabs-bar">
+              <div class="ws-tabs">
+                <button
+                  type="button"
+                  class="ws-tab"
+                  :class="{ on: detailTab === 'items' }"
+                  @click="detailTab = 'items'"
+                >
+                  物料明细
+                  <span class="ws-tab-cnt">{{ selectedReq.items.length }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="ws-tab"
+                  :class="{ on: detailTab === 'docs' }"
+                  @click="detailTab = 'docs'"
+                >
+                  已绑 ERP 单
+                  <span class="ws-tab-cnt" :class="{ ok: (selectedReq.bound_docs?.length || 0) > 0 }">
+                    {{ selectedReq.bound_docs?.length || 0 }}
+                  </span>
+                </button>
+              </div>
+
+              <div class="ws-tab-extra">
+                <span v-if="detailTab === 'items'" class="summary-hint num">
+                  已开齐 {{ selectedReq.issued_item_count ?? 0 }} / {{ selectedReq.items.length }} 项
                 </span>
-              </h3>
-              <span class="grow" />
-              <el-checkbox v-if="selectedReq.items.length > 3 && !selectedReq.issue_done" v-model="onlyUnfinishedItems" size="small">
-                仅看待开完物料
-              </el-checkbox>
+                <el-checkbox
+                  v-if="detailTab === 'items' && selectedReq.items.length > 3 && !selectedReq.issue_done"
+                  v-model="onlyUnfinishedItems"
+                  size="small"
+                >仅看待开</el-checkbox>
+                <el-tooltip
+                  v-if="!selectedReq.bound_docs?.length"
+                  placement="top-end"
+                  :content="`在金蝶开单时备注填写 ${selectedReq.no} 可自动匹配，也可点击「按单批量绑定」或下方「绑定单行」`"
+                >
+                  <span class="tip-trigger">
+                    <el-icon><QuestionFilled /></el-icon>开单提示
+                  </span>
+                </el-tooltip>
+              </div>
             </div>
 
-            <el-table :data="visibleReqItems" size="small" border row-key="id">
-              <el-table-column label="物料编码" width="155">
-                <template #default="{ row }">
-                  <span class="copy-cell">
-                    <span class="mono">{{ row.material_code }}</span>
-                    <el-button
-                      v-if="row.material_code"
-                      link
-                      type="primary"
-                      size="small"
-                      class="copy-btn"
-                      title="复制物料编码"
-                      @click="doCopy(row.material_code, '物料编码')"
-                    ><el-icon><CopyDocument /></el-icon></el-button>
-                  </span>
-                </template>
-              </el-table-column>
+            <!-- 页签 1：清爽物料列表（零横向滚动、单行规格省略、已绑行缩进整齐呈现） -->
+            <div v-if="detailTab === 'items'" class="mat-list">
+              <div class="mat-list-head">
+                <span class="ml-col-info">物料信息</span>
+                <span class="ml-col-prog">开单进度</span>
+                <span class="ml-col-op">操作</span>
+              </div>
 
-              <el-table-column label="物料名称 / 规格型号" min-width="180">
-                <template #default="{ row }">
-                  <div class="mat-title">{{ row.material }}</div>
-                  <div class="muted">{{ row.spec || '—' }}</div>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="开单进度（已开 / 申请）" width="170">
-                <template #default="{ row }">
-                  <div class="it-prog-num num">
-                    <b>{{ row.issued_qty ?? 0 }}</b> / {{ row.qty }} {{ row.unit }}
-                    <el-tag v-if="row.issue_done" size="small" type="success" effect="plain">已开齐</el-tag>
-                    <el-tag v-else-if="+(row.issued_qty || 0) > 0" size="small" type="warning" effect="plain">
-                      待开 {{ row.remaining_qty }}
-                    </el-tag>
-                    <el-tag v-else size="small" type="info" effect="plain">未开单</el-tag>
-                  </div>
-                  <div class="prog-bar sm">
-                    <div
-                      class="prog-fill"
-                      :class="{ done: row.issue_done, partial: !row.issue_done && +(row.issued_qty || 0) > 0 }"
-                      :style="{ width: `${itemProgressPct(row)}%` }"
-                    />
-                  </div>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="已绑 ERP 订单与领用行" min-width="280">
-                <template #default="{ row }">
-                  <div v-if="row.lines?.length" class="line-chips">
-                    <div v-for="l in row.lines" :key="l.id" class="line-chip">
-                      <span class="mono lc-doc">
-                        {{ l.erp_doc_no || '—' }}<template v-if="l.erp_line_no"> #{{ l.erp_line_no }}</template>
+              <div v-for="row in visibleReqItems" :key="row.id" class="mat-row">
+                <div class="mat-row-main">
+                  <!-- 物料编码 + 名称 + 单行规格 -->
+                  <div class="ml-col-info">
+                    <div class="mat-name-line">
+                      <span class="mat-name">{{ row.material }}</span>
+                      <span class="mat-code-wrap">
+                        <span class="mono mat-code">{{ row.material_code }}</span>
+                        <el-button
+                          v-if="row.material_code"
+                          link
+                          class="copy-ic-btn hover-copy"
+                          title="复制物料编码"
+                          @click="doCopy(row.material_code, '物料编码')"
+                        ><el-icon><CopyDocument /></el-icon></el-button>
                       </span>
-                      <span class="num lc-qty">{{ l.qty }} {{ row.unit }}</span>
-                      <router-link :to="`/line/${l.id}`" class="mono lc-code">{{ l.code }}</router-link>
-                      <el-tag v-if="l.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
-                      <el-tag v-else-if="l.erp_approved === false" size="small" type="warning" effect="plain">
-                        {{ l.erp_doc_status_name || '未审核' }}
-                      </el-tag>
-                      <el-tag size="small" :type="l.signed ? 'success' : 'info'" effect="plain">
-                        {{ l.signed ? '已签收' : '待签收' }}
-                      </el-tag>
+                    </div>
+                    <el-tooltip v-if="row.spec" :content="row.spec" placement="top-start" :show-after="350">
+                      <div class="mat-spec">{{ row.spec }}</div>
+                    </el-tooltip>
+                  </div>
+
+                  <!-- 开单进度 -->
+                  <div class="ml-col-prog">
+                    <div class="mp-top">
+                      <span class="num mp-num"><b>{{ row.issued_qty ?? 0 }}</b> / {{ row.qty }} {{ row.unit }}</span>
+                      <span v-if="row.issue_done" class="mp-st ok">已开齐</span>
+                      <span v-else-if="+(row.issued_qty || 0) > 0" class="mp-st warn">待开 {{ row.remaining_qty }}</span>
+                      <span v-else class="mp-st idle">未开单</span>
+                    </div>
+                    <div class="prog-track">
+                      <div
+                        class="prog-fill"
+                        :class="{ done: row.issue_done, partial: !row.issue_done && +(row.issued_qty || 0) > 0 }"
+                        :style="{ width: `${itemProgressPct(row)}%` }"
+                      />
+                    </div>
+                  </div>
+
+                  <!-- 操作 -->
+                  <div class="ml-col-op">
+                    <template v-if="!row.issue_done && hasPerm('issue:bind')">
+                      <el-button
+                        v-if="canBindReq(selectedReq)"
+                        size="small"
+                        type="primary"
+                        plain
+                        @click="openItemBind(row)"
+                      >{{ +(row.issued_qty || 0) > 0 ? '继续绑定' : '绑定单行' }}</el-button>
+                      <el-tooltip v-else :content="bindBlockedTip(selectedReq)" placement="top-end">
+                        <span class="disabled-btn-wrap">
+                          <el-button size="small" plain disabled>
+                            {{ +(row.issued_qty || 0) > 0 ? '继续绑定' : '绑定单行' }}
+                          </el-button>
+                        </span>
+                      </el-tooltip>
+                    </template>
+                    <span v-else-if="row.issue_done" class="done-mark">
+                      <el-icon><CircleCheck /></el-icon>已完成
+                    </span>
+                    <span v-else class="muted">—</span>
+                  </div>
+                </div>
+
+                <!-- 已绑 ERP 领用行（仅存在时缩进呈现，右侧与主行操作列齐边对齐） -->
+                <div v-if="row.lines?.length" class="bound-rail">
+                  <div v-for="l in row.lines" :key="l.id" class="rail-row">
+                    <div class="rr-erp">
+                      <span class="mono rr-doc">{{ l.erp_doc_no || '—' }}</span>
+                      <span v-if="l.erp_line_no" class="mono rr-ln">#{{ l.erp_line_no }}</span>
+                    </div>
+                    <span class="num rr-qty">{{ l.qty }} {{ row.unit }}</span>
+                    <router-link :to="`/line/${l.id}`" class="mono rr-code">{{ l.code }}</router-link>
+                    <div class="rr-right">
+                      <span v-if="l.erp_cancel_status === 'B'" class="st-dot-txt bad"><i />已作废</span>
+                      <span v-else-if="l.erp_approved === false" class="st-dot-txt warn">
+                        <i />{{ l.erp_doc_status_name || '未审核' }}
+                      </span>
+                      <span class="st-dot-txt" :class="l.signed ? 'ok' : 'idle'">
+                        <i />{{ l.signed ? '已签收' : '待签收' }}
+                      </span>
                       <el-button
                         v-if="l.can_unbind"
                         size="small"
@@ -586,35 +646,90 @@
                       >撤绑</el-button>
                     </div>
                   </div>
-                  <span v-else class="muted">未绑定</span>
-                </template>
-              </el-table-column>
+                </div>
+              </div>
+            </div>
 
-              <el-table-column label="操作" width="110" align="center" fixed="right">
-                <template #default="{ row }">
-                  <el-button
-                    v-if="!row.issue_done && hasPerm('issue:bind')"
-                    size="small"
-                    type="primary"
-                    :plain="+(row.issued_qty || 0) > 0"
-                    :disabled="lockedByOther(selectedReq)"
-                    @click="openItemBind(row)"
-                  >{{ +(row.issued_qty || 0) > 0 ? '继续绑定' : '绑定单行' }}</el-button>
-                  <span v-else-if="row.issue_done" class="ok-txt">已完成</span>
-                  <span v-else class="muted">—</span>
-                </template>
-              </el-table-column>
-            </el-table>
+            <!-- 页签 2：已绑 ERP 订单（按单汇总与整单撤绑） -->
+            <div v-else class="docs-panel">
+              <div v-if="selectedReq.bound_docs?.length" class="doc-list">
+                <div v-for="doc in selectedReq.bound_docs" :key="doc.id" class="bdoc-card">
+                  <div class="bdoc-head">
+                    <div class="bdoc-title">
+                      <span class="mono bdoc-no">{{ doc.no }}</span>
+                      <el-button link class="copy-ic-btn" title="复制 ERP 单号" @click="doCopy(doc.no, 'ERP 单号')">
+                        <el-icon><CopyDocument /></el-icon>
+                      </el-button>
+                      <span class="bdoc-type">{{ doc.doc_type === 'AB' ? 'A转B' : '领料单' }}</span>
+                      <span v-if="doc.erp_cancel_status === 'B'" class="st-dot-txt bad"><i />已作废</span>
+                      <span
+                        v-else
+                        class="st-dot-txt"
+                        :class="doc.erp_doc_status === 'C' || doc.erp_approved ? 'ok' : 'warn'"
+                      >
+                        <i />{{ doc.erp_doc_status_name || (doc.erp_approved ? '已审核' : '未审核') }}
+                      </span>
+                    </div>
+                    <div class="bdoc-meta">
+                      <span class="muted num">{{ doc.doc_date }}</span>
+                      <span class="muted num">签收 {{ doc.signed_count }}/{{ doc.line_count }}</span>
+                      <el-button
+                        v-if="doc.unbindable_line_ids?.length"
+                        size="small"
+                        link
+                        type="danger"
+                        @click="doUnbindDoc(doc)"
+                      >撤销未签 ({{ doc.unbindable_line_ids.length }})</el-button>
+                    </div>
+                  </div>
+
+                  <div class="bdoc-lines">
+                    <div v-for="bi in doc.items" :key="bi.line_id" class="bdoc-ln">
+                      <span class="muted mono">#{{ bi.erp_line_no || '?' }}</span>
+                      <span class="bdoc-mat" :title="`${bi.material_code} ${bi.material}`">{{ bi.material }}</span>
+                      <span class="num bdoc-qty">{{ bi.qty }} {{ bi.unit }}</span>
+                      <router-link :to="`/line/${bi.line_id}`" class="mono bdoc-code">{{ bi.line_code }}</router-link>
+                      <span class="st-dot-txt align-right" :class="bi.signed ? 'ok' : 'idle'">
+                        <i />{{ bi.signed ? '已签收' : '待签收' }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div v-else class="docs-empty">
+                <div class="de-title">尚未绑定 ERP 领料单</div>
+                <div class="de-sub">
+                  金蝶开单备注填写 <span class="mono">{{ selectedReq.no }}</span> 可自动匹配
+                </div>
+                <el-button
+                  v-if="canBindReq(selectedReq)"
+                  size="small"
+                  type="primary"
+                  plain
+                  style="margin-top: 10px"
+                  @click="batchDlg = true"
+                >按单批量绑定</el-button>
+                <el-button
+                  v-else-if="!selectedReq.issue_done && selectedReq.can_claim_issue"
+                  size="small"
+                  type="primary"
+                  plain
+                  style="margin-top: 10px"
+                  @click="doClaim(selectedReq)"
+                >{{ selectedReq.issue_claimed_by ? '接管此单' : '接单开单' }}</el-button>
+              </div>
+            </div>
           </div>
         </template>
 
-        <div v-else class="card empty-detail">
-          <el-empty description="请在左侧选择一条领料申请查看开单进度与绑定 ERP 单据" :image-size="72" />
+        <div v-else class="ws-empty">
+          <el-empty description="在左侧选择一条领料申请开始开单" :image-size="64" />
         </div>
       </section>
     </div>
 
-    <!-- 弹窗 1：按 ERP 订单批量绑定（支持一次多单绑定） -->
+    <!-- 弹窗 1：按 ERP 订单批量绑定 -->
     <BatchBindDialog
       v-model="batchDlg"
       :req="selectedReq"
@@ -622,7 +737,7 @@
       @bound="load"
     />
 
-    <!-- 弹窗 2：单物料绑定 ERP 单行（支持跨多单勾选） -->
+    <!-- 弹窗 2：单物料绑定 ERP 单行 -->
     <ItemBindDialog
       v-model="itemDlg"
       :req="selectedReq"
@@ -655,7 +770,7 @@ import {
 import BatchBindDialog from '../components/issue/BatchBindDialog.vue'
 import ItemBindDialog from '../components/issue/ItemBindDialog.vue'
 import RemoteSelect from '../components/RemoteSelect.vue'
-import { hasPerm, isAdmin, store } from '../store'
+import { hasPerm, store } from '../store'
 import { useRefresh } from '../useRefresh'
 import { copyText, dictName } from '../utils'
 
@@ -679,6 +794,7 @@ const queueTab = ref('pending') // pending | unsigned | all
 const subFilter = ref('all') // all | unclaimed | mine | partial
 const q = ref('')
 const selectedReqId = ref(null)
+const detailTab = ref('items') // items | docs
 const onlyUnfinishedItems = ref(false)
 const sugExpanded = ref(false)
 const extExpanded = ref(true)
@@ -729,11 +845,10 @@ const ambiguousErpLineIds = computed(() => {
 })
 
 function isSugLocked(row) {
-  return !!(row.issue_claimed_by_id && row.issue_claimed_by_id !== store.user?.id && !isAdmin())
+  return !row.issue_claimed_by_id || row.issue_claimed_by_id !== store.user?.id
 }
 
 function buildSafeSuggestions(list) {
-  // 过滤：被他人锁单、金蝶已作废、同一 erp_line_id 存在多候选冲突、以及累计超过上限的建议
   const usedErp = new Set()
   const runningByItem = new Map()
   const itemMeta = new Map()
@@ -809,9 +924,6 @@ const safeSelectedReqSugs = computed(() => buildSafeSuggestions(selectedReqSugs.
 const selectedReqSugDocNos = computed(() =>
   [...new Set(selectedReqSugs.value.map(x => x.erp_doc_no))]
 )
-const selectedReqTotalLines = computed(() =>
-  (selectedReq.value?.items || []).reduce((s, it) => s + (it.lines?.length || 0), 0)
-)
 const visibleReqItems = computed(() => {
   const list = selectedReq.value?.items || []
   if (onlyUnfinishedItems.value && !selectedReq.value?.issue_done) {
@@ -840,6 +952,12 @@ watch(
   }
 )
 
+function shortTime(ts) {
+  if (!ts) return ''
+  const s = String(ts)
+  return s.length >= 16 ? s.slice(5, 16) : s
+}
+
 function switchQueue(tab) {
   queueTab.value = tab
   if (tab !== 'pending') subFilter.value = 'all'
@@ -847,6 +965,7 @@ function switchQueue(tab) {
 
 function selectReq(id) {
   selectedReqId.value = id
+  detailTab.value = 'items'
   onlyUnfinishedItems.value = false
 }
 
@@ -859,19 +978,39 @@ function focusReq(id) {
   subFilter.value = 'all'
   q.value = ''
   selectedReqId.value = r.id
+  detailTab.value = 'items'
 }
 
-function lockedByOther(req) {
-  return !!(req?.issue_claimed_by_id && req.issue_claimed_by_id !== store.user?.id && !isAdmin())
+function claimedByMe(req) {
+  return !!(req && req.issue_claimed_by_id && req.issue_claimed_by_id === store.user?.id)
+}
+
+function claimedByOther(req) {
+  return !!(req && req.issue_claimed_by_id && req.issue_claimed_by_id !== store.user?.id)
+}
+
+function canBindReq(req) {
+  if (!req || req.issue_done || !hasPerm('issue:bind')) return false
+  if (typeof req.can_bind_issue === 'boolean') return req.can_bind_issue
+  return claimedByMe(req)
+}
+
+function bindBlockedTip(req) {
+  if (!req) return ''
+  if (!req.issue_claimed_by) return '请先点击「接单开单」后再绑定'
+  if (claimedByOther(req)) {
+    return req.can_claim_issue
+      ? `由 ${req.issue_claimed_by} 处理中，请先「接管此单」后再绑定`
+      : `由 ${req.issue_claimed_by} 处理中，暂不可绑定`
+  }
+  return ''
 }
 
 function reqProgressPct(r) {
   const total = r.total_item_count ?? r.items?.length ?? 0
   if (!total) return 0
   let sum = 0
-  for (const it of r.items || []) {
-    sum += itemProgressPct(it)
-  }
+  for (const it of r.items || []) sum += itemProgressPct(it)
   return Math.round(sum / total)
 }
 
@@ -882,12 +1021,18 @@ function itemProgressPct(it) {
   return Math.min(100, Math.round((issued / qty) * 100))
 }
 
-function reqIssueTag(r) {
-  if (r.issue_done) return { type: 'success', label: '已全部开单' }
-  if (r.has_lines) {
-    return { type: 'warning', label: `部分已开（${r.issued_item_count ?? 0}/${r.total_item_count ?? r.items.length} 项）` }
-  }
-  return { type: 'primary', label: '待开单' }
+function reqIssuePill(r) {
+  if (r.issue_done) return { cls: 'ok', label: '已开齐' }
+  if (r.has_lines) return { cls: 'warn', label: `部分已开 ${r.issued_item_count ?? 0}/${r.total_item_count ?? r.items.length}` }
+  return { cls: 'primary', label: '待开单' }
+}
+
+function onMoreAction(cmd) {
+  if (!selectedReq.value) return
+  if (cmd === 'detail') router.push(`/req/${selectedReq.value.id}`)
+  else if (cmd === 'claim') doClaim(selectedReq.value)
+  else if (cmd === 'release') doRelease(selectedReq.value)
+  else if (cmd === 'return') doReturn(selectedReq.value)
 }
 
 async function load() {
@@ -971,7 +1116,13 @@ async function bindSuggestions(list) {
 
 async function doClaim(req) {
   await claimIssueRequisition(req.id)
-  ElMessage.success(`已接单 ${req.no}`)
+  ElMessage.success(`已接单 ${req.no}，现在可以绑定 ERP 领料单`)
+  await load()
+}
+
+async function doClaimById(id, no) {
+  await claimIssueRequisition(id)
+  ElMessage.success(`已接单 ${no}`)
   await load()
 }
 
@@ -985,7 +1136,7 @@ async function doReturn(req) {
   let reason = ''
   try {
     const res = await ElMessageBox.prompt(
-      `请填写申请 ${req.no} 的退单原因（如仓库无库存、物料停用、数量或项目有误），退单后将通知申请人修改重提。`,
+      `请填写申请 ${req.no} 的退单原因，退单后将通知申请人修改重提。`,
       '退单打回',
       {
         confirmButtonText: '确认退单',
@@ -1025,9 +1176,9 @@ async function doUnbindDoc(doc) {
   let reason = ''
   try {
     const res = await ElMessageBox.prompt(
-      `确认撤销 ERP 单 ${doc.no} 在本申请下全部 ${ids.length} 条未签收领用行的绑定？撤销后这些 ERP 单据行可重新绑定。`,
+      `确认撤销 ERP 单 ${doc.no} 在本申请下全部 ${ids.length} 条未签收领用行的绑定？`,
       '撤销整单未签绑定',
-      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因（如绑错订单）' }
+      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
     )
     reason = res.value || ''
   } catch {
@@ -1064,73 +1215,152 @@ useRefresh(load)
 </script>
 
 <style scoped>
-.issue-page { display: flex; flex-direction: column; gap: 12px; }
-.issue-page > .page-head { margin-bottom: 0; align-items: flex-start; }
-.head-ops { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-
-/* 顶部指标条 */
-.kpi-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+.issue-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
-.kpi-pill {
+
+/* ---- 1. 极简顶栏 ---- */
+.issue-page > .page-head {
+  margin-bottom: 0;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+.head-left {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 11px 14px;
-  background: #fff;
+  gap: 8px;
+  min-width: 0;
+}
+.help-ic {
+  color: #94a3b8;
+  font-size: 15px;
+  cursor: pointer;
+  transition: color 0.15s;
+}
+.help-ic:hover { color: var(--brand); }
+
+/* ---- 2. 轻量单行概览条 ---- */
+.stat-bar {
+  display: flex;
+  align-items: stretch;
+  background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
+  overflow: hidden;
+}
+.stat-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 12px 18px;
+  border: none;
+  background: transparent;
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  position: relative;
+  transition: background 0.15s;
 }
-.kpi-pill:hover { border-color: #b7cef4; }
-.kpi-pill.on { border-color: var(--brand); box-shadow: 0 0 0 2px rgba(27, 101, 212, 0.1); }
-.kpi-pill.highlight { border-color: #9ec5fe; background: #f6faff; }
-.kp-v { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; min-width: 34px; color: var(--ink); }
-.kp-v.b { color: var(--brand); }
-.kp-v.a { color: #b46a00; }
-.kp-v.g { color: #1c7f47; }
-.kp-meta { min-width: 0; }
-.kp-l { font-size: 13px; font-weight: 700; color: var(--ink); }
-.kp-s { font-size: 11.5px; color: var(--ink2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-item:hover { background: #fafcff; }
+.stat-item.active { background: #f5f9ff; }
+.stat-item.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--brand);
+}
+.stat-item.highlight { background: #f4f8ff; }
+.stat-divider {
+  width: 1px;
+  background: var(--line-soft);
+  margin: 10px 0;
+  flex: none;
+}
+.st-label {
+  font-size: 13px;
+  color: var(--ink2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.st-val {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ink);
+}
+.st-val.b { color: var(--brand); }
+.st-val.a { color: var(--warn); }
+.st-val.g { color: var(--ok); }
+.st-val.muted-v { color: #94a3b8; }
+.st-note {
+  margin-left: 2px;
+  font-size: 12px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
-/* 提示卡片 */
-.compact-card { margin-bottom: 0; padding: 12px 14px; }
-.warn-card { border-color: #f4d29c; background: #fffdf8; }
-.sug-card { border-color: #bdd6fb; background: #f8fbff; }
-.sec-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; }
-.sec-head .grow { flex: 1; }
-.req-link { font-weight: 700; }
+/* ---- 3. 条件提示横幅 ---- */
+.banner-card {
+  margin-bottom: 0;
+  padding: 12px 16px;
+}
+.warn-card { border-color: #f3d7a8; background: #fffdf9; }
+.sug-card { border-color: #c5dcfb; background: #f9fbff; }
+.banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.banner-head .grow { flex: 1; }
+.banner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.banner-dot.primary { background: var(--brand); }
+.banner-dot.warn { background: #d9822b; }
+.banner-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.banner-desc { font-size: 12px; color: var(--ink2); }
+.req-link { font-weight: 600; }
 
-/* 主从分栏工作台 */
+/* ---- 4. 经典左右分栏主工作台 ---- */
 .workbench {
   display: grid;
-  grid-template-columns: 360px minmax(0, 1fr);
-  gap: 14px;
+  grid-template-columns: 292px minmax(0, 1fr);
+  gap: 16px;
   align-items: start;
 }
 
-/* 左侧队列 */
+/* 左侧轻量队列 */
 .queue-pane {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
   padding: 12px;
-  margin-bottom: 0;
   position: sticky;
   top: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: calc(100vh - 140px);
+  max-height: calc(100vh - 168px);
 }
 .q-tabs {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  background: #f1f5fb;
+  background: #f3f6fb;
   border-radius: 8px;
   padding: 3px;
-  gap: 3px;
+  gap: 2px;
 }
 .q-tab {
   border: none;
@@ -1140,49 +1370,99 @@ useRefresh(load)
   font-size: 12.5px;
   color: var(--ink2);
   cursor: pointer;
-  font-weight: 600;
+  font-weight: 500;
   transition: background 0.15s, color 0.15s;
 }
-.q-tab.on { background: #fff; color: var(--brand); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
-.q-tab b { font-variant-numeric: tabular-nums; margin-left: 2px; }
-
-.q-subfilters { display: flex; gap: 6px; flex-wrap: wrap; }
-.sf-pill {
-  border: 1px solid var(--line);
+.q-tab.on {
   background: #fff;
-  color: var(--ink2);
-  border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 11.5px;
-  cursor: pointer;
+  color: var(--brand);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
-.sf-pill.on { border-color: var(--brand); color: var(--brand); background: #eef5ff; font-weight: 600; }
+.q-cnt {
+  font-variant-numeric: tabular-nums;
+  margin-left: 2px;
+  opacity: 0.85;
+}
+
+.q-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px;
+}
+.qf-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink2);
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.qf-btn:hover { background: #f3f6fa; color: var(--ink); }
+.qf-btn.on { background: #eef5ff; color: var(--brand); font-weight: 600; }
 
 .q-list {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-right: 2px;
+  gap: 6px;
   min-height: 220px;
+  padding-right: 2px;
 }
 .q-item {
-  border: 1px solid var(--line);
+  position: relative;
+  border: 1px solid transparent;
   border-radius: 8px;
-  padding: 10px 11px;
+  padding: 11px 12px;
   cursor: pointer;
-  background: #fff;
-  transition: border-color 0.15s, background 0.15s;
+  background: #fafbfd;
+  transition: background 0.15s, border-color 0.15s;
 }
-.q-item:hover { border-color: #b7cef4; background: #fbfdff; }
+.q-item:hover {
+  background: #f4f8fe;
+  border-color: #dce8fa;
+}
 .q-item.active {
-  border-color: var(--brand);
-  background: #f2f7ff;
-  box-shadow: 0 0 0 1px rgba(27, 101, 212, 0.16);
+  background: #f0f6ff;
+  border-color: #bfd7fb;
+  box-shadow: inset 3px 0 0 var(--brand);
 }
-.qi-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.qi-no { font-weight: 700; font-size: 13px; color: var(--ink); }
-.tag-idle { font-size: 11px; color: var(--ink2); background: #f1f5f9; padding: 1px 6px; border-radius: 4px; }
+
+.qi-row1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qi-no {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.qi-row2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+.qi-user {
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.qi-sep { color: #cbd5e1; }
+.qi-proj {
+  color: var(--ink2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sug-dot {
   margin-left: auto;
   font-size: 11px;
@@ -1191,153 +1471,531 @@ useRefresh(load)
   background: #e5f0ff;
   padding: 1px 6px;
   border-radius: 999px;
-}
-.qi-meta { font-size: 12.5px; margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.qi-prog { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
-.prog-bar { flex: 1; height: 6px; background: #e8eef6; border-radius: 999px; overflow: hidden; }
-.prog-bar.sm { height: 5px; margin-top: 5px; }
-.prog-fill { height: 100%; background: var(--brand); border-radius: 999px; transition: width 0.2s; }
-.prog-fill.partial { background: #e09128; }
-.prog-fill.done { background: #1c7f47; }
-.prog-txt { font-size: 11.5px; color: var(--ink2); flex: none; }
-.doc-cnt-badge {
-  font-size: 11px;
-  font-weight: 600;
-  color: #1c7f47;
-  background: #eaf8ef;
-  border: 1px solid #c5e7d2;
-  padding: 0 6px;
-  border-radius: 999px;
   flex: none;
 }
-.qi-docs {
-  margin-top: 5px;
-  font-size: 11.5px;
-  color: var(--brand);
-  white-space: nowrap;
+
+.qi-row3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+}
+.prog-track {
+  flex: 1;
+  height: 4px;
+  background: #e6edf6;
+  border-radius: 999px;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
-.qi-mats {
-  margin-top: 5px;
+.prog-fill {
+  height: 100%;
+  background: var(--brand);
+  border-radius: 999px;
+  transition: width 0.2s;
+}
+.prog-fill.partial { background: #e09128; }
+.prog-fill.done { background: var(--ok); }
+.qi-prog-num {
   font-size: 11.5px;
+  color: var(--ink2);
+  flex: none;
+}
+.qi-doc-cnt {
+  font-size: 11px;
+  color: var(--ok);
+  background: #ebf8ef;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  flex: none;
+}
+.q-empty { padding: 28px 0; }
+
+/* 统一极简状态点（取代满屏重色方框 Tag） */
+.st-dot-txt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
+  flex: none;
+}
+.st-dot-txt i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+  display: inline-block;
+}
+.st-dot-txt.idle { color: var(--ink2); }
+.st-dot-txt.ok { color: var(--ok); }
+.st-dot-txt.ok i { background: var(--ok); }
+.st-dot-txt.warn { color: var(--warn); }
+.st-dot-txt.warn i { background: #e09128; }
+.st-dot-txt.bad { color: var(--bad); }
+.st-dot-txt.bad i { background: var(--bad); }
+
+/* ---- 5. 右侧通透统一工作区卡片 ---- */
+.workspace-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-/* 右侧详情 */
-.detail-pane { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.detail-pane .card { margin-bottom: 0; }
-.req-head-card { padding: 14px 16px; }
-.rh-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.rh-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.rh-no { font-size: 17px; font-weight: 800; color: var(--ink); }
-.rh-no:hover { color: var(--brand); }
-.rh-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-.meta-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 14px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-  font-size: 13px;
+.ws-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--line-soft);
 }
-.mg-cell { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.mg-cell.span-all { grid-column: 1 / -1; }
-.mg-k { color: var(--ink2); font-size: 12px; flex: none; width: 54px; }
-.mg-v { min-width: 0; word-break: break-word; }
-
-.req-sug-bar {
+.ws-title {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  margin-top: 12px;
-  padding: 9px 12px;
-  background: #f0f6ff;
-  border: 1px solid #c6defc;
-  border-radius: 8px;
-  font-size: 13px;
+  min-width: 0;
 }
-.req-sug-bar .grow { flex: 1; }
+.ws-no {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.2px;
+}
+.ws-no:hover { color: var(--brand); }
 
-.sec-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.sec-title-row h3 { margin: 0; }
-.sec-title-row .grow { flex: 1; }
+.status-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.status-pill.primary { color: var(--brand); background: #edf4ff; }
+.status-pill.warn { color: var(--warn); background: #fef5e7; }
+.status-pill.ok { color: var(--ok); background: #eaf7ef; }
 
-/* 已绑 ERP 订单卡片网格 */
-.bound-doc-grid {
+.handler-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink2);
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.handler-chip i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.handler-chip.mine i { background: var(--ok); }
+.handler-chip.other i { background: #e09128; }
+
+.cycle-chip {
+  font-size: 11.5px;
+  color: var(--ink2);
+  border: 1px solid var(--line);
+  padding: 1px 7px;
+  border-radius: 6px;
+}
+
+.ws-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.more-btn { padding: 5px 8px; }
+:deep(.danger-item) { color: var(--bad); }
+
+.ws-gate-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 22px;
+  background: #f4f8ff;
+  border-bottom: 1px solid #d9e8fc;
+  color: #1e4fa3;
+  font-size: 12.5px;
+}
+.ws-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 22px;
+  background: #fff9ef;
+  border-bottom: 1px solid #f6e0b8;
+  color: #9a5b00;
+  font-size: 12.5px;
+}
+.disabled-btn-wrap { display: inline-block; }
+
+.ws-sug-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 22px;
+  background: #f3f8ff;
+  border-bottom: 1px solid #d5e6fc;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.ws-sug-bar .grow { flex: 1; }
+
+/* 无格线宽松 4 列基础信息带（按短/中/长字段分配比例） */
+.meta-band {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 10px;
+  grid-template-columns: minmax(112px, 1fr) minmax(92px, 0.85fr) minmax(140px, 1.2fr) minmax(185px, 1.75fr);
+  gap: 14px 18px;
+  padding: 16px 22px;
+  background: #fafcfe;
+  border-bottom: 1px solid var(--line-soft);
 }
-.bdoc-card {
-  border: 1px solid #dce6f5;
-  background: #fafcff;
-  border-radius: 8px;
-  padding: 10px 12px;
+.kv {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
 }
-.bdoc-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.bdoc-head .grow { flex: 1; }
-.bdoc-no { font-weight: 700; font-size: 13.5px; color: var(--ink); }
-.bdoc-sub { font-size: 12px; }
-.bdoc-lines { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; border-top: 1px dashed var(--line); }
-.bdoc-ln {
+.kv-k {
+  font-size: 11.5px;
+  color: #8a9ab0;
+  line-height: 1.2;
+}
+.kv-v {
   display: flex;
   align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.4;
+  min-width: 0;
+}
+.kv-sub {
+  font-size: 11.5px;
+  color: var(--ink2);
+  white-space: nowrap;
+}
+.kv-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.kv-copy .hover-copy,
+.mat-code-wrap .hover-copy {
+  opacity: 0.45;
+  transition: opacity 0.15s;
+}
+.kv:hover .hover-copy,
+.mat-row:hover .hover-copy {
+  opacity: 1;
+}
+.nowrap { white-space: nowrap; }
+
+/* 卡片内轻量页签栏 */
+.ws-body {
+  padding: 0 22px 20px;
+}
+.ws-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.ws-tabs {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+.ws-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
+  padding: 13px 2px;
+  border: none;
+  background: transparent;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink2);
+  cursor: pointer;
+  transition: color 0.15s;
+}
+.ws-tab:hover { color: var(--ink); }
+.ws-tab.on { color: var(--brand); font-weight: 600; }
+.ws-tab.on::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--brand);
+  border-radius: 2px;
+}
+.ws-tab-cnt {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 6px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 9px;
+  background: #f1f5f9;
+  color: var(--ink2);
+}
+.ws-tab.on .ws-tab-cnt { background: #eaf2ff; color: var(--brand); }
+.ws-tab-cnt.ok { background: #eaf7ef; color: var(--ok); }
+
+.ws-tab-extra {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.summary-hint {
   font-size: 12px;
+  color: var(--ink2);
+}
+.tip-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #94a3b8;
+  cursor: pointer;
+}
+.tip-trigger:hover { color: var(--brand); }
+
+/* 清爽物料列表（零横向滚动、呼吸感留白） */
+.mat-list-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #8a9ab0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.mat-row {
+  padding: 14px 4px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.mat-row:last-child { border-bottom: none; }
+.mat-row-main {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.ml-col-info {
+  flex: 1;
+  min-width: 0;
+}
+.ml-col-prog {
+  width: 175px;
+  flex: none;
+}
+.ml-col-op {
+  width: 92px;
+  flex: none;
+  text-align: right;
+}
+
+.mat-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
 }
-.bdoc-mat { flex: 1; min-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bdoc-code { font-size: 11.5px; }
-.bdoc-foot { display: flex; justify-content: flex-end; padding-top: 4px; border-top: 1px solid #edf2f8; }
-.empty-bound {
-  padding: 12px 14px;
-  background: #f8fafc;
-  border: 1px dashed #d5dfec;
+.mat-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.mat-code-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.mat-code {
+  font-size: 12px;
+  color: var(--ink2);
+  background: #f3f6fa;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.mat-spec {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #7c8da3;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.mp-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.mp-num {
+  font-size: 13px;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.mp-st {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.mp-st.ok { color: var(--ok); }
+.mp-st.warn { color: var(--warn); }
+.mp-st.idle { color: #94a3b8; }
+
+.done-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--ok);
+  font-weight: 500;
+}
+
+/* 缩进式已绑 ERP 领用行（清爽单行对齐） */
+.bound-rail {
+  margin-top: 10px;
+  padding: 6px 12px;
+  background: #f8fafd;
   border-radius: 8px;
-  line-height: 1.6;
-}
-
-/* 物料明细表 */
-.mat-title { font-weight: 600; }
-.it-prog-num { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.line-chips { display: flex; flex-direction: column; gap: 5px; }
-.line-chip {
   display: flex;
+  flex-direction: column;
+}
+.rail-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) 88px 116px minmax(90px, auto);
+  align-items: center;
+  gap: 16px;
+  padding: 6px 0;
+  font-size: 12.5px;
+  border-top: 1px solid #eef2f8;
+}
+.rail-row:first-child { border-top: none; }
+.rr-erp {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.rr-doc { font-weight: 600; color: var(--ink); }
+.rr-ln { font-size: 11.5px; color: var(--ink2); }
+.rr-qty { font-weight: 600; color: var(--ink); text-align: right; white-space: nowrap; }
+.rr-code { font-size: 12px; }
+.rr-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+/* 页签 2：已绑 ERP 订单面板 */
+.docs-panel { padding-top: 16px; }
+.doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.bdoc-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+.bdoc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   flex-wrap: wrap;
-  padding: 4px 8px;
-  background: #f7f9fc;
-  border: 1px solid #e6edf7;
-  border-radius: 6px;
+  padding: 10px 14px;
+  background: #fafcfe;
+  border-bottom: 1px solid var(--line-soft);
+}
+.bdoc-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bdoc-no { font-size: 13.5px; font-weight: 700; color: var(--ink); }
+.bdoc-type {
+  font-size: 11.5px;
+  color: var(--ink2);
+  background: #eef2f7;
+  padding: 1px 7px;
+  border-radius: 4px;
+}
+.bdoc-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
   font-size: 12px;
 }
-.lc-doc { font-weight: 700; color: var(--ink); }
-.lc-qty { font-weight: 600; color: var(--brand); }
-.lc-code { font-size: 11.5px; }
-.ok-txt { color: #1c7f47; font-size: 12px; font-weight: 600; }
-
-.empty-detail { padding: 48px 16px; }
-.copy-cell { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.copy-btn { padding: 0 2px; height: auto; font-size: 12px; flex: none; }
-
-@media (max-width: 1120px) {
-  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .workbench { grid-template-columns: 1fr; }
-  .queue-pane { position: static; max-height: 380px; }
-  .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.bdoc-lines {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 14px;
 }
-@media (max-width: 640px) {
-  .kpi-strip { grid-template-columns: 1fr; }
-  .meta-grid { grid-template-columns: 1fr; }
+.bdoc-ln {
+  display: grid;
+  grid-template-columns: 36px minmax(120px, 1fr) 92px 116px 76px;
+  column-gap: 16px;
+  align-items: center;
+  padding: 9px 0;
+  font-size: 12.5px;
+  border-top: 1px solid var(--line-soft);
+}
+.bdoc-ln:first-child { border-top: none; }
+.bdoc-mat { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bdoc-qty { font-weight: 600; color: var(--ink); text-align: right; white-space: nowrap; }
+.bdoc-code { font-size: 12px; }
+.align-right { justify-content: flex-end; }
+
+.docs-empty {
+  padding: 44px 16px;
+  text-align: center;
+}
+.de-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.de-sub { font-size: 12.5px; color: var(--ink2); margin-top: 6px; }
+.ws-empty { padding: 72px 16px; }
+
+@media (max-width: 1280px) {
+  .workbench { grid-template-columns: 268px minmax(0, 1fr); gap: 14px; }
+  .st-note { display: none; }
+}
+@media (max-width: 1080px) {
+  .meta-band { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workbench { grid-template-columns: 1fr; }
+  .queue-pane { position: static; max-height: 340px; }
+}
+@media (max-width: 680px) {
+  .stat-bar { flex-wrap: wrap; }
+  .stat-item { flex: 1 1 50%; }
+  .stat-divider { display: none; }
+  .meta-band { grid-template-columns: 1fr; }
+  .mat-row-main { flex-wrap: wrap; }
+  .rail-row { grid-template-columns: 1fr auto; gap: 6px 10px; }
 }
 </style>

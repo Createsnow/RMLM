@@ -80,6 +80,7 @@ async def _seed() -> None:
             if not approve:
                 return req, None
             await requisition.decide(db, approver, req, True, None)
+            await requisition.claim_issue(db, keeper, req)
             doc = await erp.save_doc(db, keeper, {"no": f"QTCK-DEMO-{req.id:04d}", "doc_type": "LL", "posted": True,
                                                   "remark": req.no, "lines": [{"material_code": mcode, "qty": qty}]})
             line = await erp.bind(db, keeper, req.items[0].id, doc.lines[0].id)

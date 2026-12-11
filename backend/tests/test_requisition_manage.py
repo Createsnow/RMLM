@@ -251,6 +251,7 @@ def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
         {"material_id": ref.material("M-MPO"), "qty": 2},
     ])
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     # 仅部分开单（第一项物料绑定 ERP 单）
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
     org.ok(org.post("keeper", "/api/erp/bind", {
@@ -278,6 +279,7 @@ def test_batch_delete_and_list_search(org, ref):
     r1 = make_req(org, ref, who="a1", remark="特殊备注ALPHA")
     r2 = make_req(org, ref, who="a1", remark="已开单不可删")
     org.ok(org.post("lead_a", f"/api/requisitions/{r2['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r2['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=r2["no"])
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": r2["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
@@ -381,6 +383,7 @@ def test_customer_code_filled_by_applicant_not_project(org, ref):
 
     # 5. 开单生成领用行后，台账列表与详情均返回申请中填写的客户代码
     org.ok(org.post("lead_a", f"/api/requisitions/{r_cust['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r_cust['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-MPO", "qty": 4}], remark=r_cust["no"])
     line = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": updated["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],

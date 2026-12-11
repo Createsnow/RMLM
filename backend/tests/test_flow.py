@@ -69,6 +69,10 @@ def test_bind_requires_approval_and_sign_rules(org, ref):
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     sug = org.ok(org.get("keeper", "/api/erp/suggestions"))
     assert sug and sug[0]["req_no"] == req["no"]
+    # 必须先接单才能手工绑定
+    r_unclaimed = org.post("keeper", "/api/erp/bind", bind)
+    assert r_unclaimed.status_code == 400 and "接单" in r_unclaimed.json()["detail"]
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     line = org.ok(org.post("keeper", "/api/erp/bind", bind))
     assert line["status"] == "S0"
     # 未审核不能签收；代签不允许；必须拍照
@@ -211,6 +215,7 @@ def test_close_requires_balanced_books(org, ref):
     assert diffs[0]["kind"] == "LL_UNBOUND"
     # 补登后自动平账，对账专员确认过账后才能关账
     docs = org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL"))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": docs[0]["lines"][0]["id"]}))
     post_doc(org, docs[0]["id"])
     org.ok(org.post("fin", "/api/recon/close/2026-11"))

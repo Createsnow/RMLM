@@ -137,6 +137,7 @@ def test_over_issue_tolerance_configurable(org, ref, monkeypatch):
     monkeypatch.setattr(settings, "over_issue_pct", 10)
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     item = req["items"][0]["id"]
     too_much = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 12}])
     r = org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": too_much["lines"][0]["id"]})

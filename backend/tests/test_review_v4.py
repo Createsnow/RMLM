@@ -200,6 +200,7 @@ def test_issue_todo_after_approval_closes_when_fully_issued(org, ref):
     assert not _todos(org, "keeper", "ISSUE")
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     assert _todos(org, "keeper", "ISSUE")
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     item = req["items"][0]["id"]
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": part["lines"][0]["id"]}))
@@ -239,6 +240,7 @@ def test_clearance_checks_pending_transfer_and_open_requisitions(org, ref):
 def test_cancel_partially_issued_requisition_stops_further_binding(org, ref):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
     line = org.ok(org.post("keeper", "/api/erp/bind",
                            {"req_item_id": req["items"][0]["id"], "erp_line_id": part["lines"][0]["id"]}))

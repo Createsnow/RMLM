@@ -65,6 +65,7 @@ def test_lab_conclusion_backfill_and_warning(org, ref):
 def test_scan_resolves_codes_docs_locations(org, ref):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10, "unit_price": 2.5}], remark=req["no"])
     line = org.ok(org.post("keeper", "/api/erp/bind",
                            {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))

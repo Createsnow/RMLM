@@ -209,6 +209,7 @@ async def req_out(db: AsyncSession, r: Requisition, viewer: User | None = None, 
         d["can_delete"] = await reqsvc.can_delete(db, viewer, r)
         d["can_claim_issue"] = await reqsvc.can_claim_issue(db, viewer, r)
         d["can_release_issue"] = await reqsvc.can_release_issue(db, viewer, r)
+        d["can_bind_issue"] = await reqsvc.can_bind_issue(db, viewer, r)
         d["can_return_req"] = await reqsvc.can_return_req(db, viewer, r)
     if detail:
         d["logs"] = [{

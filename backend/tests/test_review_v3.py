@@ -68,6 +68,7 @@ def test_loss_does_not_store_dest(org, ref):
 def test_manual_bind_cannot_exceed_requested_qty(org, ref):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     item = req["items"][0]["id"]
     over = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 12}])
     r = org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": over["lines"][0]["id"]})

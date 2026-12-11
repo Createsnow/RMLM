@@ -46,9 +46,10 @@ def post_doc(api, doc_id, who="keeper"):
 
 
 def issue(api, ref, who="a1", approver="lead_a", material="M-CABLE", qty=10, sign=True, **kw):
-    """申请 → 直属上级审核 → 领料专员开金蝶单并绑定 → 使用人签收。返回行详情。"""
+    """申请 → 直属上级审核 → 领料专员接单、开金蝶单并绑定 → 使用人签收。返回行详情。"""
     req = make_req(api, ref, who=who, material=material, qty=qty, **kw)
     api.ok(api.post(approver, f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    api.ok(api.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(api, "LL", [{"material_code": material, "qty": qty, "unit_price": 2.5}], remark=req["no"])
     line = api.ok(api.post("keeper", "/api/erp/bind",
                            {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))

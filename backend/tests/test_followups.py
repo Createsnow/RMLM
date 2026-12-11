@@ -83,6 +83,7 @@ def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(o
 def test_unposted_doc_never_used_makes_no_diff(org, ref):
     req = make_req(org, ref, qty=5)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}], erp_doc_status="A", remark=req["no"])
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
     org.ok(org.post("keeper", "/api/recon/run"))

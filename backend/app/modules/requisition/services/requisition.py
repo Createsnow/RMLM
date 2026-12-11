@@ -291,6 +291,13 @@ async def can_release_issue(db: AsyncSession, op: User, req: Requisition) -> boo
     return has_perm(op, "issue:claim") and (req.issue_claimed_by == op.id or is_admin(op))
 
 
+async def can_bind_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
+    """只有当前已接单人本人（且具备开单绑定权限）可执行手工绑定。"""
+    if req.status != "APPROVED" or await issue_done(db, req):
+        return False
+    return has_perm(op, "issue:bind") and req.issue_claimed_by == op.id
+
+
 async def can_return_req(db: AsyncSession, op: User, req: Requisition) -> bool:
     if req.status != "APPROVED" or await has_lines(db, req):
         return False

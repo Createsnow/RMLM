@@ -2,7 +2,7 @@
   <el-dialog
     :model-value="modelValue"
     title="绑定金蝶领料单行（支持跨多单勾选）"
-    width="820px"
+    width="940px"
     destroy-on-close
     @update:model-value="v => emit('update:modelValue', v)"
   >
@@ -11,13 +11,13 @@
         <div class="mat-main">
           <span class="mono mat-code">{{ item.material_code }}</span>
           <b class="mat-name">{{ item.material }}</b>
-          <span v-if="item.spec" class="muted">{{ item.spec }}</span>
         </div>
+        <div v-if="item.spec" class="mat-spec muted">{{ item.spec }}</div>
         <div class="mat-nums">
-          <span class="pill">申请 <b>{{ item.qty }}</b> {{ item.unit }}</span>
-          <span class="pill ok">已开 <b>{{ item.issued_qty ?? 0 }}</b></span>
-          <span class="pill warn">剩余待开 <b>{{ item.remaining_qty ?? item.qty }}</b> {{ item.unit }}</span>
-          <span v-if="maxRemMilli > remMilli" class="pill muted">含容差上限 {{ item.max_remaining_qty }}</span>
+          <span class="pill">申请 <b class="num">{{ item.qty }}</b> {{ item.unit }}</span>
+          <span class="pill ok">已开 <b class="num">{{ item.issued_qty ?? 0 }}</b> {{ item.unit }}</span>
+          <span class="pill warn">剩余待开 <b class="num">{{ item.remaining_qty ?? item.qty }}</b> {{ item.unit }}</span>
+          <span v-if="maxRemMilli > remMilli" class="pill muted">含容差上限 {{ item.max_remaining_qty }} {{ item.unit }}</span>
         </div>
         <div v-if="item.lines?.length" class="bound-strip">
           <span class="muted">已绑定：</span>
@@ -61,7 +61,7 @@
         @row-click="toggleRow"
       >
         <el-table-column type="selection" width="42" :selectable="row => !row.exceedsSingle" />
-        <el-table-column label="ERP 单据号" min-width="190">
+        <el-table-column label="ERP 单据号" width="185">
           <template #default="{ row }">
             <div class="doc-cell">
               <span class="mono doc-no">{{ row.doc_no }}</span>
@@ -70,17 +70,17 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="行" width="52" align="center">
+        <el-table-column label="行" width="50" align="center">
           <template #default="{ row }">#{{ row.line_no }}</template>
         </el-table-column>
-        <el-table-column prop="doc_date" label="单据日期" width="100" />
-        <el-table-column label="ERP 数量" width="120" align="right">
+        <el-table-column prop="doc_date" label="单据日期" width="102" />
+        <el-table-column label="ERP 数量" width="106" align="right">
           <template #default="{ row }">
             <b class="num">{{ row.qty }}</b> {{ item.unit }}
             <div v-if="row.exceedsSingle" class="over-tip">超可开上限</div>
           </template>
         </el-table-column>
-        <el-table-column label="金蝶状态" width="115">
+        <el-table-column label="金蝶状态" width="90" align="center">
           <template #default="{ row }">
             <el-tag
               v-if="row.erp_cancel_status === 'B'"
@@ -101,8 +101,8 @@
         <el-table-column prop="project_code" label="项目号" width="95" show-overflow-tooltip>
           <template #default="{ row }"><span class="mono">{{ row.project_code || '—' }}</span></template>
         </el-table-column>
-        <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip>
-          <template #default="{ row }"><span class="muted">{{ row.remark || '—' }}</span></template>
+        <el-table-column prop="remark" label="备注" min-width="195" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.remark || '—' }}</template>
         </el-table-column>
       </el-table>
 
@@ -283,10 +283,11 @@ async function submit() {
   padding: 10px 12px;
   margin-bottom: 12px;
 }
-.mat-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mat-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .mat-code { font-weight: 700; color: var(--brand); }
-.mat-name { font-size: 14px; }
-.mat-nums { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; font-size: 12.5px; }
+.mat-name { font-size: 14px; color: var(--ink); }
+.mat-spec { margin-top: 4px; line-height: 1.45; }
+.mat-nums { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; font-size: 12.5px; }
 .pill { background: #fff; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; }
 .pill.ok { border-color: #c5e7d2; color: #1c7f47; background: #f2fbf5; }
 .pill.warn { border-color: #f4d29c; color: #b46a00; background: #fff9ef; }

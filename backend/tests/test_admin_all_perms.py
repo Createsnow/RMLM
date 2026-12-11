@@ -53,6 +53,7 @@ def test_admin_single_account_full_workflow(api):
     }))
     sugs = api.ok(api.get("solo_admin", "/api/erp/suggestions"))
     assert any(x["erp_line_id"] == ll["lines"][0]["id"] for x in sugs)
+    api.ok(api.post("solo_admin", f"/api/requisitions/{req['id']}/issue-claim"))
     line = api.ok(api.post("solo_admin", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": ll["lines"][0]["id"],
     }))
@@ -157,6 +158,7 @@ def test_admin_org_and_proxy_operations_across_users(org, ref):
         {"material_id": ref.material("M-MPO"), "qty": 2},
     ])
     org.ok(org.post("admin", f"/api/requisitions/{req_b['id']}/decide", {"approve": True}))
+    org.ok(org.post("admin", f"/api/requisitions/{req_b['id']}/issue-claim"))
     doc_b = erp_doc(org, "LL", [
         {"material_code": "M-CABLE", "qty": 5},
         {"material_code": "M-MPO", "qty": 2},

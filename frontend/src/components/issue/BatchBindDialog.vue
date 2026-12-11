@@ -12,7 +12,15 @@
       <div class="req-box">
         <div class="req-top">
           <span class="mono req-no">{{ req.no }}</span>
-          <span class="muted">{{ req.user }} · {{ req.project }}<template v-if="req.project_name"> {{ req.project_name }}</template></span>
+          <span class="req-sep">|</span>
+          <span class="req-meta">{{ req.user }}</span>
+          <span class="req-sep">·</span>
+          <span class="req-meta">
+            <span class="mono">{{ req.project }}</span>
+            <template v-if="req.project_name">
+              <span class="req-proj-name">{{ req.project_name }}</span>
+            </template>
+          </span>
           <span class="grow" />
           <el-tag size="small" type="primary" effect="plain">
             待开物料 {{ unfinishedItems.length }} / {{ req.items.length }} 项
@@ -136,21 +144,30 @@
             <el-table-column label="行" width="48" align="center">
               <template #default="{ row }">#{{ row.line_no }}</template>
             </el-table-column>
-            <el-table-column label="物料" min-width="200">
+            <el-table-column label="物料" min-width="230">
               <template #default="{ row }">
-                <span class="mono">{{ row.material_code }}</span> {{ row.material }}
-                <div v-if="row.spec" class="muted">{{ row.spec }}</div>
+                <div class="dlg-mat-cell">
+                  <div class="dlg-mat-head">
+                    <span class="mono dlg-mat-code">{{ row.material_code }}</span>
+                    <span class="dlg-mat-name">{{ row.material }}</span>
+                  </div>
+                  <el-tooltip v-if="row.spec" :content="row.spec" placement="top" :show-after="350">
+                    <div class="dlg-mat-spec">{{ row.spec }}</div>
+                  </el-tooltip>
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="ERP 数量" width="105" align="right">
               <template #default="{ row }"><b class="num">{{ row.qty }}</b> {{ row.unit }}</template>
             </el-table-column>
-            <el-table-column label="绑定到申请明细" min-width="210">
+            <el-table-column label="绑定到申请明细" min-width="200">
               <template #default="{ row }">
                 <template v-if="row.targetItems.length === 1">
-                  <span>
-                    申请 {{ row.targetItems[0].qty }} · 剩余 <b>{{ row.targetItems[0].remaining_qty }}</b> {{ row.unit }}
-                  </span>
+                  <div class="target-nums num">
+                    <span class="muted">申请 {{ row.targetItems[0].qty }} {{ row.unit }}</span>
+                    <span class="target-sep">·</span>
+                    <span>剩余 <b>{{ row.targetItems[0].remaining_qty }}</b> {{ row.unit }}</span>
+                  </div>
                 </template>
                 <el-select
                   v-else
@@ -162,7 +179,7 @@
                     v-for="(ti, idx) in row.targetItems"
                     :key="ti.id"
                     :value="ti.id"
-                    :label="`明细#${idx + 1}：申请 ${ti.qty} · 剩余 ${ti.remaining_qty} ${ti.unit}`"
+                    :label="`明细#${idx + 1}：申请 ${ti.qty} ${ti.unit} · 剩余 ${ti.remaining_qty} ${ti.unit}`"
                   />
                 </el-select>
               </template>
@@ -529,9 +546,27 @@ async function submit() {
   padding: 10px 12px;
   margin-bottom: 12px;
 }
-.req-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.req-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .req-top .grow { flex: 1; }
 .req-no { font-weight: 700; color: var(--brand); font-size: 14px; }
+.req-sep { color: #cbd5e1; }
+.req-meta { font-size: 12.5px; color: var(--ink2); display: inline-flex; align-items: center; gap: 6px; }
+.req-proj-name { color: var(--ink); }
+.dlg-mat-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dlg-mat-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.dlg-mat-code { font-size: 12px; color: var(--brand); font-weight: 600; }
+.dlg-mat-name { font-weight: 600; color: var(--ink); }
+.dlg-mat-spec {
+  font-size: 11.5px;
+  color: var(--ink2);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.target-nums { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.target-sep { color: #cbd5e1; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; max-height: 112px; overflow-y: auto; }
 .item-chip {
   background: #fff;

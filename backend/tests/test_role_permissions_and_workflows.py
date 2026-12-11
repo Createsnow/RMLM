@@ -77,6 +77,7 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     # 2. 纯 KEEPER 可以开单绑定与维护主数据，但不能跑对账、认领差异、发起冲销或双轨抽查
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"], who="k_only")
     assert org.get("k_only", "/api/requisitions?scope=issue").status_code == 200
+    org.ok(org.post("k_only", f"/api/requisitions/{req['id']}/issue-claim"))
     line = org.ok(org.post("k_only", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
     }))
@@ -175,18 +176,27 @@ def test_keeper_issue_claim_lock_return_and_history_logs(org, ref):
     rid = req["id"]
     org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True, "note": "同意按需领用"}))
 
-    # 1. keeper 接单锁定
+    # 1. 未接单前（含管理员）禁止手工绑定；keeper 接单锁定后，其他专员与未接管的管理员均不可绑定
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
+    bind_body = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}
+    assert org.ok(org.get("keeper", f"/api/requisitions/{rid}"))["can_bind_issue"] is False
+    assert org.ok(org.get("admin", f"/api/requisitions/{rid}"))["can_bind_issue"] is False
+    for who in ("keeper", "admin"):
+        r_un = org.post(who, "/api/erp/bind", bind_body)
+        assert r_un.status_code == 400 and "先接单" in r_un.json()["detail"]
+
     claimed = org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
     assert claimed["issue_claimed_by"] == "领料员"
     assert claimed["can_release_issue"] is True
+    assert claimed["can_bind_issue"] is True
+    assert org.ok(org.get("admin", f"/api/requisitions/{rid}"))["can_bind_issue"] is False
 
-    # 接单期间：其他专员不可抢单、不可绑单、不可退单；申请人不可修改/删除（防在途开单冲突）
+    # 接单期间：其他专员不可抢单、不可绑单、不可退单；管理员未接管也不可直接绑单；申请人不可修改/删除
     assert org.post("keeper2", f"/api/requisitions/{rid}/issue-claim").status_code == 400
     assert org.post("keeper2", f"/api/requisitions/{rid}/return", {"reason": "抢退"}).status_code == 400
-    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
-    assert org.post("keeper2", "/api/erp/bind", {
-        "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
-    }).status_code == 400
+    assert org.post("keeper2", "/api/erp/bind", bind_body).status_code == 400
+    r_adm = org.post("admin", "/api/erp/bind", bind_body)
+    assert r_adm.status_code == 400 and "接管" in r_adm.json()["detail"]
 
     a1_view = org.ok(org.get("a1", f"/api/requisitions/{rid}"))
     assert a1_view["can_edit"] is False and a1_view["can_delete"] is False
@@ -245,6 +255,7 @@ def test_keeper_unbind_unsigned_line_and_blocks_signed(org, ref):
     req = make_req(org, ref, who="a1", qty=10)
     rid = req["id"]
     org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
     line = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],

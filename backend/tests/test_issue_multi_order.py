@@ -9,7 +9,7 @@ from app.db.models import ErpLine
 from .helpers import erp_doc, make_req
 
 
-def _make_multi_req(org, ref, items, who="a1", approver="lead_a"):
+def _make_multi_req(org, ref, items, who="a1", approver="lead_a", claim=True):
     req = make_req(
         org,
         ref,
@@ -17,6 +17,8 @@ def _make_multi_req(org, ref, items, who="a1", approver="lead_a"):
         items=[{"material_id": ref.material(code), "qty": qty} for code, qty in items],
     )
     org.ok(org.post(approver, f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    if claim:
+        org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     return org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
 
 

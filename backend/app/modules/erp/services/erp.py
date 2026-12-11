@@ -344,16 +344,20 @@ async def auto_bind(db: AsyncSession) -> int:
 
 
 async def bind(db: AsyncSession, op: User, req_item_id: int, erp_line_id: int) -> LedgerLine:
-    """领料专员手工绑定：自动匹配不上（备注没写申请号、同一物料有多条候选）时用。"""
+    """领料专员手工绑定：须先接单锁定后由当前接单人本人绑定，防止未接单或多人同时开单撞车。"""
     require_perm(op, "issue:bind")
     item = await db.get(ReqItem, req_item_id)
     erp = await db.get(ErpLine, erp_line_id)
     if not item or not erp:
         raise BizError("申请明细或 ERP 单据行不存在")
     req = await db.get(Requisition, item.req_id)
-    if req.issue_claimed_by and req.issue_claimed_by != op.id and not is_admin(op):
-        claimer = await db.get(User, req.issue_claimed_by)
-        raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中")
+    if req and req.status == "APPROVED":
+        if not req.issue_claimed_by:
+            raise BizError("请先接单后再绑定 ERP 领料单")
+        if req.issue_claimed_by != op.id:
+            claimer = await db.get(User, req.issue_claimed_by)
+            suffix = "，请先接管后再绑定" if is_admin(op) else ""
+            raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中{suffix}")
     return await _bind(db, op, item, erp)
 
 

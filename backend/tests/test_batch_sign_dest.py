@@ -18,7 +18,9 @@ def _req(org, ref, who, items):
 
 
 def _issue_doc(org, ref, reqs):
-    """一张领料单装下多份申请的全部明细（一物一行），逐行绑定，返回 (单据, [领用行 id...]，按单据行号排序)。"""
+    """一张领料单装下多份申请的全部明细（一物一行），先接单再逐行绑定，返回 (单据, [领用行 id...]，按单据行号排序)。"""
+    for r in reqs:
+        org.ok(org.post("keeper", f"/api/requisitions/{r['id']}/issue-claim"))
     items = [(r, it) for r in reqs for it in r["items"]]
     doc = erp_doc(org, "LL", [{"material_code": it["material_code"], "qty": float(it["qty"]), "unit_price": 1}
                               for _, it in items], remark=" ".join(r["no"] for r in reqs))
@@ -65,6 +67,7 @@ def test_batch_sign_is_all_or_nothing(org, ref):
     assert r.status_code == 400 and "同一张" in r.json()["detail"]
     # 金蝶未审核的单据不能签
     r4 = _req(org, ref, "a1", [("M-CABLE", 1), ("M-MPO", 1)])
+    org.ok(org.post("keeper", f"/api/requisitions/{r4['id']}/issue-claim"))
     d4 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 1}, {"material_code": "M-MPO", "qty": 1}],
                  erp_doc_status="A", remark=r4["no"])
     ids4 = [org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": it["id"], "erp_line_id": ln["id"]}))["id"]
