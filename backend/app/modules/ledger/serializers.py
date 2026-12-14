@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.serial import s
+from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import ErpDoc, ErpLine, LedgerLine, Location, Material, MaterialCode, Project, Requisition, User
@@ -15,9 +16,9 @@ from ...platform.queries import downstream_docs_by_ll_lines
 from .services import ledger, lineops
 
 
-async def _can_operate(db: AsyncSession, viewer: User, line: LedgerLine) -> bool:
+def _can_operate_holder(db: AsyncSession, viewer: User, holder: User) -> bool:
     try:
-        proxy_check(db, viewer, await db.get(User, line.holder_id))
+        proxy_check(db, viewer, holder)
         return True
     except BizError:
         return False
@@ -56,23 +57,92 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
         select(MaterialCode.id).where(MaterialCode.code == line.code, MaterialCode.source == "WMS")
     ) is not None
     user_obj = await db.get(User, line.user_id)
+    pending_transfer = next((e for e in c.events if e.etype == "TRANSFER_REQ" and e.status == "PENDING"), None)
+    pt_to_user = (
+        (await db.get(User, pending_transfer.to_user_id)).name
+        if pending_transfer and pending_transfer.to_user_id
+        else None
+    )
+    pending_transfer_out = (
+        {
+            "id": pending_transfer.id,
+            "to_user": pt_to_user,
+            "to_user_id": pending_transfer.to_user_id,
+            "external": (pending_transfer.extra or {}).get("external"),
+            "reason": pending_transfer.reason,
+            "operator_id": pending_transfer.operator_id,
+        }
+        if pending_transfer
+        else None
+    )
+    pending_req_ev = next((e for e in c.events if e.etype in ("RENEW", "DUE_CHANGE") and e.status == "PENDING"), None)
+    pending_request_out = (
+        {
+            "id": pending_req_ev.id,
+            "etype": pending_req_ev.etype,
+            "etype_name": lineops.etype_name(pending_req_ev.etype),
+            "reason": pending_req_ev.reason,
+            "extra": pending_req_ev.extra,
+            "created_at": s(pending_req_ev.created_at),
+        }
+        if pending_req_ev
+        else None
+    )
+    concluded = {(e.extra or {}).get("for") for e in c.events if e.etype == "CONCLUSION"}
+    lab_pending_ids = [
+        e.id
+        for e in ledger.effective(c.events)
+        if e.etype == "CONSUME" and e.dest == "D02" and not e.is_loss and e.id not in concluded
+    ]
+    can = _can_operate_holder(db, viewer, holder) and not line.locked and not line.voided
+    active = line.signed and c.balance > 0
+    actions_out = {
+        "sign": (not line.signed) and (viewer.id == line.holder_id or is_admin(viewer)) and not line.locked and not line.voided,
+        "sign_needs_codes": (not line.signed) and settings.wms_enabled,
+        "consume": can and active, "split": can and active, "return": can and active, "scrap": can and active,
+        "hold": can and active and st not in ("S3", "S5"), "move": can and st == "S3",
+        "go_out": can and active and st != "S5",
+        "transfer": can and active and pending_transfer is None,
+        "confirm_transfer": bool(pending_transfer and pending_transfer.to_user_id
+                                 and (pending_transfer.to_user_id == viewer.id or is_admin(viewer))),
+        "cancel_transfer": bool(pending_transfer and (viewer.id in (pending_transfer.operator_id, line.holder_id)
+                                                      or is_admin(viewer))),
+        "assign_transfer": bool(pending_transfer and not pending_transfer.to_user_id and has_perm(viewer, "transfer:assign")),
+        "conclusion": can or viewer.id == line.holder_id,
+        "qconfirm": can and active and line.long_cycle,
+        "renew": can and active and line.long_cycle,
+        "due_change": can and active,
+        "reversal": has_perm(viewer, "reversal:request"),
+        "unbind": bool(line.level == 1 and not line.signed and not line.voided and not c.events and has_perm(viewer, "issue:unbind")),
+        "unlock": bool(line.locked and not line.voided and is_admin(viewer)),
+    }
+    today = clock.today()
     d = {
         "id": line.id, "code": line.code, "level": line.level, "parent_id": line.parent_id, "root_id": line.root_id,
+        "requisition_id": line.requisition_id, "requisition_no": req.no if req else None,
         "material_id": m.id, "material_code": m.code, "material": m.name, "spec": m.spec, "unit": m.unit,
         "project_id": p.id, "project": p.code, "project_name": p.name, "customer_code": req.customer_code if req else None,
         "qty": s(D(line.qty)), "unit_price": s(line.unit_price), "user": user_obj.name,
         "user_id": line.user_id, "holder": holder.name, "holder_id": holder.id,
         "location": loc.name if loc else line.location_text, "location_id": line.location_id,
         "location_text": line.location_text, "out_dest": out, "due_date": s(line.due_date),
+        "days_to_due": (line.due_date - today).days if line.due_date else None,
+        "long_cycle": bool(line.long_cycle), "long_cycle_lapsed": bool(line.long_cycle_lapsed),
         "long_cycle_max": s(line.long_cycle_max), "signed": line.signed, "status": st,
         "status_name": ledger.STATUS_NAMES[st], "flags": flags, "overdue": st == "S5", "locked": line.locked,
         "lock_reason": line.lock_reason,
         "consumed": s(c.consumed), "loss": s(c.loss), "split_out": s(c.split_out), "returned": s(c.returned),
         "scrapped": s(c.scrapped), "balance": s(c.balance),
         "balance_amount": str((max(c.balance, D(0)) * price).quantize(Decimal("0.01"))),
-        "return_pending": s(c.return_pending), "scrap_pending": s(c.scrap_pending), "created_at": s(line.created_at),
+        "return_pending": s(c.return_pending), "scrap_pending": s(c.scrap_pending),
+        "last_action_at": s(c.last_action_at), "created_at": s(line.created_at),
         "voided": line.voided, "wms_bound": wms_bound,
         "code_kind": "WMS" if wms_bound else ("LINE" if line.code.startswith("LN") else "RM"),
+        "pending_transfer": pending_transfer_out,
+        "pending_request": pending_request_out,
+        "lab_pending": lab_pending_ids,
+        "lab_pending_count": len(lab_pending_ids),
+        "actions": actions_out,
     }
     root_erp_line: ErpLine | None = None
     root_erp_doc: ErpDoc | None = None
@@ -137,42 +207,4 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
         {"id": k.id, "code": k.code, "qty": s(k.qty), "voided": k.voided}
         for k in (await db.scalars(select(LedgerLine).where(LedgerLine.parent_id == line.id))).all()
     ]
-    can = await _can_operate(db, viewer, line) and not line.locked and not line.voided
-    active = line.signed and c.balance > 0
-    pending_transfer = next((e for e in c.events if e.etype == "TRANSFER_REQ" and e.status == "PENDING"), None)
-    d["pending_transfer"] = (
-        {
-            "id": pending_transfer.id, "to_user": await uname(pending_transfer.to_user_id),
-            "external": (pending_transfer.extra or {}).get("external"), "reason": pending_transfer.reason,
-            "operator_id": pending_transfer.operator_id,
-        }
-        if pending_transfer
-        else None
-    )
-    concluded = {(e.extra or {}).get("for") for e in c.events if e.etype == "CONCLUSION"}
-    d["lab_pending"] = [
-        e.id
-        for e in ledger.effective(c.events)
-        if e.etype == "CONSUME" and e.dest == "D02" and not e.is_loss and e.id not in concluded
-    ]
-    d["actions"] = {
-        "sign": (not line.signed) and (viewer.id == line.holder_id or is_admin(viewer)) and not line.locked and not line.voided,
-        "sign_needs_codes": (not line.signed) and settings.wms_enabled,
-        "consume": can and active, "split": can and active, "return": can and active, "scrap": can and active,
-        "hold": can and active and st not in ("S3", "S5"), "move": can and st == "S3",
-        "go_out": can and active and st != "S5",
-        "transfer": can and active and pending_transfer is None,
-        "confirm_transfer": bool(pending_transfer and pending_transfer.to_user_id
-                                 and (pending_transfer.to_user_id == viewer.id or is_admin(viewer))),
-        "cancel_transfer": bool(pending_transfer and (viewer.id in (pending_transfer.operator_id, line.holder_id)
-                                                      or is_admin(viewer))),
-        "assign_transfer": bool(pending_transfer and not pending_transfer.to_user_id and has_perm(viewer, "transfer:assign")),
-        "conclusion": can or viewer.id == line.holder_id,
-        "qconfirm": can and active and line.long_cycle,
-        "renew": can and active and line.long_cycle,
-        "due_change": can and active,
-        "reversal": has_perm(viewer, "reversal:request"),
-        "unbind": bool(line.level == 1 and not line.signed and not line.voided and not c.events and has_perm(viewer, "issue:unbind")),
-        "unlock": bool(line.locked and not line.voided and is_admin(viewer)),
-    }
     return d

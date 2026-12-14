@@ -82,13 +82,23 @@ async def list_lines(
         lines = [l for l in lines if l.holder_id == user.id]
     if project_id:
         lines = [l for l in lines if l.project_id == project_id]
-    if q:
-        mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
-        lines = [l for l in lines if q in l.code or q in mats[l.material_id].name or q in mats[l.material_id].code]
     calcs = await ledger.load(db, lines)
     out = [await line_out(db, l, user, calcs[l.id]) for l in lines]
+    if q:
+        kw = q.strip().lower()
+        if kw:
+            out = [
+                o for o in out
+                if any(
+                    kw in str(o.get(k) or "").lower()
+                    for k in ("code", "material_code", "material", "spec", "project", "project_name",
+                              "customer_code", "holder", "user", "requisition_no", "erp_doc_no", "location")
+                )
+            ]
     if status == "active":
         out = [o for o in out if o["status"] not in ("S6", "S7", "VOID")]
+    elif status == "in_use":
+        out = [o for o in out if o["status"] in ("S1", "S2", "S3", "S4")]
     elif status:
         out = [o for o in out if o["status"] == status]
     return out

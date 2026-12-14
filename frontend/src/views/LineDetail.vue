@@ -1,17 +1,62 @@
 <template>
-  <div v-if="l">
-    <!-- 1. 头部概览卡片：物料身份 + 结存数值 + 6项分栏统计 + 可执行动作 -->
+  <div v-if="l" class="line-detail-page">
+    <!-- 0. 顶部导航与 5 步全生命周期进度条 -->
+    <div class="card step-card">
+      <div class="step-card-head">
+        <div class="sc-left">
+          <router-link :to="`${p}/ledger`" class="back-link">
+            <el-icon><ArrowLeft /></el-icon>返回台账
+          </router-link>
+          <span class="sc-sep">·</span>
+          <span class="sc-label">全生命周期进度</span>
+          <el-tag :type="STATUS_TYPE[l.status]" size="small">{{ l.status_name }}</el-tag>
+          <el-tag v-if="l.long_cycle" size="small" effect="plain">长周期</el-tag>
+        </div>
+        <el-popover v-if="!mobile" placement="bottom-end" :width="600" trigger="click">
+          <template #reference>
+            <button type="button" class="guide-mini-btn">
+              <el-icon :size="13"><QuestionFilled /></el-icon>
+              <span>什么时候做什么？</span>
+            </button>
+          </template>
+          <div class="fg-wrap">
+            <div class="fg-head">
+              <b>领用物料场景速查</b>
+              <span class="muted">按当前实物状态选择对应操作</span>
+            </div>
+            <div class="fg-list">
+              <div v-for="item in SCENARIO_CHEATSHEET" :key="item.when" class="fg-row">
+                <div class="fg-when">{{ item.when }}</div>
+                <div class="fg-act"><el-tag size="small" effect="plain">{{ item.action }}</el-tag></div>
+                <div class="fg-detail">{{ item.detail }}</div>
+              </div>
+            </div>
+          </div>
+        </el-popover>
+      </div>
+      <LineLifecycleSteps :steps="flow.steps" :mobile="mobile" />
+    </div>
+
+    <!-- 1. 头部概览卡片：物料身份 + 结存数值 + 6项分栏统计 + 引导式场景操作中心 -->
     <div class="card">
       <div class="top">
         <div class="identity">
           <div class="head-row">
             <span class="name">{{ l.material }}</span>
-            <el-tag size="small" effect="plain" type="info" class="mono">{{ l.material_code }}</el-tag>
+            <span class="inline-copy">
+              <el-tag size="small" effect="plain" type="info" class="mono">{{ l.material_code }}</el-tag>
+              <el-button link class="copy-ic-btn" title="复制物料编码" @click="doCopy(l.material_code, '物料编码')">
+                <el-icon><CopyDocument /></el-icon>
+              </el-button>
+            </span>
           </div>
           <div v-if="l.spec" class="muted" style="margin-top: 3px">规格型号：{{ l.spec }}</div>
           <div class="tag-group" style="margin-top: 8px">
             <el-tag :type="STATUS_TYPE[l.status]">{{ l.status_name }}</el-tag>
             <el-tag v-for="fl in l.flags" :key="fl" type="warning" size="small" effect="plain">{{ fl }}</el-tag>
+            <span v-if="dueInfo.text !== l.due_date && dueInfo.text !== '—'" class="due-pill" :class="`d-${dueInfo.tone}`">
+              归还日 {{ l.due_date }}（{{ dueInfo.text }}）
+            </span>
           </div>
         </div>
         <div class="bal">
@@ -23,7 +68,7 @@
 
       <div style="margin: 14px 0 8px"><BalanceBar :line="l" legend /></div>
 
-      <!-- 6格分栏指标条，替代原来的中点拼接长文本 -->
+      <!-- 6格分栏指标条 -->
       <div class="metric-strip">
         <div class="metric-cell">
           <div class="mk">初始领用</div>
@@ -51,18 +96,12 @@
         </div>
       </div>
 
-      <el-alert
-        v-if="l.locked"
-        type="error"
-        :closable="false"
-        :title="`${l.lock_reason ? `该行已锁定（${l.lock_reason}）` : '该行已锁定（结存异常）'}${l.actions.unlock ? '，系统管理员可在核查或冲销修正结存后解锁' : '，请联系 IT 处理'}`"
-        style="margin-top: 12px"
-      >
-        <div v-if="l.actions.unlock" style="margin-top: 6px">
-          <el-button size="small" type="danger" plain @click="unlockLine">管理员解锁</el-button>
-        </div>
-      </el-alert>
+      <!-- 引导式当前环节说明 + 按场景分组的可执行操作（替代平铺按钮大杂烩） -->
+      <div style="margin-top: 14px">
+        <LineActionGuide :line="l" :flow="flow" :compact="mobile" @action="handleGuideAction" />
+      </div>
 
+      <!-- 特殊挂起与异常提醒（转交指派/撤回、延期审核中、D02 待补结论、金蝶下游退废单） -->
       <el-alert
         v-if="l.pending_transfer"
         :type="l.pending_transfer.external && !l.pending_transfer.to_user ? 'warning' : 'info'"
@@ -72,7 +111,7 @@
           ? `已发起转交给 ${l.pending_transfer.to_user}${l.pending_transfer.external ? `（外部：${l.pending_transfer.external}）` : ''}，等待对方确认`
           : `外部·待认领：${l.pending_transfer.external}。持有人不变，等待领料专员指派到系统账号`"
       >
-        <div class="tr-ops">
+        <div v-if="l.actions.assign_transfer || l.actions.cancel_transfer" class="tr-ops">
           <template v-if="l.actions.assign_transfer">
             <RemoteSelect v-model="assignTo" kind="user" :exclude="[l.holder_id]" style="width: 200px" />
             <el-button size="small" type="primary" :disabled="!assignTo" @click="assignTransfer">指派受让人</el-button>
@@ -82,12 +121,24 @@
       </el-alert>
 
       <el-alert
-        v-if="l.lab_pending.length"
+        v-if="l.pending_request"
+        type="info"
+        :closable="false"
+        style="margin-top: 12px"
+        :title="`已提交「${pendingRequestSummary(l.pending_request)}」申请（${l.pending_request.created_at}），等待直属上级审核`"
+      />
+
+      <el-alert
+        v-if="l.lab_pending?.length"
         type="warning"
         :closable="false"
         style="margin-top: 12px"
         :title="`有 ${l.lab_pending.length} 次可靠性实验（D02）尚未回填结论，送实验室 30 天内须回填`"
-      />
+      >
+        <div v-if="firstPendingLabEvent && l.actions.conclusion" style="margin-top: 6px">
+          <el-button size="small" type="warning" plain @click="openConclusion(firstPendingLabEvent)">立即回填实验结论</el-button>
+        </div>
+      </el-alert>
 
       <el-alert
         v-if="+l.erp_downstream_unallocated > 0 && +l.balance > 0"
@@ -96,27 +147,6 @@
         style="margin-top: 12px"
         :title="`金蝶已存在已审核的关联退废单（待核销 ${l.erp_downstream_unallocated} ${l.unit}），若实物已退仓或报废，请及时在本页登记退库或报废`"
       />
-
-      <div class="actions-bar" style="margin-bottom: 0; padding-top: 12px; border-top: 1px solid var(--line-soft)">
-        <el-button v-if="l.actions.sign" type="primary" @click="op('sign')">{{ l.holder_id === store.user?.id ? '本人签收' : '代签收' }}</el-button>
-        <el-button v-if="l.actions.confirm_transfer" type="primary" @click="decideTransfer(true)">确认接收转交</el-button>
-        <el-button v-if="l.actions.confirm_transfer" @click="decideTransfer(false)">拒绝转交</el-button>
-        <el-button v-if="l.actions.consume" type="primary" @click="op('consume')">使用 / 损耗</el-button>
-        <el-button v-if="l.actions.split" @click="op('split')">拆分换码</el-button>
-        <el-button v-if="l.actions.hold" @click="op('hold')">WIP 暂存</el-button>
-        <el-button v-if="l.actions.go_out" @click="op('out')">外出（委外 / 展会 / 出差）</el-button>
-        <el-button v-if="l.actions.move" @click="op('move')">更新位置</el-button>
-        <el-button v-if="l.actions.transfer" @click="op('transfer')">转交</el-button>
-        <el-button v-if="l.actions.return" @click="op('return')">退库</el-button>
-        <el-button v-if="l.actions.scrap" type="danger" plain @click="op('scrap')">报废</el-button>
-        <el-button v-if="l.actions.qconfirm" @click="op('qconfirm')">季度在用确认</el-button>
-        <el-button v-if="l.actions.renew" @click="op('renew')">续期</el-button>
-        <el-button v-if="l.actions.due_change && !l.long_cycle_max" @click="op('due_change')">改归还日</el-button>
-        <el-button v-if="l.actions.unbind" type="danger" plain @click="unbindLine">撤销绑定</el-button>
-        <el-button v-if="l.signed || !l.actions.sign_needs_codes" @click="$router.push(`/labels?ids=${l.id}`)">
-          <el-icon><Printer /></el-icon>打印标签
-        </el-button>
-      </div>
     </div>
 
     <!-- 2. 结构化归属与单据档案（字段拆清，零胶合） -->
@@ -126,7 +156,12 @@
           <h3>持有人与位置信息</h3>
           <el-descriptions :column="mobile ? 1 : 2" border size="small">
             <el-descriptions-item label="当前物料码">
-              <span class="mono">{{ l.code }}</span>
+              <span class="inline-copy">
+                <span class="mono">{{ l.code }}</span>
+                <el-button link class="copy-ic-btn" title="复制物料码" @click="doCopy(l.code, '物料码')">
+                  <el-icon><CopyDocument /></el-icon>
+                </el-button>
+              </span>
             </el-descriptions-item>
             <el-descriptions-item label="码来源">
               <el-tag size="small" effect="plain" type="info">
@@ -134,7 +169,12 @@
               </el-tag>
             </el-descriptions-item>
             <el-descriptions-item label="项目编码">
-              <span class="mono">{{ l.project }}</span>
+              <span class="inline-copy">
+                <span class="mono">{{ l.project }}</span>
+                <el-button v-if="l.project" link class="copy-ic-btn" title="复制项目编码" @click="doCopy(l.project, '项目编码')">
+                  <el-icon><CopyDocument /></el-icon>
+                </el-button>
+              </span>
             </el-descriptions-item>
             <el-descriptions-item label="项目名称">
               {{ l.project_name || '—' }}
@@ -164,8 +204,13 @@
             </el-descriptions-item>
             <el-descriptions-item label="关联 ERP 单">
               <template v-if="l.erp_doc_no">
-                <span class="mono">{{ l.erp_doc_no }}</span>
-                <span class="muted"> 第 {{ l.erp_line_no }} 行</span>
+                <span class="inline-copy">
+                  <span class="mono">{{ l.erp_doc_no }}</span>
+                  <span class="muted">第 {{ l.erp_line_no }} 行</span>
+                  <el-button link class="copy-ic-btn" title="复制 ERP 单号" @click="doCopy(l.erp_doc_no, 'ERP 单号')">
+                    <el-icon><CopyDocument /></el-icon>
+                  </el-button>
+                </span>
               </template>
               <span v-else class="muted">—</span>
             </el-descriptions-item>
@@ -181,7 +226,8 @@
               <span class="num" :style="{ color: l.overdue ? '#c0392b' : '', fontWeight: l.overdue ? 600 : 400 }">
                 {{ l.due_date }}
               </span>
-              <el-tag v-if="l.overdue" type="danger" size="small" style="margin-left: 6px">已超期</el-tag>
+              <el-tag v-if="l.overdue" type="danger" size="small" style="margin-left: 6px">{{ dueInfo.text }}</el-tag>
+              <el-tag v-else-if="dueInfo.tone === 'warning'" type="warning" size="small" effect="plain" style="margin-left: 6px">{{ dueInfo.text }}</el-tag>
             </el-descriptions-item>
             <el-descriptions-item v-if="l.long_cycle_max" label="长周期上限">
               <span class="num">{{ l.long_cycle_max }}</span>
@@ -233,12 +279,13 @@
       </el-table>
     </div>
 
-    <!-- 3. 事件流水（结构化卡片，告别超长中点句） -->
+    <!-- 3. 事件流水（结构化卡片） -->
     <div class="card">
       <div class="section-head">
         <h3>事件流水（只增不改） <span class="count-pill">{{ l.events.length }}</span></h3>
+        <span class="muted" style="font-size: 12px">所有流转按时间留痕；如确属录错请联系对账专员发起冲销</span>
       </div>
-      <el-timeline>
+      <el-timeline v-if="l.events.length">
         <el-timeline-item
           v-for="e in [...l.events].reverse()"
           :key="e.id"
@@ -285,6 +332,7 @@
           </div>
         </el-timeline-item>
       </el-timeline>
+      <div v-else class="muted" style="padding: 8px 0">暂无事件记录（等待使用人本人签收）</div>
     </div>
 
     <!-- 4. 物料码与拆分关系 -->
@@ -325,13 +373,16 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { unbindErpLine } from '../apis/requisitions'
-import { store } from '../store'
-import { DOC_TYPES, STATUS_TYPE, dictName, fmtMoney } from '../utils'
+import { hasPerm, store } from '../store'
+import { DOC_TYPES, STATUS_TYPE, copyText, dictName, fmtMoney } from '../utils'
+import { SCENARIO_CHEATSHEET, describeLineFlow, fmtDueCountdown, pendingRequestSummary } from '../ledgerFlow'
 import LineOps from '../components/LineOps.vue'
 import PhotoThumbs from '../components/PhotoThumbs.vue'
 import PhotoPicker from '../components/PhotoPicker.vue'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import BalanceBar from '../components/BalanceBar.vue'
+import LineLifecycleSteps from '../components/ledger/LineLifecycleSteps.vue'
+import LineActionGuide from '../components/ledger/LineActionGuide.vue'
 import { useRefresh } from '../useRefresh'
 
 const route = useRoute()
@@ -345,14 +396,50 @@ const cdlg = ref(false)
 const cEvent = ref(null)
 const cf = reactive({ text: '', photos: [] })
 
+const flow = computed(() => (l.value ? describeLineFlow(l.value, store.user, hasPerm) : { steps: [], urgency: 'normal' }))
+const dueInfo = computed(() => fmtDueCountdown(l.value))
+const firstPendingLabEvent = computed(() => {
+  const ids = l.value?.lab_pending || []
+  if (!ids.length) return null
+  return (l.value?.events || []).find(e => e.id === ids[0]) || null
+})
+
 async function load() { l.value = await api.get(`/api/lines/${route.params.id}`) }
 async function firstLoad() {
   await load()
-  if ((route.query.sign_code || route.query.sign) && l.value.actions.sign) {
+  if ((route.query.sign_code || route.query.sign) && l.value.actions.sign && l.value.erp_approved !== false) {
     setTimeout(() => ops.value.open('sign', { code: route.query.sign_code ? String(route.query.sign_code) : '' }))
   }
 }
 function op(k) { ops.value.open(k) }
+
+function handleGuideAction(key, act) {
+  if (key === 'labels') {
+    router.push(`/labels?ids=${l.value.id}`)
+    return
+  }
+  if (key === 'go_dispose') {
+    router.push(act?.route || '/dispose')
+    return
+  }
+  if (key === 'accept_transfer') return decideTransfer(true)
+  if (key === 'reject_transfer') return decideTransfer(false)
+  if (key === 'cancel_transfer') return cancelTransfer()
+  if (key === 'unbind') return unbindLine()
+  if (key === 'unlock') return unlockLine()
+  if (key === 'conclusion') {
+    if (firstPendingLabEvent.value) return openConclusion(firstPendingLabEvent.value)
+    return
+  }
+  op(key)
+}
+
+async function doCopy(val, label) {
+  if (!val) return
+  const ok = await copyText(val)
+  ElMessage[ok ? 'success' : 'warning'](ok ? `已复制${label}：${val}` : '复制失败，请手动复制')
+}
+
 function onDone(res, kind) {
   l.value = res
   if (kind === 'sign' && res.result?.lines) {
@@ -425,11 +512,44 @@ useRefresh(load, firstLoad)
 </script>
 
 <style scoped>
+.step-card { padding: 12px 16px 14px; }
+.step-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.sc-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.back-link {
+  display: inline-flex; align-items: center; gap: 3px;
+  font-size: 13px; font-weight: 500; color: var(--brand);
+}
+.sc-sep { color: var(--ink3); }
+.sc-label { font-size: 13px; font-weight: 700; color: var(--ink); }
+.guide-mini-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 24px; padding: 0 9px; border-radius: 12px;
+  border: 1px solid #d4e3f8; background: #f2f7ff; color: var(--brand);
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.guide-mini-btn:hover { background: #e6f0ff; }
+
 .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
 .identity { min-width: 0; flex: 1; }
 .head-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .name { font-size: 19px; font-weight: 700; color: var(--ink); }
 .bal { text-align: right; flex-shrink: 0; }
+.due-pill {
+  font-size: 12px; padding: 2px 8px; border-radius: 6px;
+  background: #f1f5f9; color: #475569; font-variant-numeric: tabular-nums;
+}
+.due-pill.d-danger { background: #fee2e2; color: #b91c1c; font-weight: 600; }
+.due-pill.d-warning { background: #fef3c7; color: #b45309; font-weight: 600; }
+
 .tr-ops { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
 .ev-card {
   background: var(--surface-sub); border: 1px solid var(--line-soft);
@@ -449,4 +569,23 @@ useRefresh(load, firstLoad)
   display: inline-flex; align-items: center; padding: 3px 10px;
   background: var(--surface-sub); border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px;
 }
+
+/* 流程速查浮层 */
+.fg-wrap { display: flex; flex-direction: column; gap: 10px; }
+.fg-head { display: flex; flex-direction: column; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.fg-head b { font-size: 14px; color: var(--ink); }
+.fg-list { display: flex; flex-direction: column; gap: 7px; }
+.fg-row {
+  display: grid;
+  grid-template-columns: 160px 104px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  font-size: 12px;
+  line-height: 1.5;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--line-soft);
+}
+.fg-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.fg-when { font-weight: 600; color: var(--ink); }
+.fg-detail { color: #475569; }
 </style>

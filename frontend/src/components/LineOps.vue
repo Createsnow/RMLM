@@ -1,9 +1,13 @@
 <template>
   <el-dialog v-model="visible" :title="titles[kind]" :width="mobile ? '94%' : '520px'" destroy-on-close append-to-body>
     <div class="head">
-      <b>{{ line.material }}</b> <span class="mono">{{ line.code }}</span><br />
-      <span class="muted">结存 <b class="num">{{ line.balance }}</b> {{ line.unit }} · 持有人 {{ line.holder }}</span>
-      <el-tag v-if="isProxy" type="warning" size="small" style="margin-left: 6px">代录，将通知持有人</el-tag>
+      <div class="head-line">
+        <b>{{ line.material }}</b>
+        <span class="mono">{{ line.code }}</span>
+        <el-tag v-if="isProxy" type="warning" size="small">代录，将通知持有人</el-tag>
+      </div>
+      <div class="muted">结存 <b class="num">{{ line.balance }}</b> {{ line.unit }} · 持有人 {{ line.holder }}</div>
+      <div v-if="outcomeHint" class="outcome-hint">{{ outcomeHint }}</div>
     </div>
     <el-form label-position="top" @submit.prevent>
       <template v-if="kind === 'sign' && needCodes">
@@ -205,6 +209,24 @@ const needCodes = computed(() => !!props.line.actions?.sign_needs_codes)
 const notePlaceholder = computed(() => kind.value === 'consume' && !f.is_loss && f.dest === 'D10' ? '必填：收样方（客户 / 单位、联系人）'
   : f.loss_reason === 'L5' ? '损耗原因为「其他」时必须写说明' : '选填')
 const codeSum = computed(() => +(f.codes || []).reduce((a, c) => a + (+c.qty || 0), 0).toFixed(3))
+const outcomeHint = computed(() => {
+  const k = kind.value
+  if (k === 'sign') return '效果：确认实物已收到，状态进入「在制未使用」，解锁后续流转操作。'
+  if (k === 'consume') return '效果：扣减当前结存；若结存归零且无待挂退废单，本行将自动结案。'
+  if (k === 'split') return '效果：拆出部分生成独立子行与新码，原码失效；有余量时原行同步换发新码。'
+  if (k === 'hold') return '效果：仅记录存放库位、不扣结存，状态变为「WIP 暂存」（超 30 天进周报）。'
+  if (k === 'out') return '效果：不扣结存、持有人不变，状态标记为「外出」；返回后更新位置或直接登记使用 / 退库。'
+  if (k === 'move') return '效果：仅更新存放位置，不扣结存。'
+  if (k === 'transfer') return '效果：对方确认接收后持有人与超期责任同步转移；确认前原持有人仍担责。'
+  if (k === 'return') return '效果：立即扣减结存；结存归零后进入「待单据核销」，由领料专员匹配金蝶退料单结案。'
+  if (k === 'scrap') return f.mode === 'RESIDUE'
+    ? '效果：按残料损耗（L2）一次性清零结存，直接结案，无需开金蝶报废单。'
+    : '效果：扣减结存并入报废暂存箱，进入「待单据核销」，由领料专员按周批次挂金蝶报废单结案。'
+  if (k === 'qconfirm') return '效果：完成本季度在用确认，保留长周期管控规则并通知直属上级。'
+  if (k === 'renew') return '效果：提交直属上级审核，通过后延长长周期最长期限与预计归还日。'
+  if (k === 'due_change') return '效果：提交直属上级审核，通过后更新预计归还日（超期行审批后解除超期）。'
+  return ''
+})
 
 async function addCode(code) {
   if (f.codes.some(c => c.barcode === code)) return ElMessage.warning(`条码 ${code} 已扫过`)
@@ -261,6 +283,8 @@ defineExpose({ open })
 
 <style scoped>
 .head { background: #f7f9fc; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+.head-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 2px; }
+.outcome-hint { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px; color: #1e40af; line-height: 1.45; }
 .piece { display: flex; gap: 6px; width: 100%; margin-bottom: 6px; align-items: center; }
 .code-row { display: flex; gap: 12px; align-items: center; padding: 4px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
 .code-row .num { margin-left: auto; }

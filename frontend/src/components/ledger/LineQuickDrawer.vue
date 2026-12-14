@@ -1,0 +1,550 @@
+<template>
+  <el-drawer
+    v-model="open"
+    :size="640"
+    :with-header="false"
+    destroy-on-close
+    append-to-body
+    class="line-drawer"
+  >
+    <div v-if="detail" class="ld-shell" v-loading="loading">
+      <!-- 1. 顶部身份栏 + 完整详情跳转 -->
+      <header class="ld-head">
+        <div class="ld-head-main">
+          <div class="ld-title-row">
+            <h3 class="ld-name">{{ detail.material }}</h3>
+            <el-tag :type="STATUS_TYPE[detail.status]" size="small">{{ detail.status_name }}</el-tag>
+            <el-tag v-for="fl in detail.flags" :key="fl" size="small" type="warning" effect="plain">{{ fl }}</el-tag>
+          </div>
+          <div class="ld-code-row">
+            <span class="mono">{{ detail.code }}</span>
+            <el-button link class="copy-ic-btn" title="复制物料码" @click="doCopy(detail.code, '物料码')">
+              <el-icon><CopyDocument /></el-icon>
+            </el-button>
+            <span class="dot">·</span>
+            <span class="mono muted">{{ detail.material_code }}</span>
+            <template v-if="detail.spec">
+              <span class="dot">·</span>
+              <span class="muted ld-spec" :title="detail.spec">{{ detail.spec }}</span>
+            </template>
+          </div>
+        </div>
+        <div class="ld-head-ops">
+          <el-button size="small" type="primary" plain @click="openFull">
+            完整详情<el-icon style="margin-left: 3px"><TopRight /></el-icon>
+          </el-button>
+          <el-button size="small" circle text @click="open = false">
+            <el-icon><Close /></el-icon>
+          </el-button>
+        </div>
+      </header>
+
+      <!-- 2. 可滚动主体 -->
+      <div class="ld-body">
+        <!-- 5 步全生命周期进度 -->
+        <section class="ld-sec">
+          <LineLifecycleSteps :steps="flow.steps" compact />
+        </section>
+
+        <!-- 当前环节指引 + 按场景分组操作 -->
+        <section class="ld-sec-plain">
+          <LineActionGuide :line="detail" :flow="flow" compact @action="handleAction" />
+        </section>
+
+        <!-- 特殊挂起提示（转交指派/撤回、延期审核中、D02 待补结论、金蝶下游退废单） -->
+        <section v-if="hasSpecialAlerts" class="ld-sec ld-alerts">
+          <el-alert
+            v-if="detail.pending_transfer"
+            :type="detail.pending_transfer.external && !detail.pending_transfer.to_user ? 'warning' : 'info'"
+            :closable="false"
+            :title="detail.pending_transfer.to_user
+              ? `已发起转交给 ${detail.pending_transfer.to_user}${detail.pending_transfer.external ? `（外部：${detail.pending_transfer.external}）` : ''}，等待对方确认`
+              : `外部·待认领：${detail.pending_transfer.external}。等待领料专员指派系统账号`"
+          >
+            <div v-if="detail.actions?.assign_transfer || detail.actions?.cancel_transfer" class="tr-ops">
+              <template v-if="detail.actions?.assign_transfer">
+                <RemoteSelect v-model="assignTo" kind="user" :exclude="[detail.holder_id]" style="width: 190px" />
+                <el-button size="small" type="primary" :disabled="!assignTo" @click="assignTransfer">指派受让人</el-button>
+              </template>
+              <el-button v-if="detail.actions?.cancel_transfer" size="small" @click="cancelTransfer">撤回转交</el-button>
+            </div>
+          </el-alert>
+
+          <el-alert
+            v-if="detail.pending_request"
+            type="info"
+            :closable="false"
+            :title="`已提交「${pendingRequestSummary(detail.pending_request)}」申请（${detail.pending_request.created_at}），等待直属上级审核`"
+          />
+
+          <el-alert
+            v-if="detail.lab_pending?.length"
+            type="warning"
+            :closable="false"
+            :title="`有 ${detail.lab_pending.length} 次可靠性实验（D02）尚未回填结论，送实验室 30 天内须回填`"
+          >
+            <div v-if="firstPendingLabEvent && detail.actions?.conclusion" style="margin-top: 6px">
+              <el-button size="small" type="warning" plain @click="openConclusion(firstPendingLabEvent)">立即回填实验结论</el-button>
+            </div>
+          </el-alert>
+
+          <el-alert
+            v-if="+(detail.erp_downstream_unallocated || 0) > 0 && +detail.balance > 0"
+            type="warning"
+            :closable="false"
+            :title="`金蝶已存在已审核的关联退废单（待核销 ${detail.erp_downstream_unallocated} ${detail.unit}），若实物已退仓或报废请及时登记退库 / 报废`"
+          />
+        </section>
+
+        <!-- 结存概览与分布 -->
+        <section class="ld-sec ld-box">
+          <div class="bal-head">
+            <div>
+              <span class="muted">当前结存</span>
+              <div class="bal-val num">
+                <b>{{ detail.balance }}</b> <small>{{ detail.unit }}</small>
+                <span class="muted bal-amt">¥{{ fmtMoney(detail.balance_amount) }}</span>
+              </div>
+            </div>
+            <div class="bal-due">
+              <span class="muted">预计归还日</span>
+              <div class="num due-line" :class="`due-${dueInfo.tone}`">
+                {{ detail.due_date || '—' }}
+                <span v-if="dueInfo.text !== detail.due_date && dueInfo.text !== '—'" class="due-chip">
+                  {{ dueInfo.text }}
+                </span>
+              </div>
+            </div>
+          </div>
+          <BalanceBar :line="detail" legend style="margin-top: 8px" />
+          <div class="mini-metrics">
+            <div class="mm"><span>领用</span><b class="num">{{ detail.qty }}</b></div>
+            <div class="mm"><span>耗用</span><b class="num">{{ detail.consumed }}</b></div>
+            <div class="mm" :class="{ warn: +detail.loss > 0 }"><span>损耗</span><b class="num">{{ detail.loss }}</b></div>
+            <div class="mm"><span>拆出</span><b class="num">{{ detail.split_out }}</b></div>
+            <div class="mm" :class="{ ok: +detail.returned > 0 }"><span>退库</span><b class="num">{{ detail.returned }}</b></div>
+            <div class="mm" :class="{ bad: +detail.scrapped > 0 }"><span>报废</span><b class="num">{{ detail.scrapped }}</b></div>
+          </div>
+        </section>
+
+        <!-- 关键归属与单据信息 -->
+        <section class="ld-sec">
+          <div class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-k">当前持有人</span>
+              <span class="kv-v"><b>{{ detail.holder }}</b><span v-if="detail.user && detail.user !== detail.holder" class="muted">（领用人 {{ detail.user }}）</span></span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-k">当前位置</span>
+              <span class="kv-v">{{ detail.location || '—' }}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-k">研发项目</span>
+              <span class="kv-v"><span class="mono">{{ detail.project }}</span> <span class="muted">{{ detail.project_name || '' }}</span></span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-k">客户代码</span>
+              <span class="kv-v mono">{{ detail.customer_code || '—' }}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-k">领料申请</span>
+              <span class="kv-v">
+                <router-link v-if="detail.requisition?.id || detail.requisition_id" :to="`/req/${detail.requisition?.id || detail.requisition_id}`" class="mono" @click="open = false">
+                  {{ detail.requisition?.no || detail.requisition_no }}
+                </router-link>
+                <span v-else class="muted">—</span>
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-k">关联 ERP 单</span>
+              <span class="kv-v">
+                <template v-if="detail.erp_doc_no">
+                  <span class="mono">{{ detail.erp_doc_no }}</span>
+                  <span class="muted"> #{{ detail.erp_line_no }}</span>
+                </template>
+                <span v-else class="muted">—</span>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 最近事件流水 -->
+        <section v-if="detail.events" class="ld-sec">
+          <div class="sec-bar">
+            <span class="sec-title">最近事件流水 <span class="count-pill">{{ detail.events.length }}</span></span>
+            <el-button v-if="detail.events.length > 5" size="small" link type="primary" @click="openFull">
+              查看全部 {{ detail.events.length }} 条 ›
+            </el-button>
+          </div>
+          <div v-if="recentEvents.length" class="ev-list">
+            <div v-for="e in recentEvents" :key="e.id" class="ev-row">
+              <div class="ev-top">
+                <b>{{ e.etype_name }}</b>
+                <el-tag v-if="+e.qty" size="small" effect="plain" class="num">{{ e.qty }} {{ detail.unit }}</el-tag>
+                <el-tag v-if="e.status !== 'EFFECTIVE'" size="small" :type="e.status === 'PENDING' ? 'warning' : 'info'">
+                  {{ { PENDING: e.etype === 'TRANSFER_REQ' && !e.to_user ? '待认领' : '待确认', ASSIGNED: '已指派', CANCELLED: '已撤回' }[e.status] || '已拒绝' }}
+                </el-tag>
+                <el-tag v-if="e.reversed" size="small" type="info">已冲销</el-tag>
+                <el-tag v-if="e.is_proxy" size="small" type="warning">代录</el-tag>
+                <span class="grow" />
+                <el-button
+                  v-if="detail.lab_pending?.includes(e.id) && detail.actions?.conclusion"
+                  size="small"
+                  type="warning"
+                  plain
+                  @click="openConclusion(e)"
+                >回填结论</el-button>
+                <span class="muted num ev-time">{{ e.created_at }}</span>
+              </div>
+              <div class="ev-sub">
+                <span>经手：{{ e.operator }}</span>
+                <span v-if="e.dest"> · 去向：{{ dictName('DEST', e.dest) }}</span>
+                <span v-if="e.is_loss"> · 损耗：{{ dictName('LOSS_REASON', e.loss_reason) }}</span>
+                <span v-if="e.location"> · 位置：{{ e.location }}</span>
+                <span v-if="e.to_user"> · 受让人：{{ e.to_user }}</span>
+                <span v-if="e.reason"> · {{ e.reason }}</span>
+                <span v-if="e.note"> · {{ e.note }}</span>
+              </div>
+            </div>
+          </div>
+          <div v-else class="muted" style="padding: 8px 0">暂无流转记录（尚未签收）</div>
+        </section>
+      </div>
+
+      <LineOps ref="ops" :line="detail" @done="onOpDone" />
+
+      <el-dialog v-model="cdlg" title="回填实验结论" width="480px" append-to-body>
+        <div class="muted" style="margin-bottom: 8px">{{ cEvent?.created_at }} 送可靠性实验 {{ cEvent?.qty }} {{ detail.unit }}</div>
+        <el-input v-model="cf.text" type="textarea" :rows="3" placeholder="实验项目、条件与结论，如：高低温 500 次循环后插损合格" />
+        <div style="margin-top: 10px"><PhotoPicker v-model="cf.photos" /></div>
+        <template #footer>
+          <el-button @click="cdlg = false">取消</el-button>
+          <el-button type="primary" :loading="savingConclusion" @click="submitConclusion">提交</el-button>
+        </template>
+      </el-dialog>
+    </div>
+  </el-drawer>
+</template>
+
+<script setup>
+import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { api } from '../../api'
+import { unbindErpLine } from '../../apis/requisitions'
+import { hasPerm, store } from '../../store'
+import { STATUS_TYPE, copyText, dictName, fmtMoney } from '../../utils'
+import { describeLineFlow, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
+import BalanceBar from '../BalanceBar.vue'
+import LineOps from '../LineOps.vue'
+import PhotoPicker from '../PhotoPicker.vue'
+import RemoteSelect from '../RemoteSelect.vue'
+import LineLifecycleSteps from './LineLifecycleSteps.vue'
+import LineActionGuide from './LineActionGuide.vue'
+
+const props = defineProps({
+  modelValue: Boolean,
+  lineId: { type: Number, default: null },
+  initialLine: { type: Object, default: null }
+})
+const emit = defineEmits(['update:modelValue', 'updated'])
+
+const router = useRouter()
+const open = computed({
+  get: () => props.modelValue,
+  set: v => emit('update:modelValue', v)
+})
+
+const loading = ref(false)
+const detail = ref(null)
+const ops = ref()
+const assignTo = ref(null)
+const cdlg = ref(false)
+const cEvent = ref(null)
+const savingConclusion = ref(false)
+const cf = reactive({ text: '', photos: [] })
+
+const flow = computed(() => (detail.value ? describeLineFlow(detail.value, store.user, hasPerm) : { steps: [], urgency: 'normal' }))
+const dueInfo = computed(() => fmtDueCountdown(detail.value))
+const recentEvents = computed(() => [...(detail.value?.events || [])].reverse().slice(0, 5))
+const firstPendingLabEvent = computed(() => {
+  const ids = detail.value?.lab_pending || []
+  if (!ids.length) return null
+  return (detail.value?.events || []).find(e => e.id === ids[0]) || null
+})
+const hasSpecialAlerts = computed(() => Boolean(
+  detail.value?.pending_transfer ||
+  detail.value?.pending_request ||
+  detail.value?.lab_pending?.length ||
+  (+(detail.value?.erp_downstream_unallocated || 0) > 0 && +detail.value?.balance > 0)
+))
+
+async function fetchDetail(id) {
+  if (!id) return
+  loading.value = true
+  try {
+    detail.value = await api.get(`/api/lines/${id}`)
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  () => [props.modelValue, props.lineId],
+  ([visible, id]) => {
+    if (visible && id) {
+      detail.value = props.initialLine ? { ...props.initialLine } : null
+      assignTo.value = null
+      fetchDetail(id)
+    }
+  },
+  { immediate: true }
+)
+
+function openFull() {
+  if (!detail.value?.id) return
+  open.value = false
+  router.push(`/line/${detail.value.id}`)
+}
+
+async function doCopy(val, label) {
+  if (!val) return
+  const ok = await copyText(val)
+  ElMessage[ok ? 'success' : 'warning'](ok ? `已复制${label}：${val}` : '复制失败，请手动复制')
+}
+
+async function handleAction(key, act) {
+  if (!detail.value) return
+  if (key === 'labels') {
+    open.value = false
+    router.push(`/labels?ids=${detail.value.id}`)
+    return
+  }
+  if (key === 'go_dispose') {
+    open.value = false
+    router.push(act?.route || '/dispose')
+    return
+  }
+  if (key === 'accept_transfer') return decideTransfer(true)
+  if (key === 'reject_transfer') return decideTransfer(false)
+  if (key === 'cancel_transfer') return cancelTransfer()
+  if (key === 'unbind') return unbindLine()
+  if (key === 'unlock') return unlockLine()
+  if (key === 'conclusion') {
+    if (firstPendingLabEvent.value) return openConclusion(firstPendingLabEvent.value)
+    return openFull()
+  }
+  ops.value?.open(key)
+}
+
+function onOpDone(res, kind) {
+  detail.value = res
+  emit('updated', res)
+  if (kind === 'sign' && res.result?.lines) {
+    ElMessageBox.alert(`扫了 ${res.result.lines.length} 个仓储条码，已分成 ${res.result.lines.length} 条领用行：${res.result.lines.map(x => `${x.code}（${x.qty}）`).join('、')}`, '签收完成')
+  }
+  if (kind === 'split' && res.result) {
+    ElMessageBox.confirm(`已生成新码：${res.result.children.join('、')}${res.result.remainder_code ? '，余量新码 ' + res.result.remainder_code : ''}。请打印新标签贴在对应实物上，原标签撕下作废。`, '拆分完成', { confirmButtonText: '打印标签' })
+      .then(() => {
+        open.value = false
+        router.push(`/labels?codes=${[...res.result.children, res.result.remainder_code].filter(Boolean).join(',')}`)
+      }).catch(() => {})
+  }
+}
+
+async function decideTransfer(accept) {
+  detail.value = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/decide?accept=${accept}`)
+  ElMessage.success(accept ? (detail.value.holder_id === store.user?.id ? '已接收，您现在是持有人' : `已确认接收，持有人变更为 ${detail.value.holder}`) : '已拒绝')
+  emit('updated', detail.value)
+}
+
+async function assignTransfer() {
+  detail.value = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/assign?to_user_id=${assignTo.value}`)
+  assignTo.value = null
+  ElMessage.success('已指派，等待受让人确认')
+  emit('updated', detail.value)
+}
+
+async function cancelTransfer() {
+  detail.value = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/cancel`)
+  ElMessage.success('已撤回转交')
+  emit('updated', detail.value)
+}
+
+function openConclusion(e) {
+  cEvent.value = e
+  cf.text = ''
+  cf.photos = []
+  cdlg.value = true
+}
+
+async function submitConclusion() {
+  savingConclusion.value = true
+  try {
+    detail.value = await api.post(`/api/events/${cEvent.value.id}/conclusion`, { text: cf.text, photos: cf.photos })
+    cdlg.value = false
+    ElMessage.success('已回填实验结论')
+    emit('updated', detail.value)
+  } finally {
+    savingConclusion.value = false
+  }
+}
+
+async function unbindLine() {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `确认撤销未签收领用行 ${detail.value.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
+      '撤销绑定',
+      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
+    )
+    reason = res.value || ''
+  } catch { return }
+  await unbindErpLine(detail.value.id, reason)
+  ElMessage.success(`已撤销 ${detail.value.code} 的开单绑定`)
+  open.value = false
+  emit('updated', null)
+}
+
+async function unlockLine() {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `确认解锁领用行 ${detail.value.code}？解锁前系统会校验结存已恢复在正常范围内。`,
+      '管理员解锁',
+      {
+        confirmButtonText: '确认解锁',
+        inputPlaceholder: '必填：解锁原因',
+        inputValidator: v => (v || '').trim() ? true : '请填写解锁原因'
+      }
+    )
+    reason = res.value
+  } catch { return }
+  detail.value = await api.post(`/api/lines/${detail.value.id}/unlock`, { reason })
+  ElMessage.success(`已解锁 ${detail.value.code}`)
+  emit('updated', detail.value)
+}
+</script>
+
+<style scoped>
+.ld-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.ld-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+}
+.ld-head-main { min-width: 0; flex: 1; }
+.ld-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ld-name { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink); line-height: 1.3; }
+.ld-code-row {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--ink);
+  min-width: 0;
+}
+.ld-spec { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { color: var(--ink3); margin: 0 2px; }
+.ld-head-ops { display: flex; align-items: center; gap: 6px; flex: none; }
+
+.ld-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ld-sec {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.ld-sec-plain {
+  padding: 0;
+}
+.ld-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.tr-ops { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+
+.bal-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.bal-val { font-size: 22px; color: var(--brand); line-height: 1.2; margin-top: 2px; }
+.bal-val small { font-size: 12.5px; font-weight: 500; color: var(--ink2); }
+.bal-amt { margin-left: 8px; font-size: 12px; }
+.bal-due { text-align: right; }
+.due-line { margin-top: 2px; font-size: 13.5px; font-weight: 600; color: var(--ink); display: inline-flex; align-items: center; gap: 6px; }
+.due-chip { font-size: 11px; padding: 1px 6px; border-radius: 9px; font-weight: 600; background: #f1f5f9; color: #475569; }
+.due-danger { color: #b91c1c; }
+.due-danger .due-chip { background: #fee2e2; color: #b91c1c; }
+.due-warning { color: #b45309; }
+.due-warning .due-chip { background: #fef3c7; color: #b45309; }
+
+.mini-metrics {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+.mm {
+  background: var(--surface-sub);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.mm span { font-size: 11px; color: var(--ink2); }
+.mm b { font-size: 13.5px; color: var(--ink); }
+.mm.warn b { color: var(--warn); }
+.mm.ok b { color: var(--ok); }
+.mm.bad b { color: var(--bad); }
+
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 14px;
+}
+.kv-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.kv-k { font-size: 11.5px; color: var(--ink2); }
+.kv-v { font-size: 13px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sec-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.sec-title { font-size: 13.5px; font-weight: 700; color: var(--ink); display: inline-flex; align-items: center; gap: 6px; }
+.ev-list { display: flex; flex-direction: column; gap: 7px; }
+.ev-row {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--surface-sub);
+  border: 1px solid var(--line-soft);
+}
+.ev-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.ev-top .grow { flex: 1; }
+.ev-time { font-size: 11.5px; }
+.ev-sub { margin-top: 4px; font-size: 12px; color: var(--ink2); line-height: 1.45; }
+</style>
+<style>
+.line-drawer .el-drawer__body {
+  padding: 0 !important;
+}
+</style>
