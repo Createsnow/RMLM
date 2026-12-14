@@ -20,9 +20,9 @@
               <div v-if="!project && projectEmpty" class="empty-tip">
                 当前项目档案暂无未结项项目，
                 <template v-if="hasPerm('master:edit')">
-                  请先前往 <el-link type="primary" :underline="false" @click="router.push('/master')">基础资料 → 项目</el-link> 新增或导入。
+                  请先前往 <el-link type="primary" :underline="false" @click="router.push('/master')">主档资料 → 项目</el-link> 新增或导入。
                 </template>
-                <template v-else>请联系领料专员或管理员在「基础资料 → 项目」维护。</template>
+                <template v-else>请联系领料专员或管理员在「主档资料 → 项目」维护。</template>
               </div>
             </el-form-item>
           </el-col>
@@ -58,7 +58,7 @@
         </el-row>
         <el-alert v-if="f.long_cycle" type="info" :closable="false" style="margin-bottom: 12px"
                   title="长周期：审核时一并确认；不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。" />
-        <el-form-item label="物料（扫码或从基础资料选择）" prop="items" required>
+        <el-form-item label="物料（扫码或从主档资料选择）" prop="items" required>
           <div v-for="(it, i) in f.items" :key="it._key" class="item">
             <RemoteSelect v-model="it.material_id" kind="material" :initial-option="it.m" style="flex: 2" @picked="m => (it.m = m)" />
             <el-input-number v-model="it.qty" :min="0" :precision="3" style="width: 150px" />

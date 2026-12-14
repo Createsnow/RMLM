@@ -2,7 +2,7 @@
   <div>
     <div class="page-head">
       <div class="head-title">
-        <h2>对账与关账</h2>
+        <h2>对账关账</h2>
         <span class="sub">锚点 = 单据号 + 行号 + 数量；差额归零、无待复核冲销且当月已审核单据全部确认过账后方可关账（每月 3 日前完成上月关账）</span>
       </div>
       <div class="head-actions">

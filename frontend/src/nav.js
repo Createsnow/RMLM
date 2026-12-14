@@ -64,7 +64,7 @@ export function quickEntries(mods = visibleModules()) {
 export const FLOW = [
   { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
   { name: '审核把关', who: '直属上级 / 审核员', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
-  { name: '出库开单', who: '领料专员', hint: '接单开单、绑定或退单打回', paths: ['/issue'], mine: perms('issue:view') },
+  { name: '出库配单', who: '领料专员', hint: '接单配单、绑定或退单打回', paths: ['/issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
   { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单核销', paths: ['/dispose', '/ledger'], mine: () => true },

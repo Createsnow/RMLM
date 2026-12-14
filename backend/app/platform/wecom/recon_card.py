@@ -62,7 +62,7 @@ WEEKDAY_OPTIONS = [
 ]
 
 LINK_PRESETS = [
-    {"value": "/recon", "label": "对账与关账页（/recon）"},
+    {"value": "/recon", "label": "对账关账页（/recon）"},
     {"value": "/recon?tab=diffs", "label": "对账差异页签（/recon?tab=diffs）"},
     {"value": "/m/todos", "label": "手机端我的待办（/m/todos）"},
 ]
@@ -966,7 +966,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         uniq_diff_ids = {d.id for d in c_list} | {d.id for d in r_list}
         if not uniq_diff_ids and not e_list:
             title = _prefixed_title(prefix, f"对账正常（{now:%m-%d %H:%M} 无未平差异）")
-            desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无符合条件的未平对账差异。\n点击进入对账与关账页查看详情。"
+            desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无符合条件的未平对账差异。\n点击进入对账关账页查看详情。"
             diff_count = 0
         else:
             count_for_title = len(uniq_diff_ids) if uniq_diff_ids else len(e_list)
@@ -1210,7 +1210,7 @@ async def run_scheduled_jobs(
 
 
 async def status(db: AsyncSession) -> dict:
-    """前端「对账与关账」状态条与配置弹窗所需的完整配置、元数据与运行状态。"""
+    """前端「对账关账」状态条与配置弹窗所需的完整配置、元数据与运行状态。"""
     cfg = await get_config(db)
     row = await db.get(SysSetting, CONFIG_KEY)
     jr = await get_job(db, DIGEST_JOB)

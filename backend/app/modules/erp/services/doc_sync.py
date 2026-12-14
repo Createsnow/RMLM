@@ -6,7 +6,7 @@
 - 金蝶里删掉的行，镜像里数量置 0（保留历史引用），由对账发现差额；
 - 已关账月份的单据在金蝶里被改，不改镜像，派待办给领料专员和管理员；
 - 增量：按金蝶"修改日期"，水位记在 sys_setting（job:k3_docs），下次从水位往前回退 10 分钟再拉，避免漏单；
-- 自动同步的开关与间隔在网页「ERP 单据 → 自动同步设置」修改（管理员），存 sys_setting；
+- 自动同步的开关与间隔在网页「金蝶单据 → 自动同步设置」修改（管理员），存 sys_setting；
 - 首次同步（还没有水位）和手动全量同步不拉全部历史，只拉起始日期之后修改过的单据：
   K3_SYNC_START_DATE 固定日期优先，不填为今天往前 K3_SYNC_START_MONTHS 个月（默认 3 个月）；
 - 研发领料 = 其他出库单中单据类型为"研发测试其他出库单""客供领料其他出库单"的（K3_LL_BILL_TYPES），在 k3cloud.K3CloudReader.fetch_docs；
@@ -39,7 +39,7 @@ log = logging.getLogger("rmlm.sync")
 JOB = "k3_docs"
 OVERLAP = timedelta(minutes=10)
 
-# 自动同步：开关与间隔在网页「ERP 单据 → 自动同步设置」里改，存 sys_setting。
+# 自动同步：开关与间隔在网页「金蝶单据 → 自动同步设置」里改，存 sys_setting。
 # 调度器每 15 分钟巡检一次，所以间隔只能是 15 分钟的整数倍；默认开启、每 15 分钟（与原来一致）。
 AUTO_KEY = "k3_doc_auto"
 INTERVAL_KEY = "k3_doc_interval"
@@ -148,7 +148,7 @@ def _filter_summary(jr: JobState | None) -> dict:
                     "field": "FDocumentStatus",
                     "label": "单据状态",
                     "value": "ALL",
-                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与对账并在「对账与关账」确认过账）",
+                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与对账并在「对账关账」确认过账）",
                 },
                 {
                     "field": "FStockOrgId.FNumber",

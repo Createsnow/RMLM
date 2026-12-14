@@ -105,9 +105,9 @@ OPS_ALERT_KINDS: tuple[str, ...] = tuple(x["code"] for x in OPS_ALERT_META)
 OPS_ALERT_LABELS: dict[str, str] = {x["code"]: x["name"] for x in OPS_ALERT_META}
 
 ERP_LINK_PRESETS = [
-    {"value": "/erp", "label": "ERP 单据页（/erp）"},
-    {"value": "/issue", "label": "出库开单页（/issue）"},
-    {"value": "/recon", "label": "对账与关账页（/recon）"},
+    {"value": "/erp", "label": "金蝶单据页（/erp）"},
+    {"value": "/issue", "label": "出库配单页（/issue）"},
+    {"value": "/recon", "label": "对账关账页（/recon）"},
     {"value": "/m/todos", "label": "手机端我的待办（/m/todos）"},
 ]
 LEDGER_LINK_PRESETS = [
@@ -1361,7 +1361,7 @@ def _effective_mode_of(channel: str, code: str, pol: dict, rcfg: dict) -> str:
 
 
 async def full_status(db: AsyncSession) -> dict:
-    """前端「系统管理 → 消息卡」总控台所需的全量配置、实时统计与事件映射总表。"""
+    """前端「系统管理 → 消息推送」总控台所需的全量配置、实时统计与事件映射总表。"""
     pol = await get_policy(db)
     recon_st = await recon_card.status(db)
     rcfg = recon_st["config"]

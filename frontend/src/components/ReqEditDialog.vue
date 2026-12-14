@@ -96,7 +96,7 @@
         title="长周期：直属上级审核时一并确认；不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。"
       />
 
-      <el-form-item label="物料（扫码或从基础资料选择）" prop="items" required>
+      <el-form-item label="物料（扫码或从主档资料选择）" prop="items" required>
         <div v-for="(it, i) in f.items" :key="it._key" class="item">
           <RemoteSelect
             v-model="it.material_id"

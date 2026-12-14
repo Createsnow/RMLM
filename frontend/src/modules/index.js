@@ -30,8 +30,8 @@ export const MODULE_SPECS = [
     key: 'wh', backendModule: 'erp', titleKey: 'mod.wh.title', descKey: 'mod.wh.desc', icon: 'Box',
     items: [
       { path: '/issue', nameKey: 'menu.issue.name', descKey: 'menu.issue.desc', icon: 'Sell', show: perms('issue:view'), kinds: ['ISSUE', 'ERP_UNBOUND', 'TRANSFER_ASSIGN'], quick: true },
-      { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true },
-      { path: '/dispose', nameKey: 'menu.dispose.name', descKey: 'menu.dispose.desc', icon: 'Van', show: perms('disposal:view'), kinds: ['RETURN_DOC'], quick: true }
+      { path: '/dispose', nameKey: 'menu.dispose.name', descKey: 'menu.dispose.desc', icon: 'Van', show: perms('disposal:view'), kinds: ['RETURN_DOC'], quick: true },
+      { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true }
     ]
   },
   {
@@ -52,8 +52,8 @@ export const MODULE_SPECS = [
   {
     key: 'sys', backendModule: 'org', titleKey: 'mod.sys.title', descKey: 'mod.sys.desc', icon: 'Setting',
     items: [
-      { path: '/users', nameKey: 'menu.users.name', descKey: 'menu.users.desc', icon: 'UserFilled', show: perms('sys:users'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
       { path: '/recon-push', nameKey: 'menu.reconPush.name', descKey: 'menu.reconPush.desc', icon: 'Message', show: perms('sys:sync_settings') },
+      { path: '/users', nameKey: 'menu.users.name', descKey: 'menu.users.desc', icon: 'UserFilled', show: perms('sys:users'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
       { path: '/audit', nameKey: 'menu.audit.name', descKey: 'menu.audit.desc', icon: 'List', show: perms('sys:audit') }
     ]
   }

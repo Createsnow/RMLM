@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-head">
-      <h2>消息卡</h2>
+      <h2>消息推送</h2>
       <span class="sub">统一管理企业微信消息卡与待办推送策略：按通道分别控制开关、定时汇总、发送时段与防刷屏（不影响站内待办流转）</span>
       <span class="grow" />
       <el-button
@@ -833,7 +833,7 @@ const intervalOptions = computed(() => bundle.value?.options?.intervals || [15, 
 const diffKindOptions = computed(() => reconStatus.value?.options?.diff_kinds || [])
 const roleOptions = computed(() => reconStatus.value?.options?.roles || [])
 const reconLinkPresets = computed(() => reconStatus.value?.options?.link_presets || [
-  { value: '/recon', label: '对账与关账页（/recon）' },
+  { value: '/recon', label: '对账关账页（/recon）' },
   { value: '/recon?tab=diffs', label: '对账差异页签（/recon?tab=diffs）' },
   { value: '/m/todos', label: '手机端我的待办（/m/todos）' }
 ])

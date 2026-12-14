@@ -130,19 +130,19 @@
     "vi-VN": "Nghiệp vụ Kho"
   },
   "mod.wh.desc": {
-    "zh-CN": "开单、ERP 单据、退库与报废",
-    "en-US": "Issuing, ERP docs, returns, and scrap",
-    "vi-VN": "Xuất kho, chứng từ ERP, trả kho và phế phẩm"
+    "zh-CN": "出库配单、退废核销与金蝶单据",
+    "en-US": "Issue matching, return/scrap write-off, and Kingdee docs",
+    "vi-VN": "Ghép đơn xuất kho, đối trừ trả/phế và chứng từ Kingdee"
   },
   "mod.fin.title": {
-    "zh-CN": "对账与报表",
+    "zh-CN": "对账报表",
     "en-US": "Recon & Reports",
     "vi-VN": "Đối soát & Báo cáo"
   },
   "mod.fin.desc": {
-    "zh-CN": "对账、冲销、关账与报表",
-    "en-US": "Reconciliation, reversals, closing, and reports",
-    "vi-VN": "Đối soát, hủy bút toán, khóa sổ và báo cáo"
+    "zh-CN": "对账关账与统计报表",
+    "en-US": "Reconciliation, closing, and reports",
+    "vi-VN": "Đối soát, khóa sổ và báo cáo"
   },
   "mod.base.title": {
     "zh-CN": "基础数据",
@@ -150,7 +150,7 @@
     "vi-VN": "Dữ liệu Cơ sở"
   },
   "mod.base.desc": {
-    "zh-CN": "资料、字典与历史台账",
+    "zh-CN": "主档资料、业务字典与历史台账",
     "en-US": "Master records, dictionaries, and baseline",
     "vi-VN": "Danh mục gốc, từ điển và dữ liệu lịch sử"
   },
@@ -160,9 +160,9 @@
     "vi-VN": "Quản trị Hệ thống"
   },
   "mod.sys.desc": {
-    "zh-CN": "账号、推送与操作留痕",
-    "en-US": "Accounts, notifications, and audit log",
-    "vi-VN": "Tài khoản, thông báo và nhật ký kiểm toán"
+    "zh-CN": "消息推送、账号权限与审计日志",
+    "en-US": "Notifications, accounts, and audit log",
+    "vi-VN": "Thông báo, tài khoản và nhật ký kiểm toán"
   },
   "menu.home.name": {
     "zh-CN": "首页",
@@ -235,7 +235,7 @@
     "vi-VN": "Tồn vật tư nhóm, khóa và mở khóa"
   },
   "menu.issue.name": {
-    "zh-CN": "出库开单",
+    "zh-CN": "出库配单",
     "en-US": "Issue & Bind",
     "vi-VN": "Xuất kho & Gắn đơn"
   },
@@ -245,34 +245,34 @@
     "vi-VN": "Nhận đơn, gắn phiếu, trả lại và hủy gắn"
   },
   "menu.erp.name": {
-    "zh-CN": "ERP 单据",
-    "en-US": "ERP Docs",
-    "vi-VN": "Chứng từ ERP"
+    "zh-CN": "金蝶单据",
+    "en-US": "Kingdee Docs",
+    "vi-VN": "Chứng từ Kingdee"
   },
   "menu.erp.desc": {
-    "zh-CN": "开单 / 退单 / 调整单数据镜像与同步",
-    "en-US": "Issue, return, and adjustment doc mirrors",
-    "vi-VN": "Đồng bộ chứng từ xuất, trả và điều chỉnh"
+    "zh-CN": "金蝶单据只读镜像：开单、退单与调整单",
+    "en-US": "Kingdee read-only mirror: issue, return, and adjustment docs",
+    "vi-VN": "Bản sao chỉ đọc Kingdee: xuất kho, trả kho và điều chỉnh"
   },
   "menu.dispose.name": {
-    "zh-CN": "退库与报废",
+    "zh-CN": "退废核销",
     "en-US": "Returns & Scrap",
     "vi-VN": "Trả kho & Báo phế"
   },
   "menu.dispose.desc": {
     "zh-CN": "退料分摊、报废核销与实物收货确认",
-    "en-US": "Return allocation, scrap batches, and receipt confirm",
-    "vi-VN": "Phân bổ trả kho, báo phế và xác nhận nhận hàng"
+    "en-US": "Return allocation, scrap batches, and receipt confirmation",
+    "vi-VN": "Phân bổ trả kho, lô báo phế và xác nhận nhận hàng"
   },
   "menu.recon.name": {
-    "zh-CN": "对账与关账",
-    "en-US": "Reconciliation",
+    "zh-CN": "对账关账",
+    "en-US": "Recon & Closing",
     "vi-VN": "Đối soát & Khóa sổ"
   },
   "menu.recon.desc": {
-    "zh-CN": "对账差异、冲销、调整单复核与关账",
-    "en-US": "Discrepancies, reversals, TZ review, and closing",
-    "vi-VN": "Chênh lệch, hủy bút toán, duyệt điều chỉnh và khóa sổ"
+    "zh-CN": "对账差异、冲销、调整单复核、过账与关账",
+    "en-US": "Discrepancies, reversals, adjustments, posting, and closing",
+    "vi-VN": "Chênh lệch, hủy bút toán, duyệt điều chỉnh, ghi sổ và khóa sổ"
   },
   "menu.reports.name": {
     "zh-CN": "统计报表",
@@ -285,9 +285,9 @@
     "vi-VN": "Quá hạn, dự án, hao hụt và chỉ số KPI"
   },
   "menu.master.name": {
-    "zh-CN": "基础资料",
-    "en-US": "Master Data",
-    "vi-VN": "Dữ liệu Gốc"
+    "zh-CN": "主档资料",
+    "en-US": "Master Records",
+    "vi-VN": "Danh mục Gốc"
   },
   "menu.master.desc": {
     "zh-CN": "项目、物料、库位与箱",
@@ -295,9 +295,9 @@
     "vi-VN": "Dự án, vật tư, vị trí kho và thùng phế"
   },
   "menu.dicts.name": {
-    "zh-CN": "数据字典",
+    "zh-CN": "业务字典",
     "en-US": "Dictionaries",
-    "vi-VN": "Từ điển Dữ liệu"
+    "vi-VN": "Từ điển Nghiệp vụ"
   },
   "menu.dicts.desc": {
     "zh-CN": "原因、去向等可选项",
@@ -315,9 +315,9 @@
     "vi-VN": "Nhập sổ cũ và đối chiếu tổng lượng"
   },
   "menu.users.name": {
-    "zh-CN": "用户管理",
-    "en-US": "Users",
-    "vi-VN": "Quản lý Người dùng"
+    "zh-CN": "账号权限",
+    "en-US": "Accounts & Roles",
+    "vi-VN": "Tài khoản & Phân quyền"
   },
   "menu.users.desc": {
     "zh-CN": "账号、岗位分配与直属上级",
@@ -325,14 +325,14 @@
     "vi-VN": "Tài khoản, vai trò và cấp trên trực tiếp"
   },
   "menu.reconPush.name": {
-    "zh-CN": "消息卡",
-    "en-US": "WeCom Cards",
-    "vi-VN": "Thẻ Thông báo"
+    "zh-CN": "消息推送",
+    "en-US": "Notifications",
+    "vi-VN": "Đẩy Thông báo"
   },
   "menu.reconPush.desc": {
-    "zh-CN": "对账差异企微推送开关与时间",
-    "en-US": "WeCom push switches and schedule",
-    "vi-VN": "Cấu hình bật/tắt và lịch gửi WeCom"
+    "zh-CN": "企微消息与待办推送策略",
+    "en-US": "WeCom notification and todo push policy",
+    "vi-VN": "Chính sách gửi thông báo và việc cần làm WeCom"
   },
   "menu.audit.name": {
     "zh-CN": "审计日志",

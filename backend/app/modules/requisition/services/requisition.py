@@ -116,7 +116,7 @@ async def _validate_fields(db: AsyncSession, user: User, data: dict):
     for it in items:
         m = await db.get(Material, int(it.get("material_id") or 0))
         if not m:
-            raise BizError("物料只能扫码或从基础资料选择")
+            raise BizError("物料只能扫码或从主档资料选择")
         if not m.active:
             raise BizError(f"物料 {m.code} 已在金蝶禁用，不能再申请")
         if it.get("qty") is None:

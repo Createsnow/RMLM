@@ -251,7 +251,7 @@ class FetchDocIn(BaseModel):
 async def erp_doc_fetch(body: FetchDocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "erp:manage")
     if not settings.k3_enabled:
-        raise BizError("未配置金蝶接口，请在「ERP 单据」手工录入或导入")
+        raise BizError("未配置金蝶接口，请在「金蝶单据」手工录入或导入")
     try:
         doc = await doc_sync.fetch_one(db, body.no, body.doc_type)
     except K3Error as e:

@@ -2,7 +2,7 @@
   <div>
     <div class="page-head">
       <div class="head-title">
-        <h2>退库与报废</h2>
+        <h2>退废核销</h2>
         <span class="sub">退料多对多分摊核销、整件报废按箱批次核销，以及退料 / 报废单据实物收货确认（残料直接按损耗清零）</span>
       </div>
     </div>

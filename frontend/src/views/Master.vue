@@ -2,7 +2,7 @@
   <div>
     <div class="page-head">
       <div class="head-title">
-        <h2>基础资料</h2>
+        <h2>主档资料</h2>
         <span class="sub">维护研发项目档案、金蝶只读物料主数据，以及仓库库位、产线工位与报废箱编码</span>
       </div>
       <div class="head-actions">
@@ -72,7 +72,7 @@
         :key="tab"
         :data="rows"
         row-key="id"
-        empty-text="暂无基础资料记录"
+        empty-text="暂无主档资料记录"
         @row-click="onRowClick"
         @selection-change="onSelectionChange"
       >

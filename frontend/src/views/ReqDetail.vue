@@ -36,7 +36,7 @@
           type="primary"
           size="small"
           @click="router.push(`/issue?req=${r.id}`)"
-        >前往出库开单</el-button>
+        >前往出库配单</el-button>
         <el-button v-if="r.can_claim_issue" type="primary" plain size="small" @click="doClaimIssue">接单开单</el-button>
         <el-button v-if="r.can_release_issue" type="warning" plain size="small" @click="doReleaseIssue">释放接单</el-button>
         <el-button v-if="r.can_return_req" type="danger" plain size="small" @click="doReturnReq">退单打回</el-button>
@@ -54,7 +54,7 @@
           :description="r.decided_by ? `${r.decided_by} · ${decisionResult.label}` : (r.status === 'CANCELLED' ? '已撤回' : `待 ${r.approver} 审核`)"
         />
         <el-step
-          title="出库开单"
+          title="出库配单"
           :description="r.status === 'RETURNED' ? `已退单（${r.returned_by || '专员'}）` : r.has_lines ? `已开齐 ${r.issued_item_count}/${r.total_item_count} 项` : (r.status === 'APPROVED' ? (r.issue_claimed_by ? `${r.issue_claimed_by} 处理中` : '待专员开单') : '等待审核')"
         />
         <el-step

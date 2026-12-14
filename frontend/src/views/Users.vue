@@ -2,7 +2,7 @@
   <div>
     <div class="page-head">
       <div class="head-title">
-        <h2>用户管理</h2>
+        <h2>账号权限</h2>
         <span class="sub">按岗定责：创建账号时勾选岗位角色，支持一人多岗；直属上级由汇报关系自动具备下属审核权限</span>
       </div>
       <div class="head-actions">

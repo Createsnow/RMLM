@@ -3,7 +3,7 @@
     <!-- 极简顶栏 -->
     <header class="page-head">
       <div class="head-left">
-        <h2>出库开单</h2>
+        <h2>出库配单</h2>
         <el-tooltip
           placement="bottom-start"
           content="须先接单锁定后再绑定 ERP 领料单；支持多单分批绑定补齐与错绑撤绑；金蝶备注写申请号可自动匹配"
@@ -22,7 +22,7 @@
           </el-button>
         </el-tooltip>
         <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp?tab=issue')">
-          <el-icon><Document /></el-icon>ERP 数据
+          <el-icon><Document /></el-icon>金蝶单据
         </el-button>
         <el-tooltip content="刷新数据" placement="bottom">
           <el-button size="small" :loading="loading" @click="load">
