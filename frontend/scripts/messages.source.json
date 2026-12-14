@@ -250,9 +250,9 @@
     "vi-VN": "Chứng từ Kingdee"
   },
   "menu.erp.desc": {
-    "zh-CN": "金蝶单据只读镜像：开单、退单与调整单",
-    "en-US": "Kingdee read-only mirror: issue, return, and adjustment docs",
-    "vi-VN": "Bản sao chỉ đọc Kingdee: xuất kho, trả kho và điều chỉnh"
+    "zh-CN": "金蝶单据只读镜像：领用单据与退废单据",
+    "en-US": "Kingdee read-only mirror: issue and return/scrap docs",
+    "vi-VN": "Bản sao chỉ đọc Kingdee: chứng từ lĩnh và trả/phế"
   },
   "menu.dispose.name": {
     "zh-CN": "退废核销",

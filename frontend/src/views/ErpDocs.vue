@@ -4,7 +4,7 @@
       <div class="head-title">
         <h2>金蝶单据</h2>
         <span class="sub">
-          金蝶只读单据镜像中心：按开单、退单、调整单分类查看与同步；开单绑定、退废实物收货、调整单复核与单据过账请在对应业务模块处理
+          金蝶只读单据镜像中心：按领用单据、退废单据分类查看与同步；配单绑定、退废实物收货与单据过账请在对应业务模块处理
         </span>
       </div>
       <div v-if="hasPerm('erp:manage')" class="head-actions">
@@ -22,7 +22,7 @@
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-button v-if="activeTab === 'return' && sync.configured" @click="openFetchDlg">
+        <el-button v-if="activeTab === 'dispose' && sync.configured" @click="openFetchDlg">
           <el-icon><Download /></el-icon>按单号取单
         </el-button>
         <el-upload :show-file-list="false" :http-request="doImport" accept=".xlsx">
@@ -37,7 +37,7 @@
           <div style="font-size: 12.5px; line-height: 1.6">
             <div style="font-weight: 600; margin-bottom: 6px">Excel 应急导入列顺序</div>
             <div class="muted">
-              单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号
+              单据号 | 类型(LL/AB/TL/BF) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号
             </div>
             <div class="muted" style="margin-top: 6px">
               每行一条明细，同单据号自动合并；导入后默认未过账，由对账专员在「对账关账」确认过账。
@@ -50,26 +50,21 @@
       </div>
     </div>
 
-    <!-- 3 页签：开单数据 / 退单数据 / 调整单 -->
+    <!-- 2 页签：领用单据 / 退废单据 -->
     <el-tabs v-model="activeTab" class="page-tabs" @tab-change="onTabChange">
       <el-tab-pane name="issue">
         <template #label>
-          <span class="tab-lbl">开单数据 <span class="tab-cnt">{{ summary.issue }}</span></span>
+          <span class="tab-lbl">领用单据 <span class="tab-cnt">{{ summary.issue }}</span></span>
         </template>
       </el-tab-pane>
-      <el-tab-pane name="return">
+      <el-tab-pane name="dispose">
         <template #label>
-          <span class="tab-lbl">退单数据 <span class="tab-cnt">{{ summary.return }}</span></span>
-        </template>
-      </el-tab-pane>
-      <el-tab-pane name="adjust">
-        <template #label>
-          <span class="tab-lbl">调整单 <span class="tab-cnt">{{ summary.adjust }}</span></span>
+          <span class="tab-lbl">退废单据 <span class="tab-cnt">{{ summary.return }}</span></span>
         </template>
       </el-tab-pane>
     </el-tabs>
 
-    <!-- 金蝶自动同步状态栏（仅开单数据页签展示） -->
+    <!-- 金蝶自动同步状态栏（仅领用单据页签展示） -->
     <div v-if="activeTab === 'issue' && sync.configured && hasPerm('erp:manage')" class="sync-bar">
       <span class="sync-label">金蝶自动同步</span>
       <el-tag v-if="!sync.scheduler" type="danger" size="small">定时任务未启动（RMLM_SCHEDULER=0）</el-tag>
@@ -82,29 +77,34 @@
       <el-button v-if="hasPerm('sys:sync_settings')" size="small" @click="openAuto">自动同步设置</el-button>
     </div>
 
-    <!-- 独立筛选工具栏 -->
+    <!-- 各页签独立筛选栏 -->
     <div class="filter-bar">
-      <el-radio-group v-if="tabSubTypes.length > 1" v-model="subType" size="small" @change="load">
-        <el-radio-button value="">{{ allTypeLabel }}</el-radio-button>
-        <el-radio-button v-for="t in tabSubTypes" :key="t.code" :value="t.code">{{ t.label }}</el-radio-button>
-      </el-radio-group>
-      <el-select v-model="erpStatus" clearable placeholder="金蝶状态" size="small" style="width: 120px" @change="load">
-        <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
-      </el-select>
       <el-select
-        v-if="activeTab === 'adjust'"
-        v-model="finApproved"
-        clearable
-        placeholder="复核状态"
+        :key="activeTab"
+        v-model="filters[activeTab].subType"
+        :clearable="!!filters[activeTab].subType"
+        value-on-clear=""
+        :placeholder="allTypeLabel"
         size="small"
-        style="width: 115px"
+        style="width: 145px"
         @change="load"
       >
-        <el-option value="0" label="待复核" />
-        <el-option value="1" label="复核已审" />
+        <el-option value="" :label="allTypeLabel" />
+        <el-option v-for="t in tabSubTypes" :key="t.code" :value="t.code" :label="t.label" />
+      </el-select>
+      <el-select
+        v-model="filters[activeTab].erpStatus"
+        clearable
+        value-on-clear=""
+        placeholder="金蝶状态"
+        size="small"
+        style="width: 120px"
+        @change="load"
+      >
+        <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
       </el-select>
       <el-input
-        v-model="q"
+        v-model="filters[activeTab].q"
         placeholder="搜索单据号 / 备注"
         clearable
         size="small"
@@ -123,7 +123,7 @@
 
     <!-- 纯单据镜像数据表 -->
     <div class="table-card" v-loading="loading">
-      <el-table :data="rows" row-key="id" empty-text="当前页签暂无 ERP 单据">
+      <el-table :data="rows" row-key="id" empty-text="当前页签暂无金蝶单据">
         <el-table-column type="expand">
           <template #default="{ row }">
             <div class="expand-wrap">
@@ -133,9 +133,6 @@
               </div>
               <el-table :data="row.lines" size="small" border>
                 <el-table-column prop="line_no" label="行号" width="62" align="center" />
-                <el-table-column v-if="row.doc_type === 'TZ'" prop="ref_line_no" label="原单行" width="76" align="center">
-                  <template #default="{ row: l }">{{ l.ref_line_no ?? '—' }}</template>
-                </el-table-column>
                 <el-table-column label="物料编码" width="150">
                   <template #default="{ row: l }"><span class="mono">{{ l.material_code }}</span></template>
                 </el-table-column>
@@ -167,7 +164,7 @@
           <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab !== 'adjust'" label="单据类型" width="110">
+        <el-table-column label="单据类型" width="110">
           <template #default="{ row }">
             <el-tag size="small" effect="plain" :type="docTypeTag(row.doc_type)">
               {{ DOC_TYPES[row.doc_type] || row.doc_type }}
@@ -175,12 +172,8 @@
           </template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab !== 'adjust'" label="金蝶单据类型" min-width="145" show-overflow-tooltip>
+        <el-table-column label="金蝶单据类型" min-width="145" show-overflow-tooltip>
           <template #default="{ row }">{{ row.erp_bill_type || '—' }}</template>
-        </el-table-column>
-
-        <el-table-column v-if="activeTab === 'adjust'" label="被调整原单" width="175">
-          <template #default="{ row }"><span class="mono">{{ row.ref_doc_no || '—' }}</span></template>
         </el-table-column>
 
         <el-table-column prop="doc_date" label="单据日期" width="110" />
@@ -201,21 +194,14 @@
           </template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab === 'return'" label="实物收货" width="100">
+        <el-table-column v-if="activeTab === 'dispose'" label="实物收货" width="100">
           <template #default="{ row }">
             <el-tag v-if="row.received" type="success" size="small" effect="plain">已收货</el-tag>
             <span v-else class="muted">待确认</span>
           </template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab === 'adjust'" label="复核状态" width="105">
-          <template #default="{ row }">
-            <el-tag v-if="row.finance_approved" type="success" size="small" effect="plain">复核已审</el-tag>
-            <el-tag v-else type="warning" size="small" effect="plain">待复核</el-tag>
-          </template>
-        </el-table-column>
-
-        <el-table-column v-if="activeTab !== 'adjust'" label="过账状态" width="95">
+        <el-table-column label="过账状态" width="95">
           <template #default="{ row }">
             <el-tag v-if="row.posted" type="success" size="small" effect="plain">已过账</el-tag>
             <span v-else class="muted">未过账</span>
@@ -266,12 +252,12 @@
       <el-form label-width="92px">
         <el-row :gutter="12">
           <el-col :span="12">
-            <el-form-item label="单据号" required><el-input v-model="f.no" placeholder="如 QTCK / QTRK / TZ" /></el-form-item>
+            <el-form-item label="单据号" required><el-input v-model="f.no" placeholder="如 QTCK / QTRK / JMDD" /></el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="单据类型" required>
               <el-select v-model="f.doc_type" style="width: 100%">
-                <el-option v-for="(n, k) in DOC_TYPES" :key="k" :value="k" :label="`${k} ${n}`" />
+                <el-option v-for="(n, k) in MANUAL_DOC_TYPES" :key="k" :value="k" :label="`${k} ${n}`" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -289,12 +275,10 @@
           </el-col>
           <el-col :span="24">
             <el-form-item label="备注">
-              <el-input v-model="f.remark" placeholder="领料单请填中台申请号，如 REQ-20261102-0001" />
-            </el-form-item>
-          </el-col>
-          <el-col v-if="f.doc_type === 'TZ'" :span="24">
-            <el-form-item label="被调整原单" required>
-              <el-input v-model="f.ref_doc_no" placeholder="填写需要调整的原 ERP 单据号" />
+              <el-input
+                v-model="f.remark"
+                :placeholder="f.doc_type === 'LL' || f.doc_type === 'AB' ? '领料单请填中台申请号，如 REQ-20261102-0001' : '选填单据备注'"
+              />
             </el-form-item>
           </el-col>
         </el-row>
@@ -313,9 +297,6 @@
           </el-table-column>
           <el-table-column label="项目号" width="120">
             <template #default="{ row }"><el-input v-model="row.project_code" size="small" /></template>
-          </el-table-column>
-          <el-table-column v-if="f.doc_type === 'TZ'" label="原单行" width="80">
-            <template #default="{ row }"><el-input v-model="row.ref_line_no" size="small" /></template>
           </el-table-column>
           <el-table-column width="54" align="center">
             <template #default="{ $index }">
@@ -384,52 +365,58 @@ import { DOC_TYPES, today } from '../utils'
 import { useRefresh } from '../useRefresh'
 
 const route = useRoute()
-const VALID_TABS = ['issue', 'return', 'adjust']
 const ERP_STATUS_NAMES = { Z: '暂存', A: '创建', B: '审核中', C: '已审核', D: '重新审核' }
 const SOURCE_NAMES = { API: '金蝶同步', IMPORT: 'Excel导入', MANUAL: '手工录入' }
+const MANUAL_DOC_TYPES = {
+  LL: DOC_TYPES.LL,
+  AB: DOC_TYPES.AB,
+  TL: DOC_TYPES.TL,
+  BF: DOC_TYPES.BF
+}
 
 const TAB_CONFIG = {
   issue: {
     docTypes: 'LL,AB',
     defaultDocType: 'LL',
-    allLabel: '全部开单',
+    allLabel: '全部领用单据',
     subTypes: [
       { code: 'LL', label: '领料出库单' },
       { code: 'AB', label: 'A 转 B 单' }
     ]
   },
-  return: {
+  dispose: {
     docTypes: 'TL,BF',
     defaultDocType: 'TL',
-    allLabel: '全部退单',
+    allLabel: '全部退废单据',
     subTypes: [
       { code: 'TL', label: '退料入库单' },
       { code: 'BF', label: '报废出库单' }
     ]
-  },
-  adjust: {
-    docTypes: 'TZ',
-    defaultDocType: 'TZ',
-    allLabel: '调整单',
-    subTypes: [{ code: 'TZ', label: '调整单' }]
   }
 }
 
-const activeTab = ref(VALID_TABS.includes(route.query.tab) ? route.query.tab : 'issue')
+function normalizeTab(raw) {
+  if (raw === 'dispose' || raw === 'return') return 'dispose'
+  return 'issue'
+}
+
+const activeTab = ref(normalizeTab(route.query.tab))
 watch(() => route.query.tab, v => {
-  if (VALID_TABS.includes(v) && v !== activeTab.value) {
-    activeTab.value = v
+  if (!v) return
+  const next = normalizeTab(v)
+  if (next !== activeTab.value) {
+    activeTab.value = next
     onTabChange()
   }
 })
 
-const summary = reactive({ issue: 0, return: 0, adjust: 0, total: 0 })
+const summary = reactive({ issue: 0, return: 0, total: 0 })
 const rows = ref([])
 const loading = ref(false)
-const subType = ref('')
-const erpStatus = ref('')
-const finApproved = ref('')
-const q = ref('')
+const filters = reactive({
+  issue: { subType: '', erpStatus: '', q: '' },
+  dispose: { subType: '', erpStatus: '', q: '' }
+})
 
 const dlg = ref(false)
 const saving = ref(false)
@@ -460,7 +447,7 @@ function docTypeTag(code) {
   if (code === 'AB') return 'info'
   if (code === 'TL') return 'success'
   if (code === 'BF') return 'danger'
-  return 'warning'
+  return 'info'
 }
 function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
 
@@ -474,12 +461,12 @@ async function load() {
   loading.value = true
   try {
     const cfg = TAB_CONFIG[activeTab.value]
+    const cur = filters[activeTab.value]
     const params = new URLSearchParams()
-    if (subType.value) params.set('doc_type', subType.value)
+    if (cur.subType) params.set('doc_type', cur.subType)
     else params.set('doc_types', cfg.docTypes)
-    if (erpStatus.value) params.set('erp_doc_status', erpStatus.value)
-    if (activeTab.value === 'adjust' && finApproved.value) params.set('finance_approved', finApproved.value)
-    if (q.value.trim()) params.set('q', q.value.trim())
+    if (cur.erpStatus) params.set('erp_doc_status', cur.erpStatus)
+    if (cur.q.trim()) params.set('q', cur.q.trim())
     rows.value = await api.get(`/api/erp/docs?${params.toString()}`)
   } finally {
     loading.value = false
@@ -491,8 +478,6 @@ async function loadAll() {
 }
 
 function onTabChange() {
-  subType.value = ''
-  finApproved.value = ''
   load()
 }
 
@@ -527,7 +512,7 @@ async function syncK3(full) {
 }
 
 function openFetchDlg() {
-  fetchForm.doc_type = subType.value === 'BF' ? 'BF' : 'TL'
+  fetchForm.doc_type = filters.dispose.subType === 'BF' ? 'BF' : 'TL'
   fetchForm.no = ''
   fetchDlg.value = true
 }
@@ -545,12 +530,11 @@ function openNew() {
   const cfg = TAB_CONFIG[activeTab.value]
   Object.assign(f, {
     no: '',
-    doc_type: subType.value || cfg.defaultDocType,
+    doc_type: filters[activeTab.value].subType || cfg.defaultDocType,
     doc_date: today(),
     erp_doc_status: 'C',
     erp_cancel_status: 'A',
     remark: '',
-    ref_doc_no: '',
     lines: [{ material_code: '', qty: '' }]
   })
   dlg.value = true
@@ -561,14 +545,12 @@ async function save() {
   try {
     const body = {
       ...f,
-      ref_doc_no: f.ref_doc_no || null,
       lines: f.lines.filter(l => l.material_code).map((l, i) => ({
         line_no: i + 1,
         material_code: l.material_code,
         qty: +l.qty,
         unit_price: l.unit_price ? +l.unit_price : null,
-        project_code: l.project_code || null,
-        ref_line_no: l.ref_line_no ? +l.ref_line_no : null
+        project_code: l.project_code || null
       }))
     }
     await api.post('/api/erp/docs', body)
