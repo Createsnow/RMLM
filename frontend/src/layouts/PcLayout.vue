@@ -165,7 +165,7 @@
         </div>
       </header>
 
-      <main class="main">
+      <main class="main" :class="{ 'main-fixed': route.meta.fixedLayout }">
         <!-- 页签缓存：切换页签不重新加载，页面内容保留；关闭或刷新页签时释放（见 pageOf） -->
         <router-view v-slot="{ Component, route: r }">
           <transition name="page" mode="out-in">
@@ -434,7 +434,7 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
 .card-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 
 /* ---------------- 右侧：单行白色顶栏 + 内容区 */
-.content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.content { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .topbar { flex: none; height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 14px 0 8px;
   background: #fff; border-bottom: 1px solid var(--line); }
 .fold { flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 6px; background: none; color: #52647a;
@@ -464,6 +464,7 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
 .lang-btn:hover { border-color: #b5cef2; color: var(--brand); background: #f5f9ff; }
 
 .main { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 24px; }
+.main.main-fixed { overflow: hidden; display: flex; flex-direction: column; padding: 14px 20px 14px; }
 
 @media (max-width: 1280px) {
   .top-lookup { width: 168px; }

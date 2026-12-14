@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="erp-docs-page">
     <div class="page-head">
       <div class="head-title">
         <h2>金蝶单据</h2>
@@ -86,7 +86,7 @@
         :placeholder="allTypeLabel"
         size="small"
         style="width: 145px"
-        @change="load"
+        @change="onFilterChange"
       >
         <el-option value="" :label="allTypeLabel" />
         <el-option v-for="t in tabSubTypes" :key="t.code" :value="t.code" :label="t.label" />
@@ -98,7 +98,7 @@
         placeholder="金蝶状态"
         size="small"
         style="width: 120px"
-        @change="load"
+        @change="onFilterChange"
       >
         <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
       </el-select>
@@ -110,7 +110,7 @@
         placeholder="源单归属"
         size="small"
         style="width: 120px"
-        @change="load"
+        @change="onFilterChange"
       >
         <el-option value="MANAGED" label="在管源单" />
         <el-option value="HISTORY" label="历史源单" />
@@ -122,8 +122,8 @@
         clearable
         size="small"
         style="width: 230px"
-        @change="load"
-        @clear="load"
+        @change="onFilterChange"
+        @clear="onFilterChange"
       >
         <template #prefix><el-icon><Search /></el-icon></template>
       </el-input>
@@ -131,13 +131,24 @@
         <el-icon v-if="!loading"><Refresh /></el-icon>刷新
       </el-button>
       <span class="grow" />
-      <span class="count-hint">当前共 <b>{{ rows.length }}</b> 张单据</span>
+      <span class="count-hint">
+        共 <b>{{ curPager.total }}</b> 张单据<template v-if="rows.length"> · 第 <b>{{ rangeStart }}</b>–<b>{{ rangeEnd }}</b> 条</template>
+      </span>
     </div>
 
-    <!-- 纯单据镜像数据表 -->
-    <div class="table-card" v-loading="loading">
-      <el-table :data="rows" row-key="id" empty-text="当前页签暂无金蝶单据">
-        <el-table-column type="expand">
+    <!-- 纯单据镜像数据表（数据层独立上下/左右滑动 + 底部分页） -->
+    <div class="table-card erp-table-card" v-loading="loading">
+      <div class="erp-table-wrap">
+        <el-table
+          ref="tableRef"
+          :data="rows"
+          row-key="id"
+          height="100%"
+          style="width: 100%"
+          scrollbar-always-on
+          empty-text="当前页签暂无金蝶单据"
+        >
+          <el-table-column type="expand" width="48">
           <template #default="{ row }">
             <div class="expand-wrap">
               <div class="expand-title">
@@ -235,11 +246,11 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="单据号" width="185">
+        <el-table-column label="单据号" width="195">
           <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
         </el-table-column>
 
-        <el-table-column label="单据类型" width="110">
+        <el-table-column label="单据类型" width="115">
           <template #default="{ row }">
             <el-tag size="small" effect="plain" :type="docTypeTag(row.doc_type)">
               {{ DOC_TYPES[row.doc_type] || row.doc_type }}
@@ -247,13 +258,13 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="金蝶单据类型" min-width="145" show-overflow-tooltip>
+        <el-table-column label="金蝶单据类型" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">{{ row.erp_bill_type || '—' }}</template>
         </el-table-column>
 
-        <el-table-column prop="doc_date" label="单据日期" width="110" />
+        <el-table-column prop="doc_date" label="单据日期" width="115" />
 
-        <el-table-column label="明细" width="76" align="center">
+        <el-table-column label="明细" width="80" align="center">
           <template #default="{ row }"><span class="num">{{ row.lines.length }} 行</span></template>
         </el-table-column>
 
@@ -269,7 +280,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab === 'issue'" label="关联退废" width="118">
+        <el-table-column v-if="activeTab === 'issue'" label="关联退废" width="130">
           <template #default="{ row }">
             <el-button
               v-if="row.downstream_count > 0"
@@ -282,7 +293,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab === 'dispose'" label="源单关联" min-width="195" show-overflow-tooltip>
+        <el-table-column v-if="activeTab === 'dispose'" label="源单关联" min-width="220" show-overflow-tooltip>
           <template #default="{ row }">
             <div v-if="row.src_bill_nos?.length" class="cell-stack">
               <div>
@@ -309,36 +320,36 @@
           </template>
         </el-table-column>
 
-        <el-table-column v-if="activeTab === 'dispose'" label="实物收货" width="100">
+        <el-table-column v-if="activeTab === 'dispose'" label="实物收货" width="105">
           <template #default="{ row }">
             <el-tag v-if="row.received" type="success" size="small" effect="plain">已收货</el-tag>
             <span v-else class="muted">待确认</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="过账状态" width="95">
+        <el-table-column label="过账状态" width="100">
           <template #default="{ row }">
             <el-tag v-if="row.posted" type="success" size="small" effect="plain">已过账</el-tag>
             <span v-else class="muted">未过账</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="来源" width="96">
+        <el-table-column label="来源" width="105">
           <template #default="{ row }">
             <el-tag v-if="row.source === 'API_REF'" size="small" type="info" effect="plain">源单补拉</el-tag>
             <span v-else class="muted">{{ SOURCE_NAMES[row.source] || row.source }}</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="金蝶修改时间" width="155">
+        <el-table-column label="金蝶修改时间" width="165">
           <template #default="{ row }"><span class="muted num">{{ row.erp_modified_at || '—' }}</span></template>
         </el-table-column>
 
-        <el-table-column prop="remark" label="备注" min-width="150" show-overflow-tooltip>
+        <el-table-column prop="remark" label="备注" min-width="260" show-overflow-tooltip>
           <template #default="{ row }">{{ row.remark || '—' }}</template>
         </el-table-column>
 
-        <el-table-column v-if="showManualStatusCol" label="镜像维护" width="105" fixed="right" align="center">
+        <el-table-column v-if="showManualStatusCol" label="镜像维护" width="110" fixed="right" align="center">
           <template #default="{ row }">
             <el-dropdown
               v-if="row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed"
@@ -360,7 +371,26 @@
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
-      </el-table>
+        </el-table>
+      </div>
+
+      <div class="pager-bar">
+        <span class="pager-info">
+          共 <b>{{ curPager.total }}</b> 张单据<template v-if="rows.length">，当前展示第 <b>{{ rangeStart }}</b>–<b>{{ rangeEnd }}</b> 条</template>
+        </span>
+        <el-pagination
+          :current-page="curPager.page"
+          :page-size="curPager.pageSize"
+          :page-sizes="PAGE_SIZE_OPTIONS"
+          :total="curPager.total"
+          :disabled="loading"
+          size="small"
+          background
+          layout="sizes, prev, pager, next, jumper"
+          @size-change="onPageSizeChange"
+          @current-change="onPageChange"
+        />
+      </div>
     </div>
 
     <!-- 弹窗：录入金蝶单据 -->
@@ -472,7 +502,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -526,13 +556,26 @@ watch(() => route.query.tab, v => {
   }
 })
 
+const DEFAULT_PAGE_SIZE = 500
+const PAGE_SIZE_OPTIONS = [100, 200, 500, 1000]
+
 const summary = reactive({ issue: 0, return: 0, total: 0 })
 const rows = ref([])
 const loading = ref(false)
+const tableRef = ref(null)
 const filters = reactive({
   issue: { subType: '', erpStatus: '', q: '' },
   dispose: { subType: '', erpStatus: '', srcScope: '', q: '' }
 })
+const pagination = reactive({
+  issue: { page: 1, pageSize: DEFAULT_PAGE_SIZE, total: 0 },
+  dispose: { page: 1, pageSize: DEFAULT_PAGE_SIZE, total: 0 }
+})
+let loadSeq = 0
+
+const curPager = computed(() => pagination[activeTab.value])
+const rangeStart = computed(() => (rows.value.length ? (curPager.value.page - 1) * curPager.value.pageSize + 1 : 0))
+const rangeEnd = computed(() => (rows.value.length ? rangeStart.value + rows.value.length - 1 : 0))
 
 const dlg = ref(false)
 const saving = ref(false)
@@ -573,20 +616,40 @@ async function loadSummary() {
 }
 async function loadSync() { sync.value = await api.get('/api/erp/docs/sync/status') }
 
+function scrollTableTop() {
+  tableRef.value?.setScrollTop?.(0)
+}
+
 async function load() {
+  const seq = ++loadSeq
+  const tab = activeTab.value
+  const pager = pagination[tab]
   loading.value = true
   try {
-    const cfg = TAB_CONFIG[activeTab.value]
-    const cur = filters[activeTab.value]
+    const cfg = TAB_CONFIG[tab]
+    const cur = filters[tab]
     const params = new URLSearchParams()
     if (cur.subType) params.set('doc_type', cur.subType)
     else params.set('doc_types', cfg.docTypes)
     if (cur.erpStatus) params.set('erp_doc_status', cur.erpStatus)
-    if (activeTab.value === 'dispose' && cur.srcScope) params.set('src_scope', cur.srcScope)
+    if (tab === 'dispose' && cur.srcScope) params.set('src_scope', cur.srcScope)
     if (cur.q.trim()) params.set('q', cur.q.trim())
-    rows.value = await api.get(`/api/erp/docs?${params.toString()}`)
+    params.set('page', String(pager.page))
+    params.set('page_size', String(pager.pageSize))
+    const res = await api.get(`/api/erp/docs?${params.toString()}`)
+    if (seq !== loadSeq) return
+    const items = Array.isArray(res) ? res : (res.items || [])
+    const total = Array.isArray(res) ? items.length : Number(res.total || 0)
+    pager.total = total
+    if (!items.length && total > 0 && pager.page > 1) {
+      pager.page = Math.max(1, Math.ceil(total / pager.pageSize))
+      return await load()
+    }
+    rows.value = items
+    await nextTick()
+    tableRef.value?.doLayout?.()
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -594,7 +657,31 @@ async function loadAll() {
   await Promise.all([load(), loadSummary(), loadSync()])
 }
 
+function onFilterChange() {
+  pagination[activeTab.value].page = 1
+  scrollTableTop()
+  load()
+}
+
+function onPageChange(page) {
+  const p = pagination[activeTab.value]
+  if (p.page === page) return
+  p.page = page
+  scrollTableTop()
+  load()
+}
+
+function onPageSizeChange(size) {
+  const p = pagination[activeTab.value]
+  p.pageSize = size
+  p.page = 1
+  scrollTableTop()
+  load()
+}
+
 function onTabChange() {
+  scrollTableTop()
+  tableRef.value?.setScrollLeft?.(0)
   load()
 }
 
@@ -604,6 +691,8 @@ function jumpToDoc(targetTab, keyword) {
   filters[targetTab].erpStatus = ''
   if (targetTab === 'dispose') filters.dispose.srcScope = ''
   filters[targetTab].q = keyword || ''
+  pagination[targetTab].page = 1
+  scrollTableTop()
   load()
 }
 
@@ -702,6 +791,31 @@ useRefresh(loadAll)
 </script>
 
 <style scoped>
+.erp-docs-page {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.erp-docs-page > .page-head {
+  flex: none;
+  margin-bottom: 10px;
+}
+.erp-docs-page > .page-tabs {
+  flex: none;
+}
+.erp-docs-page > .page-tabs :deep(.el-tabs__header) {
+  margin-bottom: 10px;
+}
+.erp-docs-page > .filter-bar {
+  flex: none;
+  margin-bottom: 10px;
+}
+
 .tab-lbl { display: inline-flex; align-items: center; gap: 6px; }
 .tab-cnt {
   display: inline-flex; align-items: center; justify-content: center;
@@ -712,11 +826,59 @@ useRefresh(loadAll)
 :deep(.is-active) .tab-cnt { background: #dbeafe; color: var(--brand); }
 
 .sync-bar {
+  flex: none;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 10px 14px; margin-bottom: 12px;
+  padding: 8px 14px; margin-bottom: 10px;
   background: #f5f9ff; border: 1px solid #dce8fa; border-radius: var(--radius);
   font-size: 13px;
 }
 .sync-label { font-weight: 600; color: var(--ink); }
 .sync-bar .grow { flex: 1; }
+
+.erp-table-card {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.erp-table-wrap {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+.erp-table-wrap :deep(.el-scrollbar__bar.is-horizontal) {
+  height: 8px;
+}
+.erp-table-wrap :deep(.el-scrollbar__bar.is-vertical) {
+  width: 8px;
+}
+.erp-table-wrap :deep(.expand-wrap) {
+  overflow-x: auto;
+}
+
+.pager-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.pager-info {
+  font-size: 12.5px;
+  color: var(--ink2);
+  font-variant-numeric: tabular-nums;
+}
+.pager-info b {
+  color: var(--ink);
+}
 </style>

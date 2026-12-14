@@ -13,10 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import ErpDoc, ErpLine, LedgerLine, ReconDiff, User
+from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, ReconDiff, User
 from ...platform.k3cloud import K3Error
 from ...platform.policies import has_perm, require_perm
-from ...platform.queries import doc_source_scopes, downstream_docs_by_ll_lines, live_alloc_by_erp_line
+from ...platform.queries import (
+    doc_source_scopes,
+    downstream_docs_by_ll_lines,
+    list_period_closes,
+    live_alloc_by_erp_line,
+)
 from ..ledger import api as ledger_api
 from ..recon import api as recon_api
 from .serializers import erp_doc_out
@@ -95,12 +100,14 @@ async def list_docs(
     unbound_only: bool = False,
     src_scope: str = "",
     exclude_history_src: bool = False,
+    page: int | None = None,
+    page_size: int = 500,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
-    stmt = select(ErpDoc).order_by(ErpDoc.id.desc())
+    stmt = select(ErpDoc)
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
     elif doc_types:
@@ -145,10 +152,22 @@ async def list_docs(
     if q:
         by_src = select(ErpLine.doc_id).where(ErpLine.src_bill_no.like(f"%{q}%"))
         stmt = stmt.where(or_(ErpDoc.no.like(f"%{q}%"), ErpDoc.remark.like(f"%{q}%"), ErpDoc.id.in_(by_src)))
+
+    paginated = page is not None
+    page_num = max(1, page or 1)
+    size = min(max(page_size, 1), 1000)
     scope_filter = (src_scope or "").strip().upper()
+    ordered_stmt = stmt.order_by(ErpDoc.id.desc())
+    total: int | None = None
+
     if not scope_filter and not exclude_history_src:
-        stmt = stmt.limit(300)
-    docs = list((await db.scalars(stmt)).all())
+        if paginated:
+            total = int((await db.scalar(select(func.count()).select_from(stmt.subquery()))) or 0)
+            docs = list((await db.scalars(ordered_stmt.offset((page_num - 1) * size).limit(size))).all())
+        else:
+            docs = list((await db.scalars(ordered_stmt.limit(300))).all())
+    else:
+        docs = list((await db.scalars(ordered_stmt)).all())
 
     lines_map: dict[int, list[ErpLine]] = defaultdict(list)
     if docs:
@@ -173,13 +192,38 @@ async def list_docs(
                 elif sc["src_scope"] != scope_filter:
                     continue
             filtered.append(d)
-            if len(filtered) >= 300:
+            if not paginated and len(filtered) >= 300:
                 break
-        docs = filtered
+        if paginated:
+            total = len(filtered)
+            start = (page_num - 1) * size
+            docs = filtered[start:start + size]
+        else:
+            docs = filtered
 
     ll_docs = {d.id: d for d in docs if d.doc_type in ("LL", "AB")}
     ll_lines = [ln for did in ll_docs for ln in lines_map.get(did, [])]
     downstream_map = await downstream_docs_by_ll_lines(db, ll_lines, ll_docs) if ll_lines else {}
+
+    all_lines = [ln for d in docs for ln in lines_map.get(d.id, [])]
+    mat_ids = sorted({ln.material_id for ln in all_lines})
+    materials_by_id = (
+        {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()}
+        if mat_ids else {}
+    )
+    line_ids = [ln.id for ln in all_lines]
+    bound_codes_by_line: dict[int, list[str]] = defaultdict(list)
+    if line_ids:
+        for elid, code in (
+            await db.execute(
+                select(LedgerLine.erp_line_id, LedgerLine.code)
+                .where(LedgerLine.erp_line_id.in_(line_ids), LedgerLine.level == 1)
+                .order_by(LedgerLine.id)
+            )
+        ).all():
+            if elid is not None:
+                bound_codes_by_line[int(elid)].append(code)
+    closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
 
     uid_set = {uid for d in docs for uid in (d.posted_by, d.received_by, d.finance_by) if uid}
     user_names = (
@@ -199,7 +243,7 @@ async def list_docs(
         )
         if doc_nos else {}
     )
-    return [
+    items = [
         await erp_doc_out(
             db,
             d,
@@ -209,9 +253,20 @@ async def list_docs(
             source_scope=scopes.get(d.id),
             downstream_by_line=downstream_map,
             alloc_by_line=alloc_map,
+            materials_by_id=materials_by_id,
+            bound_codes_by_line=bound_codes_by_line,
+            closed_periods=closed_periods,
         )
         for d in docs
     ]
+    if paginated:
+        return {
+            "items": items,
+            "total": total or 0,
+            "page": page_num,
+            "page_size": size,
+        }
+    return items
 
 
 @router.post("/erp/docs")

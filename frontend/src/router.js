@@ -31,7 +31,7 @@ const routes = [
       { path: 'team', component: v('Team'), meta: { title: '我的团队' } },
       { path: 'issue', component: v('Issue'), meta: { title: '出库配单' } },
       { path: 'dispose', component: v('Dispose'), meta: { title: '退废核销' } },
-      { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据' } },
+      { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据', fixedLayout: true } },
       { path: 'returns', redirect: '/dispose' },
       { path: 'scrap', redirect: '/dispose?tab=scrap' },
       { path: 'recon', component: v('Recon'), meta: { title: '对账关账' } },

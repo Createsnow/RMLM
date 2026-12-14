@@ -21,6 +21,9 @@ async def erp_doc_out(
     source_scope: dict | None = None,
     downstream_by_line: dict[int, list[dict]] | None = None,
     alloc_by_line: dict[int, Decimal] | None = None,
+    materials_by_id: dict[int, Material] | None = None,
+    bound_codes_by_line: dict[int, list[str]] | None = None,
+    closed_periods: set[str] | None = None,
 ) -> dict:
     doc_lines = (
         doc_lines_override
@@ -56,16 +59,21 @@ async def erp_doc_out(
 
     lines = []
     for ln in doc_lines:
-        m = await db.get(Material, ln.material_id)
-        codes = list(
-            (
-                await db.scalars(
-                    select(LedgerLine.code)
-                    .where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1)
-                    .order_by(LedgerLine.id)
-                )
-            ).all()
-        )
+        m = materials_by_id.get(ln.material_id) if materials_by_id is not None else None
+        if m is None:
+            m = await db.get(Material, ln.material_id)
+        if bound_codes_by_line is not None:
+            codes = bound_codes_by_line.get(ln.id, [])
+        else:
+            codes = list(
+                (
+                    await db.scalars(
+                        select(LedgerLine.code)
+                        .where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1)
+                        .order_by(LedgerLine.id)
+                    )
+                ).all()
+            )
         bound = "、".join(codes) if codes else None
         sinfo = line_sources.get(ln.id)
         down_list = downstream_by_line.get(ln.id, [])
@@ -119,10 +127,12 @@ async def erp_doc_out(
             )
             or 0
         )
+    doc_period = period_of(doc.doc_date)
+    is_closed = (doc_period in closed_periods) if closed_periods is not None else await period_closed(db, doc.doc_date)
     return {
         "id": doc.id, "no": doc.no, "doc_type": doc.doc_type, "doc_date": s(doc.doc_date),
-        "period": period_of(doc.doc_date),
-        "period_closed": await period_closed(db, doc.doc_date),
+        "period": doc_period,
+        "period_closed": is_closed,
         "posted": doc.posted,
         "posted_by_id": doc.posted_by,
         "posted_by": posted_by_name,

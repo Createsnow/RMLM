@@ -1087,3 +1087,54 @@ def test_closed_month_allows_link_metadata_backfill_only(org, ref):
         "lines": [{"line_no": 1, "material_code": "M-CABLE", "qty": 6, "erp_entry_id": 9901}],
     }))
     assert st_bad["updated"] == 0 and "已关账" in st_bad["errors"][0]
+
+
+def test_erp_docs_pagination_and_scope_slice(org, ref):
+    """验证 /api/erp/docs 分页模式默认 500 条、准确返回 total/page/page_size/items，且兼容旧列表返回与源单归属筛选分页。"""
+    for i in range(1, 6):
+        org.ok(org.post("keeper", "/api/erp/docs", {
+            "no": f"LL-PG-{i:02d}", "doc_type": "LL", "doc_date": "2026-11-10",
+            "lines": [{"material_code": "M-CABLE", "qty": i}],
+        }))
+
+    # 1. 不传 page：保持旧列表结构（按 id 倒序）
+    raw_list = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB"))
+    assert isinstance(raw_list, list) and len(raw_list) == 5
+    assert [d["no"] for d in raw_list] == ["LL-PG-05", "LL-PG-04", "LL-PG-03", "LL-PG-02", "LL-PG-01"]
+
+    # 2. 传 page=1（不传 page_size）：默认每页 500 条
+    p_def = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&page=1"))
+    assert p_def["page"] == 1 and p_def["page_size"] == 500 and p_def["total"] == 5
+    assert [d["no"] for d in p_def["items"]] == ["LL-PG-05", "LL-PG-04", "LL-PG-03", "LL-PG-02", "LL-PG-01"]
+
+    # 3. 按 page_size=2 翻页：三页不重不漏
+    p1 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&page=1&page_size=2"))
+    p2 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&page=2&page_size=2"))
+    p3 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&page=3&page_size=2"))
+    assert (p1["total"], p2["total"], p3["total"]) == (5, 5, 5)
+    assert [d["no"] for d in p1["items"]] == ["LL-PG-05", "LL-PG-04"]
+    assert [d["no"] for d in p2["items"]] == ["LL-PG-03", "LL-PG-02"]
+    assert [d["no"] for d in p3["items"]] == ["LL-PG-01"]
+
+    # 4. 退废单据带 src_scope 筛选分页：在管源单 3 张 + 历史源单 1 张
+    for i in range(1, 4):
+        org.ok(org.post("keeper", "/api/erp/docs", {
+            "no": f"TL-PG-M{i}", "doc_type": "TL", "doc_date": "2026-11-12",
+            "lines": [{
+                "material_code": "M-CABLE", "qty": 1,
+                "src_bill_type": "STK_MisDelivery", "src_bill_no": f"LL-PG-{i:02d}",
+            }],
+        }))
+    org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "BF-PG-H1", "doc_type": "BF", "doc_date": "2026-11-12",
+        "lines": [{
+            "material_code": "M-CABLE", "qty": 1,
+            "src_bill_type": "STK_MisDelivery", "src_bill_no": "LL-OLD-999",
+        }],
+    }))
+    m1 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&src_scope=MANAGED&page=1&page_size=2"))
+    m2 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&src_scope=MANAGED&page=2&page_size=2"))
+    h1 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&src_scope=HISTORY&page=1&page_size=2"))
+    assert m1["total"] == 3 and [d["no"] for d in m1["items"]] == ["TL-PG-M3", "TL-PG-M2"]
+    assert m2["total"] == 3 and [d["no"] for d in m2["items"]] == ["TL-PG-M1"]
+    assert h1["total"] == 1 and [d["no"] for d in h1["items"]] == ["BF-PG-H1"]
