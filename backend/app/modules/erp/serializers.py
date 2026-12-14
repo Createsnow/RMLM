@@ -1,12 +1,14 @@
 """ERP 单据输出序列化。"""
+from decimal import Decimal
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.serial import s
 from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, ReconDiff, User
-from ...platform.common import period_of
+from ...platform.common import D, period_of
 from ...platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
-from ...platform.queries import period_closed
+from ...platform.queries import doc_source_scopes, downstream_docs_by_ll_lines, live_alloc_by_erp_line, period_closed
 
 
 async def erp_doc_out(
@@ -15,9 +17,44 @@ async def erp_doc_out(
     *,
     user_names: dict[int, str] | None = None,
     open_diffs_by_doc: dict[str, int] | None = None,
+    doc_lines_override: list[ErpLine] | None = None,
+    source_scope: dict | None = None,
+    downstream_by_line: dict[int, list[dict]] | None = None,
+    alloc_by_line: dict[int, Decimal] | None = None,
 ) -> dict:
+    doc_lines = (
+        doc_lines_override
+        if doc_lines_override is not None
+        else list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id).order_by(ErpLine.line_no, ErpLine.id))).all())
+    )
+    if doc.doc_type in ("TL", "BF"):
+        if alloc_by_line is None:
+            alloc_by_line = await live_alloc_by_erp_line(db, [ln.id for ln in doc_lines])
+        if source_scope is None:
+            scopes = await doc_source_scopes(db, [doc], {doc.id: doc_lines}, alloc_by_line)
+            source_scope = scopes[doc.id]
+        line_sources = source_scope.get("line_sources") or {}
+    else:
+        if source_scope is None and doc.doc_type in ("LL", "AB") and doc.source == "API_REF":
+            scopes = await doc_source_scopes(db, [doc], {doc.id: doc_lines})
+            source_scope = scopes[doc.id]
+        source_scope = source_scope or {
+            "src_scope": "NONE",
+            "history_source_only": False,
+            "src_bill_nos": [],
+            "src_doc_synced": False,
+            "in_history_baseline": False,
+            "line_sources": {},
+        }
+        line_sources = {}
+        if doc.doc_type in ("LL", "AB") and downstream_by_line is None:
+            downstream_by_line = await downstream_docs_by_ll_lines(db, doc_lines, {doc.id: doc})
+
+    downstream_by_line = downstream_by_line or {}
+    alloc_by_line = alloc_by_line or {}
+    downstream_doc_ids: set[int] = set()
+
     lines = []
-    doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id).order_by(ErpLine.line_no, ErpLine.id))).all())
     for ln in doc_lines:
         m = await db.get(Material, ln.material_id)
         codes = list(
@@ -30,11 +67,36 @@ async def erp_doc_out(
             ).all()
         )
         bound = "、".join(codes) if codes else None
-        lines.append({
+        sinfo = line_sources.get(ln.id)
+        down_list = downstream_by_line.get(ln.id, [])
+        for it in down_list:
+            downstream_doc_ids.add(it["doc_id"])
+        row = {
             "id": ln.id, "line_no": ln.line_no, "material_code": m.code, "material": m.name, "spec": m.spec,
             "unit": m.unit, "qty": s(ln.qty), "unit_price": s(ln.unit_price), "project_code": ln.project_code,
             "ref_line_no": ln.ref_line_no, "bound_line": bound,
-        })
+            "erp_entry_id": ln.erp_entry_id,
+            "src_bill_type": ln.src_bill_type,
+            "src_bill_no": ln.src_bill_no,
+            "src_entry_id": ln.src_entry_id,
+        }
+        if doc.doc_type in ("TL", "BF"):
+            alloc_q = D(alloc_by_line.get(ln.id, 0))
+            unalloc_q = max(D(0), D(ln.qty) - alloc_q)
+            row.update({
+                "src_scope": sinfo["src_scope"] if sinfo else "NONE",
+                "src_doc_synced": bool(sinfo and sinfo.get("src_doc_synced")),
+                "in_history_baseline": bool(sinfo and sinfo.get("in_history_baseline")),
+                "src_doc_id": sinfo.get("src_doc_id") if sinfo else None,
+                "src_line_no": sinfo.get("src_line_no") if sinfo else None,
+                "src_ledger_lines": sinfo.get("ledger_lines") if sinfo else [],
+                "allocated_qty": s(alloc_q),
+                "unallocated_qty": s(unalloc_q),
+            })
+        elif doc.doc_type in ("LL", "AB"):
+            row["downstream_docs"] = down_list
+        lines.append(row)
+
     async def uname(uid: int | None) -> str | None:
         if not uid:
             return None
@@ -76,5 +138,12 @@ async def erp_doc_out(
         "remark": doc.remark, "ref_doc_no": doc.ref_doc_no, "finance_approved": doc.finance_approved,
         "finance_by": finance_by_name,
         "received": doc.received, "received_by": received_by_name, "received_at": s(doc.received_at),
-        "source": doc.source, "lines": lines,
+        "source": doc.source,
+        "src_scope": source_scope["src_scope"],
+        "history_source_only": bool(source_scope["history_source_only"]),
+        "src_bill_nos": source_scope["src_bill_nos"],
+        "src_doc_synced": bool(source_scope.get("src_doc_synced")),
+        "in_history_baseline": bool(source_scope["in_history_baseline"]),
+        "downstream_count": len(downstream_doc_ids),
+        "lines": lines,
     }

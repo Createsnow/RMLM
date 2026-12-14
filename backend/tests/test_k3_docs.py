@@ -18,36 +18,65 @@ from .helpers import issue, make_req
 
 
 def _transport(by_form, seen):
-    """by_form: {表单: [行…]}，按 StartRow / Limit 分页返回。"""
+    """by_form: {表单: [行…]}，按 FilterString 与 StartRow / Limit 分页返回。"""
+    import re as _re
+
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         if "LoginByAppSecret" in request.url.path:
             return httpx.Response(200, json={"LoginResultType": 1, "KDSVCSessionId": "sid-1"})
         q = json.loads(body["parameters"][0])
         seen.append(q)
-        rows = by_form.get(q["FormId"], [])
-        if "FBillNo='" in q["FilterString"]:
-            no = q["FilterString"].split("FBillNo='")[1].split("'")[0]
+        form = q["FormId"]
+        fields = [f.strip() for f in q["FieldKeys"].split(",") if f.strip()]
+        all_fields = k3cloud.DOC_FIELDS.get(form, ())
+        rows = list(by_form.get(form, []))
+        flt = q.get("FilterString") or ""
+        if "FBillNo='" in flt:
+            no = flt.split("FBillNo='")[1].split("'")[0]
             rows = [r for r in rows if r[0] == no]
+        m_in = _re.search(r"FBillNo IN \(([^)]+)\)", flt)
+        if m_in:
+            nos = {x.strip().strip("'") for x in m_in.group(1).split(",")}
+            rows = [r for r in rows if r[0] in nos]
+        m_src = _re.search(r"FSrcBillTypeId='([^']+)'", flt)
+        if m_src and "FSrcBillTypeId" in all_fields:
+            idx = all_fields.index("FSrcBillTypeId")
+            rows = [r for r in rows if len(r) > idx and r[idx] == m_src.group(1)]
+        m_bt = _re.search(r"FBillTypeID\.FName IN \(([^)]+)\)", flt)
+        if m_bt and "FBillTypeID.FName" in all_fields:
+            bts = {x.strip().strip("'") for x in m_bt.group(1).split(",")}
+            bt_idx = all_fields.index("FBillTypeID.FName")
+            bt_no_idx = all_fields.index("FBillTypeID.FNumber") if "FBillTypeID.FNumber" in all_fields else None
+            rows = [
+                r for r in rows
+                if (len(r) > bt_idx and r[bt_idx] in bts)
+                or (bt_no_idx is not None and len(r) > bt_no_idx and r[bt_no_idx] in bts)
+            ]
+        # 若调用方只查部分列（如反查 FBillNo），按请求字段投影
+        if all_fields and fields != list(all_fields):
+            idx_map = {k: i for i, k in enumerate(all_fields)}
+            rows = [[(r[idx_map[k]] if k in idx_map and idx_map[k] < len(r) else None) for k in fields] for r in rows]
         return httpx.Response(200, json=rows[q["StartRow"]:q["StartRow"] + q["Limit"]])
     return httpx.MockTransport(handler)
 
 
 def _out(no, seq, mat, base_qty, status="C", cancel="A", note="REQ-20261102-0001", price=0.0, proj=" ", head_proj=" ",
-         modified="2026-11-20T10:00:00.123", bill_type="研发测试其他出库单"):
+         modified="2026-11-20T10:00:00.123", bill_type="研发测试其他出库单", entry_id=None,
+         src_bill_type="", src_bill_no="", src_entry_id=None):
     # 列顺序 = DOC_FIELDS[STK_MisDelivery]
     return [no, "2026-11-13T00:00:00", status, cancel, note, head_proj, modified, bill_type,
-            1000 + seq, seq, mat, base_qty, price, proj]
+            (entry_id if entry_id is not None else 1000 + seq), seq, mat, base_qty, price, proj,
+            src_bill_type, src_bill_no, src_entry_id]
 
 
 def _in(no, seq, mat, base_qty, status="C", cancel="A", note="研发退料",
-        modified="2026-11-20T11:00:00", bill_type="标准其他入库单", bill_type_no=""):
+        modified="2026-11-20T11:00:00", bill_type="标准其他入库单", bill_type_no="",
+        entry_id=None, src_bill_type="", src_bill_no="", src_entry_id=None):
     # 列顺序 = DOC_FIELDS[STK_MISCELLANEOUS]
-    row = [no, "2026-11-20T00:00:00", status, cancel, note, modified, bill_type,
-           2000 + seq, seq, mat, base_qty, 0.0, " "]
-    if bill_type_no:
-        row.append(bill_type_no)
-    return row
+    return [no, "2026-11-20T00:00:00", status, cancel, note, modified, bill_type,
+            (entry_id if entry_id is not None else 2000 + seq), seq, mat, base_qty, 0.0, " ",
+            bill_type_no, src_bill_type, src_bill_no, src_entry_id]
 
 
 def _reader(by_form, seen):
@@ -93,9 +122,9 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
     assert d1["modified_at"] == datetime(2026, 11, 20, 10, 0, 0, 123000)
     assert d1["lines"] == [
         {"line_no": 1, "material_code": "M-CABLE", "qty": 80.0, "unit_price": 2.5, "project_code": "PDJ001",
-         "ref_line_no": None},
+         "ref_line_no": None, "erp_entry_id": 1001, "src_bill_type": None, "src_bill_no": None, "src_entry_id": None},
         {"line_no": 2, "material_code": "M-MPO", "qty": 5.0, "unit_price": None, "project_code": "PDJ002",
-         "ref_line_no": None}]
+         "ref_line_no": None, "erp_entry_id": 1002, "src_bill_type": None, "src_bill_no": None, "src_entry_id": None}]
     assert all("posted" not in d for d in docs)
     assert docs[1]["erp_doc_status"] == "A"
     assert docs[2]["erp_doc_status"] == "D"
@@ -258,7 +287,10 @@ def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_back
                 _out("QTCK-BK-001", 2, "MAT-SHARED", 2.0, note="", modified="2026-11-02T09:00:00"),
             ])
         if q["FormId"] == "STK_MISCELLANEOUS":
-            return httpx.Response(200, json=[_in("QTRK-BK-001", 1, "MAT-RET-DIS", 3.0)])
+            return httpx.Response(200, json=[
+                _in("QTRK-BK-001", 1, "MAT-RET-DIS", 3.0,
+                    src_bill_type="STK_MisDelivery", src_bill_no="QTCK-BK-001", src_entry_id=1001)
+            ])
         if q["FormId"] == "BD_MATERIAL":
             f = q["FilterString"]
             if "FUseOrgId.FNumber='100'" in f:
@@ -627,24 +659,39 @@ def test_erp_docs_three_tabs_summary_and_migrated_business_filters(org, ref):
 
 
 def test_fetch_in_docs_syncs_all_types_by_default_and_maps_scrap_to_bf(monkeypatch):
-    """其他入库单默认不筛选单据类型全量拉取：命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL。"""
+    """其他入库单默认按源单关联研发领料过滤（K3_IN_ONLY_LINKED_LL=1），屏蔽生产补料报废与非研发入库；
+    命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL；关闭开关时可拉全部类型。"""
     assert settings.k3_bf_bill_types == ["报废品其他入库单"]
     assert settings.k3_tl_bill_types == []
+    assert settings.k3_in_only_linked_ll is True
 
     seen = []
-    rows = [
-        _in("QTRK-2612-0001", 1, "M-CABLE", 4.0, bill_type="标准其他入库单", modified="2026-11-20T10:00:00"),
-        _in("QTRK-2612-0002", 1, "M-MPO", 2.0, bill_type="报废品其他入库单", modified="2026-11-20T10:15:00"),
-        _in("QTRK-2612-0003", 1, "M-CABLE", 1.5, status="A", bill_type="试样物料其他入库单",
-            modified="2026-11-20T10:20:00"),
-        _in("QTRK-2612-0004", 1, "M-MPO", 3.0, bill_type="客供来料其他入库单", modified="2026-11-20T10:30:00",
-            bill_type_no="QTRKD02_SYS"),
+    out_rows = [
+        _out("QTCK-RD-01", 1, "M-CABLE", 10.0, bill_type="研发测试其他出库单", entry_id=5001),
+        _out("QTCK-RD-02", 1, "M-MPO", 10.0, bill_type="客供领料其他出库单", entry_id=5002),
+        _out("QTCK-STD-99", 1, "M-CABLE", 10.0, bill_type="标准其他出库单", entry_id=5099),
     ]
-    reader = _reader({"STK_MISCELLANEOUS": rows}, seen)
+    rows = [
+        _in("QTRK-2612-0001", 1, "M-CABLE", 4.0, bill_type="标准其他入库单", modified="2026-11-20T10:00:00",
+            src_bill_type="STK_MisDelivery", src_bill_no="QTCK-RD-01", src_entry_id=5001),
+        _in("QTRK-2612-0002", 1, "M-MPO", 2.0, bill_type="报废品其他入库单", modified="2026-11-20T10:15:00",
+            src_bill_type="STK_MisDelivery", src_bill_no="QTCK-RD-02", src_entry_id=5002),
+        _in("QTRK-2612-0003", 1, "M-CABLE", 1.5, status="A", bill_type="试样物料其他入库单",
+            modified="2026-11-20T10:20:00", src_bill_type="STK_MisDelivery", src_bill_no="QTCK-RD-01", src_entry_id=5001),
+        _in("QTRK-2612-0004", 1, "M-MPO", 3.0, bill_type="客供来料其他入库单", modified="2026-11-20T10:30:00",
+            bill_type_no="QTRKD02_SYS", src_bill_type="STK_MisDelivery", src_bill_no="QTCK-RD-02", src_entry_id=5002),
+        # 车间生产补料报废 & 非研发标准其他出库单报废：默认应被过滤掉
+        _in("QTRK-PRD-DROP", 1, "M-CABLE", 9.0, bill_type="报废品其他入库单", modified="2026-11-20T10:35:00",
+            src_bill_type="PRD_FeedMtrl", src_bill_no="SCBL-001", src_entry_id=9001),
+        _in("QTRK-NONRD-DROP", 1, "M-CABLE", 7.0, bill_type="报废品其他入库单", modified="2026-11-20T10:40:00",
+            src_bill_type="STK_MisDelivery", src_bill_no="QTCK-STD-99", src_entry_id=5099),
+    ]
+    reader = _reader({"STK_MISCELLANEOUS": rows, "STK_MisDelivery": out_rows}, seen)
 
     async def _fetch():
         try:
-            return await reader.fetch_in_docs(datetime(2026, 11, 1))
+            # 已知 QTCK-RD-01 在本地，QTCK-RD-02 与 QTCK-STD-99 须反查金蝶确认是否研发单据
+            return await reader.fetch_in_docs(datetime(2026, 11, 1), known_ll_nos={"QTCK-RD-01"})
         finally:
             await reader.close()
 
@@ -652,15 +699,20 @@ def test_fetch_in_docs_syncs_all_types_by_default_and_maps_scrap_to_bf(monkeypat
     f = seen[0]["FilterString"]
     assert seen[0]["FormId"] == "STK_MISCELLANEOUS"
     assert "FStockOrgId.FNumber='100'" in f and "FModifyDate>='2026-11-01 00:00:00'" in f
+    assert "FSrcBillTypeId='STK_MisDelivery'" in f
     assert "FBillTypeID" not in f and "FDocumentStatus" not in f
     by_no = {d["no"]: d for d in docs}
+    assert set(by_no) == {"QTRK-2612-0001", "QTRK-2612-0002", "QTRK-2612-0003", "QTRK-2612-0004"}
     assert by_no["QTRK-2612-0001"]["doc_type"] == "TL" and by_no["QTRK-2612-0001"]["erp_bill_type"] == "标准其他入库单"
     assert by_no["QTRK-2612-0002"]["doc_type"] == "BF" and by_no["QTRK-2612-0002"]["erp_bill_type"] == "报废品其他入库单"
+    assert by_no["QTRK-2612-0002"]["lines"][0]["src_bill_no"] == "QTCK-RD-02"
+    assert by_no["QTRK-2612-0002"]["lines"][0]["src_entry_id"] == 5002
     assert by_no["QTRK-2612-0003"]["doc_type"] == "TL" and by_no["QTRK-2612-0003"]["erp_doc_status"] == "A"
     assert by_no["QTRK-2612-0004"]["doc_type"] == "TL"
 
-    # 若后续在 .env 中显式配置了 K3_TL_BILL_TYPES，则按 TL + BF 类型组合过滤
+    # 若后续在 .env 中显式配置了 K3_TL_BILL_TYPES 并关闭源单过滤，则按 TL + BF 类型组合拉全部
     seen2 = []
+    monkeypatch.setattr(settings, "k3_in_only_linked_ll", False)
     monkeypatch.setattr(settings, "k3_tl_bill_types", ["标准其他入库单"])
     monkeypatch.setattr(settings, "k3_bf_bill_types", ["报废品其他入库单", "QTRKD02_SYS"])
     reader2 = _reader({"STK_MISCELLANEOUS": rows}, seen2)
@@ -673,9 +725,11 @@ def test_fetch_in_docs_syncs_all_types_by_default_and_maps_scrap_to_bf(monkeypat
 
     docs2 = asyncio.run(_fetch2())
     f2 = seen2[0]["FilterString"]
+    assert "FSrcBillTypeId" not in f2
     assert "FBillTypeID.FName IN ('标准其他入库单','报废品其他入库单','QTRKD02_SYS')" in f2
     by_no2 = {d["no"]: d for d in docs2}
     assert by_no2["QTRK-2612-0004"]["doc_type"] == "BF"  # 支持按单据类型编码 FNumber 匹配 BF
+    assert "QTRK-PRD-DROP" in by_no2
 
 
 def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
@@ -696,11 +750,13 @@ def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
     seen1 = []
     reader1 = _reader({
         "STK_MisDelivery": [
-            _out("QTCK-DUAL-1", 1, "M-CABLE", 6.0, note="", modified="2026-11-02T09:45:00"),
+            _out("QTCK-DUAL-1", 1, "M-CABLE", 6.0, note="", modified="2026-11-02T09:45:00", entry_id=3001),
         ],
         "STK_MISCELLANEOUS": [
-            _in("QTRK-DUAL-TL", 1, "M-CABLE", 2.0, bill_type="标准其他入库单", modified="2026-10-15T14:00:00"),
-            _in("QTRK-DUAL-BF", 1, "M-MPO", 1.0, bill_type="报废品其他入库单", modified="2026-10-20T16:30:00"),
+            _in("QTRK-DUAL-TL", 1, "M-CABLE", 2.0, bill_type="标准其他入库单", modified="2026-10-15T14:00:00",
+                src_bill_type="STK_MisDelivery", src_bill_no="QTCK-DUAL-1", src_entry_id=3001),
+            _in("QTRK-DUAL-BF", 1, "M-MPO", 1.0, bill_type="报废品其他入库单", modified="2026-10-20T16:30:00",
+                src_bill_type="STK_MisDelivery", src_bill_no="QTCK-DUAL-1", src_entry_id=3001),
         ],
     }, seen1)
 
@@ -720,11 +776,13 @@ def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
     assert "FModifyDate>='2026-11-02 09:20:00'" in q_by_form["STK_MisDelivery"]
     assert "FModifyDate>='2026-08-01 00:00:00'" in q_by_form["STK_MISCELLANEOUS"]
 
-    # 页面查询退废单据页签，TL 与 BF 均已自动入库
+    # 页面查询退废单据页签，TL 与 BF 均已自动入库且携带源单绑定信息
     dispose_docs = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF"))}
     assert dispose_docs["QTRK-DUAL-TL"]["doc_type"] == "TL"
     assert dispose_docs["QTRK-DUAL-BF"]["doc_type"] == "BF"
     assert dispose_docs["QTRK-DUAL-BF"]["erp_bill_type"] == "报废品其他入库单"
+    assert dispose_docs["QTRK-DUAL-BF"]["src_scope"] == "MANAGED"
+    assert dispose_docs["QTRK-DUAL-BF"]["src_bill_nos"] == ["QTCK-DUAL-1"]
     assert org.ok(org.get("keeper", "/api/erp/docs/summary"))["return"] == 2
 
     status1 = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
@@ -739,3 +797,293 @@ def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
     q2_by_form = {q["FormId"]: q["FilterString"] for q in seen2}
     assert "FModifyDate>='2026-11-02 09:35:00'" in q2_by_form["STK_MisDelivery"]
     assert "FModifyDate>='2026-10-20 16:20:00'" in q2_by_form["STK_MISCELLANEOUS"]
+
+
+def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, ref, monkeypatch):
+    """端到端校验源单绑定、超出时间范围的历史源单按单自动补拉与动态同步闭环：
+    1. 超出同步时间窗口的历史源领料单（QTCK-OLD-05，5 月）在拉取退废单时按单号自动补拉进本地（source='API_REF'），
+       既支持双向穿透查看与历史台账总量核对，又不产生旧月份 LL_UNBOUND / BF_MISMATCH 虚假差异、不阻断月末关账、不进出库待绑队列；
+    2. 窗口内领料单（QTCK-CUR-01）对应的报废入库单标记 MANAGED，对账差异自动关联领用行与持有人，且领用台账详情可反向穿透该退废单；
+    3. 后续若放宽同步起始日期并重新同步（或绑定领用行），API_REF 历史源单动态晋升为 API / MANAGED，原退废单随之动态纳入对账池。
+    """
+    import io
+    from openpyxl import Workbook
+    from app import db as dbmod
+
+    clock.set_now(datetime(2026, 11, 20, 10, 0))
+    monkeypatch.setattr(settings, "k3_sync_start_date", "2026-08-20")
+    req = make_req(org, ref, qty=10)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+
+    # 1. 导入历史台账基线（含旧领料单 QTCK-OLD-05）
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["领料单号", "日期", "项目号", "客户代码", "物料编码", "物料名称", "规格", "单位", "领用数量", "领用人", "去向", "备注"])
+    ws.append(["QTCK-OLD-05", "2026-05-22", "PDJ001", "", "M-CABLE", "室内光缆", "12芯", "米", 30, "组员甲一", "在用", ""])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    imp = org.c.post(
+        "/api/history/import",
+        headers=org._h("keeper"),
+        files={"file": ("hist.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert imp.status_code == 200
+
+    # 2. 金蝶同步：窗口内 1 张领料单 + 2 张研发报废单（1 张挂当期源单，1 张挂 5 月超窗口历史源单 QTCK-OLD-05）
+    old_out_row = [
+        "QTCK-OLD-05", "2026-05-22T00:00:00", "C", "A", "历史研发领用", " ", "2026-05-22T10:00:00",
+        "研发测试其他出库单", 527793, 1, "M-CABLE", 30.0, 2.5, "PDJ001", "", "", None,
+    ]
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "LoginByAppSecret" in request.url.path:
+            return httpx.Response(200, json={"LoginResultType": 1, "KDSVCSessionId": "sid-1"})
+        q = json.loads(body["parameters"][0])
+        seen.append(q)
+        flt = q["FilterString"]
+        if q["FormId"] == "STK_MisDelivery":
+            if "FBillNo IN" in flt:
+                return httpx.Response(200, json=[old_out_row] if "'QTCK-OLD-05'" in flt else [])
+            rows = [
+                _out("QTCK-CUR-01", 1, "M-CABLE", 10.0, note=req["no"], modified="2026-11-15T09:00:00", entry_id=6001),
+            ]
+            if "FModifyDate>='2026-05-01" in flt:
+                rows.append(old_out_row)
+            return httpx.Response(200, json=rows)
+        if q["FormId"] == "STK_MISCELLANEOUS":
+            return httpx.Response(200, json=[
+                _in("QTRK-LIVE-01", 1, "M-CABLE", 2.0, bill_type="报废品其他入库单", modified="2026-11-18T10:00:00",
+                    entry_id=7001, src_bill_type="STK_MisDelivery", src_bill_no="QTCK-CUR-01", src_entry_id=6001),
+                _in("QTRK-HIST-01", 1, "M-CABLE", 5.0, bill_type="报废品其他入库单", modified="2026-11-19T10:00:00",
+                    entry_id=7002, src_bill_type="STK_MisDelivery", src_bill_no="QTCK-OLD-05", src_entry_id=527793),
+            ])
+        return httpx.Response(200, json=[])
+
+    async def _run_sync(full=False):
+        client = k3cloud.K3Client("http://k3.test/k3cloud/", "acct", "user", "app", "secret",
+                                  transport=httpx.MockTransport(handler))
+        reader = k3cloud.K3CloudReader(client, use_org="100")
+        try:
+            async with dbmod.SessionLocal() as db:
+                out = await doc_sync.sync_docs(db, full=full, reader=reader)
+                await db.commit()
+                return out
+        finally:
+            await reader.close()
+
+    st = asyncio.run(_run_sync())
+    assert (st["out_created"], st["ref_out_created"], st["in_created"], st["auto_bound"]) == (1, 1, 2, 1)
+
+    # 3. 验证超窗口历史源单 QTCK-OLD-05 已按单号自动补拉入库（source='API_REF'），且不污染出库待绑队列
+    issue_docs = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB"))}
+    assert set(issue_docs) == {"QTCK-CUR-01", "QTCK-OLD-05"}
+    old_doc = issue_docs["QTCK-OLD-05"]
+    assert old_doc["source"] == "API_REF" and old_doc["history_source_only"] is True
+    assert old_doc["downstream_count"] == 1
+    assert old_doc["lines"][0]["downstream_docs"][0]["doc_no"] == "QTRK-HIST-01"
+    # 出库配单页 unbound_only=true 自动排除未绑定的 API_REF 历史补拉单
+    assert org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true")) == []
+    # 历史台账总量核对因 QTCK-OLD-05 已补拉，立即显示一致（OK）
+    hist_chk = org.ok(org.get("keeper", "/api/history/check"))
+    assert hist_chk["summary"]["OK"] == 1 and hist_chk["rows"][0]["state"] == "OK"
+
+    # 4. 签收当期领用行；确认领用台账详情可反向看到 QTRK-LIVE-01 且提示待核销 2
+    line = org.ok(org.get("a1", "/api/lines"))[0]
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
+    detail = org.ok(org.get("a1", f"/api/lines/{line['id']}"))
+    assert len(detail["erp_downstream_docs"]) == 1
+    assert detail["erp_downstream_docs"][0]["doc_no"] == "QTRK-LIVE-01"
+    assert detail["erp_downstream_unallocated"] == "2"
+
+    # 5. 金蝶退废单据：QTRK-HIST-01 既保留 HISTORY 标记，又已解析出源单行号 #1 且 src_doc_synced=True（可直接点击跳转源单）
+    dispose_docs = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF"))}
+    assert dispose_docs["QTRK-LIVE-01"]["src_scope"] == "MANAGED"
+    assert dispose_docs["QTRK-LIVE-01"]["history_source_only"] is False
+    assert dispose_docs["QTRK-LIVE-01"]["lines"][0]["src_line_no"] == 1
+    assert dispose_docs["QTRK-LIVE-01"]["lines"][0]["src_ledger_lines"][0]["id"] == line["id"]
+    assert dispose_docs["QTRK-HIST-01"]["src_scope"] == "HISTORY"
+    assert dispose_docs["QTRK-HIST-01"]["history_source_only"] is True
+    assert dispose_docs["QTRK-HIST-01"]["src_doc_synced"] is True
+    assert dispose_docs["QTRK-HIST-01"]["lines"][0]["src_line_no"] == 1
+    assert dispose_docs["QTRK-HIST-01"]["in_history_baseline"] is True
+    assert [d["no"] for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&src_scope=HISTORY"))] == ["QTRK-HIST-01"]
+    assert [d["no"] for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF&q=QTCK-OLD-05"))] == ["QTRK-HIST-01"]
+    issue_doc = issue_docs["QTCK-CUR-01"]
+    assert issue_doc["downstream_count"] == 1
+    assert issue_doc["lines"][0]["downstream_docs"][0]["doc_no"] == "QTRK-LIVE-01"
+
+    # 6. 历史台账页自动关联 QTRK-HIST-01
+    hist_res = org.ok(org.get("keeper", "/api/history?q=QTCK-OLD-05"))
+    assert hist_res["rows"][0]["linked_dispose_docs"][0]["doc_no"] == "QTRK-HIST-01"
+
+    # 7. 对账：只对在管单 QTRK-LIVE-01 产生 BF_MISMATCH（并定位到 line_id 与持有人），
+    #    超窗口补拉的 QTCK-OLD-05（API_REF）与 QTRK-HIST-01 均免计虚假差异、不阻断关账
+    org.ok(org.post("keeper", "/api/recon/run"))
+    diffs = org.ok(org.get("fin", "/api/recon/diffs"))
+    assert len(diffs) == 1
+    assert diffs[0]["erp_doc_no"] == "QTRK-LIVE-01"
+    assert diffs[0]["kind"] == "BF_MISMATCH"
+    assert diffs[0]["line_id"] == line["id"]
+    assert diffs[0]["src_bill_no"] == "QTCK-CUR-01"
+    assert diffs[0]["holder"] == "组员甲一"
+    sm = org.ok(org.get("fin", "/api/recon/summary"))
+    assert sm["docs"] == 2 and sm["history_src_docs"] == 2  # QTCK-OLD-05 + QTRK-HIST-01
+    pending_post = org.ok(org.get("keeper", "/api/erp/docs?erp_approved=1&posted=0&exclude_tz=true&exclude_history_src=true"))
+    assert {d["no"] for d in pending_post} == {"QTCK-CUR-01", "QTRK-LIVE-01"}
+
+    # 8. 完成 QTRK-LIVE-01 报废核销并过账后，11 月顺利关账（未被 5 月的 API_REF 或 QTRK-HIST-01 阻断）
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/scrap", {
+        "mode": "WHOLE", "qty": 2, "reason": "F01", "box": "BOX-1", "photos": [org.photo("a1")],
+    }))
+    org.ok(org.post("keeper", "/api/scrap/batches/build"))
+    batch = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
+    assert batch["suggested_docs"][0]["no"] == "QTRK-LIVE-01"
+    org.ok(org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={dispose_docs['QTRK-LIVE-01']['id']}"))
+    org.ok(org.post("keeper", "/api/erp/docs/posted-batch", {
+        "doc_ids": [issue_doc["id"], dispose_docs["QTRK-LIVE-01"]["id"]],
+        "posted": True,
+    }))
+    clock.set_now(datetime(2026, 12, 2, 10, 0))
+    org.ok(org.post("fin", "/api/recon/close/2026-11"))
+
+    # 9. 动态晋升验证：将同步起始日期放宽至 2026-05-01 并重新全量同步，
+    #    QTCK-OLD-05 动态由 API_REF 晋升为 API，QTRK-HIST-01 立即动态翻转为 MANAGED 并进入对账池
+    monkeypatch.setattr(settings, "k3_sync_start_date", "2026-05-01")
+    st2 = asyncio.run(_run_sync(full=True))
+    assert st2["out_updated"] == 1
+    org.ok(org.post("keeper", "/api/recon/run"))
+    issue_after = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB"))}
+    assert issue_after["QTCK-OLD-05"]["source"] == "API" and issue_after["QTCK-OLD-05"]["history_source_only"] is False
+    dispose_after = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF"))}
+    assert dispose_after["QTRK-HIST-01"]["src_scope"] == "MANAGED"
+    assert dispose_after["QTRK-HIST-01"]["history_source_only"] is False
+    diffs_after = [d for d in org.ok(org.get("fin", "/api/recon/diffs")) if d["diff"] != "0"]
+    assert any(d["erp_doc_no"] == "QTRK-HIST-01" and d["kind"] == "BF_MISMATCH" for d in diffs_after)
+
+
+def test_fetch_one_auto_syncs_missing_out_of_window_source_ll_bill(org, ref, monkeypatch):
+    """按单号手工取回退废单时，若其源领料单超出同步窗口尚未入库，系统自动按单号补拉源领料单并打通双向关联。"""
+    for k in ("k3_server_url", "k3_acct_id", "k3_username", "k3_app_id", "k3_app_secret"):
+        monkeypatch.setattr(settings, k, "x")
+    monkeypatch.setattr(settings, "k3_sync_start_date", "2026-08-20")
+    seen = []
+    old_out = [
+        "QTCK-ADT-26050952", "2026-05-22T00:00:00", "C", "A", "免费样品", " ", "2026-05-22T10:00:00",
+        "研发测试其他出库单", 527793, 1, "M-CABLE", 300.0, 2.5, "PDJ001", "", "", None,
+    ]
+    bf_in = _in(
+        "QTRK2612076675", 1, "M-CABLE", 15.0, bill_type="报废品其他入库单", modified="2026-11-11T10:00:00",
+        entry_id=231250, src_bill_type="STK_MisDelivery", src_bill_no="QTCK-ADT-26050952", src_entry_id=527793,
+    )
+    monkeypatch.setattr(
+        doc_sync,
+        "make_reader",
+        lambda: _reader({"STK_MISCELLANEOUS": [bf_in], "STK_MisDelivery": [old_out]}, seen),
+    )
+
+    doc = org.ok(org.post("keeper", "/api/erp/docs/fetch", {"no": "QTRK2612076675", "doc_type": "BF"}))
+    assert doc["no"] == "QTRK2612076675"
+    assert doc["src_scope"] == "HISTORY" and doc["src_doc_synced"] is True
+    assert doc["lines"][0]["src_bill_no"] == "QTCK-ADT-26050952" and doc["lines"][0]["src_line_no"] == 1
+
+    ll_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&q=QTCK-ADT-26050952"))
+    assert len(ll_docs) == 1
+    assert ll_docs[0]["source"] == "API_REF" and ll_docs[0]["downstream_count"] == 1
+    assert ll_docs[0]["lines"][0]["downstream_docs"][0]["doc_no"] == "QTRK2612076675"
+
+
+def test_source_link_prioritizes_same_source_allocation_over_fifo(org, ref):
+    """退库分摊时，若退料单带源单绑定（src_bill_no / src_entry_id），即使选了更早的其他领料单事件，也优先同源分摊。"""
+    req_a = make_req(org, ref, qty=5)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_a['id']}/decide", {"approve": True}))
+    req_b = make_req(org, ref, who="a2", qty=5)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_b['id']}/decide", {"approve": True}))
+
+    doc_a = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "QTCK-SRC-A", "doc_type": "LL", "doc_date": "2026-11-02",
+        "lines": [{"material_code": "M-CABLE", "qty": 5, "erp_entry_id": 8001}],
+    }))
+    doc_b = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "QTCK-SRC-B", "doc_type": "LL", "doc_date": "2026-11-02",
+        "lines": [{"material_code": "M-CABLE", "qty": 5, "erp_entry_id": 8002}],
+    }))
+    org.ok(org.post("keeper", f"/api/requisitions/{req_a['id']}/issue-claim"))
+    line_a = org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req_a["items"][0]["id"], "erp_line_id": doc_a["lines"][0]["id"],
+    }))
+    org.ok(org.post("keeper", f"/api/requisitions/{req_b['id']}/issue-claim"))
+    line_b = org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req_b["items"][0]["id"], "erp_line_id": doc_b["lines"][0]["id"],
+    }))
+    org.ok(org.post("a1", f"/api/lines/{line_a['id']}/sign", {"photos": [org.photo("a1")]}))
+    org.ok(org.post("a2", f"/api/lines/{line_b['id']}/sign", {"photos": [org.photo("a2")]}))
+
+    # a1 先退（时间更早），a2 后退
+    org.ok(org.post("a1", f"/api/lines/{line_a['id']}/return", {"qty": 3}))
+    org.ok(org.post("a2", f"/api/lines/{line_b['id']}/return", {"qty": 3}))
+    pending = {r["source_doc"]: r for r in org.ok(org.get("keeper", "/api/returns/pending"))}
+    assert pending["QTCK-SRC-B"]["source_erp_entry_id"] == 8002
+
+    # 退料单明确指向 QTCK-SRC-B（分录 8002），数量 3；同时勾选两条退库事件，应优先核销 a2 的同源退库
+    tl_b = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "QTRK-SRC-B", "doc_type": "TL", "doc_date": "2026-11-03",
+        "lines": [{
+            "material_code": "M-CABLE", "qty": 3,
+            "src_bill_type": "STK_MisDelivery", "src_bill_no": "QTCK-SRC-B", "src_entry_id": 8002,
+        }],
+    }))
+    res = org.ok(org.post("keeper", "/api/returns/allocate", {
+        "erp_doc_id": tl_b["id"],
+        "event_ids": [pending["QTCK-SRC-A"]["event_id"], pending["QTCK-SRC-B"]["event_id"]],
+    }))
+    assert res["allocations"] == 1 and res["source_matched"] == 1 and res["cross_doc"] is False
+    # 剩下的待分摊退库应是更早的 QTCK-SRC-A，而非同源的 QTCK-SRC-B
+    rem = org.ok(org.get("keeper", "/api/returns/pending"))
+    assert [r["source_doc"] for r in rem] == ["QTCK-SRC-A"]
+
+
+def test_closed_month_allows_link_metadata_backfill_only(org, ref):
+    """已关账月份允许无损回填之前为空的源单/分录内码元数据，但修改数量仍被关账硬锁拦截。"""
+    from app import db as dbmod
+    from sqlalchemy import select
+    from app.db.models import ErpDoc, ErpLine
+
+    doc = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "QTCK-CLOSED-META", "doc_type": "LL", "doc_date": "2026-11-05",
+        "lines": [{"material_code": "M-CABLE", "qty": 5}],
+    }))
+    # 用调整单平掉并过账，然后关 11 月
+    tz = org.ok(org.post("keeper", "/api/erp/docs", {
+        "no": "TZ-CLOSED-META", "doc_type": "TZ", "doc_date": "2026-11-06",
+        "ref_doc_no": "QTCK-CLOSED-META",
+        "lines": [{"material_code": "M-CABLE", "qty": -5, "ref_line_no": 1}],
+    }))
+    org.ok(org.post("fin", f"/api/erp/docs/{tz['id']}/finance-approve"))
+    org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/posted?posted=true"))
+    clock.set_now(datetime(2026, 12, 2, 10, 0))
+    org.ok(org.post("fin", "/api/recon/close/2026-11"))
+
+    async def _apply(row):
+        async with dbmod.SessionLocal() as db:
+            st = await doc_sync.apply_docs(db, [row])
+            await db.commit()
+            return st
+
+    # 仅补齐 erp_entry_id（原为 None），不改数量/状态/备注 → 允许回填
+    st_ok = asyncio.run(_apply({
+        "no": "QTCK-CLOSED-META", "doc_type": "LL", "doc_date": "2026-11-05",
+        "erp_doc_status": "C", "erp_cancel_status": "A",
+        "lines": [{"line_no": 1, "material_code": "M-CABLE", "qty": 5, "erp_entry_id": 9901}],
+    }))
+    assert st_ok["updated"] == 1 and not st_ok["errors"]
+
+    # 改数量 → 仍被已关账拦截
+    st_bad = asyncio.run(_apply({
+        "no": "QTCK-CLOSED-META", "doc_type": "LL", "doc_date": "2026-11-05",
+        "erp_doc_status": "C", "erp_cancel_status": "A",
+        "lines": [{"line_no": 1, "material_code": "M-CABLE", "qty": 6, "erp_entry_id": 9901}],
+    }))
+    assert st_bad["updated"] == 0 and "已关账" in st_bad["errors"][0]

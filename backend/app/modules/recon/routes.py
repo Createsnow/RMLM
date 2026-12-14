@@ -7,11 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
 from ...core import clock
-from ...db.models import ErpDoc, Material, ReconDiff, User
+from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, ReconDiff, User
 from ...platform import wecom
 from ...platform.common import period_of
 from ...platform.policies import require_perm
-from ...platform.queries import list_period_closes
+from ...platform.queries import doc_source_scopes, list_period_closes, resolve_erp_line_sources
 from .services import recon
 from .services.recon import KIND_NAMES
 
@@ -34,18 +34,41 @@ async def diffs(period: str = "", state: str = "", user: User = Depends(current_
         stmt = stmt.where(ReconDiff.state == state)
     names = {u.id: u.name for u in (await db.scalars(select(User))).all()}
     mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
-    return [
-        {
+    diff_rows = list((await db.scalars(stmt)).all())
+    erp_line_ids = [
+        int(d.key.split(":", 1)[1])
+        for d in diff_rows
+        if d.key and d.key.startswith("ERP:") and d.key.split(":", 1)[1].isdigit()
+    ]
+    erp_lines = (
+        {ln.id: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.id.in_(erp_line_ids)))).all()}
+        if erp_line_ids else {}
+    )
+    line_sources = await resolve_erp_line_sources(db, list(erp_lines.values())) if erp_lines else {}
+    ledger_ids = sorted({d.line_id for d in diff_rows if d.line_id})
+    ledgers = (
+        {ll.id: ll for ll in (await db.scalars(select(LedgerLine).where(LedgerLine.id.in_(ledger_ids)))).all()}
+        if ledger_ids else {}
+    )
+    out = []
+    for d in diff_rows:
+        eln_id = int(d.key.split(":", 1)[1]) if d.key and d.key.startswith("ERP:") and d.key.split(":", 1)[1].isdigit() else None
+        sinfo = line_sources.get(eln_id) if eln_id else None
+        ll = ledgers.get(d.line_id) if d.line_id else None
+        holder = names.get(ll.holder_id) if ll else (sinfo["ledger_lines"][0]["holder"] if sinfo and sinfo.get("ledger_lines") else None)
+        out.append({
             "id": d.id, "key": d.key, "period": d.period, "kind": d.kind, "kind_name": KIND_NAMES.get(d.kind, d.kind),
             "erp_doc_no": d.erp_doc_no, "erp_line_no": d.erp_line_no, "line_id": d.line_id, "event_id": d.event_id,
+            "src_bill_no": sinfo.get("src_bill_no") if sinfo else None,
+            "src_line_no": sinfo.get("src_line_no") if sinfo else None,
+            "holder": holder,
             "material": (mats[d.material_id].name if d.material_id in mats else None),
             "erp_qty": s(d.erp_qty), "detail_qty": s(d.detail_qty), "diff": s(d.diff), "owner": names.get(d.owner_id),
             "owner_id": d.owner_id, "claimed_at": s(d.claimed_at), "reason_code": d.reason_code, "method": d.method,
             "method_ref": d.method_ref, "note": d.note, "state": d.state, "escalation": d.escalation,
             "created_at": s(d.created_at), "resolved_at": s(d.resolved_at),
-        }
-        for d in (await db.scalars(stmt)).all()
-    ]
+        })
+    return out
 
 
 @router.post("/recon/diffs/{did}/claim")
@@ -79,8 +102,13 @@ async def periods(user: User = Depends(current_user), db: AsyncSession = Depends
     diff_periods = set((await db.scalars(select(ReconDiff.period).distinct())).all())
     unposted_by_period: dict[str, int] = {}
     posted_by_period: dict[str, int] = {}
-    for doc in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all():
-        if not doc.erp_approved:
+    approved_docs = [
+        doc for doc in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all()
+        if doc.erp_approved
+    ]
+    scopes = await doc_source_scopes(db, approved_docs) if approved_docs else {}
+    for doc in approved_docs:
+        if scopes[doc.id]["history_source_only"]:
             continue
         dp = period_of(doc.doc_date)
         if doc.posted:

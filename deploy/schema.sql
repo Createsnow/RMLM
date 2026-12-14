@@ -205,9 +205,16 @@ CREATE TABLE IF NOT EXISTS `erp_line` (
     `project_code` VARCHAR(64) NULL COMMENT '金蝶单据上的项目编码',
     `unit_price` DECIMAL(14, 4) NULL COMMENT '单价',
     `ref_line_no` INT NULL COMMENT '调整单所调整的原单行号',
+    `erp_entry_id` INT NULL COMMENT '金蝶明细行分录内码 FEntity_FEntryId',
+    `src_bill_type` VARCHAR(64) NULL COMMENT '金蝶源单类型 FSrcBillTypeId',
+    `src_bill_no` VARCHAR(64) NULL COMMENT '金蝶源单编号 FSrcBillNo',
+    `src_entry_id` INT NULL COMMENT '金蝶源单明细行内码 FEntity_Link_FSId',
     PRIMARY KEY (`id`),
     UNIQUE KEY `ux_erp_line_doc_line` (`doc_id`, `line_no`),
-    KEY `ix_erp_line_material_id` (`material_id`)
+    KEY `ix_erp_line_material_id` (`material_id`),
+    KEY `ix_erp_line_erp_entry_id` (`erp_entry_id`),
+    KEY `ix_erp_line_src_bill_no` (`src_bill_no`),
+    KEY `ix_erp_line_src_entry_id` (`src_entry_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='金蝶 ERP 单据明细行镜像（只读）';
 
 -- ----------------------------------------------------------------------------

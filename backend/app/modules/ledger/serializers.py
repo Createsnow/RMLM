@@ -9,7 +9,9 @@ from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import ErpDoc, ErpLine, LedgerLine, Location, Material, MaterialCode, Project, Requisition, User
 from ...platform.common import D
+from ...platform.k3cloud import DOC_STATUS_NAMES
 from ...platform.policies import has_perm, is_admin, proxy_check
+from ...platform.queries import downstream_docs_by_ll_lines
 from .services import ledger, lineops
 
 
@@ -72,18 +74,33 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
         "voided": line.voided, "wms_bound": wms_bound,
         "code_kind": "WMS" if wms_bound else ("LINE" if line.code.startswith("LN") else "RM"),
     }
+    root_erp_line: ErpLine | None = None
+    root_erp_doc: ErpDoc | None = None
     if line.erp_line_id or line.root_id:
         root = await db.get(LedgerLine, line.root_id or line.id)
         if root and root.erp_line_id:
             ln = await db.get(ErpLine, root.erp_line_id)
             doc = await db.get(ErpDoc, ln.doc_id) if ln else None
             if doc:
+                root_erp_line, root_erp_doc = ln, doc
                 d["erp_doc_no"], d["erp_line_no"], d["erp_posted"] = doc.no, ln.line_no, doc.posted
                 d["erp_approved"] = doc.erp_approved
                 d["erp_doc_status"] = doc.erp_doc_status
                 d["erp_cancel_status"] = doc.erp_cancel_status
     if not full:
         return d
+    down_items = []
+    if root_erp_line is not None and root_erp_doc is not None:
+        down_map = await downstream_docs_by_ll_lines(db, [root_erp_line], {root_erp_doc.id: root_erp_doc})
+        for it in down_map.get(root_erp_line.id, []):
+            st_code = it.get("erp_doc_status")
+            down_items.append({
+                **it,
+                "erp_doc_status_name": DOC_STATUS_NAMES.get(st_code, st_code) if st_code else None,
+            })
+    d["erp_downstream_docs"] = down_items
+    unalloc_sum = sum((D(it["unallocated_qty"]) for it in down_items if it.get("erp_approved")), D(0))
+    d["erp_downstream_unallocated"] = s(unalloc_sum)
     d["requisition"] = {
         "id": req.id, "no": req.no, "reason_code": req.reason_code, "remark": req.remark, "status": req.status,
     }

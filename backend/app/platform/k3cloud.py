@@ -233,10 +233,10 @@ DOC_FIELDS = {
     # 顺序即返回列顺序；两张表单的元数据字段名大小写不同，金蝶查询不区分大小写，这里按各自文档写
     MIS_OUT: ("FBillNo", "FDate", "FDocumentStatus", "FCancelStatus", "FNote", "F_ora_xmbm", "FModifyDate",
               "FBillTypeID.FName", "FEntity_FEntryId", "FEntity_FSeq", "FMaterialId.FNumber", "FBaseQty", "FPrice",
-              "FProjectNo"),
+              "FProjectNo", "FSrcBillTypeId", "FSrcBillNo", "FEntity_Link_FSId"),
     MIS_IN: ("FBillNo", "FDate", "FDocumentStatus", "FCANCELSTATUS", "FNOTE", "FModifyDate", "FBillTypeID.FName",
              "FEntity_FEntryId", "FEntity_FSeq", "FMATERIALID.FNumber", "FBaseQty", "FPrice", "FProjectNo",
-             "FBillTypeID.FNumber"),
+             "FBillTypeID.FNumber", "FSrcBillTypeId", "FSrcBillNo", "FEntity_Link_FSId"),
 }
 # 金蝶单据状态（FDocumentStatus）与作废状态（FCancelStatus）字典
 DOC_STATUS_NAMES = {
@@ -256,7 +256,21 @@ def _quote(v: str) -> str:
     return "'" + v.replace("'", "''") + "'"
 
 
-def doc_filter(org: str, bill_types: list[str], since: datetime | None, bill_no: str = "") -> str:
+def _int_id(v) -> int | None:
+    s = _text(v)
+    if not s or not s.isdigit():
+        return None
+    n = int(s)
+    return n if n > 0 else None
+
+
+def doc_filter(
+    org: str,
+    bill_types: list[str],
+    since: datetime | None,
+    bill_no: str = "",
+    src_bill_type: str = "",
+) -> str:
     """金蝶单据查询过滤条件：不限单据状态（暂存/创建/审核中/已审核/重新审核及作废均拉取），
     以便中台可绑定任意状态的单据；对账与审核生效校验依据落库的 FDocumentStatus / FCancelStatus。"""
     parts: list[str] = []
@@ -265,6 +279,8 @@ def doc_filter(org: str, bill_types: list[str], since: datetime | None, bill_no:
     if bill_types:
         names = ",".join(_quote(t) for t in bill_types)
         parts.append(f"(FBillTypeID.FName IN ({names}) OR FBillTypeID.FNumber IN ({names}))")
+    if src_bill_type:
+        parts.append(f"FSrcBillTypeId={_quote(src_bill_type)}")
     if since is not None:
         parts.append(f"FModifyDate>='{since.strftime('%Y-%m-%d %H:%M:%S')}'")
     if bill_no:
@@ -293,8 +309,10 @@ def _misc_in_doc_type(r: dict, bf_bill_types: list[str]) -> str:
 def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> list[dict]:
     """全查是一行一条明细：所有页取完后按单据号合并成单（ErpReader.fetch_docs 的格式）。
     数量取基本单位数量（中台物料单位就是金蝶基本单位）；成本价为 0 视为没有单价；项目号先取行上的项目编号，
-    没有再取表头项目编码；只返回金蝶原始字段（单据状态/作废状态/单据类型/修改时间），不含本系统对账过账状态。"""
+    没有再取表头项目编码；同时提取分录内码与源单绑定关系（FSrcBillTypeId / FSrcBillNo / FEntity_Link_FSId），
+    按单据行号去重防 FEntity_Link 展开出重复行；只返回金蝶原始字段，不含本系统对账过账状态。"""
     docs: dict[str, dict] = {}
+    seen_seqs: dict[str, dict[int, dict]] = {}
     for r in rows:
         no = _text(r.get("FBillNo"))
         if not no:
@@ -317,18 +335,39 @@ def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> l
                 "modified_at": mod, "bill_type": bill_type or "",
                 "lines": [],
             }
+            seen_seqs[no] = {}
         seq = _text(r.get("FEntity_FSeq"))
         if not seq.isdigit() or int(seq) <= 0:
             continue  # 没有明细的单据：全查返回的明细列为空
+        line_no = int(seq)
+        src_bill_type = _text(r.get("FSrcBillTypeId")) or None
+        src_bill_no = _text(r.get("FSrcBillNo")) or None
+        src_entry_id = _int_id(r.get("FEntity_Link_FSId"))
+        existing_ln = seen_seqs[no].get(line_no)
+        if existing_ln is not None:
+            # 同一明细行若在 FEntity_Link 存在多条关联，保留首条并补齐空缺的源单信息，避免行号重复
+            if not existing_ln["src_bill_type"] and src_bill_type:
+                existing_ln["src_bill_type"] = src_bill_type
+            if not existing_ln["src_bill_no"] and src_bill_no:
+                existing_ln["src_bill_no"] = src_bill_no
+            if not existing_ln["src_entry_id"] and src_entry_id:
+                existing_ln["src_entry_id"] = src_entry_id
+            continue
         price = _num(r.get("FPrice"))
         project = _text(r.get("FProjectNo")) or _text(r.get("F_ora_xmbm")) or None
-        d["lines"].append({
-            "line_no": int(seq),
+        ln_dict = {
+            "line_no": line_no,
             "material_code": _text(r.get("FMaterialId.FNumber") or r.get("FMATERIALID.FNumber")),
             # 退货方向的其他出库单数量可能为负，中台单据行只记绝对值
             "qty": abs(_num(r.get("FBaseQty"))), "unit_price": price if price > 0 else None,
             "project_code": project, "ref_line_no": None,
-        })
+            "erp_entry_id": _int_id(r.get("FEntity_FEntryId")),
+            "src_bill_type": src_bill_type,
+            "src_bill_no": src_bill_no,
+            "src_entry_id": src_entry_id,
+        }
+        seen_seqs[no][line_no] = ln_dict
+        d["lines"].append(ln_dict)
     return list(docs.values())
 
 
@@ -393,17 +432,112 @@ class K3CloudReader:
                                        "FBillNo ASC, FEntity_FEntryId ASC")
         return merge_doc_rows(rows, "LL")
 
-    async def fetch_in_docs(self, since: datetime | None = None) -> list[dict]:
-        """退料 / 报废：其他入库单（全部状态），按修改日期增量拉取。
-        K3_TL_BILL_TYPES 为空时不按单据类型筛选；命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL。"""
+    async def fetch_docs_by_nos(
+        self,
+        bill_nos: list[str] | set[str],
+        *,
+        rd_only: bool = True,
+    ) -> list[dict]:
+        """按单号批量精准拉取其他出库单（用于其他入库单同步时自动补拉本地缺失的历史源领料单）：
+        单次批量查询同时完成「校验是否属于研发领料类型（K3_LL_BILL_TYPES）」与「拉回完整表头与明细行」。"""
+        uniq = sorted({n.strip() for n in bill_nos if n and n.strip()})
+        if not uniq:
+            return []
+        bt_clause = ""
+        if rd_only and settings.k3_ll_bill_types:
+            names = ",".join(_quote(t) for t in settings.k3_ll_bill_types)
+            bt_clause = f"(FBillTypeID.FName IN ({names}) OR FBillTypeID.FNumber IN ({names}))"
+        all_rows: list[dict] = []
+        for i in range(0, len(uniq), MATERIAL_CODE_BATCH):
+            batch = uniq[i:i + MATERIAL_CODE_BATCH]
+            parts = [f"FBillNo IN ({','.join(_quote(n) for n in batch)})"]
+            if bt_clause:
+                parts.append(bt_clause)
+            if self.use_org:
+                parts.append(f"FStockOrgId.FNumber={_quote(self.use_org)}")
+            rows = await self.client.query(
+                MIS_OUT,
+                DOC_FIELDS[MIS_OUT],
+                " AND ".join(parts),
+                "FBillNo ASC, FEntity_FEntryId ASC",
+            )
+            all_rows.extend(rows)
+        return merge_doc_rows(all_rows, "LL")
+
+    async def filter_rd_src_bill_nos(
+        self,
+        bill_nos: set[str],
+        *,
+        known_ll_nos: set[str] | None = None,
+    ) -> set[str]:
+        """校验一批其他出库单号中哪些属于研发领料类型（K3_LL_BILL_TYPES）。"""
+        uniq = {n.strip() for n in bill_nos if n and n.strip()}
+        if not uniq:
+            return set()
+        rd = set(known_ll_nos or ()) & uniq
+        unknown = sorted(uniq - rd)
+        if not unknown:
+            return rd
+        fetched = await self.fetch_docs_by_nos(unknown, rd_only=True)
+        rd.update(d["no"] for d in fetched if d.get("no"))
+        return rd
+
+    async def fetch_in_docs_with_sources(
+        self,
+        since: datetime | None = None,
+        *,
+        known_ll_nos: set[str] | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """拉取退废其他入库单，同时按单号自动拉回本地缺失的源领料其他出库单（如超出同步起始日期的历史源单）。
+        返回 (过滤后的其他入库单列表, 待自动补拉的缺失源领料单列表)。"""
         bill_types = (
             list(dict.fromkeys([*settings.k3_tl_bill_types, *settings.k3_bf_bill_types]))
             if settings.k3_tl_bill_types else []
         )
-        rows = await self.client.query(MIS_IN, DOC_FIELDS[MIS_IN],
-                                       doc_filter(self.use_org, bill_types, since),
-                                       "FBillNo ASC, FEntity_FEntryId ASC")
-        return merge_doc_rows(rows, lambda r: _misc_in_doc_type(r, settings.k3_bf_bill_types))
+        src_type = MIS_OUT if settings.k3_in_only_linked_ll else ""
+        rows = await self.client.query(
+            MIS_IN,
+            DOC_FIELDS[MIS_IN],
+            doc_filter(self.use_org, bill_types, since, src_bill_type=src_type),
+            "FBillNo ASC, FEntity_FEntryId ASC",
+        )
+        docs = merge_doc_rows(rows, lambda r: _misc_in_doc_type(r, settings.k3_bf_bill_types))
+        if not docs:
+            return [], []
+        all_src_nos = {
+            ln["src_bill_no"]
+            for d in docs
+            for ln in d["lines"]
+            if ln.get("src_bill_type") == MIS_OUT and ln.get("src_bill_no")
+        }
+        known = set(known_ll_nos or ())
+        missing_src_nos = sorted(all_src_nos - known)
+        ref_ll_docs = (
+            await self.fetch_docs_by_nos(missing_src_nos, rd_only=settings.k3_in_only_linked_ll)
+            if missing_src_nos else []
+        )
+        if not settings.k3_in_only_linked_ll:
+            return docs, ref_ll_docs
+        rd_nos = (known & all_src_nos) | {d["no"] for d in ref_ll_docs if d.get("no")}
+        filtered: list[dict] = []
+        for d in docs:
+            kept = [
+                ln for ln in d["lines"]
+                if ln.get("src_bill_type") == MIS_OUT and ln.get("src_bill_no") in rd_nos
+            ]
+            if kept:
+                filtered.append({**d, "lines": kept})
+        return filtered, ref_ll_docs
+
+    async def fetch_in_docs(
+        self,
+        since: datetime | None = None,
+        *,
+        known_ll_nos: set[str] | None = None,
+    ) -> list[dict]:
+        """退料 / 报废：其他入库单（全部状态），按修改日期增量拉取。"""
+        in_docs, _ = await self.fetch_in_docs_with_sources(since, known_ll_nos=known_ll_nos)
+        return in_docs
 
     async def fetch_doc(self, bill_no: str, doc_type: str) -> dict | None:
         """按单号取一张退料（TL）/ 报废（BF）单，不限单据类型：QTRK 开头查其他入库单、QTCK 开头查其他出库单，

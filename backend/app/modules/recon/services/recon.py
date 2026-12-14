@@ -12,7 +12,7 @@ from ....core.errors import BizError
 from ....db.models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, ReconDiff, User
 from ....platform.common import D, add_todo, close_todos, dict_codes, period_of, users_with_role
 from ....platform.policies import admin_bypasses_sod, has_perm, require_perm
-from ....platform.queries import period_closed, set_period_close
+from ....platform.queries import doc_source_scopes, period_closed, resolve_erp_line_sources, set_period_close
 
 KIND_NAMES = {
     "LL_UNBOUND": "ERP 有单、中台无明细",
@@ -43,11 +43,12 @@ async def _adjustments(db: AsyncSession) -> dict[tuple[str, int], Decimal]:
     return adj
 
 
-async def _compute(db: AsyncSession) -> dict[str, dict]:
+async def _compute(db: AsyncSession) -> tuple[dict[str, dict], set[str]]:
     now = clock.now()
     cur_period = period_of(now)
     adj = await _adjustments(db)
     rows: dict[str, dict] = {}
+    history_skip_keys: set[str] = set()
     # 被有效冲销的事件，其分摊不再算作中台明细：ERP 单据上的数量没有了中台对应，差额要进差异池
     reversed_ids = set((await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE"))).all())
     live = DocAlloc.event_id.not_in(reversed_ids) if reversed_ids else true()
@@ -58,6 +59,8 @@ async def _compute(db: AsyncSession) -> dict[str, dict]:
     # 在金蝶这边数量就算 0，差额进差异池；重新审核后自动平。没用过的未审核 / 已作废单据差额为 0，不进入对账差异
     docs = list((await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all())
     lines_map = await _lines_by_doc(db, [d.id for d in docs])
+    dispose_lines = [ln for d in docs if d.doc_type in ("TL", "BF") for ln in lines_map.get(d.id, [])]
+    line_sources = await resolve_erp_line_sources(db, dispose_lines) if dispose_lines else {}
     for doc in docs:
         approved = doc.erp_approved
         for ln in lines_map.get(doc.id, []):
@@ -68,6 +71,11 @@ async def _compute(db: AsyncSession) -> dict[str, dict]:
                 # 一张单据行可能出了多个仓储条码 → 多条领用行，合计后再比
                 bound = list((await db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id,
                                                                         LedgerLine.level == 1).order_by(LedgerLine.id))).all())
+                if doc.source == "API_REF" and not bound:
+                    # 超出同步起始日期、按退废单源单号自动补拉的历史源领料单（未绑定新台账领用行）：
+                    # 仅作双向追溯与历史核对镜像，不产生旧月份 LL_UNBOUND 差异阻断关账；一旦绑定或晋升为 API 则自动纳入。
+                    history_skip_keys.add(f"ERP:{ln.id}")
+                    continue
                 if not approved:
                     bound = [x for x in bound if x.signed]  # 未审核/已作废时只有已签收的行才说明单据曾经生效
                 line = bound[0] if bound else None
@@ -77,9 +85,20 @@ async def _compute(db: AsyncSession) -> dict[str, dict]:
                                        "owner_hint": line.issued_by if line else None}
             else:
                 detail = D(alloc_by_line.get(ln.id, 0))
+                sinfo = line_sources.get(ln.id)
+                # 动态历史源单规则：退废明细有明确源领料单号但该源单不在本地在管 erp_doc 中且无分摊时，
+                # 属于历史基线领料的后续退废，保留镜像追溯展示但不产生虚假新台账对账差异；
+                # 一旦后续源单补齐进本地 erp_doc 或发生分摊，下次对账自动动态纳入。
+                if sinfo and sinfo["src_scope"] == "HISTORY" and detail == 0:
+                    history_skip_keys.add(f"ERP:{ln.id}")
+                    continue
+                ledgers = (sinfo or {}).get("ledger_lines") or []
+                ll0 = ledgers[0] if ledgers else None
                 kind = ("ERP_UNPOSTED" if not approved else "TL_MISMATCH" if doc.doc_type == "TL"
                         else "BF_MISMATCH")
-                rows[f"ERP:{ln.id}"] = {**base, "kind": kind, "detail_qty": detail, "line_id": None, "owner_hint": None}
+                rows[f"ERP:{ln.id}"] = {**base, "kind": kind, "detail_qty": detail,
+                                       "line_id": ll0["id"] if ll0 else None,
+                                       "owner_hint": ll0["issued_by"] if ll0 else None}
     # 中台有、ERP 无：退库与整件报废事件在 7 天或跨月后仍未挂单
     for e in (await db.scalars(select(Event).where(Event.etype.in_(("RETURN", "SCRAP")), Event.status == "EFFECTIVE"))).all():
         if e.id in reversed_ids or (e.etype == "SCRAP" and e.scrap_mode != "WHOLE"):
@@ -92,11 +111,11 @@ async def _compute(db: AsyncSession) -> dict[str, dict]:
             rows[key] = {"period": period_of(e.created_at), "kind": "EVT_NO_ERP", "erp_doc_no": None, "erp_line_no": None,
                          "material_id": line.material_id, "erp_qty": D(0), "detail_qty": rest, "line_id": line.id,
                          "event_id": e.id, "owner_hint": line.issued_by}
-    return rows
+    return rows, history_skip_keys
 
 
 async def run(db: AsyncSession) -> dict:
-    rows = await _compute(db)
+    rows, history_skip_keys = await _compute(db)
     existing = {d.key: d for d in (await db.scalars(select(ReconDiff))).all()}
     # 按岗派单：优先派给「对账专员」岗任务池，若未配置则兜底「领料专员」岗（绝不写死单个具体人）
     recon_pool = await users_with_role(db, "RECON") or await users_with_role(db, "KEEPER")
@@ -131,17 +150,24 @@ async def run(db: AsyncSession) -> dict:
             await close_todos(db, "diff", d.id)
         elif diff != 0 and d.state == "RESOLVED":
             d.state, d.resolved_at = ("CLAIMED" if d.claimed_at else "OPEN"), None
-    # 差异的来源已不存在：退库 / 报废事件已被冲销。
+    # 差异的来源已不存在：退库 / 报废事件已被冲销，或退废单行动态识别为历史源单（不纳入新台账差异）。
     # 这类差异不会再被算出来，必须在这里平掉，否则差额永远不为 0、月份永远关不了账。
-    # ERP 单据行（ERP: 开头）消失只可能是金蝶反审核，保持原样由人工核对。
+    # 普通 ERP 单据行（ERP: 开头且不在 history_skip_keys）消失只可能是金蝶反审核，保持原样由人工核对。
     for key, d in existing.items():
-        if key in rows or d.state == "RESOLVED" or not key.startswith("EVT:"):
+        if key in rows or d.state == "RESOLVED":
             continue
-        d.detail_qty, d.diff = d.erp_qty, D(0)
-        d.state, d.resolved_at = "RESOLVED", clock.now()
-        if not d.reason_code:
-            d.note = d.note or "系统自动平账（事件已冲销）"
-        await close_todos(db, "diff", d.id)
+        if key.startswith("EVT:"):
+            d.detail_qty, d.diff = d.erp_qty, D(0)
+            d.state, d.resolved_at = "RESOLVED", clock.now()
+            if not d.reason_code:
+                d.note = d.note or "系统自动平账（事件已冲销）"
+            await close_todos(db, "diff", d.id)
+        elif key in history_skip_keys:
+            d.erp_qty, d.detail_qty, d.diff = D(0), D(0), D(0)
+            d.state, d.resolved_at = "RESOLVED", clock.now()
+            if not d.reason_code:
+                d.note = d.note or "系统自动平账（源单属于历史基线）"
+            await close_todos(db, "diff", d.id)
     await db.flush()
     return {"checked": len(rows), "opened": opened}
 
@@ -210,12 +236,14 @@ async def close_period(db: AsyncSession, op: User, period: str) -> dict:
                                                                                  ReconDiff.diff != 0))
     if open_cnt:
         raise BizError(f"{period} 及之前还有 {open_cnt} 条差额不为 0 的差异，账不平不能关账")
-    unposted = [
+    cand_unposted = [
         d for d in (await db.scalars(
             select(ErpDoc).where(ErpDoc.doc_type != "TZ", ErpDoc.posted.is_(False)).order_by(ErpDoc.doc_date, ErpDoc.id)
         )).all()
         if d.erp_approved and period_of(d.doc_date) <= period
     ]
+    unposted_scopes = await doc_source_scopes(db, cand_unposted) if cand_unposted else {}
+    unposted = [d for d in cand_unposted if not unposted_scopes[d.id]["history_source_only"]]
     if unposted:
         sample = "、".join(d.no for d in unposted[:3])
         more = f" 等 {len(unposted)} 张" if len(unposted) > 3 else ""
@@ -228,9 +256,12 @@ async def close_period(db: AsyncSession, op: User, period: str) -> dict:
 
 
 async def summary(db: AsyncSession, period: str = "") -> dict:
-    """原型「ERP 对账中心」汇总：已平单据 / 差异单据 / 差异率（目标 < 2%），仅统计金蝶已审核且未作废的单据。"""
-    docs = [d for d in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all()
-            if d.erp_approved and (not period or period_of(d.doc_date) == period)]
+    """原型「ERP 对账中心」汇总：已平单据 / 差异单据 / 差异率（目标 < 2%），仅统计金蝶已审核且未作废、纳入当期台账对账的单据。"""
+    approved_docs = [d for d in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all()
+                     if d.erp_approved and (not period or period_of(d.doc_date) == period)]
+    scopes = await doc_source_scopes(db, approved_docs) if approved_docs else {}
+    docs = [d for d in approved_docs if not scopes[d.id]["history_source_only"]]
+    history_src_docs = len(approved_docs) - len(docs)
     nos = {d.no for d in docs}
     q = select(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
     if period:
@@ -249,5 +280,6 @@ async def summary(db: AsyncSession, period: str = "") -> dict:
     )
     return {"period": period or None, "docs": total, "balanced": total - len(diff_docs), "diff_docs": len(diff_docs),
             "posted_docs": posted_docs, "unposted_docs": unposted_docs, "pending_tz": pending_tz,
+            "history_src_docs": history_src_docs,
             "no_doc_diffs": no_doc, "open_diffs": len(open_diffs),
             "diff_rate": round(len(diff_docs) / total * 100, 1) if total else None, "target": 2}

@@ -102,12 +102,26 @@
       >
         <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
       </el-select>
+      <el-select
+        v-if="activeTab === 'dispose'"
+        v-model="filters.dispose.srcScope"
+        clearable
+        value-on-clear=""
+        placeholder="源单归属"
+        size="small"
+        style="width: 120px"
+        @change="load"
+      >
+        <el-option value="MANAGED" label="在管源单" />
+        <el-option value="HISTORY" label="历史源单" />
+        <el-option value="NONE" label="无源单" />
+      </el-select>
       <el-input
         v-model="filters[activeTab].q"
-        placeholder="搜索单据号 / 备注"
+        placeholder="搜索单据号 / 源单号 / 备注"
         clearable
         size="small"
-        style="width: 210px"
+        style="width: 230px"
         @change="load"
         @clear="load"
       >
@@ -154,6 +168,68 @@
                     <span v-else class="muted">未绑定</span>
                   </template>
                 </el-table-column>
+                <el-table-column v-if="activeTab === 'issue'" label="关联退废单" min-width="190">
+                  <template #default="{ row: l }">
+                    <div v-if="l.downstream_docs?.length" class="tag-group">
+                      <el-button
+                        v-for="d in l.downstream_docs"
+                        :key="`${d.doc_id}-${d.line_no}`"
+                        size="small"
+                        link
+                        type="primary"
+                        class="mono"
+                        @click="jumpToDoc('dispose', d.doc_no)"
+                      >
+                        {{ d.doc_no }}（{{ DOC_TYPES[d.doc_type] || d.doc_type }} {{ d.qty }}）
+                      </el-button>
+                    </div>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+                <el-table-column v-if="activeTab === 'dispose'" label="源领料单" min-width="180">
+                  <template #default="{ row: l }">
+                    <div v-if="l.src_bill_no" class="cell-stack">
+                      <div>
+                        <el-button
+                          v-if="l.src_doc_synced || l.src_scope === 'MANAGED'"
+                          size="small"
+                          link
+                          type="primary"
+                          class="mono"
+                          @click="jumpToDoc('issue', l.src_bill_no)"
+                        >{{ l.src_bill_no }}</el-button>
+                        <span v-else class="mono">{{ l.src_bill_no }}</span>
+                        <span v-if="l.src_line_no" class="muted"> #{{ l.src_line_no }}</span>
+                      </div>
+                      <div class="tag-group" style="margin-top: 2px">
+                        <el-tag v-if="l.src_scope === 'MANAGED'" size="small" type="success" effect="plain">在管源单</el-tag>
+                        <el-tag v-else-if="l.src_scope === 'HISTORY'" size="small" type="info" effect="plain">
+                          {{ l.in_history_baseline ? '历史基线' : '历史源单' }}
+                        </el-tag>
+                      </div>
+                    </div>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+                <el-table-column v-if="activeTab === 'dispose'" label="关联领用行" min-width="150">
+                  <template #default="{ row: l }">
+                    <div v-if="l.src_ledger_lines?.length" class="tag-group">
+                      <router-link
+                        v-for="ll in l.src_ledger_lines"
+                        :key="ll.id"
+                        :to="`/line/${ll.id}`"
+                        class="mono"
+                        style="color: var(--brand); font-size: 12px"
+                      >{{ ll.code }}<span v-if="ll.holder" class="muted">({{ ll.holder }})</span></router-link>
+                    </div>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+                <el-table-column v-if="activeTab === 'dispose'" label="核销进度" width="115" align="right">
+                  <template #default="{ row: l }">
+                    <span class="num">{{ l.allocated_qty ?? 0 }} / {{ l.qty }}</span>
+                  </template>
+                </el-table-column>
               </el-table>
             </div>
           </template>
@@ -193,6 +269,46 @@
           </template>
         </el-table-column>
 
+        <el-table-column v-if="activeTab === 'issue'" label="关联退废" width="118">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.downstream_count > 0"
+              size="small"
+              link
+              type="primary"
+              @click="jumpToDoc('dispose', row.no)"
+            >关联 {{ row.downstream_count }} 单</el-button>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column v-if="activeTab === 'dispose'" label="源单关联" min-width="195" show-overflow-tooltip>
+          <template #default="{ row }">
+            <div v-if="row.src_bill_nos?.length" class="cell-stack">
+              <div>
+                <el-button
+                  v-if="row.src_doc_synced || row.src_scope === 'MANAGED' || row.src_scope === 'MIXED'"
+                  size="small"
+                  link
+                  type="primary"
+                  class="mono"
+                  @click="jumpToDoc('issue', row.src_bill_nos[0])"
+                >{{ row.src_bill_nos[0] }}</el-button>
+                <span v-else class="mono">{{ row.src_bill_nos[0] }}</span>
+                <span v-if="row.src_bill_nos.length > 1" class="muted"> 等 {{ row.src_bill_nos.length }} 单</span>
+              </div>
+              <div class="tag-group" style="margin-top: 2px">
+                <el-tag v-if="row.src_scope === 'MANAGED'" size="small" type="success" effect="plain">在管源单</el-tag>
+                <el-tag v-else-if="row.src_scope === 'HISTORY'" size="small" type="info" effect="plain">
+                  {{ row.in_history_baseline ? '历史基线' : '历史源单' }}
+                </el-tag>
+                <el-tag v-else-if="row.src_scope === 'MIXED'" size="small" type="warning" effect="plain">混合源单</el-tag>
+              </div>
+            </div>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+
         <el-table-column v-if="activeTab === 'dispose'" label="实物收货" width="100">
           <template #default="{ row }">
             <el-tag v-if="row.received" type="success" size="small" effect="plain">已收货</el-tag>
@@ -207,9 +323,10 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="来源" width="92">
+        <el-table-column label="来源" width="96">
           <template #default="{ row }">
-            <span class="muted">{{ SOURCE_NAMES[row.source] || row.source }}</span>
+            <el-tag v-if="row.source === 'API_REF'" size="small" type="info" effect="plain">源单补拉</el-tag>
+            <span v-else class="muted">{{ SOURCE_NAMES[row.source] || row.source }}</span>
           </template>
         </el-table-column>
 
@@ -224,7 +341,7 @@
         <el-table-column v-if="showManualStatusCol" label="镜像维护" width="105" fixed="right" align="center">
           <template #default="{ row }">
             <el-dropdown
-              v-if="row.source !== 'API' && !row.period_closed"
+              v-if="row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed"
               trigger="click"
               @command="cmd => changeErpStatus(row, cmd)"
             >
@@ -365,7 +482,7 @@ import { useRefresh } from '../useRefresh'
 
 const route = useRoute()
 const ERP_STATUS_NAMES = { Z: '暂存', A: '创建', B: '审核中', C: '已审核', D: '重新审核' }
-const SOURCE_NAMES = { API: '金蝶同步', IMPORT: 'Excel导入', MANUAL: '手工录入' }
+const SOURCE_NAMES = { API: '金蝶同步', API_REF: '源单补拉', IMPORT: 'Excel导入', MANUAL: '手工录入' }
 const MANUAL_DOC_TYPES = {
   LL: DOC_TYPES.LL,
   AB: DOC_TYPES.AB,
@@ -414,7 +531,7 @@ const rows = ref([])
 const loading = ref(false)
 const filters = reactive({
   issue: { subType: '', erpStatus: '', q: '' },
-  dispose: { subType: '', erpStatus: '', q: '' }
+  dispose: { subType: '', erpStatus: '', srcScope: '', q: '' }
 })
 
 const dlg = ref(false)
@@ -433,7 +550,7 @@ const auto = reactive({ enabled: true, interval: 15 })
 const tabSubTypes = computed(() => TAB_CONFIG[activeTab.value]?.subTypes || [])
 const allTypeLabel = computed(() => TAB_CONFIG[activeTab.value]?.allLabel || '全部')
 const showManualStatusCol = computed(() =>
-  hasPerm('erp:manage') && rows.value.some(r => r.source !== 'API' && !r.period_closed)
+  hasPerm('erp:manage') && rows.value.some(r => r.source !== 'API' && r.source !== 'API_REF' && !r.period_closed)
 )
 
 function erpStatusTag(code) {
@@ -465,6 +582,7 @@ async function load() {
     if (cur.subType) params.set('doc_type', cur.subType)
     else params.set('doc_types', cfg.docTypes)
     if (cur.erpStatus) params.set('erp_doc_status', cur.erpStatus)
+    if (activeTab.value === 'dispose' && cur.srcScope) params.set('src_scope', cur.srcScope)
     if (cur.q.trim()) params.set('q', cur.q.trim())
     rows.value = await api.get(`/api/erp/docs?${params.toString()}`)
   } finally {
@@ -477,6 +595,15 @@ async function loadAll() {
 }
 
 function onTabChange() {
+  load()
+}
+
+function jumpToDoc(targetTab, keyword) {
+  activeTab.value = targetTab
+  filters[targetTab].subType = ''
+  filters[targetTab].erpStatus = ''
+  if (targetTab === 'dispose') filters.dispose.srcScope = ''
+  filters[targetTab].q = keyword || ''
   load()
 }
 
@@ -504,7 +631,7 @@ async function syncK3(full) {
   try {
     const r = await api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)
     ElMessage[r.errors?.length ? 'warning' : 'success'](
-      `金蝶单据：取回 ${r.fetched}（领料 ${r.out_fetched ?? r.fetched}，退废 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
+      `金蝶单据：取回 ${r.fetched}（领料 ${r.out_fetched ?? r.fetched}${r.ref_out_fetched ? `，补拉源单 ${r.ref_out_fetched}` : ''}，退废 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
     )
     loadAll()
   } finally { syncing.value = false }

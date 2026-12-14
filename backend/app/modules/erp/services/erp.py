@@ -60,7 +60,7 @@ async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = 
     if dtype not in DOC_TYPES:
         raise BizError("单据类型不正确")
     ddate = date.fromisoformat(str(data.get("doc_date") or clock.today()))
-    if await period_closed(db, ddate):
+    if source != "API_REF" and await period_closed(db, ddate):
         raise BizError(f"{ddate:%Y-%m} 已关账，不能再录入该月单据")
     doc_status = (str(data.get("erp_doc_status") or "").strip().upper()) or ("C" if source != "API" else None)
     cancel_status = (str(data.get("erp_cancel_status") or "").strip().upper()) or ("A" if source != "API" else None)
@@ -102,9 +102,21 @@ async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = 
         if q == 0 or (q < 0 and dtype != "TZ"):
             raise BizError(f"第 {line_no} 行数量不正确")
         price = ln.get("unit_price")
-        doc.lines.append(ErpLine(line_no=line_no, material_id=m.id, qty=q, project_code=ln.get("project_code"),
-                                 unit_price=D(price) if price not in (None, "") else None,
-                                 ref_line_no=int(ln["ref_line_no"]) if ln.get("ref_line_no") else None))
+        raw_entry_id = ln.get("erp_entry_id")
+        raw_src_entry_id = ln.get("src_entry_id")
+        erp_entry_id = int(raw_entry_id) if raw_entry_id not in (None, "") and int(raw_entry_id) > 0 else None
+        src_entry_id = int(raw_src_entry_id) if raw_src_entry_id not in (None, "") and int(raw_src_entry_id) > 0 else None
+        src_bill_type = str(ln.get("src_bill_type") or "").strip() or None
+        src_bill_no = str(ln.get("src_bill_no") or "").strip() or None
+        doc.lines.append(ErpLine(
+            line_no=line_no, material_id=m.id, qty=q, project_code=ln.get("project_code"),
+            unit_price=D(price) if price not in (None, "") else None,
+            ref_line_no=int(ln["ref_line_no"]) if ln.get("ref_line_no") else None,
+            erp_entry_id=erp_entry_id,
+            src_bill_type=src_bill_type,
+            src_bill_no=src_bill_no,
+            src_entry_id=src_entry_id,
+        ))
         if price not in (None, "") and dtype in ("LL", "AB"):
             m.unit_price = price  # 同步 ERP 单价
     db.add(doc)
@@ -122,7 +134,7 @@ async def set_erp_status(
 ) -> ErpDoc:
     """更新手工/导入单据的金蝶单据状态与作废状态（仅领料专员/管理员；金蝶同步单据只读，通过同步更新）。"""
     require_perm(op, "erp:manage")
-    if doc.source == "API":
+    if doc.source in ("API", "API_REF"):
         raise BizError(f"单据 {doc.no} 来自金蝶同步，其状态以金蝶为准，请通过同步更新")
     st = (erp_doc_status or "").strip().upper()
     cancel = (erp_cancel_status or "A").strip().upper()

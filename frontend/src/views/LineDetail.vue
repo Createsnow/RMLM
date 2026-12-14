@@ -89,6 +89,14 @@
         :title="`有 ${l.lab_pending.length} 次可靠性实验（D02）尚未回填结论，送实验室 30 天内须回填`"
       />
 
+      <el-alert
+        v-if="+l.erp_downstream_unallocated > 0 && +l.balance > 0"
+        type="warning"
+        :closable="false"
+        style="margin-top: 12px"
+        :title="`金蝶已存在已审核的关联退废单（待核销 ${l.erp_downstream_unallocated} ${l.unit}），若实物已退仓或报废，请及时在本页登记退库或报废`"
+      />
+
       <div class="actions-bar" style="margin-bottom: 0; padding-top: 12px; border-top: 1px solid var(--line-soft)">
         <el-button v-if="l.actions.sign" type="primary" @click="op('sign')">{{ l.holder_id === store.user?.id ? '本人签收' : '代签收' }}</el-button>
         <el-button v-if="l.actions.confirm_transfer" type="primary" @click="decideTransfer(true)">确认接收转交</el-button>
@@ -183,6 +191,48 @@
       </el-col>
     </el-row>
 
+    <!-- 2.5 金蝶关联退废单据（通过源单绑定关系动态穿透） -->
+    <div v-if="l.erp_downstream_docs?.length" class="card">
+      <div class="section-head">
+        <h3>金蝶关联退废单据 <span class="count-pill">{{ l.erp_downstream_docs.length }}</span></h3>
+        <span class="muted" style="font-size: 12px">通过金蝶源单绑定关系自动关联</span>
+      </div>
+      <el-table :data="l.erp_downstream_docs" size="small" border>
+        <el-table-column label="退废单号" width="175">
+          <template #default="{ row }">
+            <span class="mono">{{ row.doc_no }}</span>
+            <span class="muted"> #{{ row.line_no }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="类型" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain" :type="row.doc_type === 'BF' ? 'danger' : 'success'">
+              {{ DOC_TYPES[row.doc_type] || row.doc_type }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="erp_bill_type" label="金蝶单据类型" min-width="130" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.erp_bill_type || '—' }}</template>
+        </el-table-column>
+        <el-table-column prop="doc_date" label="单据日期" width="105" />
+        <el-table-column label="金蝶状态" width="100">
+          <template #default="{ row }">
+            <el-tag :type="row.erp_approved ? 'success' : 'warning'" size="small" effect="plain">
+              {{ row.erp_approved ? '已审核' : (row.erp_doc_status_name || '未审核') }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="单据数量" width="95" align="right">
+          <template #default="{ row }"><b class="num">{{ row.qty }}</b> {{ l.unit }}</template>
+        </el-table-column>
+        <el-table-column label="已核销 / 待核销" width="130" align="right">
+          <template #default="{ row }">
+            <span class="num">{{ row.allocated_qty }} / <b :style="{ color: +row.unallocated_qty > 0 ? '#b46a00' : '#1c7f47' }">{{ row.unallocated_qty }}</b></span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
     <!-- 3. 事件流水（结构化卡片，告别超长中点句） -->
     <div class="card">
       <div class="section-head">
@@ -276,7 +326,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { unbindErpLine } from '../apis/requisitions'
 import { store } from '../store'
-import { STATUS_TYPE, dictName, fmtMoney } from '../utils'
+import { DOC_TYPES, STATUS_TYPE, dictName, fmtMoney } from '../utils'
 import LineOps from '../components/LineOps.vue'
 import PhotoThumbs from '../components/PhotoThumbs.vue'
 import PhotoPicker from '../components/PhotoPicker.vue'

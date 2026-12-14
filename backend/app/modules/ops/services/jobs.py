@@ -96,7 +96,7 @@ async def _unbound(db: AsyncSession) -> int:
     """ERP 有单无明细：金蝶已审核且未作废的领料单超 24 小时未绑定则提醒补登。"""
     now, n = clock.now(), 0
     rows = (await db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(
-        ErpDoc.doc_type.in_(("LL", "AB")), ErpLine.qty > 0
+        ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source != "API_REF", ErpLine.qty > 0
     ))).all()
     for ln, doc in rows:
         if not doc.erp_approved:

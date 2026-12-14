@@ -204,6 +204,7 @@ async function load() {
     if (props.mode === 'pending') {
       params.set('erp_approved', '1')
       params.set('posted', '0')
+      params.set('exclude_history_src', 'true')
     } else {
       params.set('posted', '1')
     }

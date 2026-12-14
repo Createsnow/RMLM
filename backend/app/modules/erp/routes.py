@@ -1,5 +1,6 @@
 """ERP 单据镜像、金蝶同步与开单绑定路由。"""
 import calendar
+from collections import defaultdict
 from datetime import date
 import io
 import re
@@ -15,6 +16,7 @@ from ...core.errors import BizError
 from ...db.models import ErpDoc, ErpLine, LedgerLine, ReconDiff, User
 from ...platform.k3cloud import K3Error
 from ...platform.policies import has_perm, require_perm
+from ...platform.queries import doc_source_scopes, downstream_docs_by_ll_lines, live_alloc_by_erp_line
 from ..ledger import api as ledger_api
 from ..recon import api as recon_api
 from .serializers import erp_doc_out
@@ -30,6 +32,10 @@ class ErpLineIn(BaseModel):
     unit_price: float | None = None
     project_code: str | None = None
     ref_line_no: int | None = None
+    erp_entry_id: int | None = None
+    src_bill_type: str | None = None
+    src_bill_no: str | None = None
+    src_entry_id: int | None = None
 
 
 class ErpDocIn(BaseModel):
@@ -87,6 +93,8 @@ async def list_docs(
     exclude_tz: bool = False,
     period: str = "",
     unbound_only: bool = False,
+    src_scope: str = "",
+    exclude_history_src: bool = False,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -133,11 +141,46 @@ async def list_docs(
     if unbound_only:
         bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
         has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
-        stmt = stmt.where(ErpDoc.id.in_(has_unbound))
+        stmt = stmt.where(ErpDoc.source != "API_REF", ErpDoc.id.in_(has_unbound))
     if q:
-        stmt = stmt.where(or_(ErpDoc.no.like(f"%{q}%"), ErpDoc.remark.like(f"%{q}%")))
-    stmt = stmt.limit(300)
+        by_src = select(ErpLine.doc_id).where(ErpLine.src_bill_no.like(f"%{q}%"))
+        stmt = stmt.where(or_(ErpDoc.no.like(f"%{q}%"), ErpDoc.remark.like(f"%{q}%"), ErpDoc.id.in_(by_src)))
+    scope_filter = (src_scope or "").strip().upper()
+    if not scope_filter and not exclude_history_src:
+        stmt = stmt.limit(300)
     docs = list((await db.scalars(stmt)).all())
+
+    lines_map: dict[int, list[ErpLine]] = defaultdict(list)
+    if docs:
+        dids = [d.id for d in docs]
+        for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(dids)).order_by(ErpLine.line_no, ErpLine.id))).all():
+            lines_map[ln.doc_id].append(ln)
+
+    dispose_lines = [ln for d in docs if d.doc_type in ("TL", "BF") for ln in lines_map.get(d.id, [])]
+    alloc_map = await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines]) if dispose_lines else {}
+    scopes = await doc_source_scopes(db, docs, lines_map, alloc_map) if docs else {}
+
+    if scope_filter or exclude_history_src:
+        filtered: list[ErpDoc] = []
+        for d in docs:
+            sc = scopes[d.id]
+            if exclude_history_src and sc["history_source_only"]:
+                continue
+            if scope_filter:
+                if scope_filter == "MANAGED":
+                    if sc["src_scope"] not in ("MANAGED", "MIXED"):
+                        continue
+                elif sc["src_scope"] != scope_filter:
+                    continue
+            filtered.append(d)
+            if len(filtered) >= 300:
+                break
+        docs = filtered
+
+    ll_docs = {d.id: d for d in docs if d.doc_type in ("LL", "AB")}
+    ll_lines = [ln for did in ll_docs for ln in lines_map.get(did, [])]
+    downstream_map = await downstream_docs_by_ll_lines(db, ll_lines, ll_docs) if ll_lines else {}
+
     uid_set = {uid for d in docs for uid in (d.posted_by, d.received_by, d.finance_by) if uid}
     user_names = (
         dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
@@ -156,7 +199,19 @@ async def list_docs(
         )
         if doc_nos else {}
     )
-    return [await erp_doc_out(db, d, user_names=user_names, open_diffs_by_doc=open_diffs_by_doc) for d in docs]
+    return [
+        await erp_doc_out(
+            db,
+            d,
+            user_names=user_names,
+            open_diffs_by_doc=open_diffs_by_doc,
+            doc_lines_override=lines_map.get(d.id, []),
+            source_scope=scopes.get(d.id),
+            downstream_by_line=downstream_map,
+            alloc_by_line=alloc_map,
+        )
+        for d in docs
+    ]
 
 
 @router.post("/erp/docs")

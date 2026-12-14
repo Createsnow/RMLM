@@ -20,6 +20,7 @@ from ....core.errors import BizError
 from ....db.models import ErpDoc, ErpLine, HistoryLine, Material, User
 from ....platform.common import D, qs
 from ....platform.policies import require_perm
+from ....platform.queries import downstream_docs_by_history_nos
 
 VIRTUAL_PROJECT = "试制-未立项"
 COLUMNS = ["领料单号", "日期", "项目号", "客户代码", "物料编码", "物料名称", "规格", "单位", "领用数量", "领用人",
@@ -187,7 +188,15 @@ async def query(db: AsyncSession, q: str = "", project: str = "", dest: str = ""
         stmt = stmt.where(HistoryLine.doc_no.like(like) | HistoryLine.material_code.like(like)
                           | HistoryLine.material_name.like(like) | HistoryLine.user_name.like(like))
     total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = [out(h) for h in (await db.scalars(stmt.order_by(HistoryLine.id.desc()).limit(limit))).all()]
+    hist_objs = list((await db.scalars(stmt.order_by(HistoryLine.id.desc()).limit(limit))).all())
+    linked_map = await downstream_docs_by_history_nos(db, [h.doc_no for h in hist_objs if h.doc_no])
+    rows = []
+    for h in hist_objs:
+        item = out(h)
+        item["linked_dispose_docs"] = (
+            linked_map.get((h.doc_no, h.material_code), []) if h.doc_no and h.material_code else []
+        )
+        rows.append(item)
     batches = [{"batch": b, "count": n, "imported_at": t.isoformat(sep=" ") if t else None}
                for b, n, t in (await db.execute(select(HistoryLine.batch, func.count(), func.max(HistoryLine.imported_at))
                                                 .group_by(HistoryLine.batch).order_by(func.max(HistoryLine.imported_at).desc()))).all()]

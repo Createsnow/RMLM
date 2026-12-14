@@ -12,9 +12,18 @@
         <div class="table-card" v-loading="loading">
           <div class="pane-head">
             <span class="pane-title">待分摊退库登记 <span class="count-pill">{{ rows.length }}</span></span>
-            <el-button size="small" @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
+            <div style="display: flex; gap: 8px; align-items: center">
+              <el-button
+                v-if="hasPerm('disposal:allocate') && matchedPendingRows.length"
+                size="small"
+                type="success"
+                plain
+                @click="selectMatched"
+              >勾选同源退库 ({{ matchedPendingRows.length }})</el-button>
+              <el-button size="small" @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
+            </div>
           </div>
-          <el-table :data="rows" empty-text="当前没有待分摊的退库登记" @selection-change="v => (sel = v)">
+          <el-table ref="pendingTableRef" :data="rows" empty-text="当前没有待分摊的退库登记" @selection-change="v => (sel = v)">
             <el-table-column v-if="hasPerm('disposal:allocate')" type="selection" width="42" />
             <el-table-column label="物料码" width="135">
               <template #default="{ row }">
@@ -32,8 +41,13 @@
               <template #default="{ row }"><b class="num" style="color: var(--brand)">{{ row.rest }}</b> {{ row.unit }}</template>
             </el-table-column>
             <el-table-column prop="holder" label="持有人" width="82" />
-            <el-table-column label="来源领料单" width="155" show-overflow-tooltip>
-              <template #default="{ row }"><span class="mono muted">{{ row.source_doc || '—' }}</span></template>
+            <el-table-column label="来源领料单" width="185" show-overflow-tooltip>
+              <template #default="{ row }">
+                <div class="cell-stack">
+                  <span class="mono muted">{{ row.source_doc || '—' }}<template v-if="row.source_line_no"> #{{ row.source_line_no }}</template></span>
+                  <el-tag v-if="isRowMatched(row)" size="small" type="success" effect="plain" style="width: fit-content; margin-top: 2px">同源匹配</el-tag>
+                </div>
+              </template>
             </el-table-column>
             <el-table-column label="登记时间" width="145">
               <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
@@ -56,17 +70,23 @@
             <el-button :loading="fetching" :disabled="!fetchNo.trim()" @click="fetchDoc">从金蝶取单</el-button>
           </div>
 
-          <el-select v-model="docId" filterable clearable placeholder="选择退料入库单（TL）" style="width: 100%; margin-top: 10px">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 10px">
+            <span class="muted" style="font-size: 12px">系统将优先匹配同源领料单的退库记录</span>
+            <el-checkbox v-model="hideHistorySrc" size="small">隐藏历史源单</el-checkbox>
+          </div>
+
+          <el-select v-model="docId" filterable clearable placeholder="选择退料入库单（TL）" style="width: 100%; margin-top: 6px">
             <el-option
-              v-for="d in docs"
+              v-for="d in visibleDocs"
               :key="d.id"
               :value="d.id"
               :label="`${d.no} · ${d.doc_date}（${d.lines.length} 行）`"
             >
               <div class="opt-row">
                 <span class="mono">{{ d.no }}</span>
-                <span class="muted">{{ d.doc_date }} · {{ d.lines.length }} 行</span>
-                <el-tag v-if="!d.erp_approved" size="small" type="warning" effect="plain">未审</el-tag>
+                <span class="muted">{{ d.doc_date }} · {{ d.lines.length }} 行<template v-if="d.src_bill_nos?.length"> · 源:{{ d.src_bill_nos[0] }}</template></span>
+                <el-tag v-if="d.history_source_only" size="small" type="info" effect="plain">历史源单</el-tag>
+                <el-tag v-else-if="!d.erp_approved" size="small" type="warning" effect="plain">未审</el-tag>
               </div>
             </el-option>
           </el-select>
@@ -78,12 +98,13 @@
               <el-tag :type="selectedDoc.erp_approved ? 'success' : 'warning'" size="small" effect="plain">
                 {{ selectedDoc.erp_approved ? '金蝶已审核' : (selectedDoc.erp_doc_status_name || '未审核') }}
               </el-tag>
+              <el-tag v-if="selectedDoc.history_source_only" type="info" size="small" effect="plain">历史源单</el-tag>
               <span class="grow" />
               <span class="muted">{{ selectedDoc.doc_date }}</span>
             </div>
             <el-table :data="selectedDoc.lines" size="small" border style="margin-top: 6px">
               <el-table-column prop="line_no" label="行" width="44" align="center" />
-              <el-table-column label="物料" min-width="120" show-overflow-tooltip>
+              <el-table-column label="物料" min-width="115" show-overflow-tooltip>
                 <template #default="{ row: l }">
                   <div class="cell-stack">
                     <span class="cell-main">{{ l.material }}</span>
@@ -91,8 +112,14 @@
                   </div>
                 </template>
               </el-table-column>
-              <el-table-column label="单据数量" width="90" align="right">
-                <template #default="{ row: l }"><b class="num">{{ l.qty }}</b> {{ l.unit }}</template>
+              <el-table-column label="源领料单" min-width="115" show-overflow-tooltip>
+                <template #default="{ row: l }">
+                  <span v-if="l.src_bill_no" class="mono">{{ l.src_bill_no }}<template v-if="l.src_line_no"> #{{ l.src_line_no }}</template></span>
+                  <span v-else class="muted">—</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="待摊 / 总量" width="95" align="right">
+                <template #default="{ row: l }"><b class="num">{{ l.unallocated_qty ?? l.qty }}</b> / {{ l.qty }}</template>
               </el-table-column>
             </el-table>
           </div>
@@ -117,7 +144,7 @@
             :type="result.leftover.length ? 'warning' : 'success'"
             :closable="false"
             style="margin-top: 10px"
-            :title="`已生成 ${result.allocations} 条分摊${result.cross_doc ? '（跨单匹配）' : ''}${result.leftover.length ? '；未摊完：' + result.leftover.map(x => '第' + x.line_no + '行 ' + x.unallocated).join('，') + '，已进对账差异' : ''}`"
+            :title="`已生成 ${result.allocations} 条分摊${result.source_matched ? `（其中同源匹配 ${result.source_matched} 条）` : ''}${result.cross_doc ? '（跨单匹配）' : ''}${result.leftover.length ? '；未摊完：' + result.leftover.map(x => '第' + x.line_no + '行 ' + x.unallocated).join('，') + '，已进对账差异' : ''}`"
           />
         </div>
       </el-col>
@@ -135,18 +162,42 @@ import { useRefresh } from '../useRefresh'
 defineProps({ embedded: Boolean })
 const emit = defineEmits(['changed'])
 
+const pendingTableRef = ref(null)
 const loading = ref(false)
 const allocating = ref(false)
 const rows = ref([])
 const sel = ref([])
 const docs = ref([])
 const docId = ref(null)
+const hideHistorySrc = ref(true)
 const result = ref(null)
 const fetchNo = ref('')
 const fetching = ref(false)
 
+const visibleDocs = computed(() =>
+  hideHistorySrc.value ? docs.value.filter(d => !d.history_source_only) : docs.value
+)
 const selectedDoc = computed(() => docs.value.find(d => d.id === docId.value) || null)
 const selSum = computed(() => +sel.value.reduce((a, r) => a + +r.rest, 0).toFixed(3))
+
+function isRowMatched(row) {
+  if (!selectedDoc.value) return false
+  return (selectedDoc.value.lines || []).some(l => {
+    if (l.material_code !== row.material_code || Number(l.unallocated_qty ?? l.qty) <= 0) return false
+    if (l.src_entry_id && row.source_erp_entry_id && Number(l.src_entry_id) === Number(row.source_erp_entry_id)) return true
+    return Boolean(l.src_bill_no && row.source_doc && l.src_bill_no === row.source_doc)
+  })
+}
+
+const matchedPendingRows = computed(() => rows.value.filter(isRowMatched))
+
+function selectMatched() {
+  if (!pendingTableRef.value) return
+  pendingTableRef.value.clearSelection()
+  for (const r of matchedPendingRows.value) {
+    pendingTableRef.value.toggleRowSelection(r, true)
+  }
+}
 
 async function fetchDoc() {
   fetching.value = true

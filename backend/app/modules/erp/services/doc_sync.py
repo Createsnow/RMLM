@@ -239,6 +239,16 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                     "display": in_bt_display,
                 },
                 {
+                    "field": "FSrcBillTypeId",
+                    "label": "源单绑定过滤",
+                    "value": MIS_OUT if settings.k3_in_only_linked_ll else None,
+                    "display": (
+                        f"仅同步源单为 {MIS_OUT}（其他出库单）且源单属于研发领料类型（K3_LL_BILL_TYPES）的单据（K3_IN_ONLY_LINKED_LL=1）"
+                        if settings.k3_in_only_linked_ll
+                        else "不按源单过滤（K3_IN_ONLY_LINKED_LL=0）"
+                    ),
+                },
+                {
                     "field": "FModifyDate",
                     "label": "修改日期",
                     "value": next_since_in_str,
@@ -246,7 +256,13 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                     "display": modify_desc_in,
                 },
             ],
-            "filter_string": doc_filter(use_org, in_filter_types, next_since_in),
+            "only_linked_ll": settings.k3_in_only_linked_ll,
+            "filter_string": doc_filter(
+                use_org,
+                in_filter_types,
+                next_since_in,
+                src_bill_type=MIS_OUT if settings.k3_in_only_linked_ll else "",
+            ),
         },
         "k3_fetch_one": {
             "forms": [MIS_IN, MIS_OUT],
@@ -291,8 +307,8 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                 {
                     "field": "q",
                     "label": "关键字",
-                    "targets": ["no", "remark"],
-                    "display": "模糊匹配单据号（no）或备注（remark）",
+                    "targets": ["no", "remark", "src_bill_no"],
+                    "display": "模糊匹配单据号（no）、源单编号（src_bill_no）或备注（remark）",
                 },
             ],
         },
@@ -352,54 +368,134 @@ def _norm_dt(v) -> datetime | None:
     return None
 
 
-async def _update(db: AsyncSession, doc: ErpDoc, row: dict) -> bool:
+def _int_opt(v) -> int | None:
+    if v in (None, ""):
+        return None
+    try:
+        n = int(v)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _str_opt(v) -> str | None:
+    s = "" if v is None else str(v).strip()
+    return s or None
+
+
+def _doc_date_of(v) -> date | None:
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, str) and v.strip():
+        try:
+            return date.fromisoformat(v.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _start_date_or_none() -> date | None:
+    try:
+        return start_since().date()
+    except BizError:
+        return None
+
+
+async def _update(db: AsyncSession, doc: ErpDoc, row: dict, *, ref_backfill: bool = False) -> bool:
     """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。
-    绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注与明细行。"""
+    绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注、明细行与源单绑定关系。"""
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
     have = {ln.line_no: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all()}
     was_approved = doc.erp_approved
     changes: list[tuple] = []
+    # 纯源单/内码元数据从空值补齐不改变数量、金额与状态，已关账月份也允许无损回填以打通追溯
+    only_meta_backfill = True
+    # 之前按源单补拉的 API_REF 单据若已进入正常同步窗口（如调早 K3_SYNC_START_DATE 后重同步），动态晋升为 API
+    win_start = _start_date_or_none()
+    if not ref_backfill and doc.source == "API_REF" and (win_start is None or doc.doc_date >= win_start):
+        changes.append(("promote_source", "API"))
+        only_meta_backfill = False
     if "erp_doc_status" in row:
         new_st = (str(row.get("erp_doc_status") or "").strip().upper()) or None
         if new_st != doc.erp_doc_status:
             changes.append(("erp_doc_status", new_st))
+            only_meta_backfill = False
     if "erp_cancel_status" in row:
         new_cancel = (str(row.get("erp_cancel_status") or "").strip().upper()) or None
         if new_cancel != doc.erp_cancel_status:
             changes.append(("erp_cancel_status", new_cancel))
+            only_meta_backfill = False
     if "erp_bill_type" in row or "bill_type" in row:
         new_bt = (str(row.get("erp_bill_type") or row.get("bill_type") or "").strip()) or None
         if new_bt != doc.erp_bill_type:
             changes.append(("erp_bill_type", new_bt))
+            only_meta_backfill = False
     if "erp_modified_at" in row or "modified_at" in row:
         raw_mod = row.get("erp_modified_at") if "erp_modified_at" in row else row.get("modified_at")
         new_mod = _norm_dt(raw_mod)
         if new_mod != _norm_dt(doc.erp_modified_at):
             changes.append(("erp_modified_at", new_mod))
+            only_meta_backfill = False
     remark = row.get("remark")
     if (remark or None) != (doc.remark or None):
         changes.append(("remark", remark))
+        only_meta_backfill = False
     for no, ln in want_lines.items():
         code = str(ln.get("material_code") or "").strip()
         m = await db.scalar(select(Material).where(Material.code == code))
         if not m:
             raise BizError(f"第 {no} 行物料编码不存在：{code}")
         qty, price, proj = D(ln.get("qty")), _dec(ln.get("unit_price")), ln.get("project_code")
+        erp_entry_id = _int_opt(ln.get("erp_entry_id")) if "erp_entry_id" in ln else None
+        src_bill_type = _str_opt(ln.get("src_bill_type")) if "src_bill_type" in ln else None
+        src_bill_no = _str_opt(ln.get("src_bill_no")) if "src_bill_no" in ln else None
+        src_entry_id = _int_opt(ln.get("src_entry_id")) if "src_entry_id" in ln else None
         cur = have.get(no)
         if cur is None:
-            changes.append(("add", no, m, qty, price, proj, ln.get("ref_line_no")))
-        elif (cur.material_id, D(cur.qty), _dec(cur.unit_price), cur.project_code) != (m.id, qty, price, proj):
-            changes.append(("line", cur, m, qty, price, proj))
+            changes.append(("add", no, m, qty, price, proj, ln.get("ref_line_no"),
+                            erp_entry_id, src_bill_type, src_bill_no, src_entry_id))
+            only_meta_backfill = False
+        else:
+            biz_changed = (cur.material_id, D(cur.qty), _dec(cur.unit_price), cur.project_code) != (m.id, qty, price, proj)
+            # 只有传入了对应键才参与动态对比与更新（兼容不含这些键的旧测试/手工数据）
+            next_entry = erp_entry_id if "erp_entry_id" in ln else cur.erp_entry_id
+            next_src_type = src_bill_type if "src_bill_type" in ln else cur.src_bill_type
+            next_src_no = src_bill_no if "src_bill_no" in ln else cur.src_bill_no
+            next_src_entry = src_entry_id if "src_entry_id" in ln else cur.src_entry_id
+            meta_changed = (
+                cur.erp_entry_id, cur.src_bill_type, cur.src_bill_no, cur.src_entry_id
+            ) != (next_entry, next_src_type, next_src_no, next_src_entry)
+            if biz_changed or meta_changed:
+                if biz_changed:
+                    only_meta_backfill = False
+                elif any(
+                    old is not None and old != new
+                    for old, new in (
+                        (cur.erp_entry_id, next_entry),
+                        (cur.src_bill_type, next_src_type),
+                        (cur.src_bill_no, next_src_no),
+                        (cur.src_entry_id, next_src_entry),
+                    )
+                ):
+                    only_meta_backfill = False
+                changes.append(("line", cur, m, qty, price, proj,
+                                next_entry, next_src_type, next_src_no, next_src_entry))
     for no, cur in have.items():
         if no not in want_lines and D(cur.qty) != 0:
             changes.append(("line", cur, await db.get(Material, cur.material_id), D(0), _dec(cur.unit_price),
-                            cur.project_code))
+                            cur.project_code, cur.erp_entry_id, cur.src_bill_type, cur.src_bill_no, cur.src_entry_id))
+            only_meta_backfill = False
     if not changes:
         return False
-    if await period_closed(db, doc.doc_date):
+    is_unbound_ref = doc.source == "API_REF" and not any([await erp.line_bound(db, cur.id) for cur in have.values()])
+    if not only_meta_backfill and not is_unbound_ref and await period_closed(db, doc.doc_date):
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，请开具调整单")
     for c in changes:
-        if c[0] == "erp_doc_status":
+        if c[0] == "promote_source":
+            doc.source = c[1]
+        elif c[0] == "erp_doc_status":
             doc.erp_doc_status = c[1]
         elif c[0] == "erp_cancel_status":
             doc.erp_cancel_status = c[1]
@@ -410,14 +506,22 @@ async def _update(db: AsyncSession, doc: ErpDoc, row: dict) -> bool:
         elif c[0] == "remark":
             doc.remark = c[1]
         elif c[0] == "add":
-            _, no, m, qty, price, proj, ref = c
-            doc.lines.append(ErpLine(line_no=no, material_id=m.id, qty=qty, unit_price=price, project_code=proj,
-                                     ref_line_no=int(ref) if ref else None))
+            _, no, m, qty, price, proj, ref, erp_entry_id, src_bill_type, src_bill_no, src_entry_id = c
+            doc.lines.append(ErpLine(
+                line_no=no, material_id=m.id, qty=qty, unit_price=price, project_code=proj,
+                ref_line_no=int(ref) if ref else None,
+                erp_entry_id=erp_entry_id, src_bill_type=src_bill_type,
+                src_bill_no=src_bill_no, src_entry_id=src_entry_id,
+            ))
         else:
-            _, cur, m, qty, price, proj = c
+            _, cur, m, qty, price, proj, next_entry, next_src_type, next_src_no, next_src_entry = c
             if m.id != cur.material_id and await erp.line_bound(db, cur.id):
                 raise BizError(f"第 {cur.line_no} 行已生成领用行，金蝶里不能再换物料，请领料专员核对")
             cur.material_id, cur.qty, cur.unit_price, cur.project_code = m.id, qty, price, proj
+            cur.erp_entry_id = next_entry
+            cur.src_bill_type = next_src_type
+            cur.src_bill_no = next_src_no
+            cur.src_entry_id = next_src_entry
     now_approved = doc.erp_approved
     if was_approved and not now_approved:
         # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
@@ -472,11 +576,14 @@ async def _apply_docs(
     rows: list[dict],
     *,
     notify_errors: bool = True,
+    ref_backfill: bool = False,
 ) -> tuple[dict, list[datetime], list[datetime]]:
-    """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。"""
+    """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。
+    ref_backfill=True 用于按源单单号自动补拉缺失的领料单：超出同步起始日期的记为 API_REF（源单补拉），窗口内的记为 API。"""
     stats: dict = {"fetched": len(rows), "created": 0, "updated": 0, "unchanged": 0, "errors": []}
     ok_marks: list[datetime] = []
     fail_marks: list[datetime] = []
+    win_start = _start_date_or_none() if ref_backfill else None
     for row in rows:
         no = (row.get("no") or "").strip()
         data = {**row, "no": no}
@@ -487,9 +594,14 @@ async def _apply_docs(
             async with db.begin_nested():
                 doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == no)) if no else None
                 if doc is None:
-                    await erp.save_doc(db, None, data, source="API")
+                    doc_source = "API"
+                    if ref_backfill:
+                        ddate = _doc_date_of(data.get("doc_date"))
+                        if ddate and win_start and ddate < win_start:
+                            doc_source = "API_REF"
+                    await erp.save_doc(db, None, data, source=doc_source)
                     stats["created"] += 1
-                elif await _update(db, doc, data):
+                elif await _update(db, doc, data, ref_backfill=ref_backfill):
                     stats["updated"] += 1
                 else:
                     stats["unchanged"] += 1
@@ -533,31 +645,61 @@ def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[
 
 
 async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
-    """拉取金蝶单据（领料其他出库单 + 退废其他入库单）、自动补齐缺失物料、写入镜像、自动生成领用行。
-    full=True 时忽略水位全量拉取。"""
+    """拉取金蝶单据（领料其他出库单 + 退废其他入库单 + 超出时间范围的历史源领料单按单补拉）、
+    自动补齐缺失物料、写入镜像、自动生成领用行。full=True 时忽略水位全量拉取。"""
     jr = await _job(db, JOB)
     incremental, since = _resolve_since(jr, full)
     own = reader is None
     reader = reader or make_reader()
+    fetch_in_with_src = getattr(reader, "fetch_in_docs_with_sources", None)
     fetch_in = getattr(reader, "fetch_in_docs", None)
-    has_in = callable(fetch_in)
+    fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
+    has_in = callable(fetch_in_with_src) or callable(fetch_in)
     jr_in = await _job(db, JOB_IN) if has_in else None
     inc_in, since_in = False, None
+    rows_ref_out: list[dict] = []
     try:
         if jr_in is not None:
             inc_in, since_in = _resolve_since(jr_in, full)
         rows_out = await _maybe(reader.fetch_docs(since))
-        rows_in = await _maybe(fetch_in(since_in)) if has_in else []
-        mat_backfill = await _ensure_materials(db, [*rows_out, *rows_in], reader)
+        if has_in:
+            known_ll_nos = set(
+                (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
+            )
+            known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
+            if callable(fetch_in_with_src):
+                rows_in, rows_ref_out = await _maybe(fetch_in_with_src(since_in, known_ll_nos=known_ll_nos))
+            else:
+                sig = inspect.signature(fetch_in)
+                if "known_ll_nos" in sig.parameters:
+                    rows_in = await _maybe(fetch_in(since_in, known_ll_nos=known_ll_nos))
+                else:
+                    rows_in = await _maybe(fetch_in(since_in))
+                if callable(fetch_by_nos) and rows_in:
+                    missing_src = sorted({
+                        str(ln.get("src_bill_no") or "").strip()
+                        for r in rows_in
+                        for ln in (r.get("lines") or [])
+                        if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
+                    } - known_ll_nos)
+                    if missing_src:
+                        rows_ref_out = await _maybe(fetch_by_nos(missing_src, rd_only=settings.k3_in_only_linked_ll))
+        else:
+            rows_in = []
+        mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
     finally:
         if own and hasattr(reader, "close"):
             await _maybe(reader.close())
     stats_out, ok_out, fail_out = await _apply_docs(db, rows_out, notify_errors=False)
+    if rows_ref_out:
+        stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
+    else:
+        stats_ref = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}
     if has_in:
         stats_in, ok_in, fail_in = await _apply_docs(db, rows_in, notify_errors=False)
     else:
         stats_in, ok_in, fail_in = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}, [], []
-    errors = [*stats_out["errors"], *stats_in["errors"]]
+    errors = [*stats_out["errors"], *stats_ref["errors"], *stats_in["errors"]]
     await _notify_sync_errors(db, errors)
 
     auto_bound = await erp.auto_bind(db)
@@ -567,10 +709,10 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
         _advance_watermark(jr_in, ok_in, fail_in, bool(stats_in["errors"]))
 
     stats: dict = {
-        "fetched": stats_out["fetched"] + stats_in["fetched"],
-        "created": stats_out["created"] + stats_in["created"],
-        "updated": stats_out["updated"] + stats_in["updated"],
-        "unchanged": stats_out["unchanged"] + stats_in["unchanged"],
+        "fetched": stats_out["fetched"] + stats_ref["fetched"] + stats_in["fetched"],
+        "created": stats_out["created"] + stats_ref["created"] + stats_in["created"],
+        "updated": stats_out["updated"] + stats_ref["updated"] + stats_in["updated"],
+        "unchanged": stats_out["unchanged"] + stats_ref["unchanged"] + stats_in["unchanged"],
         "errors": errors,
         "auto_bound": auto_bound,
         "materials_created": mat_backfill["created"],
@@ -580,6 +722,9 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
         "out_fetched": stats_out["fetched"],
         "out_created": stats_out["created"],
         "out_updated": stats_out["updated"],
+        "ref_out_fetched": stats_ref["fetched"],
+        "ref_out_created": stats_ref["created"],
+        "ref_out_updated": stats_ref["updated"],
         "in_fetched": stats_in["fetched"],
         "in_created": stats_in["created"],
         "in_updated": stats_in["updated"],
@@ -624,10 +769,23 @@ async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str, reader=None) 
         raise BizError(f"单据 {no} 在中台已登记为其他类型（{have.doc_type}），请核对单号")
     own = reader is None
     reader = reader or make_reader()
+    ref_rows: list[dict] = []
     try:
         row = await _maybe(reader.fetch_doc(no, doc_type))
         if row is not None and row.get("lines"):
-            await _ensure_materials(db, [row], reader)
+            fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
+            if callable(fetch_by_nos):
+                src_nos = sorted({
+                    str(ln.get("src_bill_no") or "").strip()
+                    for ln in (row.get("lines") or [])
+                    if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
+                })
+                if src_nos:
+                    existing_src = set((await db.scalars(select(ErpDoc.no).where(ErpDoc.no.in_(src_nos)))).all())
+                    missing_src = [n for n in src_nos if n not in existing_src]
+                    if missing_src:
+                        ref_rows = await _maybe(fetch_by_nos(missing_src, rd_only=False))
+            await _ensure_materials(db, [row, *ref_rows], reader)
     finally:
         if own and hasattr(reader, "close"):
             await _maybe(reader.close())
@@ -635,6 +793,8 @@ async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str, reader=None) 
         raise BizError(f"金蝶里查不到单据 {no}（库存组织 {settings.k3_use_org or '不限'}）")
     if not row.get("lines"):
         raise BizError(f"金蝶单据 {no} 没有明细")
+    if ref_rows:
+        await _apply_docs(db, ref_rows, notify_errors=False, ref_backfill=True)
     data = {**row, "no": no, "doc_type": doc_type}
     if isinstance(data.get("doc_date"), (date, datetime)):
         data["doc_date"] = (data["doc_date"].date() if isinstance(data["doc_date"], datetime)

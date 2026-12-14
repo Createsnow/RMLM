@@ -235,6 +235,10 @@ class ErpLine(Base):
     project_code: Mapped[str | None] = mapped_column(String(64))
     unit_price: Mapped[Decimal | None] = mapped_column(Money)
     ref_line_no: Mapped[int | None] = mapped_column(Integer)  # 调整单所调整的原单行
+    erp_entry_id: Mapped[int | None] = mapped_column(Integer, index=True)  # 金蝶明细行分录内码 FEntity_FEntryId
+    src_bill_type: Mapped[str | None] = mapped_column(String(64))  # 金蝶源单类型 FSrcBillTypeId（如 STK_MisDelivery）
+    src_bill_no: Mapped[str | None] = mapped_column(String(64), index=True)  # 金蝶源单编号 FSrcBillNo
+    src_entry_id: Mapped[int | None] = mapped_column(Integer, index=True)  # 金蝶源单明细行内码 FEntity_Link_FSId
     doc: Mapped[ErpDoc] = relationship(
         primaryjoin="foreign(ErpLine.doc_id) == ErpDoc.id",
         back_populates="lines",

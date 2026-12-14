@@ -86,6 +86,20 @@
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
+            <el-table-column label="关联退废单" min-width="175" show-overflow-tooltip>
+              <template #default="{ row }">
+                <div v-if="row.linked_dispose_docs?.length" class="tag-group">
+                  <el-tag
+                    v-for="d in row.linked_dispose_docs"
+                    :key="`${d.doc_id}-${d.line_no}`"
+                    size="small"
+                    effect="plain"
+                    :type="d.doc_type === 'BF' ? 'danger' : 'success'"
+                  >{{ d.doc_no }} ({{ d.qty }})</el-tag>
+                </div>
+                <span v-else class="muted">—</span>
+              </template>
+            </el-table-column>
           </el-table>
         </div>
       </el-tab-pane>

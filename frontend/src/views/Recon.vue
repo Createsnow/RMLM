@@ -16,7 +16,7 @@
       <div class="kpi g">
         <div class="l">已平单据</div>
         <div class="v">{{ sum.balanced }}</div>
-        <div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已审核单据）</div>
+        <div class="s">ERP 与明细完全一致（共 {{ sum.docs }} 张已审核单据<template v-if="sum.history_src_docs"> · 另 {{ sum.history_src_docs }} 张历史源单免计差异</template>）</div>
       </div>
       <div class="kpi clickable" :class="{ bad: sum.diff_docs }" @click="tab = 'diffs'">
         <div class="l">差异单据</div>
@@ -60,9 +60,12 @@
           <el-table :data="diffs" size="small" empty-text="当前筛选条件下暂无对账差异">
             <el-table-column prop="period" label="月份" width="84" />
             <el-table-column prop="kind_name" label="差异类型" width="150" show-overflow-tooltip />
-            <el-table-column label="ERP 单据号" width="165">
+            <el-table-column label="ERP 单据号" width="185">
               <template #default="{ row }">
-                <span class="mono">{{ row.erp_doc_no || '—' }}</span>
+                <div class="cell-stack">
+                  <span class="mono">{{ row.erp_doc_no || '—' }}</span>
+                  <span v-if="row.src_bill_no" class="cell-sub mono">源单：{{ row.src_bill_no }}<template v-if="row.src_line_no"> #{{ row.src_line_no }}</template></span>
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="行号" width="62" align="center">
@@ -82,8 +85,13 @@
                 <b class="num" :style="{ color: +row.diff ? '#c0392b' : '#1c7f47' }">{{ row.diff }}</b>
               </template>
             </el-table-column>
-            <el-table-column label="认领人" width="84">
-              <template #default="{ row }">{{ row.owner || '—' }}</template>
+            <el-table-column label="认领人 / 持有人" width="115">
+              <template #default="{ row }">
+                <div class="cell-stack">
+                  <span>{{ row.owner || '—' }}</span>
+                  <span v-if="row.holder" class="cell-sub">持有人：{{ row.holder }}</span>
+                </div>
+              </template>
             </el-table-column>
             <el-table-column label="消差归因" min-width="175" show-overflow-tooltip>
               <template #default="{ row }">

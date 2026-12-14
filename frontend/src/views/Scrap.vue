@@ -21,6 +21,7 @@
         </el-button>
       </template>
       <span class="grow" />
+      <el-checkbox v-if="hasPerm('disposal:allocate')" v-model="hideHistorySrc" size="small">隐藏历史源单</el-checkbox>
       <el-button size="small" :loading="loading" @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
       <el-button v-if="hasPerm('scrap:build')" size="small" type="primary" @click="build">
         <el-icon><Box /></el-icon>生成本周批次
@@ -42,8 +43,11 @@
                 <el-table-column label="物料码" width="145">
                   <template #default="{ row: it }"><span class="mono">{{ it.code }}</span></template>
                 </el-table-column>
-                <el-table-column prop="material" label="物料名称" min-width="160" />
-                <el-table-column label="报废原因" width="150">
+                <el-table-column prop="material" label="物料名称" min-width="150" />
+                <el-table-column label="来源领料单" width="160">
+                  <template #default="{ row: it }"><span class="mono muted">{{ it.source_doc || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="报废原因" width="140">
                   <template #default="{ row: it }">{{ dictName('SCRAP_REASON', it.reason) || it.reason || '—' }}</template>
                 </el-table-column>
                 <el-table-column label="数量" width="100" align="right">
@@ -84,13 +88,38 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column v-if="hasPerm('disposal:allocate')" label="挂单核销" width="245" fixed="right">
+        <el-table-column v-if="hasPerm('disposal:allocate')" label="挂单核销" width="290" fixed="right">
           <template #default="{ row }">
-            <div v-if="row.status !== 'BOUND'" class="bind-row">
-              <el-select v-model="pick[row.id]" filterable placeholder="选报废出库单" size="small" style="width: 155px">
-                <el-option v-for="d in docs" :key="d.id" :value="d.id" :label="d.no" />
-              </el-select>
-              <el-button size="small" type="primary" :disabled="!pick[row.id]" @click="bind(row)">核销</el-button>
+            <div v-if="row.status !== 'BOUND'">
+              <div class="bind-row">
+                <el-select v-model="pick[row.id]" filterable placeholder="选报废出库单" size="small" style="width: 195px">
+                  <el-option
+                    v-for="d in visibleDocs"
+                    :key="d.id"
+                    :value="d.id"
+                    :label="d.no"
+                  >
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
+                      <span class="mono">{{ d.no }}</span>
+                      <span v-if="d.src_bill_nos?.length" class="muted" style="font-size: 11px">源:{{ d.src_bill_nos[0] }}</span>
+                      <el-tag v-if="d.history_source_only" size="small" type="info" effect="plain">历史</el-tag>
+                    </div>
+                  </el-option>
+                </el-select>
+                <el-button size="small" type="primary" :disabled="!pick[row.id]" @click="bind(row)">核销</el-button>
+              </div>
+              <div v-if="row.suggested_docs?.length" class="sug-row">
+                <span class="muted">同源推荐：</span>
+                <el-button
+                  v-for="sd in row.suggested_docs.slice(0, 2)"
+                  :key="sd.id"
+                  size="small"
+                  link
+                  type="success"
+                  class="mono"
+                  @click="pick[row.id] = sd.id"
+                >{{ sd.no }}<template v-if="!sd.erp_approved">(未审)</template></el-button>
+              </div>
             </div>
             <span v-else class="muted">已核销完结</span>
           </template>
@@ -116,6 +145,9 @@
         </el-table-column>
         <el-table-column prop="box" label="报废箱号" width="100" />
         <el-table-column prop="holder" label="判废人" width="90" />
+        <el-table-column label="来源领料单" width="160" show-overflow-tooltip>
+          <template #default="{ row }"><span class="mono muted">{{ row.source_doc || '—' }}</span></template>
+        </el-table-column>
         <el-table-column label="登记时间" width="155">
           <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
         </el-table-column>
@@ -125,7 +157,7 @@
 </template>
 
 <script setup>
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { hasPerm } from '../store'
@@ -139,9 +171,14 @@ const loading = ref(false)
 const pending = ref([])
 const batches = ref([])
 const docs = ref([])
+const hideHistorySrc = ref(true)
 const pick = reactive({})
 const fetchNo = ref('')
 const fetching = ref(false)
+
+const visibleDocs = computed(() =>
+  hideHistorySrc.value ? docs.value.filter(d => !d.history_source_only) : docs.value
+)
 
 async function fetchDoc() {
   fetching.value = true
@@ -189,4 +226,5 @@ useRefresh(load)
 }
 .pane-title { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14.5px; }
 .bind-row { display: flex; align-items: center; gap: 6px; }
+.sug-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 4px; font-size: 11.5px; }
 </style>
