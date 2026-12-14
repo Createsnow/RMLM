@@ -142,6 +142,16 @@ def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
     assert "'研发测试其他出库单','客供领料其他出库单'" in expr0
     assert "FModifyDate>='2026-08-01 00:00:00'" in expr0
 
+    batch_in0 = {x["field"]: x for x in flt0["k3_batch_in"]["fields"]}
+    assert batch_in0["FormId"]["value"] == "STK_MISCELLANEOUS"
+    assert batch_in0["FStockOrgId.FNumber"]["value"] == "100"
+    assert batch_in0["FBillTypeID.FName / FBillTypeID.FNumber"]["value"] == []
+    assert batch_in0["FModifyDate"]["mode"] == "initial"
+    assert batch_in0["FModifyDate"]["value"] == "2026-08-01 00:00:00"
+    assert flt0["k3_batch_in"]["bf_bill_types"] == ["报废品其他入库单"]
+    assert "FBillTypeID" not in flt0["k3_batch_in"]["filter_string"]
+    assert "FModifyDate>='2026-08-01 00:00:00'" in flt0["k3_batch_in"]["filter_string"]
+
     fetch_one_fields = {x["field"] for x in flt0["k3_fetch_one"]["fields"]}
     assert fetch_one_fields == {"FormId", "FStockOrgId.FNumber", "FBillNo"}
     page_fields = {x["field"]: x for x in flt0["page_query"]["fields"]}

@@ -9,13 +9,12 @@
       </div>
       <div v-if="hasPerm('erp:manage')" class="head-actions">
         <el-dropdown
-          v-if="activeTab === 'issue'"
           split-button
           :disabled="syncing"
           @click="syncK3(false)"
           @command="syncK3(true)"
         >
-          {{ syncing ? '同步中…' : '从金蝶同步领料单' }}
+          {{ syncing ? '同步中…' : '从金蝶同步单据' }}
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item command="full">全量同步（忽略增量水位，较慢）</el-dropdown-item>
@@ -64,8 +63,8 @@
       </el-tab-pane>
     </el-tabs>
 
-    <!-- 金蝶自动同步状态栏（仅领用单据页签展示） -->
-    <div v-if="activeTab === 'issue' && sync.configured && hasPerm('erp:manage')" class="sync-bar">
+    <!-- 金蝶自动同步状态栏（领用 / 退废页签均展示） -->
+    <div v-if="sync.configured && hasPerm('erp:manage')" class="sync-bar">
       <span class="sync-label">金蝶自动同步</span>
       <el-tag v-if="!sync.scheduler" type="danger" size="small">定时任务未启动（RMLM_SCHEDULER=0）</el-tag>
       <el-tag v-else-if="sync.auto?.enabled" type="success" size="small">每 {{ intervalText(sync.auto.interval) }}</el-tag>
@@ -335,7 +334,7 @@
     </el-dialog>
 
     <!-- 弹窗：自动同步设置 -->
-    <el-dialog v-model="autoDlg" title="金蝶领料单自动同步设置" width="460px">
+    <el-dialog v-model="autoDlg" title="金蝶单据自动同步设置" width="460px">
       <el-form label-width="90px">
         <el-form-item label="自动同步"><el-switch v-model="auto.enabled" active-text="开启" inactive-text="关闭" /></el-form-item>
         <el-form-item label="同步间隔">
@@ -495,7 +494,7 @@ async function syncK3(full) {
   if (full) {
     try {
       await ElMessageBox.confirm(
-        '全量同步会忽略增量水位，从金蝶重新拉取起始日期（.env 的 K3_SYNC_START_DATE，默认今天往前 3 个月）之后的研发领料单（研发测试、客供领料其他出库单），耗时较长。继续？',
+        '全量同步会忽略增量水位，从金蝶重新拉取起始日期（.env 的 K3_SYNC_START_DATE，默认今天往前 3 个月）之后的领料出库单（研发测试、客供领料其他出库单）与退废其他入库单（含报废品其他入库单），耗时较长。继续？',
         '全量同步',
         { type: 'warning' }
       )
@@ -505,7 +504,7 @@ async function syncK3(full) {
   try {
     const r = await api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)
     ElMessage[r.errors?.length ? 'warning' : 'success'](
-      `金蝶领料单：取回 ${r.fetched}，新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
+      `金蝶单据：取回 ${r.fetched}（领料 ${r.out_fetched ?? r.fetched}，退废 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
     )
     loadAll()
   } finally { syncing.value = false }

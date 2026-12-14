@@ -40,10 +40,14 @@ def _out(no, seq, mat, base_qty, status="C", cancel="A", note="REQ-20261102-0001
             1000 + seq, seq, mat, base_qty, price, proj]
 
 
-def _in(no, seq, mat, base_qty, status="C"):
+def _in(no, seq, mat, base_qty, status="C", cancel="A", note="研发退料",
+        modified="2026-11-20T11:00:00", bill_type="标准其他入库单", bill_type_no=""):
     # 列顺序 = DOC_FIELDS[STK_MISCELLANEOUS]
-    return [no, "2026-11-20T00:00:00", status, "A", "研发退料", "2026-11-20T11:00:00", "标准其他入库单",
-            2000 + seq, seq, mat, base_qty, 0.0, " "]
+    row = [no, "2026-11-20T00:00:00", status, cancel, note, modified, bill_type,
+           2000 + seq, seq, mat, base_qty, 0.0, " "]
+    if bill_type_no:
+        row.append(bill_type_no)
+    return row
 
 
 def _reader(by_form, seen):
@@ -296,10 +300,14 @@ def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_back
 
     stats, ret_doc_no, ret_doc_len, mats = asyncio.run(_run_backfill())
 
-    assert (stats["created"], stats["error_count"], stats["materials_created"]) == (1, 0, 2)
+    assert (stats["created"], stats["error_count"], stats["materials_created"]) == (2, 0, 3)
+    assert (stats["out_created"], stats["in_created"]) == (1, 1)
     assert ret_doc_no == "QTRK-BK-001" and ret_doc_len == 1
     mat_queries = [q["FilterString"] for q in seen if q["FormId"] == "BD_MATERIAL"]
-    assert any("FUseOrgId.FNumber='100'" in f and "'MAT-ORG100'" in f and "'MAT-SHARED'" in f for f in mat_queries)
+    assert any(
+        "FUseOrgId.FNumber='100'" in f and "'MAT-ORG100'" in f and "'MAT-SHARED'" in f and "'MAT-RET-DIS'" in f
+        for f in mat_queries
+    )
     assert any("FUseOrgId" not in f and "'MAT-SHARED'" in f for f in mat_queries)  # 跨组织回查兜底
     assert mats["MAT-ORG100"].active is True
     assert mats["MAT-SHARED"].active is True
@@ -616,3 +624,118 @@ def test_erp_docs_three_tabs_summary_and_migrated_business_filters(org, ref):
     sm2 = org.ok(org.get("keeper", "/api/erp/docs/summary"))
     assert (sm2["pending_receive"], sm2["received_docs"], sm2["pending_tz"]) == (0, 1, 0)
     assert org.ok(org.get("fin", "/api/recon/summary"))["pending_tz"] == 0
+
+
+def test_fetch_in_docs_syncs_all_types_by_default_and_maps_scrap_to_bf(monkeypatch):
+    """其他入库单默认不筛选单据类型全量拉取：命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL。"""
+    assert settings.k3_bf_bill_types == ["报废品其他入库单"]
+    assert settings.k3_tl_bill_types == []
+
+    seen = []
+    rows = [
+        _in("QTRK-2612-0001", 1, "M-CABLE", 4.0, bill_type="标准其他入库单", modified="2026-11-20T10:00:00"),
+        _in("QTRK-2612-0002", 1, "M-MPO", 2.0, bill_type="报废品其他入库单", modified="2026-11-20T10:15:00"),
+        _in("QTRK-2612-0003", 1, "M-CABLE", 1.5, status="A", bill_type="试样物料其他入库单",
+            modified="2026-11-20T10:20:00"),
+        _in("QTRK-2612-0004", 1, "M-MPO", 3.0, bill_type="客供来料其他入库单", modified="2026-11-20T10:30:00",
+            bill_type_no="QTRKD02_SYS"),
+    ]
+    reader = _reader({"STK_MISCELLANEOUS": rows}, seen)
+
+    async def _fetch():
+        try:
+            return await reader.fetch_in_docs(datetime(2026, 11, 1))
+        finally:
+            await reader.close()
+
+    docs = asyncio.run(_fetch())
+    f = seen[0]["FilterString"]
+    assert seen[0]["FormId"] == "STK_MISCELLANEOUS"
+    assert "FStockOrgId.FNumber='100'" in f and "FModifyDate>='2026-11-01 00:00:00'" in f
+    assert "FBillTypeID" not in f and "FDocumentStatus" not in f
+    by_no = {d["no"]: d for d in docs}
+    assert by_no["QTRK-2612-0001"]["doc_type"] == "TL" and by_no["QTRK-2612-0001"]["erp_bill_type"] == "标准其他入库单"
+    assert by_no["QTRK-2612-0002"]["doc_type"] == "BF" and by_no["QTRK-2612-0002"]["erp_bill_type"] == "报废品其他入库单"
+    assert by_no["QTRK-2612-0003"]["doc_type"] == "TL" and by_no["QTRK-2612-0003"]["erp_doc_status"] == "A"
+    assert by_no["QTRK-2612-0004"]["doc_type"] == "TL"
+
+    # 若后续在 .env 中显式配置了 K3_TL_BILL_TYPES，则按 TL + BF 类型组合过滤
+    seen2 = []
+    monkeypatch.setattr(settings, "k3_tl_bill_types", ["标准其他入库单"])
+    monkeypatch.setattr(settings, "k3_bf_bill_types", ["报废品其他入库单", "QTRKD02_SYS"])
+    reader2 = _reader({"STK_MISCELLANEOUS": rows}, seen2)
+
+    async def _fetch2():
+        try:
+            return await reader2.fetch_in_docs(datetime(2026, 11, 1))
+        finally:
+            await reader2.close()
+
+    docs2 = asyncio.run(_fetch2())
+    f2 = seen2[0]["FilterString"]
+    assert "FBillTypeID.FName IN ('标准其他入库单','报废品其他入库单','QTRKD02_SYS')" in f2
+    by_no2 = {d["no"]: d for d in docs2}
+    assert by_no2["QTRK-2612-0004"]["doc_type"] == "BF"  # 支持按单据类型编码 FNumber 匹配 BF
+
+
+def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
+    """已有领料单水位时，首次接入其他入库单仍从起始日期回补，且两张表单各自维护增量水位。"""
+    from app import db as dbmod
+    from app.platform.common import JobState, put_job
+
+    monkeypatch.setattr(settings, "k3_sync_start_date", "2026-08-01")
+
+    async def _seed_ll_watermark():
+        async with dbmod.SessionLocal() as db:
+            await put_job(db, JobState(name=doc_sync.JOB, last_key="2026-11-02T09:30:00",
+                                       last_run_at=datetime(2026, 11, 2, 9, 30)))
+            await db.commit()
+
+    asyncio.run(_seed_ll_watermark())
+
+    seen1 = []
+    reader1 = _reader({
+        "STK_MisDelivery": [
+            _out("QTCK-DUAL-1", 1, "M-CABLE", 6.0, note="", modified="2026-11-02T09:45:00"),
+        ],
+        "STK_MISCELLANEOUS": [
+            _in("QTRK-DUAL-TL", 1, "M-CABLE", 2.0, bill_type="标准其他入库单", modified="2026-10-15T14:00:00"),
+            _in("QTRK-DUAL-BF", 1, "M-MPO", 1.0, bill_type="报废品其他入库单", modified="2026-10-20T16:30:00"),
+        ],
+    }, seen1)
+
+    async def _run_sync(r):
+        try:
+            async with dbmod.SessionLocal() as db:
+                out = await doc_sync.sync_docs(db, reader=r)
+                await db.commit()
+                return out
+        finally:
+            await r.close()
+
+    st1 = asyncio.run(_run_sync(reader1))
+    assert (st1["fetched"], st1["created"], st1["out_created"], st1["in_created"]) == (3, 3, 1, 2)
+    assert (st1["mode"], st1["in_mode"]) == ("incremental", "full")
+    q_by_form = {q["FormId"]: q["FilterString"] for q in seen1}
+    assert "FModifyDate>='2026-11-02 09:20:00'" in q_by_form["STK_MisDelivery"]
+    assert "FModifyDate>='2026-08-01 00:00:00'" in q_by_form["STK_MISCELLANEOUS"]
+
+    # 页面查询退废单据页签，TL 与 BF 均已自动入库
+    dispose_docs = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=TL,BF"))}
+    assert dispose_docs["QTRK-DUAL-TL"]["doc_type"] == "TL"
+    assert dispose_docs["QTRK-DUAL-BF"]["doc_type"] == "BF"
+    assert dispose_docs["QTRK-DUAL-BF"]["erp_bill_type"] == "报废品其他入库单"
+    assert org.ok(org.get("keeper", "/api/erp/docs/summary"))["return"] == 2
+
+    status1 = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
+    assert status1["watermark"] == "2026-11-02T09:45:00"
+    assert status1["watermark_in"] == "2026-10-20T16:30:00"
+
+    # 第二次增量同步：其他入库单按自身水位回退 10 分钟（16:20）拉取
+    seen2 = []
+    reader2 = _reader({"STK_MisDelivery": [], "STK_MISCELLANEOUS": []}, seen2)
+    st2 = asyncio.run(_run_sync(reader2))
+    assert (st2["mode"], st2["in_mode"]) == ("incremental", "incremental")
+    q2_by_form = {q["FormId"]: q["FilterString"] for q in seen2}
+    assert "FModifyDate>='2026-11-02 09:35:00'" in q2_by_form["STK_MisDelivery"]
+    assert "FModifyDate>='2026-10-20 16:20:00'" in q2_by_form["STK_MISCELLANEOUS"]

@@ -5,12 +5,15 @@
 - 按单据号对齐：没有则新建（来源 API）；已有则更新过账状态、备注和各行数量、单价、项目号；
 - 金蝶里删掉的行，镜像里数量置 0（保留历史引用），由对账发现差额；
 - 已关账月份的单据在金蝶里被改，不改镜像，派待办给领料专员和管理员；
-- 增量：按金蝶"修改日期"，水位记在 sys_setting（job:k3_docs），下次从水位往前回退 10 分钟再拉，避免漏单；
+- 增量：按金蝶"修改日期"，领料其他出库单水位记在 sys_setting（job:k3_docs），退废其他入库单水位独立记在 job:k3_docs_in，
+  下次从各自水位往前回退 10 分钟再拉，避免漏单；
 - 自动同步的开关与间隔在网页「金蝶单据 → 自动同步设置」修改（管理员），存 sys_setting；
 - 首次同步（还没有水位）和手动全量同步不拉全部历史，只拉起始日期之后修改过的单据：
   K3_SYNC_START_DATE 固定日期优先，不填为今天往前 K3_SYNC_START_MONTHS 个月（默认 3 个月）；
 - 研发领料 = 其他出库单中单据类型为"研发测试其他出库单""客供领料其他出库单"的（K3_LL_BILL_TYPES），在 k3cloud.K3CloudReader.fetch_docs；
-- 退料 / 报废单不批量拉，领料专员分摊时按单号取（fetch_one）；A 转 B、调整单一期不接，手工录入 / Excel 导入。
+- 退料 / 报废 = 其他入库单 STK_MISCELLANEOUS，自动增量拉取（k3cloud.K3CloudReader.fetch_in_docs）：K3_TL_BILL_TYPES 为空时不筛选单据类型，
+  命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL；同时保留按单号即时取单（fetch_one）；
+  A 转 B、调整单一期不接，手工录入 / Excel 导入。
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ from . import erp
 log = logging.getLogger("rmlm.sync")
 
 JOB = "k3_docs"
+JOB_IN = "k3_docs_in"
 OVERLAP = timedelta(minutes=10)
 
 # 自动同步：开关与间隔在网页「金蝶单据 → 自动同步设置」里改，存 sys_setting。
@@ -70,8 +74,21 @@ async def _maybe(val):
     return await val if inspect.isawaitable(val) else val
 
 
-async def _job(db: AsyncSession) -> JobState:
-    return await get_job(db, JOB) or JobState(name=JOB)
+async def _job(db: AsyncSession, name: str = JOB) -> JobState:
+    return await get_job(db, name) or JobState(name=name)
+
+
+def _resolve_since(jr: JobState, full: bool) -> tuple[bool, datetime]:
+    """根据水位与 full 标志计算本次同步的 (是否增量, since 下限)。"""
+    since = None
+    if not full and jr.last_key:
+        try:
+            since = datetime.fromisoformat(jr.last_key) - OVERLAP
+        except ValueError:
+            since = None
+    if since is not None:
+        return True, since
+    return False, start_since()
 
 
 async def auto_settings(db: AsyncSession) -> dict:
@@ -115,12 +132,17 @@ def _next_sync_since(jr: JobState | None) -> tuple[str, datetime | None]:
         return "initial", None
 
 
-def _filter_summary(jr: JobState | None) -> dict:
+def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
     """汇总当前 ERP 单据筛选字段及生效值（供 ERP 单据页实时展示）。"""
     mode, next_since = _next_sync_since(jr)
+    mode_in, next_since_in = _next_sync_since(jr_in)
     use_org = settings.k3_use_org
     bill_types = list(settings.k3_ll_bill_types)
+    bf_types = list(settings.k3_bf_bill_types)
+    tl_types = list(settings.k3_tl_bill_types)
+    in_filter_types = list(dict.fromkeys([*tl_types, *bf_types])) if tl_types else []
     next_since_str = next_since.isoformat(sep=" ", timespec="seconds") if next_since else None
+    next_since_in_str = next_since_in.isoformat(sep=" ", timespec="seconds") if next_since_in else None
     start_date_str = _start_date_text()
     if settings.k3_sync_start_date:
         start_rule = f"固定起始日期 K3_SYNC_START_DATE={settings.k3_sync_start_date}"
@@ -131,6 +153,19 @@ def _filter_summary(jr: JobState | None) -> dict:
         modify_desc = f">= {next_since_str}（增量水位 {jr.last_key} 回退 10 分钟；全量按 {start_rule}）"
     else:
         modify_desc = f">= {next_since_str or '—'}（首次/全量：{start_rule}）"
+
+    if mode_in == "incremental" and jr_in and jr_in.last_key and next_since_in_str:
+        modify_desc_in = f">= {next_since_in_str}（增量水位 {jr_in.last_key} 回退 10 分钟；全量按 {start_rule}）"
+    else:
+        modify_desc_in = f">= {next_since_in_str or '—'}（首次/全量：{start_rule}）"
+
+    if tl_types:
+        in_bt_display = f"{'、'.join(in_filter_types)}（其中 {'、'.join(bf_types) if bf_types else '无'} 归类为 BF，其余归类为 TL）"
+    else:
+        in_bt_display = (
+            f"不筛选（全部其他入库单均同步；其中 {'、'.join(bf_types)} 归类为 BF，其余归类为 TL）"
+            if bf_types else "不筛选（全部其他入库单均同步为 TL）"
+        )
 
     return {
         "k3_batch": {
@@ -171,6 +206,47 @@ def _filter_summary(jr: JobState | None) -> dict:
                 },
             ],
             "filter_string": doc_filter(use_org, bill_types, next_since),
+        },
+        "k3_batch_in": {
+            "form_id": MIS_IN,
+            "form_name": "其他入库单",
+            "doc_types": ["TL", "BF"],
+            "bf_bill_types": bf_types,
+            "tl_bill_types": tl_types,
+            "fields": [
+                {
+                    "field": "FormId",
+                    "label": "金蝶表单",
+                    "value": MIS_IN,
+                    "display": f"{MIS_IN}（其他入库单 → 命中报废类型映射为 BF，其余映射为 TL）",
+                },
+                {
+                    "field": "FDocumentStatus",
+                    "label": "单据状态",
+                    "value": "ALL",
+                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步；仅已审核 C 且未作废的参与分摊、核销与对账）",
+                },
+                {
+                    "field": "FStockOrgId.FNumber",
+                    "label": "库存组织",
+                    "value": use_org or None,
+                    "display": f"{use_org}（来自 K3_USE_ORG）" if use_org else "不限组织（K3_USE_ORG 为空）",
+                },
+                {
+                    "field": "FBillTypeID.FName / FBillTypeID.FNumber",
+                    "label": "单据类型",
+                    "value": in_filter_types,
+                    "display": in_bt_display,
+                },
+                {
+                    "field": "FModifyDate",
+                    "label": "修改日期",
+                    "value": next_since_in_str,
+                    "mode": mode_in,
+                    "display": modify_desc_in,
+                },
+            ],
+            "filter_string": doc_filter(use_org, in_filter_types, next_since_in),
         },
         "k3_fetch_one": {
             "forms": [MIS_IN, MIS_OUT],
@@ -225,18 +301,21 @@ def _filter_summary(jr: JobState | None) -> dict:
 
 async def status(db: AsyncSession) -> dict:
     jr = await get_job(db, JOB)
+    jr_in = await get_job(db, JOB_IN)
     auto = await auto_settings(db)
     nxt = _next_run(jr, auto)
     return {
         "configured": settings.k3_enabled,
         "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
         "watermark": jr.last_key if jr else None,
+        "watermark_in": jr_in.last_key if jr_in else None,
         "last_result": json.loads(jr.last_result) if jr and jr.last_result else None,
+        "last_result_in": json.loads(jr_in.last_result) if jr_in and jr_in.last_result else None,
         "scheduler": settings.enable_scheduler,
         "auto": {**auto, "options": list(INTERVALS),
                  "next_run_at": nxt.isoformat(sep=" ", timespec="minutes") if nxt else None},
         "start_date": _start_date_text(),
-        "filters": _filter_summary(jr),
+        "filters": _filter_summary(jr, jr_in),
     }
 
 
@@ -375,7 +454,25 @@ async def _ensure_materials(db: AsyncSession, rows: list[dict], reader) -> dict:
     return {"missing": len(missing), "created": st["created"]}
 
 
-async def _apply_docs(db: AsyncSession, rows: list[dict]) -> tuple[dict, list[datetime], list[datetime]]:
+async def _notify_sync_errors(db: AsyncSession, errors: list[str]) -> None:
+    if not errors:
+        return
+    n = len(errors)
+    first = errors[0]
+    log.warning("doc sync skipped %d doc(s); first %d: %s", n, min(n, 20), " | ".join(errors[:20]))
+    title = (f"金蝶单据同步跳过 {first}" if n == 1 else f"金蝶单据同步跳过 {n} 张（如 {first}）")[:200]
+    keepers = await users_with_role(db, "KEEPER")
+    admins = await users_with_role(db, "ADMIN")
+    for uid in dict.fromkeys(u.id for u in keepers + admins):
+        await add_todo(db, uid, "SYNC_FAIL", title, "erpsync", 0, dedupe=True)
+
+
+async def _apply_docs(
+    db: AsyncSession,
+    rows: list[dict],
+    *,
+    notify_errors: bool = True,
+) -> tuple[dict, list[datetime], list[datetime]]:
     """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。"""
     stats: dict = {"fetched": len(rows), "created": 0, "updated": 0, "unchanged": 0, "errors": []}
     ok_marks: list[datetime] = []
@@ -402,15 +499,8 @@ async def _apply_docs(db: AsyncSession, rows: list[dict]) -> tuple[dict, list[da
             stats["errors"].append(f"{no or '（无单号）'}：{e}")
             if row.get("modified_at"):
                 fail_marks.append(row["modified_at"])
-    if stats["errors"]:
-        n = len(stats["errors"])
-        first = stats["errors"][0]
-        log.warning("doc sync skipped %d doc(s); first %d: %s", n, min(n, 20), " | ".join(stats["errors"][:20]))
-        title = (f"金蝶单据同步跳过 {first}" if n == 1 else f"金蝶单据同步跳过 {n} 张（如 {first}）")[:200]
-        keepers = await users_with_role(db, "KEEPER")
-        admins = await users_with_role(db, "ADMIN")
-        for uid in dict.fromkeys(u.id for u in keepers + admins):
-            await add_todo(db, uid, "SYNC_FAIL", title, "erpsync", 0, dedupe=True)
+    if notify_errors:
+        await _notify_sync_errors(db, stats["errors"])
     return stats, ok_marks, fail_marks
 
 
@@ -443,37 +533,81 @@ def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[
 
 
 async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
-    """拉取金蝶单据、自动补齐缺失物料、写入镜像、自动生成领用行。full=True 时忽略水位全量拉取。"""
-    jr = await _job(db)
-    since = None
-    if not full and jr.last_key:
-        try:
-            since = datetime.fromisoformat(jr.last_key) - OVERLAP
-        except ValueError:
-            since = None
-    incremental = since is not None
-    if not incremental:
-        since = start_since()  # 首次 / 全量：只拉起始日期之后的单据，不拉全部历史
+    """拉取金蝶单据（领料其他出库单 + 退废其他入库单）、自动补齐缺失物料、写入镜像、自动生成领用行。
+    full=True 时忽略水位全量拉取。"""
+    jr = await _job(db, JOB)
+    incremental, since = _resolve_since(jr, full)
     own = reader is None
     reader = reader or make_reader()
+    fetch_in = getattr(reader, "fetch_in_docs", None)
+    has_in = callable(fetch_in)
+    jr_in = await _job(db, JOB_IN) if has_in else None
+    inc_in, since_in = False, None
     try:
-        rows = await _maybe(reader.fetch_docs(since))
-        mat_backfill = await _ensure_materials(db, rows, reader)
+        if jr_in is not None:
+            inc_in, since_in = _resolve_since(jr_in, full)
+        rows_out = await _maybe(reader.fetch_docs(since))
+        rows_in = await _maybe(fetch_in(since_in)) if has_in else []
+        mat_backfill = await _ensure_materials(db, [*rows_out, *rows_in], reader)
     finally:
         if own and hasattr(reader, "close"):
             await _maybe(reader.close())
-    stats, ok_marks, fail_marks = await _apply_docs(db, rows)
-    stats["auto_bound"] = await erp.auto_bind(db)
-    stats["materials_created"] = mat_backfill["created"]
-    _advance_watermark(jr, ok_marks, fail_marks, bool(stats["errors"]))
-    stats["mode"] = "incremental" if incremental else "full"
-    stats["since"] = since.isoformat(sep=" ", timespec="seconds")
-    stats["error_count"] = len(stats["errors"])
-    jr.last_run_at = clock.now()
+    stats_out, ok_out, fail_out = await _apply_docs(db, rows_out, notify_errors=False)
+    if has_in:
+        stats_in, ok_in, fail_in = await _apply_docs(db, rows_in, notify_errors=False)
+    else:
+        stats_in, ok_in, fail_in = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}, [], []
+    errors = [*stats_out["errors"], *stats_in["errors"]]
+    await _notify_sync_errors(db, errors)
+
+    auto_bound = await erp.auto_bind(db)
+    now = clock.now()
+    _advance_watermark(jr, ok_out, fail_out, bool(stats_out["errors"]))
+    if jr_in is not None:
+        _advance_watermark(jr_in, ok_in, fail_in, bool(stats_in["errors"]))
+
+    stats: dict = {
+        "fetched": stats_out["fetched"] + stats_in["fetched"],
+        "created": stats_out["created"] + stats_in["created"],
+        "updated": stats_out["updated"] + stats_in["updated"],
+        "unchanged": stats_out["unchanged"] + stats_in["unchanged"],
+        "errors": errors,
+        "auto_bound": auto_bound,
+        "materials_created": mat_backfill["created"],
+        "mode": "incremental" if incremental else "full",
+        "since": since.isoformat(sep=" ", timespec="seconds"),
+        "error_count": len(errors),
+        "out_fetched": stats_out["fetched"],
+        "out_created": stats_out["created"],
+        "out_updated": stats_out["updated"],
+        "in_fetched": stats_in["fetched"],
+        "in_created": stats_in["created"],
+        "in_updated": stats_in["updated"],
+    }
+    if jr_in is not None and since_in is not None:
+        stats["in_mode"] = "incremental" if inc_in else "full"
+        stats["in_since"] = since_in.isoformat(sep=" ", timespec="seconds")
+
+    jr.last_run_at = now
     # 落库只存汇总计数，不存错误明细列表（避免大批量报错撑爆 TEXT 字段；错误明细已记入日志）
     summary = {k: v for k, v in stats.items() if k != "errors"}
     jr.last_result = json.dumps(summary, ensure_ascii=False)
     await put_job(db, jr)
+
+    if jr_in is not None and since_in is not None:
+        jr_in.last_run_at = now
+        summary_in = {
+            "fetched": stats_in["fetched"],
+            "created": stats_in["created"],
+            "updated": stats_in["updated"],
+            "unchanged": stats_in["unchanged"],
+            "error_count": len(stats_in["errors"]),
+            "mode": "incremental" if inc_in else "full",
+            "since": since_in.isoformat(sep=" ", timespec="seconds"),
+        }
+        jr_in.last_result = json.dumps(summary_in, ensure_ascii=False)
+        await put_job(db, jr_in)
+
     return stats
 
 

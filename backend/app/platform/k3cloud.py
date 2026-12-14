@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import json
 import logging
 import uuid
@@ -223,8 +224,9 @@ def material_row(r: dict) -> dict:
 
 # ------------------------------------------------------------------ 单据
 # 研发领料 = 其他出库单 STK_MisDelivery 中单据类型为"研发测试其他出库单""客供领料其他出库单"（K3_LL_BILL_TYPES）的单据，定时批量拉；
-# 退料 / 报废单不批量拉（全公司的其他入库、其他出库单太多，也不必区分类型）：领料专员在中台分摊时输入金蝶单号，
-# 按单号取这一张（fetch_doc）。A 转 B 单、调整单一期不接，继续手工录入 / Excel 导入。
+# 退料 / 报废 = 其他入库单 STK_MISCELLANEOUS，定时增量拉取：K3_TL_BILL_TYPES 为空时不筛选单据类型，命中 K3_BF_BILL_TYPES
+# （默认「报废品其他入库单」）归类为 BF，其余归类为 TL；同时也保留按单号即时取单（fetch_doc）。
+# A 转 B 单、调整单一期不接，继续手工录入 / Excel 导入。
 MIS_OUT = "STK_MisDelivery"  # 其他出库单，单号 QTCK 开头
 MIS_IN = "STK_MISCELLANEOUS"  # 其他入库单，单号 QTRK 开头
 DOC_FIELDS = {
@@ -233,7 +235,8 @@ DOC_FIELDS = {
               "FBillTypeID.FName", "FEntity_FEntryId", "FEntity_FSeq", "FMaterialId.FNumber", "FBaseQty", "FPrice",
               "FProjectNo"),
     MIS_IN: ("FBillNo", "FDate", "FDocumentStatus", "FCANCELSTATUS", "FNOTE", "FModifyDate", "FBillTypeID.FName",
-             "FEntity_FEntryId", "FEntity_FSeq", "FMATERIALID.FNumber", "FBaseQty", "FPrice", "FProjectNo"),
+             "FEntity_FEntryId", "FEntity_FSeq", "FMATERIALID.FNumber", "FBaseQty", "FPrice", "FProjectNo",
+             "FBillTypeID.FNumber"),
 }
 # 金蝶单据状态（FDocumentStatus）与作废状态（FCancelStatus）字典
 DOC_STATUS_NAMES = {
@@ -277,7 +280,17 @@ def _num(v):
         return 0.0
 
 
-def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
+def _misc_in_doc_type(r: dict, bf_bill_types: list[str]) -> str:
+    """其他入库单归类：命中 K3_BF_BILL_TYPES（名称或编码）归为报废单 BF，其余归为退料单 TL。"""
+    bf_set = set(bf_bill_types)
+    if not bf_set:
+        return "TL"
+    name = _text(r.get("FBillTypeID.FName"))
+    number = _text(r.get("FBillTypeID.FNumber"))
+    return "BF" if (name in bf_set or number in bf_set) else "TL"
+
+
+def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> list[dict]:
     """全查是一行一条明细：所有页取完后按单据号合并成单（ErpReader.fetch_docs 的格式）。
     数量取基本单位数量（中台物料单位就是金蝶基本单位）；成本价为 0 视为没有单价；项目号先取行上的项目编号，
     没有再取表头项目编码；只返回金蝶原始字段（单据状态/作废状态/单据类型/修改时间），不含本系统对账过账状态。"""
@@ -293,8 +306,9 @@ def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
             dt = _parse_dt(r.get("FDate"))
             mod = _parse_dt(r.get("FModifyDate"))
             bill_type = _text(r.get("FBillTypeID.FName")) or None
+            resolved_type = doc_type(r) if callable(doc_type) else doc_type
             d = docs[no] = {
-                "no": no, "doc_type": doc_type, "doc_date": dt.date() if dt else None,
+                "no": no, "doc_type": resolved_type, "doc_date": dt.date() if dt else None,
                 "erp_doc_status": status,
                 "erp_cancel_status": cancel,
                 "erp_bill_type": bill_type,
@@ -319,7 +333,7 @@ def merge_doc_rows(rows: list[dict], doc_type: str) -> list[dict]:
 
 
 class K3CloudReader:
-    """ErpReader 的金蝶云星空异步实现：物料档案、研发领料单（批量）、退料 / 报废单（按单号）。"""
+    """ErpReader 的金蝶云星空异步实现：物料档案、研发领料单（批量）、其他入库单退料/报废（批量与按单号）。"""
 
     def __init__(self, client: K3Client | None = None, use_org: str | None = None) -> None:
         self.client = client or K3Client()
@@ -378,6 +392,18 @@ class K3CloudReader:
                                        doc_filter(self.use_org, settings.k3_ll_bill_types, since),
                                        "FBillNo ASC, FEntity_FEntryId ASC")
         return merge_doc_rows(rows, "LL")
+
+    async def fetch_in_docs(self, since: datetime | None = None) -> list[dict]:
+        """退料 / 报废：其他入库单（全部状态），按修改日期增量拉取。
+        K3_TL_BILL_TYPES 为空时不按单据类型筛选；命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL。"""
+        bill_types = (
+            list(dict.fromkeys([*settings.k3_tl_bill_types, *settings.k3_bf_bill_types]))
+            if settings.k3_tl_bill_types else []
+        )
+        rows = await self.client.query(MIS_IN, DOC_FIELDS[MIS_IN],
+                                       doc_filter(self.use_org, bill_types, since),
+                                       "FBillNo ASC, FEntity_FEntryId ASC")
+        return merge_doc_rows(rows, lambda r: _misc_in_doc_type(r, settings.k3_bf_bill_types))
 
     async def fetch_doc(self, bill_no: str, doc_type: str) -> dict | None:
         """按单号取一张退料（TL）/ 报废（BF）单，不限单据类型：QTRK 开头查其他入库单、QTCK 开头查其他出库单，

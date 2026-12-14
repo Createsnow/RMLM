@@ -12,7 +12,7 @@
         <el-input
           v-model="fetchNo"
           size="small"
-          placeholder="输入金蝶报废单号从金蝶取回，如 QTCK…"
+          placeholder="输入金蝶报废单号从金蝶取回，如 QTRK… 或 QTCK…"
           style="width: 280px"
           @keyup.enter="fetchDoc"
         />
