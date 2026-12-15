@@ -3,7 +3,7 @@
     <div class="page-head">
       <div v-if="!mobile" class="head-title">
         <h2>领料申请</h2>
-        <span class="sub">查看审核与开单进度；未通过首个审核节点的申请可修改、撤回或删除，审核通过后如需改动须由领料对账员退单打回</span>
+        <span class="sub">查看审核与开单进度；待审核及撤回、驳回、退单回到提交申请节点的未开单申请均可修改或删除，审核通过后须由领料对账员退单打回再处理</span>
       </div>
       <div class="head-actions">
         <el-button type="primary" @click="router.push(`${prefix}/apply`)">
@@ -332,7 +332,7 @@ async function batchRemove() {
   if (!targets.length) return
   try {
     await ElMessageBox.confirm(
-      `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复；已通过审核节点或无权操作的申请会自动跳过。`,
+      `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复；已通过审核、已开单或无权操作的申请会自动跳过。`,
       '批量删除申请',
       { type: 'warning', confirmButtonText: '确认删除' }
     )

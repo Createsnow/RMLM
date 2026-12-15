@@ -147,8 +147,8 @@ async def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user)
         if await reqsvc.has_lines(db, r):
             skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
             continue
-        if reqsvc.passed_first_node(r):
-            skipped.append({"id": r.id, "no": r.no, "reason": "已通过审核节点，不能删除"})
+        if r.status == "APPROVED":
+            skipped.append({"id": r.id, "no": r.no, "reason": "已通过审核，请先退单打回后再删除"})
             continue
         await reqsvc.delete(db, user, r)
         deleted += 1

@@ -1318,7 +1318,7 @@ async function doReturn(req) {
   let reason = ''
   try {
     const res = await ElMessageBox.prompt(
-      `请填写申请 ${req.no} 的退单原因，退单后将通知申请人修改重提。`,
+      `请填写申请 ${req.no} 的退单原因，退单后将通知申请人修改重提或删除。`,
       '退单打回',
       {
         confirmButtonText: '确认退单',

@@ -244,18 +244,18 @@ def test_cancel_partially_issued_requisition_stops_further_binding(org, ref):
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
     line = org.ok(org.post("keeper", "/api/erp/bind",
                            {"req_item_id": req["items"][0]["id"], "erp_line_id": part["lines"][0]["id"]}))
-    # 已通过首个审核节点（且已部分开单）：无权人员 403；申请人、领料专员、管理员均不可撤回（400）
+    # 已审核通过（且已部分开单）：无权人员 403；申请人、领料专员、管理员均不可撤回（400）
     assert org.post("b1", f"/api/requisitions/{req['id']}/cancel").status_code == 403
     for who in ("a1", "keeper", "admin"):
         r_can = org.post(who, f"/api/requisitions/{req['id']}/cancel")
-        assert r_can.status_code == 400 and "通过审核节点" in r_can.json()["detail"]
+        assert r_can.status_code == 400 and "已通过审核" in r_can.json()["detail"]
     assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["qty"] == "6"  # 已开单的行照常
 
 
 def test_cannot_cancel_fully_issued(org, ref):
     l1 = issue(org, ref, qty=10)
     r = org.post("a1", f"/api/requisitions/{l1['_req']['id']}/cancel")
-    assert r.status_code == 400 and "通过审核节点" in r.json()["detail"]
+    assert r.status_code == 400 and "已通过审核" in r.json()["detail"]
 
 
 # ------------------------------------------------------------------ O：最上级不冻结

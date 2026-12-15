@@ -115,8 +115,8 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
     resub_can = org.ok(org.put("a1", f"/api/requisitions/{r_can['id']}", _edit_body(ref, remark="撤回后重提")))
     assert resub_can["status"] == "PENDING"
 
-    # 3. 已通过（未开单）：一经通过首个审核节点，全员（含管理员）禁止直接修改、撤回、删除；
-    #    必须由领料专员退单打回（RETURNED）后，申请人才能修改重提回 PENDING，且仍永久保留「已过审禁删/禁撤」约束
+    # 3. 已通过（未开单）：审核通过状态下全员（含管理员）禁止直接修改、撤回、删除；
+    #    必须由领料对账员退单打回（RETURNED）回到提交申请节点后，才可修改重提或删除；重提后待审也恢复可撤回/可删除
     r_app = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{r_app['id']}/decide", {"approve": True}))
 
@@ -138,26 +138,21 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
         ))
         assert r_put.status_code == 400 and "退单打回" in r_put.json()["detail"]
         r_can_try = org.post(who, f"/api/requisitions/{r_app['id']}/cancel")
-        assert r_can_try.status_code == 400 and "通过审核节点" in r_can_try.json()["detail"]
+        assert r_can_try.status_code == 400 and "已通过审核" in r_can_try.json()["detail"]
 
-    # 领料专员退单打回后，关闭待开单待办；退单态允许修改重提，但仍禁止删除或撤回
+    # 领料对账员退单打回后，关闭待开单待办；退单态回到提交申请节点，允许修改重提或删除（不可撤回）
     org.ok(org.post("keeper", f"/api/requisitions/{r_app['id']}/return", {"reason": "数量需调整"}))
     d_ret = org.ok(org.get("a1", f"/api/requisitions/{r_app['id']}"))
     assert d_ret["status"] == "RETURNED" and d_ret["passed_first_node"] is True
-    assert d_ret["can_edit"] is True and d_ret["can_delete"] is False and d_ret["can_cancel"] is False
-    assert org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h("a1")).status_code == 400
-    assert org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h("admin")).status_code == 400
+    assert d_ret["can_edit"] is True and d_ret["can_delete"] is True and d_ret["can_cancel"] is False
+    assert org.post("a1", f"/api/requisitions/{r_app['id']}/cancel").status_code == 400
 
     resub_app = org.ok(org.put("a1", f"/api/requisitions/{r_app['id']}", _edit_body(
         ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 20}]
     )))
     assert resub_app["status"] == "PENDING" and resub_app["decided_by"] is None
     assert resub_app["passed_first_node"] is True
-    assert resub_app["can_edit"] is True and resub_app["can_delete"] is False and resub_app["can_cancel"] is False
-    # 退单重提后处于 PENDING，因历史上已通过首个审核节点，仍禁止撤回或删除（含管理员）
-    for who in ("a1", "admin"):
-        assert org.post(who, f"/api/requisitions/{r_app['id']}/cancel").status_code == 400
-        assert org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h(who)).status_code == 400
+    assert resub_app["can_edit"] is True and resub_app["can_delete"] is True and resub_app["can_cancel"] is True
 
     async def _check_after_resub():
         async with dbmod.SessionLocal() as db:
@@ -190,7 +185,8 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
 
 
 def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypatch):
-    # 1. 未通过首个审核节点的待审核、已驳回、已撤回申请可删除；已通过首个审核节点的申请（即使未开单）禁止全员删除
+    # 1. 待审核、已驳回、已撤回、已退单，以及退单重提后的待审核/再撤回/再驳回申请（未开单）均可删除；
+    #    仅「已通过」状态（即使未开单）禁止直接删除，须先退单打回
     r_pen = make_req(org, ref, who="a1")
     r_app = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{r_app['id']}/decide", {"approve": True}))
@@ -199,11 +195,51 @@ def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypat
     r_can = make_req(org, ref, who="a1")
     org.ok(org.post("a1", f"/api/requisitions/{r_can['id']}/cancel"))
 
+    # 已通过未开单 -> 退单打回 -> 可删除（无权人员仍 403）
+    r_ret = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_ret['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r_ret['id']}/return", {"reason": "仓库缺料退单"}))
+    assert org.c.delete(f"/api/requisitions/{r_ret['id']}", headers=org._h("a2")).status_code == 403
+    assert org.c.delete(f"/api/requisitions/{r_ret['id']}", headers=org._h("keeper")).status_code == 403
+
+    # 已退单 -> 重提为待审核 -> 撤回（撤单）-> 可删除
+    r_ret_can = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_ret_can['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r_ret_can['id']}/return", {"reason": "退单调整"}))
+    org.ok(org.put("a1", f"/api/requisitions/{r_ret_can['id']}", _edit_body(ref, remark="退单后重提待撤")))
+    assert org.ok(org.post("a1", f"/api/requisitions/{r_ret_can['id']}/cancel")) == {"ok": True}
+
+    # 已退单 -> 重提为待审核 -> 再驳回 -> 可删除
+    r_ret_rej = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_ret_rej['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r_ret_rej['id']}/return", {"reason": "退单再议"}))
+    org.ok(org.put("a1", f"/api/requisitions/{r_ret_rej['id']}", _edit_body(ref, remark="退单重提")))
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_ret_rej['id']}/decide", {"approve": False, "note": "取消需求"}))
+
+    # 已退单 -> 重提为待审核 -> 直接删除
+    r_ret_pen = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_ret_pen['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r_ret_pen['id']}/return", {"reason": "退单重填"}))
+    org.ok(org.put("a1", f"/api/requisitions/{r_ret_pen['id']}", _edit_body(ref, remark="重提后直接删")))
+
+    # 已绑定未签收 -> 撤销绑定 -> 仍为 APPROVED 不可删 -> 退单打回 -> 可删除
+    r_unbind_ret = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r_unbind_ret['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r_unbind_ret['id']}/issue-claim"))
+    doc_ub = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=r_unbind_ret["no"])
+    ln_ub = org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": r_unbind_ret["items"][0]["id"], "erp_line_id": doc_ub["lines"][0]["id"],
+    }))
+    assert org.c.delete(f"/api/requisitions/{r_unbind_ret['id']}", headers=org._h("a1")).status_code == 400
+    org.ok(org.post("keeper", f"/api/erp/unbind/{ln_ub['id']}", {"reason": "错绑撤绑"}))
+    assert org.c.delete(f"/api/requisitions/{r_unbind_ret['id']}", headers=org._h("a1")).status_code == 400
+    org.ok(org.post("keeper", f"/api/requisitions/{r_unbind_ret['id']}/return", {"reason": "撤绑后退单"}))
+
     for who in ("a1", "admin"):
         r_del_app = org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h(who))
-        assert r_del_app.status_code == 400 and "通过审核节点" in r_del_app.json()["detail"]
+        assert r_del_app.status_code == 400 and "退单打回" in r_del_app.json()["detail"]
 
-    for req in (r_pen, r_rej, r_can):
+    for req in (r_pen, r_rej, r_can, r_ret, r_ret_can, r_ret_rej, r_ret_pen, r_unbind_ret):
         assert org.ok(org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1"))) == {"ok": True}
         assert org.get("a1", f"/api/requisitions/{req['id']}").status_code == 404
         async def _verify_deleted(req_id=req["id"]):
@@ -270,7 +306,7 @@ def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
         r_del = org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h(who))
         assert r_del.status_code == 400 and "已开单" in r_del.json()["detail"]
         r_can = org.post(who, f"/api/requisitions/{req['id']}/cancel")
-        assert r_can.status_code == 400 and "通过审核节点" in r_can.json()["detail"]
+        assert r_can.status_code == 400 and "已通过审核" in r_can.json()["detail"]
 
     # 无权人员仍返回 403
     assert org.put("a2", f"/api/requisitions/{req['id']}", _edit_body(ref)).status_code == 403
@@ -306,15 +342,21 @@ def test_batch_delete_and_list_search(org, ref):
     assert "无权" in skip_map[r3["id"]]
     assert org.get("a1", f"/api/requisitions/{r1['id']}").status_code == 404
 
-    # 管理员批量删除：可删他人的未过审申请，跳过已开单与已通过审核节点的申请
+    # 管理员批量删除：可删他人的待审核与已退单申请，跳过已开单与已审核通过（未退单）的申请
     r4_app = make_req(org, ref, who="a1", remark="已过审未开单不可批删")
     org.ok(org.post("lead_a", f"/api/requisitions/{r4_app['id']}/decide", {"approve": True}))
-    res_admin = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [r2["id"], r3["id"], r4_app["id"]]}))
-    assert res_admin["deleted"] == 1
+    r5_ret = make_req(org, ref, who="a1", remark="退单后可批量删除")
+    org.ok(org.post("lead_a", f"/api/requisitions/{r5_ret['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{r5_ret['id']}/return", {"reason": "退单清理"}))
+    res_admin = org.ok(org.post("admin", "/api/requisitions/batch-delete", {
+        "ids": [r2["id"], r3["id"], r4_app["id"], r5_ret["id"]],
+    }))
+    assert res_admin["deleted"] == 2
     adm_skips = {s["id"]: s["reason"] for s in res_admin["skipped"]}
     assert set(adm_skips) == {r2["id"], r4_app["id"]}
-    assert "通过审核节点" in adm_skips[r4_app["id"]]
+    assert "退单打回" in adm_skips[r4_app["id"]]
     assert org.get("admin", f"/api/requisitions/{r3['id']}").status_code == 404
+    assert org.get("admin", f"/api/requisitions/{r5_ret['id']}").status_code == 404
     assert org.get("admin", f"/api/requisitions/{r2['id']}").status_code == 200
     assert org.get("admin", f"/api/requisitions/{r4_app['id']}").status_code == 200
 

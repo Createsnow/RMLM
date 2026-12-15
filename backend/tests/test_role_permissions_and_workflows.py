@@ -198,7 +198,7 @@ def test_keeper_issue_claim_lock_return_and_history_logs(org, ref):
     assert ret["returned_by"] == "领料对账员二" and "无库存" in ret["return_note"]
     assert ret["issue_claimed_by"] is None
     assert org.ok(org.get("a1", f"/api/requisitions/{rid}"))["can_edit"] is True
-    assert org.ok(org.get("a1", f"/api/requisitions/{rid}"))["can_delete"] is False
+    assert org.ok(org.get("a1", f"/api/requisitions/{rid}"))["can_delete"] is True
 
     # 退单后待开单待办关闭，ERP 单不能绑定，申请人收到通知
     async def _check_no_issue_todo():

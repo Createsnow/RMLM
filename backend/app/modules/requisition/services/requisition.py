@@ -273,8 +273,8 @@ async def can_edit(db: AsyncSession, op: User, req: Requisition) -> bool:
 
 
 async def can_delete(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """第一个审核节点通过后，全员（含管理员）禁止删除申请。"""
-    return can_manage(op, req) and not passed_first_node(req) and not await has_lines(db, req)
+    """待审核及撤回、驳回、退单回到提交申请节点（且未开单）的申请均可删除；已审核通过或已开单禁止删除。"""
+    return can_manage(op, req) and req.status != "APPROVED" and not await has_lines(db, req)
 
 
 async def can_claim_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
@@ -358,7 +358,7 @@ async def return_to_applicant(db: AsyncSession, op: User, req: Requisition, reas
     req.issue_claimed_at = None
     await close_todos(db, "req", req.id, ("ISSUE",))
     await add_log(db, req, "RETURN", op, note=note)
-    msg = f"领料申请 {req.no} 已被领料专员退单（{note}），请修改后重提"
+    msg = f"领料申请 {req.no} 已被领料专员退单（{note}），请修改后重提或删除"
     await notify(db, req.user_id, msg, "req", req.id)
     if req.created_by != req.user_id:
         await notify(db, req.created_by, msg, "req", req.id)
@@ -453,13 +453,14 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
 
 
 async def delete(db: AsyncSession, op: User, req: Requisition) -> None:
-    """删除尚未通过首个审核节点的领料申请，并清理关联待办与流转记录。已通过审核节点后全员（含管理员）禁止删除。"""
+    """删除未开单且非已通过状态的领料申请（待审核、已撤回、已驳回、已退单），并清理关联待办与流转记录。
+    已审核通过的申请禁止直接删除，须由领料对账员退单打回（RETURNED）回到提交申请节点后方可删除。"""
     if not can_manage(op, req):
         raise forbid("无权删除该申请")
     if await has_lines(db, req):
         raise BizError("该申请已生成领用行（已开单），不能删除")
-    if passed_first_node(req):
-        raise BizError("该申请已通过审核节点，不能删除")
+    if req.status == "APPROVED":
+        raise BizError("该申请已通过审核，不能直接删除；如需删除请联系领料对账员退单打回后再操作")
     await close_todos(db, "req", req.id)
     await purge_todos(db, "req", req.id)
     await db.delete(req)
@@ -467,17 +468,19 @@ async def delete(db: AsyncSession, op: User, req: Requisition) -> None:
 
 
 async def can_cancel(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """仅待审核且尚未通过首个审核节点的申请可撤回；第一个节点通过后全员（含管理员）禁止撤回。"""
-    return req.status == "PENDING" and not passed_first_node(req) and can_manage(op, req)
+    """待审核（含首次提交与退单重提）且未开单的申请可撤回；已审核通过的申请不可直接撤回。"""
+    return req.status == "PENDING" and can_manage(op, req) and not await has_lines(db, req)
 
 
 async def cancel(db: AsyncSession, op: User, req: Requisition) -> None:
     if not can_manage(op, req) and not has_perm(op, "issue:return_req"):
         raise forbid()
-    if passed_first_node(req):
-        raise BizError("该申请已通过审核节点，不能撤回")
+    if req.status == "APPROVED":
+        raise BizError("该申请已通过审核，不能直接撤回；如需退回请由领料对账员执行退单打回")
     if req.status != "PENDING":
         raise BizError("仅待审核状态的申请可撤回")
+    if await has_lines(db, req):
+        raise BizError("该申请已生成领用行（已开单），不能撤回")
     if not can_manage(op, req):
         raise forbid()
     req.status = "CANCELLED"

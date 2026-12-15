@@ -321,13 +321,13 @@ def test_admin_modify_disable_delete_other_accounts(org, ref):
 
 
 def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, ref):
-    """通过首个审核节点后，全员（含系统管理员）禁止直接修改、撤回或删除；管理员可代释放接单或退单打回后再修改重提。"""
+    """审核通过状态下，全员（含系统管理员）禁止直接修改、撤回或删除；管理员可代释放接单并退单打回后再修改重提、撤回或删除。"""
     req = make_req(org, ref, who="a1")
     rid = req["id"]
     org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
 
-    # 已通过首个审核节点：普通申请人与系统管理员均不可直接编辑/删除/撤回
+    # 已审核通过状态：普通申请人与系统管理员均不可直接编辑/删除/撤回
     for who in ("a1", "admin"):
         v = org.ok(org.get(who, f"/api/requisitions/{rid}"))
         assert v["passed_first_node"] is True
@@ -345,25 +345,31 @@ def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, re
     assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin")).status_code == 400
     assert org.post("admin", f"/api/requisitions/{rid}/cancel").status_code == 400
 
-    # 系统管理员可释放他人接单锁并执行退单打回，打回后可代修改重提（仍禁止删除/撤回）
+    # 系统管理员可释放他人接单锁并执行退单打回，打回后回到提交申请节点，可修改重提、撤回或删除
     released = org.ok(org.post("admin", f"/api/requisitions/{rid}/issue-release"))
     assert released["issue_claimed_by"] is None
     ret = org.ok(org.post("admin", f"/api/requisitions/{rid}/return", {"reason": "管理员退单修正"}))
-    assert ret["status"] == "RETURNED" and ret["can_edit"] is True and ret["can_delete"] is False
+    assert ret["status"] == "RETURNED" and ret["can_edit"] is True and ret["can_delete"] is True
     updated = org.ok(org.put("admin", f"/api/requisitions/{rid}", edit_body))
     assert updated["status"] == "PENDING" and updated["passed_first_node"] is True
-    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin")).status_code == 400
-    assert org.post("admin", f"/api/requisitions/{rid}/cancel").status_code == 400
+    assert updated["can_cancel"] is True and updated["can_delete"] is True
+    assert org.ok(org.post("admin", f"/api/requisitions/{rid}/cancel")) == {"ok": True}
+    assert org.ok(org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin"))) == {"ok": True}
 
-    # 批量删除：已通过审核节点的申请对普通用户与管理员均自动跳过；未过审的待审核申请管理员仍可批量删除
+    # 批量删除：已审核通过（未退单）的申请对普通用户与管理员均自动跳过；待审核与已退单申请可批量删除
     req2 = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": True}))
     req_pen = make_req(org, ref, who="a1")
+    req_ret = make_req(org, ref, who="a1")
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_ret['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req_ret['id']}/return", {"reason": "退单待删"}))
     r_a1_batch = org.ok(org.post("a1", "/api/requisitions/batch-delete", {"ids": [req2["id"]]}))
     assert r_a1_batch["deleted"] == 0 and len(r_a1_batch["skipped"]) == 1
-    assert "通过审核节点" in r_a1_batch["skipped"][0]["reason"]
-    r_adm_batch = org.ok(org.post("admin", "/api/requisitions/batch-delete", {"ids": [req2["id"], req_pen["id"]]}))
-    assert r_adm_batch["deleted"] == 1 and [s["id"] for s in r_adm_batch["skipped"]] == [req2["id"]]
+    assert "退单打回" in r_a1_batch["skipped"][0]["reason"]
+    r_adm_batch = org.ok(org.post("admin", "/api/requisitions/batch-delete", {
+        "ids": [req2["id"], req_pen["id"], req_ret["id"]],
+    }))
+    assert r_adm_batch["deleted"] == 2 and [s["id"] for s in r_adm_batch["skipped"]] == [req2["id"]]
 
 
 def test_admin_proxy_requisition_and_delegate_for_others(org, ref):

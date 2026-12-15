@@ -71,7 +71,7 @@
       show-icon
       :closable="false"
       style="margin-bottom: 12px"
-      :title="`该申请已被领料对账员（${r.returned_by || '经办人'}）退单${r.returned_at ? ' · ' + r.returned_at : ''}：${r.return_note || '请核对申请内容'}。请点击右上角「修改并重提」重新提交审核。`"
+      :title="`该申请已被领料对账员（${r.returned_by || '经办人'}）退单${r.returned_at ? ' · ' + r.returned_at : ''}：${r.return_note || '请核对申请内容'}。可点击右上角「修改并重提」重新提交审核，或直接「删除申请」。`"
     />
     <el-alert
       v-else-if="r.status === 'APPROVED' && !r.has_lines"
@@ -80,8 +80,8 @@
       :closable="false"
       style="margin-bottom: 12px"
       :title="r.issue_claimed_by
-        ? `该申请已通过审核，当前由领料对账员 ${r.issue_claimed_by} 接单处理中；审核通过后不可直接修改、撤回或删除，如需改单请联系经办人释放接单并「退单打回」。`
-        : '该申请已通过首个审核节点，不可直接修改、撤回或删除；如需调整内容请联系领料对账员「退单打回」后再修改重提。'"
+        ? `该申请已通过审核，当前由领料对账员 ${r.issue_claimed_by} 接单处理中；审核通过后不可直接修改、撤回或删除，如需调整或删除请联系经办人释放接单并「退单打回」。`
+        : '该申请已通过审核，不可直接修改、撤回或删除；如需修改或删除请联系领料对账员「退单打回」回到提交申请节点后再处理。'"
     />
     <el-alert
       v-else-if="r.has_lines"
@@ -423,7 +423,7 @@ async function doReturnReq() {
   let reason = ''
   try {
     const res = await ElMessageBox.prompt(
-      '请填写退单原因（如仓库无库存、物料禁用、项目或数量有误），提交后将打回给申请人修改重提。',
+      '请填写退单原因（如仓库无库存、物料禁用、项目或数量有误），提交后将打回给申请人修改重提或删除。',
       '退单打回',
       { confirmButtonText: '确认退单', inputPlaceholder: '必填：退单原因', inputValidator: v => (v || '').trim() ? true : '请填写退单原因' }
     )
