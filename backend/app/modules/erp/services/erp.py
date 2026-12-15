@@ -213,6 +213,28 @@ async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
     return doc
 
 
+async def warehouse_receive_batch(db: AsyncSession, op: User, doc_ids: list[int]) -> list[ErpDoc]:
+    """批量确认退料 / 报废单实物收货（整批原子生效，任一单据不符合条件则全部回滚）。"""
+    require_perm(op, "wh:receive")
+    unique_ids = list(dict.fromkeys(int(i) for i in doc_ids))
+    if not unique_ids:
+        raise BizError("请至少选择一张退料或报废单")
+    updated: list[ErpDoc] = []
+    async with db.begin_nested():
+        for did in unique_ids:
+            doc = await db.get(ErpDoc, did)
+            if not doc:
+                raise BizError(f"单据 #{did} 不存在", 404)
+            if doc.doc_type not in ("TL", "BF"):
+                raise BizError(f"单据 {doc.no} 不是退料单或报废单，不能确认实物")
+            if not doc.erp_approved:
+                raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后再确认实物")
+            if not doc.received:
+                doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()
+            updated.append(doc)
+    return updated
+
+
 REQ_NO = re.compile(r"REQ-\d{8}-\d{4}")
 
 

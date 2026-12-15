@@ -547,14 +547,7 @@ function normalizeTab(raw) {
 }
 
 const activeTab = ref(normalizeTab(route.query.tab))
-watch(() => route.query.tab, v => {
-  if (!v) return
-  const next = normalizeTab(v)
-  if (next !== activeTab.value) {
-    activeTab.value = next
-    onTabChange()
-  }
-})
+const initQ = typeof route.query.q === 'string' ? route.query.q : ''
 
 const DEFAULT_PAGE_SIZE = 500
 const PAGE_SIZE_OPTIONS = [100, 200, 500, 1000]
@@ -564,8 +557,24 @@ const rows = ref([])
 const loading = ref(false)
 const tableRef = ref(null)
 const filters = reactive({
-  issue: { subType: '', erpStatus: '', q: '' },
-  dispose: { subType: '', erpStatus: '', srcScope: '', q: '' }
+  issue: { subType: '', erpStatus: '', q: activeTab.value === 'issue' ? initQ : '' },
+  dispose: { subType: '', erpStatus: '', srcScope: '', q: activeTab.value === 'dispose' ? initQ : '' }
+})
+watch(() => [route.query.tab, route.query.q], ([rawTab, rawQ]) => {
+  let changed = false
+  if (rawTab) {
+    const next = normalizeTab(rawTab)
+    if (next !== activeTab.value) {
+      activeTab.value = next
+      changed = true
+    }
+  }
+  if (typeof rawQ === 'string' && rawQ !== filters[activeTab.value].q) {
+    filters[activeTab.value].q = rawQ
+    pagination[activeTab.value].page = 1
+    changed = true
+  }
+  if (changed) onTabChange()
 })
 const pagination = reactive({
   issue: { page: 1, pageSize: DEFAULT_PAGE_SIZE, total: 0 },

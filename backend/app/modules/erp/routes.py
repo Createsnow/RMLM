@@ -317,6 +317,16 @@ async def finance_approve(did: int, user: User = Depends(current_user), db: Asyn
     return await erp_doc_out(db, doc)
 
 
+class BatchReceiveIn(BaseModel):
+    doc_ids: list[int]
+
+
+@router.post("/erp/docs/receive-batch")
+async def receive_batch(body: BatchReceiveIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    docs = await erpsvc.warehouse_receive_batch(db, user, body.doc_ids)
+    return {"count": len(docs), "docs": [await erp_doc_out(db, d) for d in docs]}
+
+
 @router.post("/erp/docs/{did}/receive")
 async def receive(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     return await erp_doc_out(db, await erpsvc.warehouse_receive(db, user, await get_or_404(db, ErpDoc, did, "单据")))
