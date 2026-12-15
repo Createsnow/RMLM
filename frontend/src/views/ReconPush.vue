@@ -1,664 +1,769 @@
 <template>
-  <div>
-    <div class="page-head">
-      <h2>消息推送</h2>
-      <span class="sub">统一管理企业微信消息卡与待办推送策略：按通道分别控制开关、定时汇总、发送时段与防刷屏（不影响站内待办流转）</span>
-      <span class="grow" />
-      <el-button
-        v-if="canEdit && suppressedCount > 0"
-        type="danger"
-        plain
-        :loading="clearing"
-        @click="doClearQueue"
-      >
-        <el-icon><Delete /></el-icon>清理积压队列（{{ suppressedCount }}）
-      </el-button>
-      <el-button v-if="canEdit" @click="resetDefault">恢复默认</el-button>
-      <el-button v-if="canEdit" type="primary" :loading="saving" @click="saveAll">
-        <el-icon><Check /></el-icon>保存全部配置
-      </el-button>
-    </div>
-
-    <el-alert
-      v-if="bundle && !bundle.configured"
-      type="warning"
-      :closable="false"
-      style="margin-bottom: 12px"
-      title="当前未配置企业微信应用参数（.env 缺 WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET），配置可先保存，配齐企微后自动生效。"
-    />
-    <el-alert
-      v-else-if="bundle && !bundle.public_url_configured"
-      type="warning"
-      :closable="false"
-      style="margin-bottom: 12px"
-      title="当前未配置 RMLM_PUBLIC_URL，消息卡片的跳转链接可能无法在企业微信内打开。"
-    />
-    <el-alert
-      v-if="bundle && !bundle.scheduler"
-      type="info"
-      :closable="false"
-      style="margin-bottom: 12px"
-      title="后台定时任务未启动（.env RMLM_SCHEDULER=0），定时汇总和时段外顺延补发不会自动触发。"
-    />
-    <el-alert
-      v-if="suppressedCount > 0"
-      type="warning"
-      :closable="false"
-      style="margin-bottom: 12px"
-      :title="`检测到 ${suppressedCount} 条属于已关闭或定时汇总通道的历史待发消息卡队列，点击右上角「清理积压队列」或「保存全部配置」即可立即清空。`"
-    />
-
-    <!-- 顶部 4 通道总览卡片（点击切换对应页签） -->
-    <div v-if="bundle" class="kpis rcp-kpis">
-      <div class="kpi rcp-kpi-btn" :class="{ active: activeTab === 'erp_alerts', ok: savedPolicy?.erp_alerts?.enabled }" @click="switchTab('erp_alerts')">
-        <div class="l">ERP 单据异常（补登 / 反审核 / 关账）</div>
-        <div class="v" style="font-size: 18px">{{ digestSummary(savedPolicy?.erp_alerts) }}</div>
-        <div class="s">
-          站内未处理 {{ channels.erp_alerts?.open_count ?? 0 }} 条 · 队列 {{ (channels.erp_alerts?.pending_count || 0) + (channels.erp_alerts?.wait_count || 0) }} 条
-        </div>
-      </div>
-
-      <div class="kpi rcp-kpi-btn" :class="{ active: activeTab === 'recon', ok: savedRecon?.enabled }" @click="switchTab('recon')">
-        <div class="l">对账差异（认领 / 关闭 / 升级）</div>
-        <div class="v" style="font-size: 18px">{{ digestSummary(savedRecon) }}</div>
-        <div class="s">
-          未平差异 {{ reconStatus?.open_diff_stats?.total ?? 0 }} 条（认领 {{ reconStatus?.open_diff_stats?.claim ?? 0 }} / 关闭 {{ reconStatus?.open_diff_stats?.resolve ?? 0 }}）
-        </div>
-      </div>
-
-      <div class="kpi rcp-kpi-btn" :class="{ active: activeTab === 'ledger_alerts', ok: savedPolicy?.ledger_alerts?.enabled }" @click="switchTab('ledger_alerts')">
-        <div class="l">台账周期预警（超期 / 结项 / 季审 / 离职）</div>
-        <div class="v" style="font-size: 18px">{{ digestSummary(savedPolicy?.ledger_alerts) }}</div>
-        <div class="s">
-          站内未处理 {{ channels.ledger_alerts?.open_count ?? 0 }} 条 · {{ savedPolicy?.ledger_alerts?.enabled && channels.ledger_alerts?.next_run_at ? `下次 ${channels.ledger_alerts.next_run_at.slice(5)}` : '仅站内留存' }}
-        </div>
-      </div>
-
-      <div class="kpi rcp-kpi-btn b" :class="{ active: activeTab === 'realtime_notices' || activeTab === 'ops_catalog' }" @click="switchTab('realtime_notices')">
-        <div class="l">实时待办 · 即时通知 · 运维告警</div>
-        <div class="v" style="font-size: 18px">
-          待办 {{ enabledRealtimeCount }}/{{ realtimeOptions.length }} · 通知 {{ enabledNoticeCount }}/{{ allNoticeCount }}
-        </div>
-        <div class="s">
-          运维告警：{{ savedPolicy?.ops_alerts?.enabled ? `已开启（≤${savedPolicy.ops_alerts.max_per_run}张/批）` : '已关闭' }} · 待发 {{ totalPendingCount }} 条
-        </div>
-      </div>
-    </div>
-
-    <el-tabs v-model="activeTab" class="rcp-tabs" @tab-change="onTabChange">
-      <!-- ==================== Tab 1: ERP 单据异常 ==================== -->
-      <el-tab-pane name="erp_alerts">
-        <template #label>
-          <span>ERP 单据异常</span>
-          <el-tag v-if="channels.erp_alerts?.open_count" size="small" :type="savedPolicy?.erp_alerts?.enabled ? 'warning' : 'info'" style="margin-left: 6px">
-            {{ channels.erp_alerts.open_count }}
-          </el-tag>
-        </template>
-        <CardDigestPanel
-          :form="erpForm"
-          :saved-config="savedPolicy?.erp_alerts"
-          :runtime="channels.erp_alerts"
-          :preview="erpPreview"
-          preview-title="ERP 异常汇总卡片预览"
-          switch-hint="默认关闭，彻底避免金蝶同步历史未绑定单据刷屏；开启后推荐按工作日定时汇总发送"
-          :kind-options="erpKindOptions"
-          :weekday-options="weekdayOptions"
-          :interval-options="intervalOptions"
-          :link-presets="erpLinkPresets"
-          :users="users"
-          :configured="!!bundle?.configured"
-          :can-edit="canEdit"
-          :previewing="previewingMap.erp_alerts"
-          :sending="sendingMap.erp_alerts"
-          @preview="doPreviewChannel('erp_alerts')"
-          @send-now="doSendNowChannel('erp_alerts')"
-        />
-      </el-tab-pane>
-
-      <!-- ==================== Tab 2: 对账差异 ==================== -->
-      <el-tab-pane name="recon">
-        <template #label>
-          <span>对账差异</span>
-          <el-tag v-if="reconStatus?.open_diff_stats?.total" size="small" :type="savedRecon?.enabled ? 'danger' : 'info'" style="margin-left: 6px">
-            {{ reconStatus.open_diff_stats.total }}
-          </el-tag>
-        </template>
-
-        <div v-if="reconStatus" class="cdp-bar">
-          <div class="cdp-stat">
-            <span class="l">当前状态</span>
-            <b :class="savedRecon?.enabled ? 'ok' : ''">{{ digestSummary(savedRecon) }}</b>
-            <span class="muted">
-              <template v-if="savedRecon?.enabled && savedRecon.mode === 'digest'">{{ savedReconScheduleText }}</template>
-              <template v-else-if="savedRecon?.enabled">{{ savedReconWindowText }}（当前{{ reconStatus.in_window_now ? '在时段内' : '在时段外' }}）</template>
-              <template v-else>仅保留站内待办，不发送企微消息卡</template>
-            </span>
-          </div>
-          <div class="cdp-stat">
-            <span class="l">当前未平差异</span>
-            <b :class="reconStatus.open_diff_stats?.total ? 'bad' : 'ok'">{{ reconStatus.open_diff_stats?.total ?? 0 }} 条</b>
-            <span class="muted">待认领 {{ reconStatus.open_diff_stats?.claim ?? 0 }} 条 · 待关闭 {{ reconStatus.open_diff_stats?.resolve ?? 0 }} 条</span>
-          </div>
-          <div class="cdp-stat">
-            <span class="l">{{ savedRecon?.mode === 'realtime' ? '时段外待顺延' : '下次定时汇总' }}</span>
-            <b>
-              <template v-if="savedRecon?.mode === 'realtime'">{{ reconStatus.pending_wait_count ?? 0 }} 条</template>
-              <template v-else>{{ savedRecon?.enabled && reconStatus.next_run_at ? reconStatus.next_run_at.slice(5) : '—' }}</template>
-            </b>
-            <span class="muted">
-              <template v-if="reconStatus.last_result?.skipped">上次：{{ reconStatus.last_result.skipped }}</template>
-              <template v-else-if="reconStatus.last_run_at">上次汇总：{{ reconStatus.last_run_at.slice(5, 16) }}</template>
-              <template v-else>尚未执行过汇总推送</template>
-            </span>
-          </div>
-          <div class="cdp-act">
-            <el-button v-if="canEdit" type="warning" plain size="small" :disabled="!bundle?.configured" :loading="sendingMap.recon" @click="doSendNowChannel('recon')">
-              <el-icon><Promotion /></el-icon>立即发送一次汇总
-            </el-button>
-          </div>
-        </div>
-
-        <div class="rcp-grid">
-          <div class="rcp-left">
-            <div class="card">
-              <h3>一、开关与时间配置</h3>
-              <el-form label-width="120px" size="small">
-                <el-form-item label="对账消息卡开关">
-                  <div class="rcp-inline">
-                    <el-switch v-model="reconForm.enabled" active-text="开启" inactive-text="关闭" />
-                    <span class="muted">关闭后站内待办与对账认领/关闭流程照常，仅不发企微消息卡</span>
-                  </div>
-                </el-form-item>
-
-                <el-form-item label="推送模式">
-                  <el-radio-group v-model="reconForm.mode">
-                    <el-radio-button value="digest">定时汇总推送（推荐，防刷屏）</el-radio-button>
-                    <el-radio-button value="realtime">实时逐条推送</el-radio-button>
-                  </el-radio-group>
-                </el-form-item>
-
-                <el-form-item label="生效星期" required>
-                  <div class="rcp-inline">
-                    <el-checkbox-group v-model="reconForm.weekdays">
-                      <el-checkbox-button v-for="w in weekdayOptions" :key="w.value" :value="w.value">{{ w.label }}</el-checkbox-button>
-                    </el-checkbox-group>
-                    <el-button link type="primary" @click="reconForm.weekdays = [1, 2, 3, 4, 5]">工作日</el-button>
-                    <el-button link type="primary" @click="reconForm.weekdays = [1, 2, 3, 4, 5, 6, 7]">每天</el-button>
-                  </div>
-                </el-form-item>
-
-                <template v-if="reconForm.mode === 'digest'">
-                  <el-form-item label="定时方式">
-                    <el-radio-group v-model="reconForm.schedule_type">
-                      <el-radio-button value="daily_times">每天固定时间点</el-radio-button>
-                      <el-radio-button value="interval">按固定间隔</el-radio-button>
-                    </el-radio-group>
-                  </el-form-item>
-
-                  <el-form-item v-if="reconForm.schedule_type === 'daily_times'" label="发送时间点" required>
-                    <div class="rcp-times">
-                      <div class="rcp-tags">
-                        <el-tag v-for="t in reconForm.daily_times" :key="t" closable size="default" @close="removeReconTime(t)">{{ t }}</el-tag>
-                        <span v-if="!reconForm.daily_times.length" class="muted">请至少添加一个时间点</span>
-                      </div>
-                      <div class="rcp-inline" style="margin-top: 8px">
-                        <el-time-select v-model="newReconTime" start="00:00" step="00:15" end="23:45" placeholder="选择时间" style="width: 150px" />
-                        <el-input v-model="customReconTime" placeholder="或手填 HH:MM" style="width: 120px" @keyup.enter="addReconTime" />
-                        <el-button @click="addReconTime">添加时间点</el-button>
-                      </div>
-                      <div class="muted" style="margin-top: 4px">
-                        最多 12 个时间点；调度器每 15 分钟巡检一次，在到达时间点后的首次巡检发出（同一时间点当天不重发）。
-                      </div>
-                    </div>
-                  </el-form-item>
-
-                  <template v-else>
-                    <el-form-item label="推送间隔">
-                      <el-select v-model="reconForm.interval_minutes" style="width: 200px">
-                        <el-option v-for="m in intervalOptions" :key="m" :value="m" :label="`每 ${intervalText(m)}`" />
-                      </el-select>
-                    </el-form-item>
-                    <el-form-item label="限定发送时段">
-                      <div class="rcp-inline">
-                        <el-switch v-model="reconForm.window_enabled" />
-                        <template v-if="reconForm.window_enabled">
-                          <el-input v-model="reconForm.window_start" placeholder="09:00" style="width: 90px" />
-                          <span>至</span>
-                          <el-input v-model="reconForm.window_end" placeholder="18:00" style="width: 90px" />
-                          <span class="muted">HH:MM（支持跨夜时段）</span>
-                        </template>
-                        <span v-else class="muted">生效星期内全天 24 小时均可触发</span>
-                      </div>
-                    </el-form-item>
-                  </template>
-
-                  <el-form-item label="防打扰规则">
-                    <div class="rcp-col">
-                      <el-checkbox v-model="reconForm.skip_when_empty">无符合条件的未平差异时跳过发送（不发空报）</el-checkbox>
-                      <el-checkbox v-model="reconForm.only_on_change">仅当未平差异较上次推送有新增或变化时才发送</el-checkbox>
-                    </div>
-                  </el-form-item>
-                </template>
-
-                <template v-else>
-                  <el-form-item label="允许发送时段">
-                    <div class="rcp-inline">
-                      <el-switch v-model="reconForm.window_enabled" />
-                      <template v-if="reconForm.window_enabled">
-                        <el-input v-model="reconForm.window_start" placeholder="09:00" style="width: 90px" />
-                        <span>至</span>
-                        <el-input v-model="reconForm.window_end" placeholder="18:00" style="width: 90px" />
-                        <span class="muted">HH:MM（支持跨夜时段）</span>
-                      </template>
-                      <span v-else class="muted">生效星期内全天实时发送</span>
-                    </div>
-                  </el-form-item>
-                  <el-form-item label="非允许时段处理">
-                    <el-radio-group v-model="reconForm.outside_window_policy">
-                      <el-radio value="defer">暂存顺延，进入允许时段后自动补发</el-radio>
-                      <el-radio value="skip">直接跳过不发消息卡（仅保留站内待办）</el-radio>
-                    </el-radio-group>
-                  </el-form-item>
-                </template>
-              </el-form>
-            </div>
-
-            <div class="card">
-              <h3>二、触发范围与差异类型</h3>
-              <el-form label-width="120px" size="small">
-                <el-form-item label="触发环节" required>
-                  <div class="rcp-col">
-                    <el-checkbox v-model="reconForm.scenes.claim">待认领差异（新发现对账差异，提醒对账专员 / 领料专员认领）</el-checkbox>
-                    <el-checkbox v-model="reconForm.scenes.resolve">待关闭差异（差异已认领，提醒关账复核员 / 系统管理员复核关闭）</el-checkbox>
-                    <el-checkbox v-model="reconForm.scenes.escalate">超时升级与三级挂账（48 小时二级升级、3 天三级挂账督办）</el-checkbox>
-                  </div>
-                </el-form-item>
-                <el-form-item label="差异类型" required>
-                  <div style="width: 100%">
-                    <div class="rcp-inline" style="margin-bottom: 6px">
-                      <el-button link type="primary" @click="reconForm.diff_kinds = diffKindOptions.map(x => x.code)">全选</el-button>
-                      <el-button link type="primary" @click="reconForm.diff_kinds = []">清空</el-button>
-                    </div>
-                    <el-checkbox-group v-model="reconForm.diff_kinds" class="rcp-kind-grid">
-                      <el-checkbox v-for="k in diffKindOptions" :key="k.code" :value="k.code">{{ k.name }}</el-checkbox>
-                    </el-checkbox-group>
-                  </div>
-                </el-form-item>
-              </el-form>
-            </div>
-
-            <div class="card">
-              <h3>三、接收人配置</h3>
-              <el-form label-width="120px" size="small">
-                <el-form-item label="接收人策略">
-                  <el-radio-group v-model="reconForm.recipient_mode">
-                    <el-radio-button value="default">按系统默认岗位</el-radio-button>
-                    <el-radio-button value="custom">自定义岗位 / 指定人员</el-radio-button>
-                  </el-radio-group>
-                </el-form-item>
-
-                <div v-if="reconForm.recipient_mode === 'default'" class="rcp-hint-box">
-                  待认领差异 → <b>对账专员</b>（未配置时兜底领料专员）+ 经手人；待关闭差异 → <b>关账复核员 + 系统管理员</b>（自动避开认领人）；超时升级 → 对应上级 / 管理员。
-                </div>
-
-                <template v-else>
-                  <el-form-item label="待认领接收岗位">
-                    <el-select v-model="reconForm.claim_roles" multiple collapse-tags collapse-tags-tooltip placeholder="选择岗位" style="width: 100%">
-                      <el-option v-for="r in roleOptions" :key="r.code" :value="r.code" :label="`${r.name} (${r.code})`" />
-                    </el-select>
-                  </el-form-item>
-                  <el-form-item label="待认领指定人员">
-                    <el-select v-model="reconForm.claim_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可额外或单独指定人员" style="width: 100%">
-                      <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
-                    </el-select>
-                  </el-form-item>
-                  <el-form-item label="待关闭接收岗位">
-                    <el-select v-model="reconForm.resolve_roles" multiple collapse-tags collapse-tags-tooltip placeholder="选择岗位" style="width: 100%">
-                      <el-option v-for="r in roleOptions" :key="r.code" :value="r.code" :label="`${r.name} (${r.code})`" />
-                    </el-select>
-                  </el-form-item>
-                  <el-form-item label="待关闭指定人员">
-                    <el-select v-model="reconForm.resolve_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可额外或单独指定人员" style="width: 100%">
-                      <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
-                    </el-select>
-                  </el-form-item>
-                </template>
-
-                <el-form-item label="额外抄送人">
-                  <el-select v-model="reconForm.extra_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可选：追加抄送给指定人员（如主管 / 关账负责人）" style="width: 100%">
-                    <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
-                  </el-select>
-                  <div class="muted">仅向已绑定企业微信账号的启用用户发卡；不改变站内待办派单和岗位权限。</div>
-                </el-form-item>
-              </el-form>
-            </div>
-
-            <div class="card">
-              <h3>四、卡片文案、跳转与防刷屏</h3>
-              <el-form label-width="120px" size="small">
-                <el-row :gutter="12">
-                  <el-col :span="14">
-                    <el-form-item label="卡片标题前缀">
-                      <el-input v-model="reconForm.title_prefix" maxlength="20" show-word-limit placeholder="如 【对账差异】，留空不加" />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="10">
-                    <el-form-item label="按钮文案" label-width="80px">
-                      <el-input v-model="reconForm.btn_text" maxlength="8" placeholder="默认：查看" />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-
-                <el-form-item label="点击跳转路径">
-                  <el-select v-model="reconForm.link_path" filterable allow-create default-first-option placeholder="选择或输入以 / 开头的站内路径" style="width: 100%">
-                    <el-option v-for="p in reconLinkPresets" :key="p.value" :value="p.value" :label="p.label" />
-                  </el-select>
-                </el-form-item>
-
-                <el-row :gutter="12">
-                  <el-col :span="12">
-                    <el-form-item label="汇总明细上限">
-                      <el-input-number v-model="reconForm.digest_max_items" :min="1" :max="20" />
-                      <span class="muted" style="margin-left: 6px">条 / 卡</span>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="12">
-                    <el-form-item label="实时单批上限">
-                      <el-input-number v-model="reconForm.realtime_max_per_run" :min="1" :max="100" />
-                      <span class="muted" style="margin-left: 6px">张 / 人</span>
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-                <div class="muted" style="margin-left: 120px">
-                  汇总卡片超出上限时显示「另有 N 条」；实时模式单次差异过多时，超出部分自动折叠为 1 张汇总卡片防刷屏。
-                </div>
-              </el-form>
-            </div>
-          </div>
-
-          <div class="rcp-right">
-            <div class="card rcp-sticky">
-              <div class="rcp-preview-head">
-                <h3 style="margin: 0">对账差异汇总卡片预览</h3>
-                <el-button size="small" :loading="previewingMap.recon" @click="doPreviewChannel('recon')">
-                  <el-icon><Refresh /></el-icon>按当前表单预览
-                </el-button>
+  <div class="push-page">
+    <!-- 极简顶栏 + 推送机制速查 + 保存操作 -->
+    <header class="page-head">
+      <div class="head-title">
+        <div class="head-row">
+          <h2>消息推送</h2>
+          <el-popover placement="bottom-start" :width="520" trigger="click" popper-class="push-guide-pop">
+            <template #reference>
+              <button type="button" class="guide-trigger">
+                <el-icon :size="14"><QuestionFilled /></el-icon>
+                <span>推送机制说明</span>
+              </button>
+            </template>
+            <div class="pg-wrap">
+              <div class="pg-head">
+                <b>企业微信推送机制速查</b>
+                <span class="muted">所有通道开关只影响企微推送，不影响站内待办与业务流转</span>
               </div>
-              <div class="muted" style="margin: 6px 0 10px">使用左侧当前表单配置（无需先保存即可预览，不会真实发企微）</div>
-
-              <div v-if="reconPreview">
-                <div class="rcp-preview-meta">
-                  <span>匹配差异 <b>{{ reconPreview.matched_diffs }}</b> 条（认领 {{ reconPreview.claim_count }} / 关闭 {{ reconPreview.resolve_count }}）</span>
-                  <span>升级 <b>{{ reconPreview.escalate_count }}</b> 条</span>
-                  <span>预计发卡 <b>{{ reconPreview.recipient_count }}</b> 人</span>
-                </div>
-                <el-alert v-if="reconPreview.skip_reason" type="info" :closable="false" :title="reconPreview.skip_reason" style="margin-bottom: 10px" />
-                <el-alert
-                  v-if="reconPreview.unlinked_recipients?.length"
-                  type="warning"
-                  :closable="false"
-                  style="margin-bottom: 10px"
-                  :title="`以下 ${reconPreview.unlinked_recipients.length} 人符合规则但未绑企微账号，不会收卡：${reconPreview.unlinked_recipients.map(u => u.user_name).join('、')}`"
-                />
-                <div v-for="m in reconPreview.messages" :key="m.wecom_userid" class="rcp-wx-card">
-                  <div class="rcp-wx-head">
-                    <span><b>{{ m.user_name }}</b> <span class="muted">({{ m.wecom_userid }})</span></span>
-                    <el-tag size="small" effect="plain">{{ m.diff_count }} 条差异</el-tag>
+              <div class="pg-list">
+                <div class="pg-item">
+                  <div class="pg-top">
+                    <span class="pg-badge tone-primary">实时待办</span>
+                    <b>应用消息卡 vs 企微原生「待办」</b>
                   </div>
-                  <div class="rcp-wx-title">{{ m.title }}</div>
-                  <pre class="rcp-wx-desc">{{ m.description }}</pre>
-                  <div class="rcp-wx-foot">
-                    <span class="muted mono">{{ m.url || reconForm.link_path }}</span>
-                    <span class="rcp-wx-btn">{{ m.btn_text }} &gt;</span>
+                  <div class="pg-desc">
+                    默认使用「应用消息卡」后台静默发送，点击卡片直达处理页、零弹窗；如希望写入企微原生「待办」列表并支持办结自动销项，在「业务待办」里切换为「同步企微原生待办」即可。
+                  </div>
+                </div>
+                <div class="pg-item">
+                  <div class="pg-top">
+                    <span class="pg-badge tone-warn">批量预警</span>
+                    <b>定时汇总 vs 实时逐条</b>
+                  </div>
+                  <div class="pg-desc">
+                    台账预警、对账差异、ERP 异常往往一次产生多条待办，推荐使用「定时汇总」按时间点每人合并 1 张卡片，避免消息刷屏。
+                  </div>
+                </div>
+                <div class="pg-item">
+                  <div class="pg-top">
+                    <span class="pg-badge tone-ok">接收条件</span>
+                    <b>仅向已绑定企微的启用账号发送</b>
+                  </div>
+                  <div class="pg-desc">
+                    未绑定企微账号（如默认 admin）或已停用账号会自动跳过；站内待办仍照常保留。
                   </div>
                 </div>
               </div>
-              <el-empty v-else description="点击上方「按当前表单预览」查看效果" :image-size="56" />
             </div>
-          </div>
+          </el-popover>
+          <span v-if="isDirty" class="head-dirty">有未保存修改</span>
         </div>
-      </el-tab-pane>
+        <span class="sub">统一管理企业微信的提醒方式、推送范围与定时汇总；关闭仅停发企微消息，不影响站内待办</span>
+      </div>
 
-      <!-- ==================== Tab 3: 台账周期预警 ==================== -->
-      <el-tab-pane name="ledger_alerts">
-        <template #label>
-          <span>台账周期预警</span>
-          <el-tag v-if="channels.ledger_alerts?.open_count" size="small" :type="savedPolicy?.ledger_alerts?.enabled ? 'primary' : 'info'" style="margin-left: 6px">
-            {{ channels.ledger_alerts.open_count }}
-          </el-tag>
-        </template>
+      <div class="head-actions">
+        <el-button v-if="canEdit && isDirty" size="small" link @click="discardChanges">放弃修改</el-button>
+        <el-button
+          v-if="canEdit && suppressedCount > 0"
+          size="small"
+          type="danger"
+          plain
+          :loading="clearing"
+          @click="doClearQueue"
+        >
+          <el-icon><Delete /></el-icon><span>清理积压（{{ suppressedCount }}）</span>
+        </el-button>
+        <el-button v-if="canEdit" size="small" @click="resetDefault">恢复默认</el-button>
+        <el-button v-if="canEdit" size="small" type="primary" :loading="saving" @click="saveAll">
+          <el-icon><Check /></el-icon><span>保存配置</span>
+        </el-button>
+      </div>
+    </header>
+
+    <!-- 环境 / 积压异常提示（仅异常时出现，单行紧凑展示） -->
+    <div v-if="envNotices.length" class="env-strip">
+      <div v-for="n in envNotices" :key="n.key" class="env-row" :class="n.tone">
+        <el-icon :size="15"><WarningFilled /></el-icon>
+        <span>{{ n.text }}</span>
+      </div>
+    </div>
+
+    <!-- 主体：左侧通道导航 + 右侧聚焦配置画布 -->
+    <div v-if="bundle" class="push-shell">
+      <aside class="push-nav">
+        <div v-for="grp in navGroups" :key="grp.label" class="pnav-group">
+          <div class="pnav-group-label">{{ grp.label }}</div>
+          <button
+            v-for="item in grp.items"
+            :key="item.key"
+            type="button"
+            class="pnav-item"
+            :class="{ active: activeSection === item.key }"
+            @click="activeSection = item.key"
+          >
+            <div class="pnav-top">
+              <span class="pnav-dot" :class="item.dot" />
+              <span class="pnav-name">{{ item.name }}</span>
+              <span v-if="item.dirty" class="pnav-dirty" title="有未保存修改" />
+              <span v-if="item.badge" class="pnav-badge" :class="item.badgeTone">{{ item.badge }}</span>
+            </div>
+            <div class="pnav-meta">{{ item.meta }}</div>
+          </button>
+        </div>
+
+        <div class="pnav-divider" />
+
+        <button
+          type="button"
+          class="pnav-item pnav-overview"
+          :class="{ active: activeSection === 'catalog' }"
+          @click="activeSection = 'catalog'"
+        >
+          <div class="pnav-top">
+            <el-icon :size="14" class="pnav-ic"><List /></el-icon>
+            <span class="pnav-name">全事件策略总览</span>
+          </div>
+          <div class="pnav-meta">共 {{ catalogTotal }} 项 · 已启用 {{ catalogEnabledCount }} 项</div>
+        </button>
+
+        <div class="pnav-foot">
+          <template v-if="bundle.updated_at">
+            上次保存：{{ bundle.updated_by || '管理员' }} · {{ bundle.updated_at.slice(5, 16) }}
+          </template>
+          <template v-else>当前使用系统默认策略</template>
+        </div>
+      </aside>
+
+      <div class="push-main">
+        <!-- ==================== 1. 业务待办（默认首屏） ==================== -->
+        <div v-if="activeSection === 'realtime_todos'" class="sec-stack">
+          <section class="card head-card">
+            <div class="hc-row">
+              <div class="hc-info">
+                <div class="hc-title-line">
+                  <h3>业务待办</h3>
+                  <span class="state-pill" :class="realtimeForm.enabled ? 'on' : 'off'">
+                    {{ realtimeForm.enabled ? (realtimeForm.auto_native_todo_popup ? '企微原生待办' : '应用消息卡') : '已关闭' }}
+                  </span>
+                  <span v-if="dirtyMap.realtime_todos" class="dirty-pill">待保存</span>
+                </div>
+                <p class="hc-sub">审批、开单、签收、转交、冲销复核等需要对方及时处理的实时业务任务</p>
+              </div>
+              <el-switch
+                v-model="realtimeForm.enabled"
+                :disabled="!canEdit"
+                inline-prompt
+                active-text="开"
+                inactive-text="关"
+                aria-label="业务待办开关"
+              />
+            </div>
+
+            <!-- 推送方式二选一（开启时展示） -->
+            <template v-if="realtimeForm.enabled">
+              <div class="delivery-block">
+                <div class="block-label">企微客户端推送方式</div>
+                <div class="delivery-cards">
+                  <button
+                    type="button"
+                    class="delivery-card"
+                    :class="{ active: !realtimeForm.auto_native_todo_popup }"
+                    :disabled="!canEdit"
+                    @click="canEdit && (realtimeForm.auto_native_todo_popup = false)"
+                  >
+                    <div class="dc-top">
+                      <span class="dc-radio" />
+                      <b>仅发应用消息卡</b>
+                      <span class="dc-tag rec">默认 · 零弹窗</span>
+                    </div>
+                    <div class="dc-desc">
+                      后台直接发送至「研发物料管家」应用会话，点击卡片直达处理页面；不会弹窗打断操作，也不写入企微原生「待办」列表。
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="delivery-card"
+                    :class="{ active: realtimeForm.auto_native_todo_popup }"
+                    :disabled="!canEdit"
+                    @click="canEdit && (realtimeForm.auto_native_todo_popup = true)"
+                  >
+                    <div class="dc-top">
+                      <span class="dc-radio" />
+                      <b>同步企微原生「待办」</b>
+                      <span class="dc-tag">自动销项</span>
+                    </div>
+                    <div class="dc-desc">
+                      在企微内提交或审核后弹出原生「保存待办」确认框，写入企微「待办」列表，站内办结后自动标记完成（电脑浏览器仍发消息卡兜底）。
+                    </div>
+                  </button>
+                </div>
+
+                <!-- 仅在选择原生待办时展示联动选项 -->
+                <div v-if="realtimeForm.auto_native_todo_popup" class="sub-opt-box">
+                  <el-checkbox v-model="realtimeForm.send_card_after_native_todo" :disabled="!canEdit">
+                    写入企微原生「待办」后，同时补发一条可点击直达的应用消息卡（企微原生待办不支持超链接跳转，建议开启）
+                  </el-checkbox>
+                </div>
+              </div>
+
+              <div class="inline-switch-row">
+                <div>
+                  <div class="isr-title">超时升级推送</div>
+                  <div class="isr-desc">24 小时未审升级、48 小时二级升级与 3 天三级挂账时一并推送企微</div>
+                </div>
+                <el-switch v-model="realtimeForm.escalate_enabled" size="small" :disabled="!canEdit" />
+              </div>
+            </template>
+          </section>
+
+          <section v-if="!realtimeForm.enabled" class="card off-card">
+            <div class="off-body">
+              <div class="off-ic"><el-icon :size="20"><MuteNotification /></el-icon></div>
+              <div class="off-text">
+                <div class="off-title">业务待办企微推送已关闭</div>
+                <div class="off-desc">审批、开单、签收等 9 类实时待办仅在系统内生成与流转，不会向企业微信发送提醒。</div>
+              </div>
+              <el-button v-if="canEdit" size="small" type="primary" plain @click="realtimeForm.enabled = true">开启推送</el-button>
+            </div>
+          </section>
+
+          <section v-else class="card list-card">
+            <div class="lc-head">
+              <div>
+                <h4>推送范围</h4>
+                <span class="muted">已开启 {{ draftRealtimeCount }} / {{ realtimeOptions.length }} 项</span>
+              </div>
+              <div v-if="canEdit" class="lc-ops">
+                <el-button link type="primary" size="small" @click="setAllRealtime(true)">全选</el-button>
+                <el-button link type="primary" size="small" @click="setAllRealtime(false)">清空</el-button>
+              </div>
+            </div>
+
+            <div class="switch-grid">
+              <div
+                v-for="item in realtimeOptions"
+                :key="item.code"
+                class="sw-row"
+                :class="{ off: !realtimeForm.kinds[item.code] }"
+              >
+                <div class="sw-body">
+                  <div class="sw-top">
+                    <b>{{ item.name }}</b>
+                    <span class="rec-tag">{{ item.recipients }}</span>
+                    <span v-if="openCountOf('realtime_todos', item.code)" class="open-tag">
+                      待办 {{ openCountOf('realtime_todos', item.code) }}
+                    </span>
+                  </div>
+                  <div class="sw-desc">{{ item.desc }}</div>
+                </div>
+                <el-switch v-model="realtimeForm.kinds[item.code]" size="small" :disabled="!canEdit" />
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ==================== 2. 结果与提醒通知 ==================== -->
+        <div v-else-if="activeSection === 'instant_notices'" class="sec-stack">
+          <section class="card head-card">
+            <div class="hc-row">
+              <div class="hc-info">
+                <div class="hc-title-line">
+                  <h3>结果与提醒通知</h3>
+                  <span class="state-pill" :class="noticesForm.enabled ? 'on' : 'off'">
+                    {{ noticesForm.enabled ? `已开启 ${draftNoticeCount}/${allNoticeCount}` : '已关闭' }}
+                  </span>
+                  <span v-if="dirtyMap.instant_notices" class="dirty-pill">待保存</span>
+                </div>
+                <p class="hc-sub">审核结果、退单、4 小时催办、转交变动等告知类消息；仅发应用消息卡，不写入企微待办</p>
+              </div>
+              <el-switch
+                v-model="noticesForm.enabled"
+                :disabled="!canEdit"
+                inline-prompt
+                active-text="开"
+                inactive-text="关"
+                aria-label="通知推送开关"
+              />
+            </div>
+          </section>
+
+          <section v-if="!noticesForm.enabled" class="card off-card">
+            <div class="off-body">
+              <div class="off-ic"><el-icon :size="20"><MuteNotification /></el-icon></div>
+              <div class="off-text">
+                <div class="off-title">即时通知企微推送已关闭</div>
+                <div class="off-desc">审核结果、催办与回执等 12 类通知仍会保留在站内「我的待办」，不再发送到企业微信。</div>
+              </div>
+              <el-button v-if="canEdit" size="small" type="primary" plain @click="noticesForm.enabled = true">开启通知</el-button>
+            </div>
+          </section>
+
+          <template v-else>
+            <section class="card list-card">
+              <div class="lc-head">
+                <div>
+                  <h4>重要结果与催办</h4>
+                  <span class="muted">建议保持开启，及时告知审批结果、退单与冻结变动</span>
+                </div>
+                <div v-if="canEdit" class="lc-ops">
+                  <el-button link type="primary" size="small" @click="setNoticeGroup(importantNoticeOptions, true)">全开</el-button>
+                  <el-button link type="primary" size="small" @click="setNoticeGroup(importantNoticeOptions, false)">全关</el-button>
+                </div>
+              </div>
+
+              <div class="switch-grid">
+                <div
+                  v-for="item in importantNoticeOptions"
+                  :key="item.code"
+                  class="sw-row"
+                  :class="{ off: !noticesForm.subtypes[item.code] }"
+                >
+                  <div class="sw-body">
+                    <div class="sw-top">
+                      <b>{{ item.name }}</b>
+                      <span class="rec-tag">{{ item.recipients }}</span>
+                    </div>
+                    <div class="sw-desc">{{ item.desc }}</div>
+                  </div>
+                  <el-switch v-model="noticesForm.subtypes[item.code]" size="small" :disabled="!canEdit" />
+                </div>
+              </div>
+            </section>
+
+            <section class="card list-card">
+              <div class="lc-head">
+                <div>
+                  <h4>低打扰回执与代操作</h4>
+                  <span class="muted">知情类回执，可按需一键静音（仅留站内通知）</span>
+                </div>
+                <div v-if="canEdit" class="lc-ops">
+                  <el-button link type="primary" size="small" @click="setNoticeGroup(lowNoiseNoticeOptions, true)">全开</el-button>
+                  <el-button link type="primary" size="small" @click="setNoticeGroup(lowNoiseNoticeOptions, false)">一键静音</el-button>
+                </div>
+              </div>
+
+              <div class="switch-grid">
+                <div
+                  v-for="item in lowNoiseNoticeOptions"
+                  :key="item.code"
+                  class="sw-row"
+                  :class="{ off: !noticesForm.subtypes[item.code] }"
+                >
+                  <div class="sw-body">
+                    <div class="sw-top">
+                      <b>{{ item.name }}</b>
+                      <span class="rec-tag">{{ item.recipients }}</span>
+                    </div>
+                    <div class="sw-desc">{{ item.desc }}</div>
+                  </div>
+                  <el-switch v-model="noticesForm.subtypes[item.code]" size="small" :disabled="!canEdit" />
+                </div>
+              </div>
+            </section>
+          </template>
+        </div>
+
+        <!-- ==================== 3. 台账周期预警 ==================== -->
         <CardDigestPanel
+          v-else-if="activeSection === 'ledger_alerts'"
+          channel="ledger_alerts"
+          title="台账周期预警"
+          subtitle="超期未归还、长周期到期续期、项目结项清零、实验结论预警、季度确认、冻结与离职清零"
+          disabled-hint="关闭后站内仍每日巡检生成预警待办，但不向持有人或上级发送企业微信提醒。"
           :form="ledgerForm"
           :saved-config="savedPolicy?.ledger_alerts"
           :runtime="channels.ledger_alerts"
-          :preview="ledgerPreview"
-          preview-title="台账预警汇总卡片预览"
-          switch-hint="默认按工作日每日 09:00 每人汇总 1 张卡片，避免项目结项/季初确认时连环弹出多条消息"
+          :dirty="dirtyMap.ledger_alerts"
           :kind-options="ledgerKindOptions"
           :weekday-options="weekdayOptions"
           :interval-options="intervalOptions"
           :link-presets="ledgerLinkPresets"
           :users="users"
-          :configured="!!bundle?.configured"
+          :configured="!!bundle.configured"
           :can-edit="canEdit"
           :previewing="previewingMap.ledger_alerts"
           :sending="sendingMap.ledger_alerts"
-          @preview="doPreviewChannel('ledger_alerts')"
+          @preview="openPreview('ledger_alerts')"
           @send-now="doSendNowChannel('ledger_alerts')"
         />
-      </el-tab-pane>
 
-      <!-- ==================== Tab 4: 实时待办与即时通知 ==================== -->
-      <el-tab-pane name="realtime_notices" label="实时待办与即时通知">
-        <div class="rcp-two-col">
-          <!-- 左：实时业务待办（9 类） -->
-          <div class="card">
-            <div class="rcp-sec-head">
-              <div>
-                <h3 style="margin: 0">一、实时业务待办（企微应用消息卡 / 可选原生待办）</h3>
-                <div class="muted" style="margin-top: 2px">强时效单据任务：默认后台静默发可点击直达的企微应用消息卡（全程零弹窗）；如需同步写入企微原生「待办」，可勾选下方自动弹窗开关或在「我的待办」手动补推</div>
+        <!-- ==================== 4. 对账差异 ==================== -->
+        <CardDigestPanel
+          v-else-if="activeSection === 'recon'"
+          channel="recon"
+          title="对账差异"
+          subtitle="每日或手动对账发现 ERP 与中台数量不一致、无明细或待关闭差异时提醒处理"
+          disabled-hint="默认关闭，避免历史存量差异一次性刷屏；开启后建议使用「定时汇总」按工作日发送。"
+          :form="reconForm"
+          :saved-config="savedRecon"
+          :runtime="reconStatus"
+          :recon-stats="reconStatus?.open_diff_stats"
+          :dirty="dirtyMap.recon"
+          :diff-kind-options="diffKindOptions"
+          :role-options="roleOptions"
+          :weekday-options="weekdayOptions"
+          :interval-options="intervalOptions"
+          :link-presets="reconLinkPresets"
+          :users="users"
+          :configured="!!bundle.configured"
+          :can-edit="canEdit"
+          :previewing="previewingMap.recon"
+          :sending="sendingMap.recon"
+          @preview="openPreview('recon')"
+          @send-now="doSendNowChannel('recon')"
+        />
+
+        <!-- ==================== 5. ERP 单据异常 ==================== -->
+        <CardDigestPanel
+          v-else-if="activeSection === 'erp_alerts'"
+          channel="erp_alerts"
+          title="ERP 单据异常"
+          subtitle="金蝶已审核领料单超 24 小时未补登、单据反审核/作废及月末关账提醒"
+          disabled-hint="默认关闭，避免同步历史未绑定金蝶单据时产生大量刷屏消息；开启后推荐使用「定时汇总」。"
+          :form="erpForm"
+          :saved-config="savedPolicy?.erp_alerts"
+          :runtime="channels.erp_alerts"
+          :dirty="dirtyMap.erp_alerts"
+          :kind-options="erpKindOptions"
+          :weekday-options="weekdayOptions"
+          :interval-options="intervalOptions"
+          :link-presets="erpLinkPresets"
+          :users="users"
+          :configured="!!bundle.configured"
+          :can-edit="canEdit"
+          :previewing="previewingMap.erp_alerts"
+          :sending="sendingMap.erp_alerts"
+          @preview="openPreview('erp_alerts')"
+          @send-now="doSendNowChannel('erp_alerts')"
+        />
+
+        <!-- ==================== 6. 系统运维告警 ==================== -->
+        <div v-else-if="activeSection === 'ops_alerts'" class="sec-stack">
+          <section class="card head-card">
+            <div class="hc-row">
+              <div class="hc-info">
+                <div class="hc-title-line">
+                  <h3>系统运维告警</h3>
+                  <span class="state-pill" :class="opsForm.enabled ? 'on' : 'off'">
+                    {{ opsForm.enabled ? `折叠告警 · ≤${opsForm.max_per_run}张/批` : '已关闭' }}
+                  </span>
+                  <span v-if="dirtyMap.ops_alerts" class="dirty-pill">待保存</span>
+                </div>
+                <p class="hc-sub">面向系统管理员，出现结存锁行、金蝶/企微同步失败或定时任务报错时即时提醒，单批超限自动折叠</p>
               </div>
-              <el-switch v-model="realtimeForm.enabled" active-text="开启" inactive-text="关闭" />
+              <el-switch
+                v-model="opsForm.enabled"
+                :disabled="!canEdit"
+                inline-prompt
+                active-text="开"
+                inactive-text="关"
+                aria-label="运维告警开关"
+              />
             </div>
 
-            <div class="rcp-sub-switches">
-              <el-checkbox v-model="realtimeForm.auto_native_todo_popup" :disabled="!realtimeForm.enabled">
-                在企微客户端提交/审核后，自动弹出企微原生「保存待办」确认框（默认关闭，关闭时全程零弹窗、直接静默发应用消息卡）
-              </el-checkbox>
-              <el-checkbox v-model="realtimeForm.send_card_after_native_todo" :disabled="!realtimeForm.enabled">
-                企微原生「待办」绑定成功后，补发一条可点击直达系统页面的应用消息卡
-              </el-checkbox>
-              <el-checkbox v-model="realtimeForm.escalate_enabled" :disabled="!realtimeForm.enabled">
-                开启超时升级发卡（24h 审核升级、48h 二级升级、3 天三级挂账）
-              </el-checkbox>
+            <div v-if="channels.ops_alerts" class="ops-metrics">
+              <div class="om-cell">
+                <span class="mk">站内未处理</span>
+                <b class="mv num" :class="channels.ops_alerts.open_count ? 'bad' : 'ok'">
+                  {{ channels.ops_alerts.open_count ?? 0 }} 条
+                </b>
+              </div>
+              <div class="om-sep" />
+              <div class="om-cell">
+                <span class="mk">待发 / 顺延队列</span>
+                <b class="mv num">
+                  待发 {{ channels.ops_alerts.pending_count ?? 0 }} · 顺延 {{ channels.ops_alerts.wait_count ?? 0 }}
+                </b>
+              </div>
+              <div class="om-sep" />
+              <div class="om-cell">
+                <span class="mk">当前发送窗口</span>
+                <b class="mv">{{ opsForm.window_enabled ? `${opsForm.window_start}~${opsForm.window_end}` : '全天 24 小时' }}</b>
+              </div>
             </div>
+          </section>
 
-            <div class="rcp-inline" style="margin: 10px 0 8px">
-              <el-button link type="primary" :disabled="!realtimeForm.enabled" @click="setAllRealtime(true)">全选</el-button>
-              <el-button link type="primary" :disabled="!realtimeForm.enabled" @click="setAllRealtime(false)">清空</el-button>
+          <section v-if="!opsForm.enabled" class="card off-card">
+            <div class="off-body">
+              <div class="off-ic"><el-icon :size="20"><MuteNotification /></el-icon></div>
+              <div class="off-text">
+                <div class="off-title">系统运维告警已关闭</div>
+                <div class="off-desc">同步失败、锁行异常等告警将仅保留在站内待办，建议保持开启以便管理员及时排查故障。</div>
+              </div>
+              <el-button v-if="canEdit" size="small" type="primary" plain @click="opsForm.enabled = true">开启告警</el-button>
             </div>
+          </section>
 
-            <div class="rcp-check-list">
-              <div v-for="item in realtimeOptions" :key="item.code" class="rcp-check-row" :class="{ muted: !realtimeForm.enabled }">
-                <el-switch v-model="realtimeForm.kinds[item.code]" size="small" :disabled="!realtimeForm.enabled" />
-                <div class="rcp-check-body">
-                  <div class="rcp-check-title">
-                    <b>{{ item.name }}</b>
-                    <span class="mono muted">{{ item.code }}</span>
+          <template v-else>
+            <section class="card list-card">
+              <div class="lc-head">
+                <div>
+                  <h4>告警范围与时段</h4>
+                  <span class="muted">独立于业务通道开关，关闭对账/ERP 提醒时不会影响系统告警</span>
+                </div>
+              </div>
+
+              <el-form label-width="96px" size="small" :disabled="!canEdit" class="ops-form">
+                <el-form-item label="告警类型" required>
+                  <div class="ops-kind-list">
+                    <div
+                      v-for="k in opsKindOptions"
+                      :key="k.code"
+                      class="ops-kind-item"
+                      :class="{ checked: opsForm.kinds.includes(k.code), disabled: !canEdit }"
+                      @click="toggleOpsKind(k.code)"
+                    >
+                      <div class="ok-top">
+                        <el-checkbox
+                          :model-value="opsForm.kinds.includes(k.code)"
+                          :disabled="!canEdit"
+                          @click.stop
+                          @change="toggleOpsKind(k.code)"
+                        >
+                          {{ k.name }}
+                        </el-checkbox>
+                        <span class="rec-tag">{{ k.recipients }}</span>
+                      </div>
+                      <div class="ok-desc">{{ k.desc }}</div>
+                    </div>
                   </div>
-                  <div class="muted">{{ item.desc }} · 默认接收：{{ item.recipients }}</div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 右：即时业务通知（两档） -->
-          <div class="card">
-            <div class="rcp-sec-head">
-              <div>
-                <h3 style="margin: 0">二、即时业务通知（纯消息卡，不进企微原生待办）</h3>
-                <div class="muted" style="margin-top: 2px">告知结果或催办，无需对方在待办列表销项；关闭某项后仍保留在站内「我的待办 → 通知」</div>
-              </div>
-              <el-switch v-model="noticesForm.enabled" active-text="开启" inactive-text="关闭" />
-            </div>
-
-            <div class="rcp-group-title">
-              <b>重要结果与催办通知（建议保持开启）</b>
-              <div class="rcp-inline">
-                <el-button link type="primary" :disabled="!noticesForm.enabled" @click="setNoticeGroup(importantNoticeOptions, true)">全开</el-button>
-                <el-button link type="primary" :disabled="!noticesForm.enabled" @click="setNoticeGroup(importantNoticeOptions, false)">全关</el-button>
-              </div>
-            </div>
-            <div class="rcp-check-list">
-              <div v-for="item in importantNoticeOptions" :key="item.code" class="rcp-check-row" :class="{ muted: !noticesForm.enabled }">
-                <el-switch v-model="noticesForm.subtypes[item.code]" size="small" :disabled="!noticesForm.enabled" />
-                <div class="rcp-check-body">
-                  <div class="rcp-check-title"><b>{{ item.name }}</b></div>
-                  <div class="muted">{{ item.desc }} · 接收：{{ item.recipients }}</div>
-                </div>
-              </div>
-            </div>
-
-            <div class="rcp-group-title" style="margin-top: 14px">
-              <b>低打扰回执与代操作通知（可一键静音，仅留站内）</b>
-              <div class="rcp-inline">
-                <el-button link type="primary" :disabled="!noticesForm.enabled" @click="setNoticeGroup(lowNoiseNoticeOptions, true)">全开</el-button>
-                <el-button link type="primary" :disabled="!noticesForm.enabled" @click="setNoticeGroup(lowNoiseNoticeOptions, false)">一键静音</el-button>
-              </div>
-            </div>
-            <div class="rcp-check-list">
-              <div v-for="item in lowNoiseNoticeOptions" :key="item.code" class="rcp-check-row" :class="{ muted: !noticesForm.enabled }">
-                <el-switch v-model="noticesForm.subtypes[item.code]" size="small" :disabled="!noticesForm.enabled" />
-                <div class="rcp-check-body">
-                  <div class="rcp-check-title"><b>{{ item.name }}</b></div>
-                  <div class="muted">{{ item.desc }} · 接收：{{ item.recipients }}</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </el-tab-pane>
-
-      <!-- ==================== Tab 5: 运维告警与全事件总览 ==================== -->
-      <el-tab-pane name="ops_catalog" label="运维告警与全事件总览">
-        <div class="card">
-          <div class="rcp-sec-head" style="margin-bottom: 12px">
-            <div>
-              <h3 style="margin: 0">一、系统运维告警（面向系统管理员，默认开启并按人折叠防刷屏）</h3>
-              <div class="muted" style="margin-top: 2px">独立于对账和 ERP 业务开关，避免关闭业务刷屏时漏掉系统异常；单批超出上限自动折叠为 1 张汇总告警卡</div>
-            </div>
-            <el-switch v-model="opsForm.enabled" active-text="开启" inactive-text="关闭" />
-          </div>
-
-          <el-form label-width="120px" size="small" :disabled="!opsForm.enabled">
-            <el-form-item label="纳入告警类型" required>
-              <el-checkbox-group v-model="opsForm.kinds" class="rcp-col">
-                <el-checkbox v-for="k in opsKindOptions" :key="k.code" :value="k.code">
-                  <b>{{ k.name }}</b> <span class="muted">（{{ k.desc }}）</span>
-                </el-checkbox>
-              </el-checkbox-group>
-            </el-form-item>
-
-            <el-form-item label="超时升级">
-              <el-checkbox v-model="opsForm.include_escalate">包含上述告警的 48 小时二级升级与 3 天三级挂账提醒</el-checkbox>
-            </el-form-item>
-
-            <el-form-item label="生效星期">
-              <div class="rcp-inline">
-                <el-checkbox-group v-model="opsForm.weekdays">
-                  <el-checkbox-button v-for="w in weekdayOptions" :key="w.value" :value="w.value">{{ w.label }}</el-checkbox-button>
-                </el-checkbox-group>
-                <el-button link type="primary" @click="opsForm.weekdays = [1, 2, 3, 4, 5]">工作日</el-button>
-                <el-button link type="primary" @click="opsForm.weekdays = [1, 2, 3, 4, 5, 6, 7]">每天</el-button>
-              </div>
-            </el-form-item>
-
-            <el-form-item label="限定发送时段">
-              <div class="rcp-inline">
-                <el-switch v-model="opsForm.window_enabled" />
-                <template v-if="opsForm.window_enabled">
-                  <el-input v-model="opsForm.window_start" placeholder="08:00" style="width: 90px" />
-                  <span>至</span>
-                  <el-input v-model="opsForm.window_end" placeholder="22:00" style="width: 90px" />
-                  <el-radio-group v-model="opsForm.outside_window_policy" style="margin-left: 8px">
-                    <el-radio value="defer">时段外顺延</el-radio>
-                    <el-radio value="skip">时段外跳过</el-radio>
-                  </el-radio-group>
-                </template>
-                <span v-else class="muted">全天 24 小时实时推送告警</span>
-              </div>
-            </el-form-item>
-
-            <el-row :gutter="12">
-              <el-col :span="8">
-                <el-form-item label="单批折叠上限">
-                  <el-input-number v-model="opsForm.max_per_run" :min="1" :max="50" />
-                  <span class="muted" style="margin-left: 6px">张 / 人</span>
                 </el-form-item>
-              </el-col>
-              <el-col :span="9">
-                <el-form-item label="标题前缀" label-width="80px">
-                  <el-input v-model="opsForm.title_prefix" maxlength="20" placeholder="【系统告警】" />
+
+                <el-form-item label="超时升级">
+                  <el-checkbox v-model="opsForm.include_escalate">包含 48 小时二级升级与 3 天三级挂账提醒</el-checkbox>
                 </el-form-item>
-              </el-col>
-              <el-col :span="7">
-                <el-form-item label="按钮文案" label-width="80px">
-                  <el-input v-model="opsForm.btn_text" maxlength="8" placeholder="查看" />
+
+                <el-form-item label="生效日期" required>
+                  <div class="inline-row">
+                    <div class="week-pills">
+                      <button
+                        v-for="w in weekdayOptions"
+                        :key="w.value"
+                        type="button"
+                        class="week-pill"
+                        :class="{ on: opsForm.weekdays.includes(w.value) }"
+                        :disabled="!canEdit"
+                        @click="toggleOpsWeekday(w.value)"
+                      >
+                        {{ shortWeekLabel(w.label) }}
+                      </button>
+                    </div>
+                    <el-button link type="primary" @click="opsForm.weekdays = [1, 2, 3, 4, 5]">工作日</el-button>
+                    <el-button link type="primary" @click="opsForm.weekdays = [1, 2, 3, 4, 5, 6, 7]">每天</el-button>
+                  </div>
                 </el-form-item>
-              </el-col>
-            </el-row>
-          </el-form>
+
+                <el-form-item label="发送时段">
+                  <div class="inline-row">
+                    <el-switch v-model="opsForm.window_enabled" />
+                    <template v-if="opsForm.window_enabled">
+                      <el-input v-model="opsForm.window_start" placeholder="08:00" style="width: 80px" />
+                      <span class="muted">至</span>
+                      <el-input v-model="opsForm.window_end" placeholder="22:00" style="width: 80px" />
+                      <el-radio-group v-model="opsForm.outside_window_policy" style="margin-left: 6px">
+                        <el-radio value="defer">时段外顺延</el-radio>
+                        <el-radio value="skip">时段外跳过</el-radio>
+                      </el-radio-group>
+                    </template>
+                    <span v-else class="muted">全天 24 小时实时推送</span>
+                  </div>
+                </el-form-item>
+              </el-form>
+            </section>
+
+            <section class="card adv-card">
+              <button type="button" class="adv-toggle" @click="opsAdvOpen = !opsAdvOpen">
+                <div class="adv-left">
+                  <el-icon class="adv-arrow" :class="{ open: opsAdvOpen }"><ArrowRight /></el-icon>
+                  <b>高级设置</b>
+                  <span class="adv-summary">
+                    单批上限 {{ opsForm.max_per_run }} 张/人 · 前缀「{{ opsForm.title_prefix || '无' }}」· 按钮「{{ opsForm.btn_text || '查看' }}」
+                  </span>
+                </div>
+                <span class="adv-action">{{ opsAdvOpen ? '收起' : '展开修改' }}</span>
+              </button>
+              <div v-show="opsAdvOpen" class="adv-body">
+                <el-form label-width="96px" size="small" :disabled="!canEdit" class="ops-form">
+                  <div class="ops-adv-grid">
+                    <el-form-item label="单批折叠上限">
+                      <el-input-number v-model="opsForm.max_per_run" :min="1" :max="50" controls-position="right" />
+                      <span class="muted" style="margin-left: 8px">张 / 人（超出折叠为 1 张）</span>
+                    </el-form-item>
+                    <el-form-item label="标题前缀">
+                      <el-input v-model="opsForm.title_prefix" maxlength="20" placeholder="【系统告警】" />
+                    </el-form-item>
+                    <el-form-item label="按钮文案">
+                      <el-input v-model="opsForm.btn_text" maxlength="8" placeholder="查看" />
+                    </el-form-item>
+                  </div>
+                </el-form>
+              </div>
+            </section>
+          </template>
         </div>
 
-        <div class="card">
-          <div class="rcp-sec-head" style="margin-bottom: 10px">
-            <div>
-              <h3 style="margin: 0">二、全系统消息与待办通道映射总表（当前已保存策略）</h3>
-              <div class="muted" style="margin-top: 2px">实时反映全系统每类待办与通知的企微推送策略、站内未处理数及企微待发队列</div>
-            </div>
-            <el-select v-model="catalogFilter" size="small" style="width: 170px">
+        <!-- ==================== 7. 全事件策略总览 ==================== -->
+        <div v-else class="sec-stack">
+          <div class="filter-bar">
+            <el-select v-model="catalogChannel" size="small" style="width: 148px">
               <el-option value="ALL" label="全部通道" />
-              <el-option value="erp_alerts" label="ERP 单据异常" />
-              <el-option value="recon" label="对账差异" />
+              <el-option value="realtime_todos" label="业务待办" />
+              <el-option value="instant_notices" label="结果与提醒通知" />
               <el-option value="ledger_alerts" label="台账周期预警" />
-              <el-option value="realtime_todos" label="实时业务待办" />
-              <el-option value="instant_notices" label="即时业务通知" />
+              <el-option value="recon" label="对账差异" />
+              <el-option value="erp_alerts" label="ERP 单据异常" />
               <el-option value="ops_alerts" label="系统运维告警" />
             </el-select>
+            <el-radio-group v-model="catalogState" size="small">
+              <el-radio-button value="ALL">全部</el-radio-button>
+              <el-radio-button value="ON">已启用企微</el-radio-button>
+              <el-radio-button value="OFF">仅站内</el-radio-button>
+            </el-radio-group>
+            <el-input
+              v-model="catalogQ"
+              size="small"
+              clearable
+              placeholder="搜事件名称、说明、接收人"
+              style="width: 220px"
+            >
+              <template #prefix><el-icon><Search /></el-icon></template>
+            </el-input>
+            <span class="grow" />
+            <span class="count-hint">共 <b>{{ filteredCatalog.length }}</b> 项（点击行可前往配置）</span>
           </div>
 
-          <el-table :data="filteredCatalog" size="small" border stripe>
-            <el-table-column prop="channel_name" label="归属通道" width="135" />
-            <el-table-column label="事件名称" min-width="190">
-              <template #default="{ row }">
-                <b>{{ row.name }}</b>
-                <div class="muted mono">{{ row.code }}</div>
-              </template>
-            </el-table-column>
-            <el-table-column prop="desc" label="触发说明" min-width="240" />
-            <el-table-column prop="recipients" label="默认接收人" width="160" />
-            <el-table-column label="企微策略" width="120" align="center">
-              <template #default="{ row }">
-                <el-tag size="small" :type="modeTagType(row.effective_mode)">{{ modeTagText(row.effective_mode) }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column prop="open_count" label="站内未处理" width="90" align="right" />
-            <el-table-column label="企微队列" width="110" align="right">
-              <template #default="{ row }">
-                <span v-if="row.pending_count || row.wait_count">
-                  待发 {{ row.pending_count }}<template v-if="row.wait_count"> / 顺延 {{ row.wait_count }}</template>
-                </span>
-                <span v-else class="muted">0</span>
-              </template>
-            </el-table-column>
-          </el-table>
+          <div class="table-card">
+            <el-table
+              key="push-catalog-table"
+              :data="filteredCatalog"
+              size="small"
+              stripe
+              style="width: 100%; cursor: pointer"
+              empty-text="无匹配的事件规则"
+              @row-click="jumpToRowChannel"
+            >
+              <el-table-column label="所属通道" width="96" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="ch-tag">{{ displayChannelName(row.channel) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="事件与说明" min-width="160">
+                <template #default="{ row }">
+                  <div class="cell-stack">
+                    <span class="cell-main">{{ cleanEventName(row.name) }}</span>
+                    <span class="cell-sub">{{ row.desc }}</span>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column prop="recipients" label="接收人" width="110" show-overflow-tooltip />
+              <el-table-column label="生效策略" width="98" align="center">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="modeTagType(row.effective_mode)" effect="light" class="nowrap-tag">
+                    {{ modeTagText(row.effective_mode) }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="待处理" width="76" align="right">
+                <template #default="{ row }">
+                  <span class="num" :style="{ fontWeight: row.open_count ? 600 : 400, color: row.open_count ? 'var(--ink)' : 'var(--ink3)' }">
+                    {{ (row.open_count || 0).toLocaleString() }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="队列" width="68" align="right">
+                <template #default="{ row }">
+                  <span v-if="row.pending_count || row.wait_count" class="num">
+                    发 {{ row.pending_count }}<template v-if="row.wait_count"> / 延 {{ row.wait_count }}</template>
+                  </span>
+                  <span v-else class="muted">0</span>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
         </div>
-      </el-tab-pane>
-    </el-tabs>
-
-    <div v-if="bundle?.updated_at" class="muted" style="margin-top: 6px; text-align: right">
-      最近保存：{{ bundle.updated_by || '管理员' }} · {{ bundle.updated_at }}
+      </div>
     </div>
+
+    <!-- 按需右侧预览抽屉（释放主表单空间，不自动刷接口） -->
+    <el-drawer
+      v-model="previewDrawerOpen"
+      :title="previewDrawerTitle"
+      size="460px"
+      destroy-on-close
+      class="push-preview-drawer"
+    >
+      <div v-loading="previewLoading" class="pv-wrap">
+        <div class="pv-sub-bar">
+          <span class="muted">按当前表单草稿实时模拟效果，不会真实发送给企微</span>
+          <el-button size="small" link type="primary" :loading="previewLoading" @click="refreshDrawerPreview">
+            <el-icon><Refresh /></el-icon><span>刷新</span>
+          </el-button>
+        </div>
+
+        <template v-if="activePreview">
+          <div class="pv-stats">
+            <div class="pv-st">
+              <span class="k">{{ previewChannel === 'recon' ? '匹配差异' : '匹配事项' }}</span>
+              <b class="v num">{{ previewMatchedCount.toLocaleString() }}</b>
+            </div>
+            <div class="pv-st">
+              <span class="k">其中升级</span>
+              <b class="v num">{{ activePreview.escalate_count ?? 0 }}</b>
+            </div>
+            <div class="pv-st">
+              <span class="k">预计发卡人数</span>
+              <b class="v num" :class="activePreview.recipient_count ? 'b' : ''">{{ activePreview.recipient_count ?? 0 }}</b>
+            </div>
+          </div>
+
+          <el-alert
+            v-if="activePreview.skip_reason"
+            type="info"
+            :closable="false"
+            show-icon
+            :title="activePreview.skip_reason"
+            style="margin-bottom: 12px"
+          />
+
+          <el-alert
+            v-if="activePreview.unlinked_recipients?.length"
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+            :title="`${activePreview.unlinked_recipients.length} 人未绑企微账号，将跳过：${activePreview.unlinked_recipients.map(u => u.user_name).join('、')}`"
+          />
+
+          <div v-if="activePreview.messages?.length" class="wx-list">
+            <div v-for="m in activePreview.messages" :key="m.wecom_userid" class="wx-item">
+              <div class="wx-recip">
+                <span>接收人：<b>{{ m.user_name }}</b> <span class="muted mono">{{ m.wecom_userid }}</span></span>
+                <el-tag size="small" effect="plain">
+                  {{ previewChannel === 'recon' ? `${m.diff_count} 条差异` : `${m.item_count} 条` }}
+                </el-tag>
+              </div>
+              <div class="wx-bubble">
+                <div class="wx-title">{{ m.title }}</div>
+                <div class="wx-desc">{{ m.description }}</div>
+                <div class="wx-foot">
+                  <span class="wx-url mono">{{ m.url }}</span>
+                  <span class="wx-btn">{{ m.btn_text || '查看' }} &gt;</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <el-empty v-else-if="!previewLoading && !activePreview.skip_reason" description="暂无可发送的预览卡片" :image-size="60" />
+        </template>
+      </div>
+
+      <template #footer>
+        <div class="pv-footer">
+          <el-button @click="previewDrawerOpen = false">关闭</el-button>
+          <el-button
+            v-if="canEdit && previewChannel"
+            type="warning"
+            :disabled="!bundle?.configured"
+            :loading="sendingMap[previewChannel]"
+            @click="doSendNowChannel(previewChannel)"
+          >
+            <el-icon><Promotion /></el-icon><span>按此配置立即发一次</span>
+          </el-button>
+        </div>
+      </template>
+    </el-drawer>
   </div>
 </template>
 
@@ -796,14 +901,16 @@ const DEFAULT_OPS = () => ({
   btn_text: '查看'
 })
 
-const activeTab = ref('erp_alerts')
-const catalogFilter = ref('ALL')
+const activeSection = ref('realtime_todos')
+const opsAdvOpen = ref(false)
+const catalogChannel = ref('ALL')
+const catalogState = ref('ALL')
+const catalogQ = ref('')
+
 const bundle = ref(null)
 const users = ref([])
 const saving = ref(false)
 const clearing = ref(false)
-const newReconTime = ref('09:00')
-const customReconTime = ref('')
 
 const reconForm = reactive(DEFAULT_RECON())
 const erpForm = reactive(DEFAULT_ERP())
@@ -812,9 +919,19 @@ const realtimeForm = reactive(DEFAULT_REALTIME())
 const noticesForm = reactive(DEFAULT_NOTICES())
 const opsForm = reactive(DEFAULT_OPS())
 
-const reconPreview = ref(null)
-const erpPreview = ref(null)
-const ledgerPreview = ref(null)
+const savedSnapshots = reactive({
+  realtime_todos: '',
+  instant_notices: '',
+  ledger_alerts: '',
+  recon: '',
+  erp_alerts: '',
+  ops_alerts: ''
+})
+
+// 预览抽屉状态
+const previewDrawerOpen = ref(false)
+const previewChannel = ref('')
+const previewCache = reactive({ recon: null, erp_alerts: null, ledger_alerts: null })
 const previewingMap = reactive({ recon: false, erp_alerts: false, ledger_alerts: false })
 const sendingMap = reactive({ recon: false, erp_alerts: false, ledger_alerts: false })
 
@@ -823,7 +940,6 @@ const savedRecon = computed(() => reconStatus.value?.config || null)
 const savedPolicy = computed(() => bundle.value?.policy || null)
 const channels = computed(() => bundle.value?.channels || {})
 const suppressedCount = computed(() => bundle.value?.queue_summary?.suppressed_count || 0)
-const totalPendingCount = computed(() => bundle.value?.queue_summary?.total_pending || 0)
 
 const weekdayOptions = computed(() => bundle.value?.options?.weekdays || [
   { value: 1, label: '周一' }, { value: 2, label: '周二' }, { value: 3, label: '周三' },
@@ -846,53 +962,300 @@ const lowNoiseNoticeOptions = computed(() => bundle.value?.options?.low_noise_no
 const erpLinkPresets = computed(() => bundle.value?.options?.erp_link_presets || [])
 const ledgerLinkPresets = computed(() => bundle.value?.options?.ledger_link_presets || [])
 
-const enabledRealtimeCount = computed(() => {
-  const rt = savedPolicy.value?.realtime_todos
-  if (!rt?.enabled) return 0
-  return realtimeOptions.value.filter(x => rt.kinds?.[x.code] !== false).length
+const draftRealtimeCount = computed(() => {
+  if (!realtimeForm.enabled) return 0
+  return realtimeOptions.value.filter(x => realtimeForm.kinds[x.code] !== false).length
 })
 const allNoticeCount = computed(() => importantNoticeOptions.value.length + lowNoiseNoticeOptions.value.length)
-const enabledNoticeCount = computed(() => {
-  const nt = savedPolicy.value?.instant_notices
-  if (!nt?.enabled) return 0
-  return [...importantNoticeOptions.value, ...lowNoiseNoticeOptions.value].filter(x => nt.subtypes?.[x.code] !== false).length
+const draftNoticeCount = computed(() => {
+  if (!noticesForm.enabled) return 0
+  return [...importantNoticeOptions.value, ...lowNoiseNoticeOptions.value].filter(x => noticesForm.subtypes[x.code] !== false).length
 })
-const filteredCatalog = computed(() => {
-  const list = bundle.value?.catalog || []
-  return catalogFilter.value === 'ALL' ? list : list.filter(x => x.channel === catalogFilter.value)
+
+const envNotices = computed(() => {
+  const b = bundle.value
+  if (!b) return []
+  const list = []
+  if (!b.configured) {
+    list.push({ key: 'wecom', tone: 'warn', text: '未配置企业微信应用参数（.env 缺 WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET），配置可先保存，配齐后自动生效。' })
+  } else if (!b.public_url_configured) {
+    list.push({ key: 'url', tone: 'warn', text: '未配置 RMLM_PUBLIC_URL，企微消息卡片中的跳转链接可能无法打开。' })
+  }
+  if (!b.scheduler) {
+    list.push({ key: 'sched', tone: 'info', text: '后台定时任务未启动（RMLM_SCHEDULER=0），定时汇总和时段外顺延不会自动触发。' })
+  }
+  if (suppressedCount.value > 0) {
+    list.push({ key: 'sup', tone: 'warn', text: `有 ${suppressedCount.value} 条历史待发队列属于已关闭或定时汇总通道，可点击右上角「清理积压」或保存配置自动清空。` })
+  }
+  return list
 })
 
 function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
-function userLabel(u) { return `${u.name}（${u.username}）${u.wecom_userid ? ' · 已绑企微' : ' · 未绑企微'}` }
-
-function digestSummary(cfg) {
-  if (!cfg?.enabled) return '已关闭'
-  return cfg.mode === 'digest' ? '已开启 · 定时汇总' : '已开启 · 实时逐条'
+function shortWeekLabel(lbl) { return String(lbl || '').replace(/^周/, '') }
+function compactCount(n) {
+  const v = Number(n || 0)
+  if (!v) return ''
+  return v >= 10000 ? `${(v / 10000).toFixed(1)}万` : String(v)
 }
 
-const savedReconScheduleText = computed(() => {
-  const c = savedRecon.value
-  if (!c) return ''
-  if (c.schedule_type === 'interval') {
-    const iv = `每 ${intervalText(c.interval_minutes || 60)}`
-    return c.window_enabled ? `${iv}（${c.window_start}~${c.window_end}）` : iv
+function digestNavMeta(cfg) {
+  if (!cfg?.enabled) return '已关闭 · 仅站内'
+  if (cfg.mode === 'realtime') return '已开启 · 实时逐条'
+  if (cfg.schedule_type === 'interval') return `每 ${intervalText(cfg.interval_minutes || 60)} 汇总`
+  return cfg.daily_times?.length ? `每日 ${cfg.daily_times.slice(0, 2).join(' / ')}${cfg.daily_times.length > 2 ? '…' : ''}` : '定时汇总'
+}
+
+// ------------------------------------------------------------------ 序列化与脏状态对比
+function reconPayload() {
+  return {
+    enabled: !!reconForm.enabled,
+    mode: reconForm.mode,
+    weekdays: [...reconForm.weekdays].sort((a, b) => a - b),
+    window_enabled: !!reconForm.window_enabled,
+    window_start: (reconForm.window_start || '').trim(),
+    window_end: (reconForm.window_end || '').trim(),
+    outside_window_policy: reconForm.outside_window_policy,
+    schedule_type: reconForm.schedule_type,
+    daily_times: [...reconForm.daily_times].sort(),
+    interval_minutes: Number(reconForm.interval_minutes),
+    skip_when_empty: !!reconForm.skip_when_empty,
+    only_on_change: !!reconForm.only_on_change,
+    scenes: {
+      claim: !!reconForm.scenes.claim,
+      resolve: !!reconForm.scenes.resolve,
+      escalate: !!reconForm.scenes.escalate
+    },
+    diff_kinds: [...reconForm.diff_kinds],
+    recipient_mode: reconForm.recipient_mode,
+    claim_roles: [...reconForm.claim_roles],
+    claim_user_ids: [...reconForm.claim_user_ids],
+    resolve_roles: [...reconForm.resolve_roles],
+    resolve_user_ids: [...reconForm.resolve_user_ids],
+    extra_user_ids: [...reconForm.extra_user_ids],
+    title_prefix: (reconForm.title_prefix || '').trim(),
+    btn_text: (reconForm.btn_text || '').trim() || '查看',
+    link_path: (reconForm.link_path || '').trim() || '/recon',
+    digest_max_items: Number(reconForm.digest_max_items),
+    realtime_max_per_run: Number(reconForm.realtime_max_per_run)
   }
-  return c.daily_times?.length ? `每日 ${c.daily_times.join('、')}` : '固定时间点'
+}
+
+function digestChannelPayload(f, fallbackPath) {
+  return {
+    enabled: !!f.enabled,
+    mode: f.mode,
+    weekdays: [...f.weekdays].sort((a, b) => a - b),
+    window_enabled: !!f.window_enabled,
+    window_start: (f.window_start || '').trim(),
+    window_end: (f.window_end || '').trim(),
+    outside_window_policy: f.outside_window_policy,
+    schedule_type: f.schedule_type,
+    daily_times: [...f.daily_times].sort(),
+    interval_minutes: Number(f.interval_minutes),
+    skip_when_empty: !!f.skip_when_empty,
+    only_on_change: !!f.only_on_change,
+    kinds: [...f.kinds],
+    include_escalate: !!f.include_escalate,
+    extra_user_ids: [...f.extra_user_ids],
+    title_prefix: (f.title_prefix || '').trim(),
+    btn_text: (f.btn_text || '').trim() || '查看',
+    link_path: (f.link_path || '').trim() || fallbackPath,
+    digest_max_items: Number(f.digest_max_items),
+    realtime_max_per_run: Number(f.realtime_max_per_run)
+  }
+}
+
+function realtimePayload() {
+  return {
+    enabled: !!realtimeForm.enabled,
+    auto_native_todo_popup: !!realtimeForm.auto_native_todo_popup,
+    send_card_after_native_todo: !!realtimeForm.send_card_after_native_todo,
+    escalate_enabled: !!realtimeForm.escalate_enabled,
+    kinds: { ...realtimeForm.kinds }
+  }
+}
+
+function noticesPayload() {
+  return {
+    enabled: !!noticesForm.enabled,
+    subtypes: { ...noticesForm.subtypes }
+  }
+}
+
+function opsPayload() {
+  return {
+    enabled: !!opsForm.enabled,
+    kinds: [...opsForm.kinds],
+    include_escalate: !!opsForm.include_escalate,
+    weekdays: [...opsForm.weekdays].sort((a, b) => a - b),
+    window_enabled: !!opsForm.window_enabled,
+    window_start: (opsForm.window_start || '').trim(),
+    window_end: (opsForm.window_end || '').trim(),
+    outside_window_policy: opsForm.outside_window_policy,
+    max_per_run: Number(opsForm.max_per_run),
+    title_prefix: (opsForm.title_prefix || '').trim(),
+    btn_text: (opsForm.btn_text || '').trim() || '查看'
+  }
+}
+
+function policyPayload() {
+  return {
+    realtime_todos: realtimePayload(),
+    instant_notices: noticesPayload(),
+    erp_alerts: digestChannelPayload(erpForm, '/erp'),
+    ledger_alerts: digestChannelPayload(ledgerForm, '/m/todos'),
+    ops_alerts: opsPayload()
+  }
+}
+
+function snapshotCurrent() {
+  savedSnapshots.realtime_todos = JSON.stringify(realtimePayload())
+  savedSnapshots.instant_notices = JSON.stringify(noticesPayload())
+  savedSnapshots.ledger_alerts = JSON.stringify(digestChannelPayload(ledgerForm, '/m/todos'))
+  savedSnapshots.recon = JSON.stringify(reconPayload())
+  savedSnapshots.erp_alerts = JSON.stringify(digestChannelPayload(erpForm, '/erp'))
+  savedSnapshots.ops_alerts = JSON.stringify(opsPayload())
+}
+
+const dirtyMap = computed(() => {
+  if (!bundle.value) return {}
+  return {
+    realtime_todos: savedSnapshots.realtime_todos !== JSON.stringify(realtimePayload()),
+    instant_notices: savedSnapshots.instant_notices !== JSON.stringify(noticesPayload()),
+    ledger_alerts: savedSnapshots.ledger_alerts !== JSON.stringify(digestChannelPayload(ledgerForm, '/m/todos')),
+    recon: savedSnapshots.recon !== JSON.stringify(reconPayload()),
+    erp_alerts: savedSnapshots.erp_alerts !== JSON.stringify(digestChannelPayload(erpForm, '/erp')),
+    ops_alerts: savedSnapshots.ops_alerts !== JSON.stringify(opsPayload())
+  }
 })
-const savedReconWindowText = computed(() => {
-  const c = savedRecon.value
-  if (!c) return ''
-  return c.window_enabled ? `允许时段 ${c.window_start}~${c.window_end}` : '全天实时'
+const isDirty = computed(() => Object.values(dirtyMap.value).some(Boolean))
+
+// ------------------------------------------------------------------ 左侧通道导航
+const navGroups = computed(() => [
+  {
+    label: '日常即时推送',
+    items: [
+      {
+        key: 'realtime_todos',
+        name: '业务待办',
+        dot: realtimeForm.enabled ? 'on' : 'off',
+        dirty: dirtyMap.value.realtime_todos,
+        meta: !realtimeForm.enabled
+          ? '已关闭 · 仅站内'
+          : `${realtimeForm.auto_native_todo_popup ? '企微原生待办' : '应用消息卡'} · ${draftRealtimeCount.value}/${realtimeOptions.value.length || 9}`,
+        badge: compactCount(channels.value.realtime_todos?.open_count),
+        badgeTone: 'primary'
+      },
+      {
+        key: 'instant_notices',
+        name: '结果与提醒通知',
+        dot: noticesForm.enabled ? 'on' : 'off',
+        dirty: dirtyMap.value.instant_notices,
+        meta: !noticesForm.enabled ? '已关闭 · 仅站内' : `应用消息卡 · ${draftNoticeCount.value}/${allNoticeCount.value || 12}`,
+        badge: '',
+        badgeTone: 'info'
+      }
+    ]
+  },
+  {
+    label: '批量预警与汇总',
+    items: [
+      {
+        key: 'ledger_alerts',
+        name: '台账周期预警',
+        dot: ledgerForm.enabled ? 'on' : 'off',
+        dirty: dirtyMap.value.ledger_alerts,
+        meta: digestNavMeta(ledgerForm),
+        badge: compactCount(channels.value.ledger_alerts?.open_count),
+        badgeTone: ledgerForm.enabled ? 'primary' : 'info'
+      },
+      {
+        key: 'recon',
+        name: '对账差异',
+        dot: reconForm.enabled ? 'on' : 'off',
+        dirty: dirtyMap.value.recon,
+        meta: digestNavMeta(reconForm),
+        badge: compactCount(reconStatus.value?.open_diff_stats?.total),
+        badgeTone: reconForm.enabled ? 'danger' : 'info'
+      },
+      {
+        key: 'erp_alerts',
+        name: 'ERP 单据异常',
+        dot: erpForm.enabled ? 'on' : 'off',
+        dirty: dirtyMap.value.erp_alerts,
+        meta: digestNavMeta(erpForm),
+        badge: compactCount(channels.value.erp_alerts?.open_count),
+        badgeTone: erpForm.enabled ? 'warn' : 'info'
+      }
+    ]
+  },
+  {
+    label: '系统运维',
+    items: [
+      {
+        key: 'ops_alerts',
+        name: '系统运维告警',
+        dot: opsForm.enabled ? 'on' : 'off',
+        dirty: dirtyMap.value.ops_alerts,
+        meta: opsForm.enabled ? `折叠告警 · ≤${opsForm.max_per_run}张/批` : '已关闭 · 仅站内',
+        badge: compactCount(channels.value.ops_alerts?.open_count),
+        badgeTone: opsForm.enabled ? 'danger' : 'info'
+      }
+    ]
+  }
+])
+
+// ------------------------------------------------------------------ 全事件总览
+const catalogList = computed(() => bundle.value?.catalog || [])
+const catalogTotal = computed(() => catalogList.value.length)
+const catalogEnabledCount = computed(() => catalogList.value.filter(x => x.effective_mode !== 'OFF').length)
+
+const openCountIndex = computed(() => {
+  const m = {}
+  for (const row of catalogList.value) m[`${row.channel}:${row.code}`] = row.open_count || 0
+  return m
 })
+function openCountOf(ch, code) {
+  return openCountIndex.value[`${ch}:${code}`] || 0
+}
+
+const filteredCatalog = computed(() => {
+  const q = catalogQ.value.trim().toLowerCase()
+  return catalogList.value.filter(row => {
+    if (catalogChannel.value !== 'ALL' && row.channel !== catalogChannel.value) return false
+    if (catalogState.value === 'ON' && row.effective_mode === 'OFF') return false
+    if (catalogState.value === 'OFF' && row.effective_mode !== 'OFF') return false
+    if (q) {
+      const hay = `${row.name} ${row.desc} ${row.recipients} ${row.channel_name}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+})
+
+function displayChannelName(ch) {
+  return {
+    realtime_todos: '业务待办',
+    instant_notices: '结果与提醒通知',
+    ledger_alerts: '台账周期预警',
+    recon: '对账差异',
+    erp_alerts: 'ERP 单据异常',
+    ops_alerts: '系统运维告警'
+  }[ch] || ch
+}
+
+function cleanEventName(name) {
+  return String(name || '').replace(/（[A-Z_]+）$/, '')
+}
 
 function modeTagText(mode) {
   return {
     NATIVE_TODO: '企微待办+卡',
-    INSTANT_CARD: '即时消息卡',
+    INSTANT_CARD: '应用消息卡',
     DIGEST: '定时汇总',
-    REALTIME: '实时受控',
-    FOLDED_CARD: '折叠告警卡',
-    OFF: '已关闭（仅站内）'
+    REALTIME: '实时逐条',
+    FOLDED_CARD: '折叠告警',
+    OFF: '仅站内'
   }[mode] || mode
 }
 
@@ -907,7 +1270,12 @@ function modeTagType(mode) {
   }[mode] || 'info'
 }
 
-function hydrateAll(data) {
+function jumpToRowChannel(row) {
+  if (row?.channel) activeSection.value = row.channel
+}
+
+// ------------------------------------------------------------------ 表单填充与操作
+function hydrateAll(data, { takeSnapshot = false } = {}) {
   const rBase = DEFAULT_RECON()
   const rSrc = data?.recon?.config || {}
   Object.assign(reconForm, rBase, rSrc, {
@@ -959,122 +1327,8 @@ function hydrateAll(data) {
     kinds: [...(oSrc.kinds || oBase.kinds)],
     weekdays: [...(oSrc.weekdays || oBase.weekdays)]
   })
-}
 
-function reconPayload() {
-  return {
-    enabled: !!reconForm.enabled,
-    mode: reconForm.mode,
-    weekdays: [...reconForm.weekdays],
-    window_enabled: !!reconForm.window_enabled,
-    window_start: (reconForm.window_start || '').trim(),
-    window_end: (reconForm.window_end || '').trim(),
-    outside_window_policy: reconForm.outside_window_policy,
-    schedule_type: reconForm.schedule_type,
-    daily_times: [...reconForm.daily_times],
-    interval_minutes: Number(reconForm.interval_minutes),
-    skip_when_empty: !!reconForm.skip_when_empty,
-    only_on_change: !!reconForm.only_on_change,
-    scenes: {
-      claim: !!reconForm.scenes.claim,
-      resolve: !!reconForm.scenes.resolve,
-      escalate: !!reconForm.scenes.escalate
-    },
-    diff_kinds: [...reconForm.diff_kinds],
-    recipient_mode: reconForm.recipient_mode,
-    claim_roles: [...reconForm.claim_roles],
-    claim_user_ids: [...reconForm.claim_user_ids],
-    resolve_roles: [...reconForm.resolve_roles],
-    resolve_user_ids: [...reconForm.resolve_user_ids],
-    extra_user_ids: [...reconForm.extra_user_ids],
-    title_prefix: (reconForm.title_prefix || '').trim(),
-    btn_text: (reconForm.btn_text || '').trim() || '查看',
-    link_path: (reconForm.link_path || '').trim() || '/recon',
-    digest_max_items: Number(reconForm.digest_max_items),
-    realtime_max_per_run: Number(reconForm.realtime_max_per_run)
-  }
-}
-
-function digestChannelPayload(f, fallbackPath) {
-  return {
-    enabled: !!f.enabled,
-    mode: f.mode,
-    weekdays: [...f.weekdays],
-    window_enabled: !!f.window_enabled,
-    window_start: (f.window_start || '').trim(),
-    window_end: (f.window_end || '').trim(),
-    outside_window_policy: f.outside_window_policy,
-    schedule_type: f.schedule_type,
-    daily_times: [...f.daily_times],
-    interval_minutes: Number(f.interval_minutes),
-    skip_when_empty: !!f.skip_when_empty,
-    only_on_change: !!f.only_on_change,
-    kinds: [...f.kinds],
-    include_escalate: !!f.include_escalate,
-    extra_user_ids: [...f.extra_user_ids],
-    title_prefix: (f.title_prefix || '').trim(),
-    btn_text: (f.btn_text || '').trim() || '查看',
-    link_path: (f.link_path || '').trim() || fallbackPath,
-    digest_max_items: Number(f.digest_max_items),
-    realtime_max_per_run: Number(f.realtime_max_per_run)
-  }
-}
-
-function policyPayload() {
-  return {
-    realtime_todos: {
-      enabled: !!realtimeForm.enabled,
-      auto_native_todo_popup: !!realtimeForm.auto_native_todo_popup,
-      send_card_after_native_todo: !!realtimeForm.send_card_after_native_todo,
-      escalate_enabled: !!realtimeForm.escalate_enabled,
-      kinds: { ...realtimeForm.kinds }
-    },
-    instant_notices: {
-      enabled: !!noticesForm.enabled,
-      subtypes: { ...noticesForm.subtypes }
-    },
-    erp_alerts: digestChannelPayload(erpForm, '/erp'),
-    ledger_alerts: digestChannelPayload(ledgerForm, '/m/todos'),
-    ops_alerts: {
-      enabled: !!opsForm.enabled,
-      kinds: [...opsForm.kinds],
-      include_escalate: !!opsForm.include_escalate,
-      weekdays: [...opsForm.weekdays],
-      window_enabled: !!opsForm.window_enabled,
-      window_start: (opsForm.window_start || '').trim(),
-      window_end: (opsForm.window_end || '').trim(),
-      outside_window_policy: opsForm.outside_window_policy,
-      max_per_run: Number(opsForm.max_per_run),
-      title_prefix: (opsForm.title_prefix || '').trim(),
-      btn_text: (opsForm.btn_text || '').trim() || '查看'
-    }
-  }
-}
-
-function channelConfigFor(ch) {
-  if (ch === 'recon') return reconPayload()
-  if (ch === 'erp_alerts') return digestChannelPayload(erpForm, '/erp')
-  return digestChannelPayload(ledgerForm, '/m/todos')
-}
-
-function addReconTime() {
-  const val = (customReconTime.value || newReconTime.value || '').trim()
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(val)) {
-    ElMessage.warning('时间格式应为 HH:MM（如 09:00 或 14:30）')
-    return
-  }
-  if (!reconForm.daily_times.includes(val)) {
-    if (reconForm.daily_times.length >= 12) {
-      ElMessage.warning('最多设置 12 个时间点')
-      return
-    }
-    reconForm.daily_times = [...reconForm.daily_times, val].sort()
-  }
-  customReconTime.value = ''
-}
-
-function removeReconTime(t) {
-  reconForm.daily_times = reconForm.daily_times.filter(x => x !== t)
+  if (takeSnapshot) snapshotCurrent()
 }
 
 function setAllRealtime(val) {
@@ -1085,34 +1339,66 @@ function setNoticeGroup(list, val) {
   for (const item of list) noticesForm.subtypes[item.code] = val
 }
 
-function switchTab(name) {
-  activeTab.value = name
-  onTabChange(name)
-}
-
-function onTabChange(name) {
+function toggleOpsKind(code) {
   if (!canEdit.value) return
-  if (name === 'erp_alerts' && !erpPreview.value) doPreviewChannel('erp_alerts')
-  else if (name === 'recon' && !reconPreview.value) doPreviewChannel('recon')
-  else if (name === 'ledger_alerts' && !ledgerPreview.value) doPreviewChannel('ledger_alerts')
+  const cur = opsForm.kinds || []
+  opsForm.kinds = cur.includes(code) ? cur.filter(x => x !== code) : [...cur, code]
 }
 
-async function doPreviewChannel(ch) {
+function toggleOpsWeekday(val) {
+  if (!canEdit.value) return
+  const cur = opsForm.weekdays || []
+  opsForm.weekdays = cur.includes(val) ? cur.filter(x => x !== val) : [...cur, val].sort((a, b) => a - b)
+}
+
+function discardChanges() {
+  if (!bundle.value) return
+  hydrateAll(bundle.value, { takeSnapshot: true })
+  ElMessage.info('已恢复为上次保存的配置')
+}
+
+// ------------------------------------------------------------------ 预览抽屉与发送
+function channelConfigFor(ch) {
+  if (ch === 'recon') return reconPayload()
+  if (ch === 'erp_alerts') return digestChannelPayload(erpForm, '/erp')
+  return digestChannelPayload(ledgerForm, '/m/todos')
+}
+
+const previewDrawerTitle = computed(() => {
+  const lbl = displayChannelName(previewChannel.value)
+  return lbl ? `${lbl} · 推送效果预览` : '推送效果预览'
+})
+const activePreview = computed(() => (previewChannel.value ? previewCache[previewChannel.value] : null))
+const previewLoading = computed(() => (previewChannel.value ? !!previewingMap[previewChannel.value] : false))
+const previewMatchedCount = computed(() => {
+  const pv = activePreview.value
+  if (!pv) return 0
+  return previewChannel.value === 'recon' ? (pv.matched_diffs ?? 0) : (pv.matched_items ?? 0)
+})
+
+async function fetchPreview(ch) {
   previewingMap[ch] = true
   try {
-    const res = await api.post('/api/wecom/card-policy/preview', { channel: ch, config: channelConfigFor(ch) })
-    if (ch === 'recon') reconPreview.value = res
-    else if (ch === 'erp_alerts') erpPreview.value = res
-    else ledgerPreview.value = res
+    previewCache[ch] = await api.post('/api/wecom/card-policy/preview', { channel: ch, config: channelConfigFor(ch) })
   } finally {
     previewingMap[ch] = false
   }
 }
 
+async function openPreview(ch) {
+  previewChannel.value = ch
+  previewDrawerOpen.value = true
+  await fetchPreview(ch)
+}
+
+async function refreshDrawerPreview() {
+  if (previewChannel.value) await fetchPreview(previewChannel.value)
+}
+
 async function doSendNowChannel(ch) {
-  const label = ch === 'recon' ? '对账差异' : ch === 'erp_alerts' ? 'ERP 单据异常' : '台账周期预警'
+  const label = displayChannelName(ch)
   try {
-    await ElMessageBox.confirm(`确认按当前表单配置立即向企业微信发送一次「${label}」汇总消息卡？`, '立即发送确认', { type: 'warning' })
+    await ElMessageBox.confirm(`确认按当前配置立即向企业微信发送一次「${label}」汇总卡片？`, '立即发送', { type: 'warning' })
   } catch {
     return
   }
@@ -1122,9 +1408,9 @@ async function doSendNowChannel(ch) {
     const r = res?.result || {}
     if (r.skipped) ElMessage.info(r.skipped)
     else if (r.failed) ElMessage.warning(`发送完成：成功 ${r.sent} 人，失败 ${r.failed} 人`)
-    else ElMessage.success(`已成功向 ${r.sent} 人发送「${label}」汇总卡片`)
+    else ElMessage.success(`已向 ${r.sent} 人发送「${label}」汇总卡片`)
     if (res?.status) bundle.value = res.status
-    await doPreviewChannel(ch)
+    if (previewDrawerOpen.value && previewChannel.value === ch) await fetchPreview(ch)
   } finally {
     sendingMap[ch] = false
   }
@@ -1133,7 +1419,7 @@ async function doSendNowChannel(ch) {
 async function doClearQueue() {
   try {
     await ElMessageBox.confirm(
-      `将清空当前已关闭或定时汇总通道在队列中积压的 ${suppressedCount.value} 条历史待发消息卡（不影响站内待办与其他正常通道），是否继续？`,
+      `将清空已关闭或定时汇总通道积压的 ${suppressedCount.value} 条待发队列（不影响站内待办与正常推送），是否继续？`,
       '清理积压队列',
       { type: 'warning' }
     )
@@ -1145,7 +1431,7 @@ async function doClearQueue() {
     const res = await api.post('/api/wecom/card-policy/clear-queue')
     if (res?.status) bundle.value = res.status
     const n = res?.cleanup?.cleared || 0
-    ElMessage.success(n ? `已清理 ${n} 条历史积压待发消息卡` : '当前无可清理的积压队列')
+    ElMessage.success(n ? `已清理 ${n} 条历史积压队列` : '当前无待清理的积压队列')
   } finally {
     clearing.value = false
   }
@@ -1153,21 +1439,21 @@ async function doClearQueue() {
 
 async function resetDefault() {
   try {
-    await ElMessageBox.confirm('将把当前表单重置为系统推荐默认策略（需点击「保存全部配置」后生效），是否继续？', '恢复默认', { type: 'info' })
+    await ElMessageBox.confirm('将所有通道重置为系统推荐默认策略（需点击「保存配置」后生效），是否继续？', '恢复默认', { type: 'info' })
   } catch {
     return
   }
-  hydrateAll({ recon: { config: DEFAULT_RECON() }, policy: {
-    realtime_todos: DEFAULT_REALTIME(),
-    instant_notices: DEFAULT_NOTICES(),
-    erp_alerts: DEFAULT_ERP(),
-    ledger_alerts: DEFAULT_LEDGER(),
-    ops_alerts: DEFAULT_OPS()
-  } })
-  ElMessage.info('已恢复为推荐默认策略，请点击右上角「保存全部配置」生效')
-  if (['erp_alerts', 'recon', 'ledger_alerts'].includes(activeTab.value)) {
-    doPreviewChannel(activeTab.value)
-  }
+  hydrateAll({
+    recon: { config: DEFAULT_RECON() },
+    policy: {
+      realtime_todos: DEFAULT_REALTIME(),
+      instant_notices: DEFAULT_NOTICES(),
+      erp_alerts: DEFAULT_ERP(),
+      ledger_alerts: DEFAULT_LEDGER(),
+      ops_alerts: DEFAULT_OPS()
+    }
+  })
+  ElMessage.info('已填回推荐默认策略，点击右上角「保存配置」后生效')
 }
 
 async function saveAll() {
@@ -1178,12 +1464,9 @@ async function saveAll() {
       policy: policyPayload()
     })
     bundle.value = res
-    hydrateAll(res)
+    hydrateAll(res, { takeSnapshot: true })
     const cleared = res?.cleanup?.cleared || 0
-    ElMessage.success(cleared ? `全部消息卡策略已保存（同时清理了 ${cleared} 条历史积压待发队列）` : '全部消息卡策略已保存')
-    if (['erp_alerts', 'recon', 'ledger_alerts'].includes(activeTab.value)) {
-      await doPreviewChannel(activeTab.value)
-    }
+    ElMessage.success(cleared ? `配置已保存（同时清理了 ${cleared} 条历史积压队列）` : '配置已保存并生效')
   } finally {
     saving.value = false
   }
@@ -1196,59 +1479,457 @@ async function load() {
   ])
   bundle.value = st
   users.value = us || []
-  hydrateAll(st)
-  if (canEdit.value && ['erp_alerts', 'recon', 'ledger_alerts'].includes(activeTab.value)) {
-    await doPreviewChannel(activeTab.value)
-  }
+  hydrateAll(st, { takeSnapshot: true })
 }
 
 useRefresh(load)
 </script>
 
 <style scoped>
-.rcp-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-@media (max-width: 1120px) { .rcp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 640px) { .rcp-kpis { grid-template-columns: 1fr; } }
-.rcp-kpi-btn { cursor: pointer; border: 1px solid var(--line); transition: border-color .15s, box-shadow .15s; }
-.rcp-kpi-btn:hover { border-color: #9dc2eb; }
-.rcp-kpi-btn.active { border-color: var(--brand); box-shadow: 0 0 0 2px rgba(11, 92, 184, 0.1); }
+.push-page { min-width: 0; }
 
-.cdp-bar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 12px; align-items: center; background: #f8fafd; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
-@media (max-width: 960px) { .cdp-bar { grid-template-columns: 1fr; } }
-.cdp-stat { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.cdp-stat .l { font-size: 12px; color: var(--ink2); }
-.cdp-stat b { font-size: 15px; color: var(--ink); }
-.cdp-stat b.ok { color: #1c7f47; }
-.cdp-stat b.bad { color: #c0392b; }
-.cdp-act { display: flex; justify-content: flex-end; }
+/* ---- 顶栏速查按钮与弹窗 ---- */
+.guide-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid #d5e4fa;
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+  transition: background 0.14s, border-color 0.14s;
+}
+.guide-trigger:hover { background: #e1eeff; border-color: #b4d0fa; }
+.guide-trigger:focus-visible,
+.pnav-item:focus-visible,
+.delivery-card:focus-visible,
+.week-pill:focus-visible,
+.adv-toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 
-.rcp-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr); gap: 14px; align-items: start; }
-@media (max-width: 1120px) { .rcp-grid { grid-template-columns: 1fr; } }
-.rcp-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
-@media (max-width: 1080px) { .rcp-two-col { grid-template-columns: 1fr; } }
+.head-dirty {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  background: #fef3c7; color: var(--warn);
+}
 
-.rcp-sticky { position: sticky; top: 12px; }
-.rcp-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.rcp-col { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
-.rcp-times { width: 100%; }
-.rcp-tags { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.rcp-kind-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; }
-.rcp-hint-box { background: #f6f8fb; border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; font-size: 12.5px; color: var(--ink2); margin: 0 0 12px; line-height: 1.6; }
-.rcp-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.rcp-preview-meta { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12.5px; margin-bottom: 10px; }
-.rcp-wx-card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; background: #fafcff; }
-.rcp-wx-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12.5px; }
-.rcp-wx-title { font-weight: 700; font-size: 14px; color: var(--ink); margin-bottom: 6px; }
-.rcp-wx-desc { margin: 0; font: inherit; font-size: 12.5px; color: var(--ink2); white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
-.rcp-wx-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: 12px; gap: 8px; }
-.rcp-wx-foot .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rcp-wx-btn { color: var(--brand); font-weight: 600; flex-shrink: 0; }
+.pg-wrap { display: flex; flex-direction: column; gap: 10px; }
+.pg-head { display: flex; flex-direction: column; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line-soft); }
+.pg-head b { font-size: 14px; color: var(--ink); }
+.pg-list { display: flex; flex-direction: column; gap: 8px; }
+.pg-item { padding: 9px 11px; border-radius: 8px; background: var(--surface-sub); border: 1px solid var(--line-soft); }
+.pg-top { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); }
+.pg-badge { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 5px; flex-shrink: 0; }
+.pg-badge.tone-primary { background: #e8f1ff; color: var(--brand); }
+.pg-badge.tone-warn { background: #fef3c7; color: var(--warn); }
+.pg-badge.tone-ok { background: #e7f6ee; color: var(--ok); }
+.pg-desc { font-size: 12px; color: var(--ink2); margin-top: 5px; line-height: 1.5; }
 
-.rcp-sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.rcp-sub-switches { display: flex; flex-direction: column; gap: 4px; background: #f8fafd; border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin-top: 10px; }
-.rcp-group-title { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--line); margin-bottom: 8px; font-size: 13px; }
-.rcp-check-list { display: flex; flex-direction: column; gap: 6px; }
-.rcp-check-row { display: flex; align-items: flex-start; gap: 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fbfcfe; }
-.rcp-check-body { flex: 1; min-width: 0; }
-.rcp-check-title { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); }
+/* ---- 环境提示条 ---- */
+.env-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.env-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.env-row.warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+.env-row.info { background: #f0f6ff; border: 1px solid #cfe2fc; color: #1e40af; }
+
+/* ---- 主从双栏骨架 ---- */
+.push-shell {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.push-nav {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 8px;
+  position: sticky;
+  top: 0;
+}
+.pnav-group { margin-bottom: 10px; }
+.pnav-group:last-of-type { margin-bottom: 4px; }
+.pnav-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink3);
+  padding: 4px 10px 5px;
+  letter-spacing: 0.2px;
+}
+.pnav-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background 0.14s, color 0.14s;
+}
+.pnav-item:hover { background: var(--surface-sub); }
+.pnav-item.active {
+  background: var(--brand-soft);
+  box-shadow: inset 3px 0 0 var(--brand);
+}
+.pnav-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.pnav-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.pnav-dot.on { background: var(--ok); }
+.pnav-dot.off { background: #cbd5e1; }
+.pnav-ic { color: var(--ink2); flex-shrink: 0; }
+.pnav-item.active .pnav-ic { color: var(--brand); }
+.pnav-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pnav-item.active .pnav-name { color: var(--brand); }
+.pnav-dirty { width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
+.pnav-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 6px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 9px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.pnav-badge.primary { background: #e8f1ff; color: var(--brand); }
+.pnav-badge.warn { background: #fef3c7; color: var(--warn); }
+.pnav-badge.danger { background: #fee2e2; color: var(--bad); }
+.pnav-badge.info { background: #f1f5f9; color: var(--ink2); }
+.pnav-meta {
+  font-size: 11.5px;
+  color: var(--ink2);
+  padding-left: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pnav-overview .pnav-meta { padding-left: 21px; }
+.pnav-divider { height: 1px; background: var(--line-soft); margin: 8px 6px; }
+.pnav-foot {
+  margin-top: 8px;
+  padding: 8px 10px 2px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 11px;
+  color: var(--ink3);
+  line-height: 1.45;
+}
+
+.push-main { min-width: 0; }
+.sec-stack { display: flex; flex-direction: column; gap: 12px; }
+.sec-stack > .card,
+.sec-stack > .filter-bar,
+.sec-stack > .table-card { margin-bottom: 0; }
+
+/* ---- 通用卡片头与开关 ---- */
+.head-card { padding: 16px 18px; }
+.hc-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 16px; }
+.hc-info { min-width: 0; flex: 1; }
+.hc-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hc-title-line h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink); }
+.hc-sub { margin: 4px 0 0; font-size: 12.5px; color: var(--ink2); line-height: 1.45; }
+
+.state-pill {
+  display: inline-flex; align-items: center; height: 21px; padding: 0 8px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 600;
+}
+.state-pill.on { background: #e7f6ee; color: var(--ok); }
+.state-pill.off { background: #f1f5f9; color: var(--ink2); }
+.dirty-pill {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+  border-radius: 999px; font-size: 11px; font-weight: 600;
+  background: #fef3c7; color: var(--warn);
+}
+
+/* ---- 业务待办：推送方式二选一 ---- */
+.delivery-block {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+.block-label { font-size: 12.5px; font-weight: 600; color: #475569; margin-bottom: 8px; }
+.delivery-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.delivery-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.delivery-card:hover:not(:disabled) { border-color: #aac7ef; background: #fafcff; }
+.delivery-card.active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 1px rgba(27, 101, 212, 0.12);
+}
+.delivery-card:disabled { opacity: 0.65; cursor: not-allowed; }
+.dc-top { display: flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--ink); flex-wrap: wrap; }
+.dc-radio {
+  width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
+  border: 1.5px solid #cbd5e1; background: #fff; position: relative;
+}
+.delivery-card.active .dc-radio { border-color: var(--brand); }
+.delivery-card.active .dc-radio::after {
+  content: ''; position: absolute; inset: 3px; border-radius: 50%; background: var(--brand);
+}
+.dc-tag {
+  font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+  background: #f1f5f9; color: var(--ink2);
+}
+.dc-tag.rec { background: #dbeafe; color: var(--brand); }
+.dc-desc { font-size: 12px; color: var(--ink2); line-height: 1.5; padding-left: 21px; }
+
+.sub-opt-box {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--surface-sub);
+  border: 1px solid var(--line-soft);
+}
+.sub-opt-box :deep(.el-checkbox) { height: auto; align-items: flex-start; }
+.sub-opt-box :deep(.el-checkbox__label) { white-space: normal; line-height: 1.45; font-size: 12.5px; color: var(--ink); }
+
+.inline-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.isr-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+.isr-desc { font-size: 12px; color: var(--ink2); margin-top: 2px; }
+
+/* ---- 关闭状态卡 ---- */
+.off-card { padding: 20px 18px; }
+.off-body { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.off-ic {
+  width: 40px; height: 40px; border-radius: 10px; flex-shrink: 0;
+  background: #f1f5f9; color: var(--ink2); display: grid; place-items: center;
+}
+.off-text { flex: 1; min-width: 200px; }
+.off-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.off-desc { font-size: 12.5px; color: var(--ink2); margin-top: 3px; line-height: 1.5; }
+
+/* ---- 开关网格列表 ---- */
+.list-card { padding: 16px 18px; }
+.lc-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.lc-head h4 { margin: 0 0 2px; font-size: 14px; font-weight: 700; color: var(--ink); }
+.lc-ops { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+.switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sw-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color 0.14s, background 0.14s;
+}
+.sw-row:hover { border-color: #c2d7f5; }
+.sw-row.off { background: var(--surface-sub); opacity: 0.72; }
+.sw-body { min-width: 0; flex: 1; }
+.sw-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sw-top b { font-size: 13px; color: var(--ink); line-height: 1.35; }
+.rec-tag {
+  font-size: 11px; color: var(--ink2); background: #f1f5f9;
+  padding: 1px 6px; border-radius: 4px; white-space: nowrap;
+}
+.open-tag {
+  font-size: 11px; font-weight: 600; color: var(--brand); background: #e8f1ff;
+  padding: 1px 6px; border-radius: 4px; font-variant-numeric: tabular-nums;
+}
+.sw-desc { font-size: 12px; color: var(--ink2); margin-top: 3px; line-height: 1.45; }
+
+/* ---- 系统运维告警 ---- */
+.ops-metrics {
+  display: flex;
+  align-items: stretch;
+  margin-top: 14px;
+  padding: 10px 14px;
+  background: var(--surface-sub);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+}
+.om-cell { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 0 12px; }
+.om-cell:first-child { padding-left: 0; }
+.om-cell:last-child { padding-right: 0; }
+.om-sep { width: 1px; background: var(--line); }
+.om-cell .mk { font-size: 11.5px; color: var(--ink2); }
+.om-cell .mv { font-size: 14.5px; font-weight: 700; color: var(--ink); }
+.om-cell .mv.ok { color: var(--ok); }
+.om-cell .mv.bad { color: var(--bad); }
+
+.ops-form > :deep(.el-form-item:last-child) { margin-bottom: 0; }
+.ops-form :deep(.el-form-item__label) { color: #475569; font-weight: 500; }
+.ops-kind-list { display: flex; flex-direction: column; gap: 8px; width: 100%; font-size: 13px; line-height: 1.45; }
+.ops-kind-item {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface);
+  cursor: pointer; user-select: none; transition: border-color 0.14s, background 0.14s;
+}
+.ops-kind-item.disabled { opacity: 0.7; cursor: not-allowed; }
+.ops-kind-item:hover:not(.disabled) { border-color: #b7d2fa; }
+.ops-kind-item.checked { background: #f8fbff; border-color: #c5dbf8; }
+.ok-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; line-height: 1.4; }
+.ok-top :deep(.el-checkbox) { height: auto; margin-right: 0; align-items: center; }
+.ok-top :deep(.el-checkbox__label) { font-weight: 600; font-size: 13px; color: var(--ink); line-height: 1.35; }
+.ok-desc { font-size: 12px; color: var(--ink2); padding-left: 22px; line-height: 1.45; }
+
+.inline-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.week-pills { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.week-pill {
+  width: 30px; height: 26px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--ink2); font-size: 12px; font-weight: 600; cursor: pointer; outline: none;
+}
+.week-pill.on { background: var(--brand); border-color: var(--brand); color: #fff; }
+.week-pill:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.adv-card { padding: 0; overflow: hidden; }
+.adv-toggle {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 18px; border: 0; background: transparent; cursor: pointer; outline: none; text-align: left;
+}
+.adv-toggle:hover { background: var(--surface-sub); }
+.adv-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.adv-left b { font-size: 13.5px; color: var(--ink); flex-shrink: 0; }
+.adv-arrow { color: var(--ink2); transition: transform 0.16s; flex-shrink: 0; }
+.adv-arrow.open { transform: rotate(90deg); color: var(--brand); }
+.adv-summary { font-size: 12px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adv-action { font-size: 12px; color: var(--brand); font-weight: 500; flex-shrink: 0; }
+.adv-body { padding: 14px 18px 16px; border-top: 1px solid var(--line-soft); background: #fcfdff; }
+.ops-adv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; align-items: start; }
+.ops-adv-grid :deep(.el-form-item) { margin-top: 0 !important; margin-bottom: 0 !important; }
+
+.ch-tag { font-size: 12px; color: #475569; font-weight: 500; }
+.nowrap-tag { white-space: nowrap; }
+
+/* ---- 预览抽屉 ---- */
+.pv-wrap { min-height: 200px; }
+.pv-sub-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 12px;
+}
+.pv-stats {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+  margin-bottom: 12px;
+}
+.pv-st {
+  background: var(--surface-sub); border: 1px solid var(--line-soft); border-radius: 8px;
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 2px;
+}
+.pv-st .k { font-size: 11.5px; color: var(--ink2); }
+.pv-st .v { font-size: 18px; font-weight: 700; color: var(--ink); }
+.pv-st .v.b { color: var(--brand); }
+
+.wx-list { display: flex; flex-direction: column; gap: 12px; }
+.wx-item { display: flex; flex-direction: column; gap: 5px; }
+.wx-recip { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--ink2); }
+.wx-recip b { color: var(--ink); }
+.wx-bubble {
+  border: 1px solid #dbe4f0;
+  border-radius: 10px;
+  padding: 13px 14px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+.wx-title { font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.4; margin-bottom: 6px; }
+.wx-desc {
+  font-size: 12.5px; color: #475569; white-space: pre-wrap; word-break: break-word; line-height: 1.6;
+}
+.wx-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line-soft); font-size: 12px;
+}
+.wx-url { color: var(--ink3); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wx-btn { color: var(--brand); font-weight: 600; flex-shrink: 0; }
+.pv-footer { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* ---- 响应式适配 ---- */
+@media (max-width: 900px) {
+  .push-shell { grid-template-columns: 1fr; }
+  .push-nav {
+    position: static;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 6px;
+    padding: 8px;
+  }
+  .pnav-group { display: contents; }
+  .pnav-group-label, .pnav-divider, .pnav-foot { display: none; }
+  .pnav-item { width: auto; padding: 8px 10px; border: 1px solid var(--line-soft); }
+  .pnav-item.active { box-shadow: none; border-color: var(--brand); }
+}
+
+@media (max-width: 780px) {
+  .delivery-cards, .switch-grid, .ops-adv-grid { grid-template-columns: 1fr; }
+  .ops-metrics { flex-direction: column; gap: 8px; }
+  .om-cell { padding: 0; }
+  .om-sep { width: 100%; height: 1px; }
+}
+</style>
+
+<style>
+.push-guide-pop.el-popover.el-popper {
+  background: #ffffff !important;
+  border: 1px solid #dbe4f0 !important;
+  border-radius: 10px !important;
+  padding: 14px 16px !important;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14) !important;
+}
 </style>
