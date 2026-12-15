@@ -29,11 +29,22 @@ const routes = [
       { path: '', component: v('Dashboard'), meta: { title: '首页' } },
       ...shared,
       { path: 'team', component: v('Team'), meta: { title: '我的团队' } },
-      { path: 'issue', component: v('Issue'), meta: { title: '出库配单' } },
-      { path: 'dispose', component: v('Dispose'), meta: { title: '退废核销' } },
+      { path: 'warehouse', component: v('Warehouse'), meta: { title: '出入库作业' } },
+      { path: 'issue', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'issue' } }) },
+      {
+        path: 'dispose',
+        redirect: to => ({
+          path: '/warehouse',
+          query: {
+            ...to.query,
+            tab: to.query.tab === 'scrap' ? 'scrap' : 'return',
+            ...(to.query.tab === 'receive' ? { view: 'receive' } : {})
+          }
+        })
+      },
       { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据', fixedLayout: true } },
-      { path: 'returns', redirect: '/dispose' },
-      { path: 'scrap', redirect: '/dispose?tab=scrap' },
+      { path: 'returns', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'return' } }) },
+      { path: 'scrap', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'scrap' } }) },
       { path: 'recon', component: v('Recon'), meta: { title: '对账关账' } },
       { path: 'reversals', redirect: '/recon?tab=reversals' },
       { path: 'reports', component: v('Reports'), meta: { title: '统计报表' } },

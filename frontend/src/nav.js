@@ -16,7 +16,14 @@ export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'FINANCE', 'MA
 export const MODULES = localizedModules()
 
 /** 不在菜单里的页面：高亮其所属的功能 */
-const MENU_OF = { '/req/:id': '/reqs', '/apply': '/reqs', '/line/:id': '/ledger', '/reversals': '/recon' }
+const MENU_OF = {
+  '/req/:id': '/reqs',
+  '/apply': '/reqs',
+  '/line/:id': '/ledger',
+  '/reversals': '/recon',
+  '/issue': '/warehouse',
+  '/dispose': '/warehouse'
+}
 export const menuOf = key => MENU_OF[key] || key
 
 /** 个人设置页（头像菜单进入），不属于任何模块 */
@@ -49,8 +56,9 @@ export function moduleOf(key, mods = visibleModules()) {
 
 /** 能否打开某地址（工作台流程图只给能进的环节加链接） */
 export function canOpen(path, mods = visibleModules()) {
-  if (path === '/apply' || path === '/scan') return true
-  return mods.some(m => m.items.some(it => it.path === path))
+  const base = String(path || '').split('?')[0]
+  if (base === '/apply' || base === '/scan') return true
+  return mods.some(m => m.items.some(it => it.path === base))
 }
 
 /** 工作台「常用功能」：本岗位的核心功能，按模块顺序 */
@@ -64,10 +72,10 @@ export function quickEntries(mods = visibleModules()) {
 export const FLOW = [
   { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
   { name: '审核把关', who: '直属上级 / 审核员', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
-  { name: '出库配单', who: '领料专员', hint: '接单配单、绑定或退单打回', paths: ['/issue'], mine: perms('issue:view') },
+  { name: '出库配单', who: '领料专员', hint: '接单配单、绑定或退单打回', paths: ['/warehouse?tab=issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
-  { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单核销', paths: ['/dispose', '/ledger'], mine: () => true },
+  { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单核销', paths: ['/warehouse?tab=return', '/ledger'], mine: () => true },
   { name: '对账关账', who: '对账专员 · 关账复核员', hint: '差异认领、复核关闭、差额为 0 关账', paths: ['/recon'], mine: perms('recon:claim', 'recon:resolve', 'recon:close') }
 ]
 

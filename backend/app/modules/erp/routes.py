@@ -14,6 +14,7 @@ from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, ReconDiff, User
+from ...platform.common import D
 from ...platform.k3cloud import K3Error
 from ...platform.policies import has_perm, require_perm
 from ...platform.queries import (
@@ -68,9 +69,13 @@ async def docs_summary(
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
     docs = list((await db.scalars(select(ErpDoc))).all())
-    issue = sum(1 for d in docs if d.doc_type in ("LL", "AB"))
-    ret = sum(1 for d in docs if d.doc_type in ("TL", "BF"))
-    adjust = sum(1 for d in docs if d.doc_type == "TZ")
+    by_type = {t: 0 for t in ("LL", "AB", "TL", "BF", "TZ")}
+    for d in docs:
+        if d.doc_type in by_type:
+            by_type[d.doc_type] += 1
+    issue = by_type["LL"] + by_type["AB"]
+    ret = by_type["TL"] + by_type["BF"]
+    adjust = by_type["TZ"]
     pending_receive = sum(1 for d in docs if d.doc_type in ("TL", "BF") and d.erp_approved and not d.received)
     received_docs = sum(1 for d in docs if d.doc_type in ("TL", "BF") and d.received)
     pending_tz = sum(1 for d in docs if d.doc_type == "TZ" and not d.finance_approved)
@@ -79,6 +84,7 @@ async def docs_summary(
         "return": ret,
         "adjust": adjust,
         "total": len(docs),
+        "by_type": by_type,
         "pending_receive": pending_receive,
         "received_docs": received_docs,
         "pending_tz": pending_tz,
@@ -98,6 +104,7 @@ async def list_docs(
     exclude_tz: bool = False,
     period: str = "",
     unbound_only: bool = False,
+    biz_state: str = "",
     src_scope: str = "",
     exclude_history_src: bool = False,
     page: int | None = None,
@@ -108,6 +115,10 @@ async def list_docs(
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
     stmt = select(ErpDoc)
+    approved_expr = and_(
+        ErpDoc.erp_doc_status == "C",
+        or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
+    )
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
     elif doc_types:
@@ -131,10 +142,6 @@ async def list_docs(
     elif finance_approved in ("0", "false", "False"):
         stmt = stmt.where(ErpDoc.finance_approved.is_(False))
     if erp_approved in ("1", "true", "True", "0", "false", "False"):
-        approved_expr = and_(
-            ErpDoc.erp_doc_status == "C",
-            or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
-        )
         if erp_approved in ("1", "true", "True"):
             stmt = stmt.where(approved_expr)
         else:
@@ -149,18 +156,51 @@ async def list_docs(
         bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
         has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
         stmt = stmt.where(ErpDoc.source != "API_REF", ErpDoc.id.in_(has_unbound))
+    biz_filter = (biz_state or "").strip().upper()
+    if biz_filter == "UNBOUND":
+        bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
+        has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
+        stmt = stmt.where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source != "API_REF", ErpDoc.id.in_(has_unbound))
+    elif biz_filter == "UNALLOC":
+        stmt = stmt.where(ErpDoc.doc_type.in_(("TL", "BF")))
+    elif biz_filter == "PENDING_RECEIVE":
+        stmt = stmt.where(ErpDoc.doc_type.in_(("TL", "BF")), approved_expr, ErpDoc.received.is_(False))
+    elif biz_filter == "UNPOSTED":
+        stmt = stmt.where(ErpDoc.doc_type != "TZ", approved_expr, ErpDoc.posted.is_(False))
+    elif biz_filter == "POSTED":
+        stmt = stmt.where(ErpDoc.posted.is_(True))
+    elif biz_filter == "HAS_DIFF":
+        diff_doc_nos = select(ReconDiff.erp_doc_no).where(
+            ReconDiff.erp_doc_no.is_not(None), ReconDiff.diff != 0, ReconDiff.state != "RESOLVED"
+        )
+        stmt = stmt.where(ErpDoc.no.in_(diff_doc_nos))
     if q:
-        by_src = select(ErpLine.doc_id).where(ErpLine.src_bill_no.like(f"%{q}%"))
-        stmt = stmt.where(or_(ErpDoc.no.like(f"%{q}%"), ErpDoc.remark.like(f"%{q}%"), ErpDoc.id.in_(by_src)))
+        kw = f"%{q.strip()}%"
+        by_src = select(ErpLine.doc_id).where(ErpLine.src_bill_no.like(kw))
+        by_mat = (
+            select(ErpLine.doc_id)
+            .join(Material, Material.id == ErpLine.material_id)
+            .where(or_(Material.code.like(kw), Material.name.like(kw)))
+        )
+        stmt = stmt.where(
+            or_(
+                ErpDoc.no.like(kw),
+                ErpDoc.remark.like(kw),
+                ErpDoc.ref_doc_no.like(kw),
+                ErpDoc.id.in_(by_src),
+                ErpDoc.id.in_(by_mat),
+            )
+        )
 
     paginated = page is not None
     page_num = max(1, page or 1)
     size = min(max(page_size, 1), 1000)
     scope_filter = (src_scope or "").strip().upper()
+    needs_post_filter = bool(scope_filter or exclude_history_src or biz_filter == "UNALLOC")
     ordered_stmt = stmt.order_by(ErpDoc.id.desc())
     total: int | None = None
 
-    if not scope_filter and not exclude_history_src:
+    if not needs_post_filter:
         if paginated:
             total = int((await db.scalar(select(func.count()).select_from(stmt.subquery()))) or 0)
             docs = list((await db.scalars(ordered_stmt.offset((page_num - 1) * size).limit(size))).all())
@@ -179,7 +219,7 @@ async def list_docs(
     alloc_map = await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines]) if dispose_lines else {}
     scopes = await doc_source_scopes(db, docs, lines_map, alloc_map) if docs else {}
 
-    if scope_filter or exclude_history_src:
+    if needs_post_filter:
         filtered: list[ErpDoc] = []
         for d in docs:
             sc = scopes[d.id]
@@ -190,6 +230,15 @@ async def list_docs(
                     if sc["src_scope"] not in ("MANAGED", "MIXED"):
                         continue
                 elif sc["src_scope"] != scope_filter:
+                    continue
+            if biz_filter == "UNALLOC":
+                if sc["history_source_only"]:
+                    continue
+                unalloc_sum = sum(
+                    (max(D(0), D(ln.qty) - D(alloc_map.get(ln.id, 0))) for ln in lines_map.get(d.id, [])),
+                    D(0),
+                )
+                if unalloc_sum <= 0:
                     continue
             filtered.append(d)
             if not paginated and len(filtered) >= 300:

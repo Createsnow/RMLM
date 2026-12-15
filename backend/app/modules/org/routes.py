@@ -33,7 +33,7 @@ from ...db.models import (
     User,
 )
 from ...platform import wecom
-from ...platform.common import close_todos, delete_user_todos, kv_list, notify
+from ...platform.common import D, close_todos, delete_user_todos, kv_list, notify
 from ...platform.hooks import build_clearance_report, emit_manager_changed
 from ...platform.policies import (
     PERMISSIONS,
@@ -451,16 +451,71 @@ async def import_users(file: UploadFile = File(...), user: User = Depends(curren
     return {"created": created, "initial_password": "adt#+工号/账号"}
 
 
+async def _attach_team_stats(db: AsyncSession, users: list[User], out: list[dict]) -> list[dict]:
+    if not users:
+        return out
+    uids = [u.id for u in users]
+    lines = list(
+        (
+            await db.scalars(
+                select(LedgerLine).where(LedgerLine.holder_id.in_(uids), LedgerLine.voided.is_(False))
+            )
+        ).all()
+    )
+    line_ids = [ln.id for ln in lines]
+    deduct: dict[int, object] = {}
+    if line_ids:
+        rev_ids = set(
+            (await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE"))).all()
+        )
+        evs = (
+            await db.scalars(
+                select(Event).where(
+                    Event.line_id.in_(line_ids),
+                    Event.status == "EFFECTIVE",
+                    Event.etype.in_(("CONSUME", "RETURN", "SPLIT_OUT", "SCRAP")),
+                )
+            )
+        ).all()
+        for e in evs:
+            if e.id in rev_ids:
+                continue
+            deduct[e.line_id] = D(deduct.get(e.line_id, 0)) + D(e.qty)
+    today = clock.today()
+    stats: dict[int, dict[str, int]] = {uid: {"active": 0, "overdue": 0, "unsigned": 0} for uid in uids}
+    for ln in lines:
+        st = stats[ln.holder_id]
+        if not ln.signed:
+            st["unsigned"] += 1
+            continue
+        bal = D(ln.qty) - D(deduct.get(ln.id, 0))
+        if bal > 0:
+            st["active"] += 1
+            if ln.due_date and ln.due_date < today:
+                st["overdue"] += 1
+    by_uid = {u.id: u for u in users}
+    for item in out:
+        uid = item["id"]
+        st = stats.get(uid, {"active": 0, "overdue": 0, "unsigned": 0})
+        item["active_lines"] = st["active"]
+        item["overdue_lines"] = st["overdue"]
+        item["unsigned_lines"] = st["unsigned"]
+        item["freeze_reason"] = by_uid[uid].freeze_reason if uid in by_uid else None
+    return out
+
+
 @router.get("/org/team")
 async def my_team(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     chain = [await user_out(a) for a in await ancestors(db, user)]
     if has_perm(user, "team:unfreeze"):
         subs = list((await db.scalars(select(User).where(
             User.active.is_(True), or_(User.id != user.id, User.frozen.is_(True))).order_by(User.id))).all())
-        return {"subordinates": [await user_out(u, db) for u in subs], "chain": chain}
+        out = [await user_out(u, db) for u in subs]
+        return {"subordinates": await _attach_team_stats(db, subs, out), "chain": chain}
     sub = await descendants(db, user.id)
-    sub_users = [await db.get(User, i) for i in sorted(sub)]
-    return {"subordinates": [await user_out(u, db) for u in sub_users], "chain": chain}
+    sub_users = [u for i in sorted(sub) if (u := await db.get(User, i)) is not None]
+    out = [await user_out(u, db) for u in sub_users]
+    return {"subordinates": await _attach_team_stats(db, sub_users, out), "chain": chain}
 
 
 # ------------------------------------------------------------------ 代理审核

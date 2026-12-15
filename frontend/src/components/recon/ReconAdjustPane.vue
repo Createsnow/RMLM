@@ -66,7 +66,17 @@
           <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
         </el-table-column>
         <el-table-column label="被调整原单" width="175">
-          <template #default="{ row }"><span class="mono">{{ row.ref_doc_no || '—' }}</span></template>
+          <template #default="{ row }">
+            <el-button
+              v-if="row.ref_doc_no && hasPerm('erp:view')"
+              size="small"
+              link
+              type="primary"
+              class="mono"
+              @click="router.push({ path: '/erp', query: { q: row.ref_doc_no } })"
+            >{{ row.ref_doc_no }}</el-button>
+            <span v-else class="mono">{{ row.ref_doc_no || '—' }}</span>
+          </template>
         </el-table-column>
         <el-table-column prop="doc_date" label="单据日期" width="110" />
         <el-table-column label="明细" width="76" align="center">
@@ -162,10 +172,13 @@
 
 <script setup>
 import { onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../../api'
 import { hasPerm } from '../../store'
 import { today } from '../../utils'
+
+const router = useRouter()
 
 const props = defineProps({
   refreshKey: { type: Number, default: 0 }
@@ -208,16 +221,18 @@ async function approve(row) {
   }
 }
 
-function openNew() {
+function openNew(refDocNo = '') {
   Object.assign(f, {
     no: '',
-    ref_doc_no: '',
+    ref_doc_no: typeof refDocNo === 'string' ? refDocNo : '',
     doc_date: today(),
     remark: '',
     lines: [{ material_code: '', qty: '', ref_line_no: '1', project_code: '' }]
   })
   dlg.value = true
 }
+
+defineExpose({ openNew })
 
 async function save() {
   saving.value = true

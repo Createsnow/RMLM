@@ -1,6 +1,14 @@
 <template>
   <div class="posting-pane">
     <div class="filter-bar">
+      <el-radio-group :model-value="mode" size="small" @update:model-value="onModeChange">
+        <el-radio-button value="pending">
+          待过账<template v-if="pendingCount != null"> ({{ pendingCount }})</template>
+        </el-radio-button>
+        <el-radio-button value="posted">
+          已过账<template v-if="postedCount != null"> ({{ postedCount }})</template>
+        </el-radio-button>
+      </el-radio-group>
       <el-date-picker
         v-model="month"
         type="month"
@@ -8,10 +16,10 @@
         clearable
         size="small"
         placeholder="全部月份"
-        style="width: 135px"
+        style="width: 132px"
         @change="onPeriodChange"
       />
-      <el-select v-model="docType" clearable size="small" placeholder="全部类型" style="width: 130px" @change="load">
+      <el-select v-model="docType" clearable size="small" placeholder="全部类型" style="width: 126px" @change="load">
         <el-option v-for="(n, k) in POSTING_DOC_TYPES" :key="k" :value="k" :label="n" />
       </el-select>
       <el-input
@@ -19,7 +27,7 @@
         clearable
         size="small"
         placeholder="单据号 / 备注"
-        style="width: 190px"
+        style="width: 185px"
         @change="load"
         @clear="load"
       >
@@ -42,10 +50,10 @@
 
     <div class="hint-foot" style="margin: 0 2px 10px">
       <template v-if="mode === 'pending'">
-        仅展示金蝶已审核且未作废、尚未确认过账的业务单据；确认过账后将转入「已过账单据」页签展示，月末关账前须全部确认。
+        仅展示金蝶已审核且未作废、纳入当期对账的未过账业务单据（历史源单免计）；确认过账后转入「已过账」，月末关账前须全部确认。
       </template>
       <template v-else>
-        展示本系统对账专员已确认过账的单据台账；未关账月份支持撤回过账，关账后自动锁定不可修改。
+        展示对账专员已确认过账的单据台账；未关账月份支持撤回过账，关账后自动锁定不可修改。
       </template>
     </div>
 
@@ -92,7 +100,17 @@
         </el-table-column>
         <el-table-column v-if="mode === 'pending' && hasPerm('erp:post')" type="selection" width="42" />
         <el-table-column label="单据号" width="175">
-          <template #default="{ row }"><span class="mono">{{ row.no }}</span></template>
+          <template #default="{ row }">
+            <el-button
+              v-if="hasPerm('erp:view')"
+              size="small"
+              link
+              type="primary"
+              class="mono"
+              @click="router.push({ path: '/erp', query: { q: row.no } })"
+            >{{ row.no }}</el-button>
+            <span v-else class="mono">{{ row.no }}</span>
+          </template>
         </el-table-column>
         <el-table-column label="单据类型" width="105">
           <template #default="{ row }">
@@ -114,7 +132,7 @@
         </el-table-column>
         <el-table-column label="对账状态" width="105">
           <template #default="{ row }">
-            <el-button v-if="row.open_diff_count > 0" size="small" link type="danger" @click="emit('open-diffs')">
+            <el-button v-if="row.open_diff_count > 0" size="small" link type="danger" @click="emit('open-diffs', row.no)">
               有差异 ({{ row.open_diff_count }})
             </el-button>
             <el-tag v-else type="success" size="small" effect="plain">已平</el-tag>
@@ -149,17 +167,21 @@
 
 <script setup>
 import { onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../../api'
 import { hasPerm } from '../../store'
 import { DOC_TYPES } from '../../utils'
 
 const props = defineProps({
-  mode: { type: String, required: true },
+  mode: { type: String, default: 'pending' },
   period: { type: String, default: '' },
+  pendingCount: { type: Number, default: null },
+  postedCount: { type: Number, default: null },
   refreshKey: { type: Number, default: 0 }
 })
-const emit = defineEmits(['update:period', 'changed', 'open-diffs'])
+const emit = defineEmits(['update:mode', 'update:period', 'changed', 'open-diffs'])
+const router = useRouter()
 
 const POSTING_DOC_TYPES = {
   LL: DOC_TYPES.LL,
@@ -185,8 +207,12 @@ watch(() => props.period, val => {
     load()
   }
 })
+watch(() => props.mode, () => { load() })
 watch(() => props.refreshKey, () => { load() })
 
+function onModeChange(val) {
+  emit('update:mode', val)
+}
 function onPeriodChange(val) {
   const next = val || ''
   emit('update:period', next)
@@ -223,7 +249,7 @@ async function confirmOne(row) {
   busyId.value = row.id
   try {
     await api.post(`/api/erp/docs/${row.id}/posted?posted=true`)
-    ElMessage.success(`单据 ${row.no} 已确认过账，已转入「已过账单据」`)
+    ElMessage.success(`单据 ${row.no} 已确认过账`)
     await load()
     emit('changed')
   } finally { busyId.value = null }
@@ -233,7 +259,7 @@ async function confirmBatch() {
   if (!selectedIds.value.length || batchBusy.value) return
   try {
     await ElMessageBox.confirm(
-      `确认将已选的 ${selectedIds.value.length} 张单据标记为「已过账」？确认后单据将转入「已过账单据」页签展示。`,
+      `确认将已选的 ${selectedIds.value.length} 张单据标记为「已过账」？`,
       '批量确认过账',
       { type: 'info' }
     )
@@ -241,7 +267,7 @@ async function confirmBatch() {
   batchBusy.value = true
   try {
     const r = await api.post('/api/erp/docs/posted-batch', { doc_ids: selectedIds.value, posted: true })
-    ElMessage.success(`已批量确认过账 ${r.count} 张单据，已转入「已过账单据」`)
+    ElMessage.success(`已批量确认过账 ${r.count} 张单据`)
     await load()
     emit('changed')
   } finally { batchBusy.value = false }
@@ -250,7 +276,7 @@ async function confirmBatch() {
 async function revertOne(row) {
   try {
     await ElMessageBox.confirm(
-      `确认撤回单据 ${row.no} 的过账状态？撤回后单据将退回「待过账单据」，重新确认前该月将无法关账。`,
+      `确认撤回单据 ${row.no} 的过账状态？撤回后单据将退回「待过账」，重新确认前该月将无法关账。`,
       '撤回过账',
       { type: 'warning' }
     )
@@ -258,7 +284,7 @@ async function revertOne(row) {
   busyId.value = row.id
   try {
     await api.post(`/api/erp/docs/${row.id}/posted?posted=false`)
-    ElMessage.success(`单据 ${row.no} 已撤回过账，退回「待过账单据」`)
+    ElMessage.success(`单据 ${row.no} 已撤回过账`)
     await load()
     emit('changed')
   } finally { busyId.value = null }

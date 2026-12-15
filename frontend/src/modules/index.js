@@ -22,16 +22,14 @@ export const MODULE_SPECS = [
     items: [
       { path: '/reqs', nameKey: 'menu.reqs.name', descKey: 'menu.reqs.desc', icon: 'EditPen', quick: true },
       { path: '/approve', nameKey: 'menu.approve.name', descKey: 'menu.approve.desc', icon: 'Stamp', show: isApprover, kinds: ['APPROVE', 'LINE_APPROVE'], quick: true },
-      { path: '/ledger', nameKey: 'menu.ledger.name', descKey: 'menu.ledger.desc', icon: 'Tickets', quick: true },
+      { path: '/ledger', nameKey: 'menu.ledger.name', descKey: 'menu.ledger.desc', icon: 'Tickets', kinds: ['TRANSFER_ASSIGN'], quick: true },
       { path: '/team', nameKey: 'menu.team.name', descKey: 'menu.team.desc', icon: 'User', show: isTeamManager, kinds: ['UNFREEZE'], quick: true }
     ]
   },
   {
     key: 'wh', backendModule: 'erp', titleKey: 'mod.wh.title', descKey: 'mod.wh.desc', icon: 'Box',
     items: [
-      { path: '/issue', nameKey: 'menu.issue.name', descKey: 'menu.issue.desc', icon: 'Sell', show: perms('issue:view'), kinds: ['ISSUE', 'ERP_UNBOUND', 'TRANSFER_ASSIGN'], quick: true },
-      { path: '/dispose', nameKey: 'menu.dispose.name', descKey: 'menu.dispose.desc', icon: 'Van', show: perms('disposal:view'), kinds: ['RETURN_DOC'], quick: true },
-      { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true }
+      { path: '/warehouse', nameKey: 'menu.warehouse.name', descKey: 'menu.warehouse.desc', icon: 'Sell', show: perms('issue:view', 'disposal:view'), kinds: ['ISSUE', 'ERP_UNBOUND', 'RETURN_DOC'], quick: true }
     ]
   },
   {
@@ -44,6 +42,7 @@ export const MODULE_SPECS = [
   {
     key: 'base', backendModule: 'master', titleKey: 'mod.base.title', descKey: 'mod.base.desc', icon: 'Coin',
     items: [
+      { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true },
       { path: '/master', nameKey: 'menu.master.name', descKey: 'menu.master.desc', icon: 'Collection', show: perms('master:view') },
       { path: '/dicts', nameKey: 'menu.dicts.name', descKey: 'menu.dicts.desc', icon: 'Notebook', kinds: ['DICT_APPROVE'] },
       { path: '/history', nameKey: 'menu.history.name', descKey: 'menu.history.desc', icon: 'Clock', show: perms('history:view') }

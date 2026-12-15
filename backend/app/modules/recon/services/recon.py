@@ -278,8 +278,20 @@ async def summary(db: AsyncSession, period: str = "") -> dict:
         )
         or 0
     )
+    pending_revs = list(
+        (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
+    )
+    if period:
+        pending_reversals = 0
+        for r in pending_revs:
+            target_ev = await db.get(Event, r.reverses_id)
+            if target_ev and period_of(target_ev.created_at) == period:
+                pending_reversals += 1
+    else:
+        pending_reversals = len(pending_revs)
     return {"period": period or None, "docs": total, "balanced": total - len(diff_docs), "diff_docs": len(diff_docs),
             "posted_docs": posted_docs, "unposted_docs": unposted_docs, "pending_tz": pending_tz,
+            "pending_reversals": pending_reversals,
             "history_src_docs": history_src_docs,
             "no_doc_diffs": no_doc, "open_diffs": len(open_diffs),
             "diff_rate": round(len(diff_docs) / total * 100, 1) if total else None, "target": 2}

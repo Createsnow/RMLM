@@ -130,9 +130,9 @@
     "vi-VN": "Nghiệp vụ Kho"
   },
   "mod.wh.desc": {
-    "zh-CN": "出库配单、退废核销与金蝶单据",
-    "en-US": "Issue matching, return/scrap write-off, and Kingdee docs",
-    "vi-VN": "Ghép đơn xuất kho, đối trừ trả/phế và chứng từ Kingdee"
+    "zh-CN": "出库配单、退库核销与报废核销统一作业",
+    "en-US": "Unified issue matching, return allocation, and scrap write-off",
+    "vi-VN": "Tác nghiệp hợp nhất xuất kho, trả kho và báo phế"
   },
   "mod.fin.title": {
     "zh-CN": "对账报表",
@@ -150,9 +150,9 @@
     "vi-VN": "Dữ liệu Cơ sở"
   },
   "mod.base.desc": {
-    "zh-CN": "主档资料、业务字典与历史台账",
-    "en-US": "Master records, dictionaries, and baseline",
-    "vi-VN": "Danh mục gốc, từ điển và dữ liệu lịch sử"
+    "zh-CN": "金蝶单据、主档资料、业务字典与历史台账",
+    "en-US": "Kingdee docs, master records, dictionaries, and baseline",
+    "vi-VN": "Chứng từ Kingdee, danh mục gốc, từ điển và dữ liệu lịch sử"
   },
   "mod.sys.title": {
     "zh-CN": "系统管理",
@@ -234,15 +234,15 @@
     "en-US": "Team balances, freeze, and unfreeze",
     "vi-VN": "Tồn vật tư nhóm, khóa và mở khóa"
   },
-  "menu.issue.name": {
-    "zh-CN": "出库配单",
-    "en-US": "Issue & Bind",
-    "vi-VN": "Xuất kho & Gắn đơn"
+  "menu.warehouse.name": {
+    "zh-CN": "出入库作业",
+    "en-US": "Warehouse Ops",
+    "vi-VN": "Xuất nhập kho"
   },
-  "menu.issue.desc": {
-    "zh-CN": "接单绑定、退单打回与错绑撤绑",
-    "en-US": "Claim, bind, return, and unbind ERP lines",
-    "vi-VN": "Nhận đơn, gắn phiếu, trả lại và hủy gắn"
+  "menu.warehouse.desc": {
+    "zh-CN": "出库配单、退库核销、报废核销与实物收货确认",
+    "en-US": "Issue matching, return/scrap write-off, and receipt confirmation",
+    "vi-VN": "Ghép đơn xuất kho, đối trừ trả/phế và xác nhận nhận hàng"
   },
   "menu.erp.name": {
     "zh-CN": "金蝶单据",
@@ -250,19 +250,9 @@
     "vi-VN": "Chứng từ Kingdee"
   },
   "menu.erp.desc": {
-    "zh-CN": "金蝶单据只读镜像：领用单据与退废单据",
-    "en-US": "Kingdee read-only mirror: issue and return/scrap docs",
-    "vi-VN": "Bản sao chỉ đọc Kingdee: chứng từ lĩnh và trả/phế"
-  },
-  "menu.dispose.name": {
-    "zh-CN": "退废核销",
-    "en-US": "Returns & Scrap",
-    "vi-VN": "Trả kho & Báo phế"
-  },
-  "menu.dispose.desc": {
-    "zh-CN": "退料分摊、报废核销与实物收货确认",
-    "en-US": "Return allocation, scrap batches, and receipt confirmation",
-    "vi-VN": "Phân bổ trả kho, lô báo phế và xác nhận nhận hàng"
+    "zh-CN": "全量金蝶同步只读单据底账（单页签总表）",
+    "en-US": "Unified single-tab read-only Kingdee synced document mirror",
+    "vi-VN": "Bảng tổng hợp một tab chứng từ đồng bộ chỉ đọc từ Kingdee"
   },
   "menu.recon.name": {
     "zh-CN": "对账关账",

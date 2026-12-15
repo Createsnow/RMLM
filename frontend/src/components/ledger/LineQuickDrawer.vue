@@ -322,7 +322,7 @@ async function handleAction(key, act) {
   }
   if (key === 'go_dispose') {
     open.value = false
-    router.push(act?.route || '/dispose')
+    router.push(act?.route || '/warehouse?tab=return')
     return
   }
   if (key === 'accept_transfer') return decideTransfer(true)

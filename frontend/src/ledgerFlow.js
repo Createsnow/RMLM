@@ -48,7 +48,7 @@ export const PIPELINE_STAGES = [
     sub: '等专员挂金蝶单',
     tone: 'warning',
     guideTitle: '③ 等待金蝶退废单核销阶段',
-    guide: '持有人已完成实物退库或整件报废（结存已归零，持有人无需再扣料）。当前由领料专员在「退废核销」匹配金蝶退料单或报废单，核销满额后自动结案（超过 7 天或跨月未挂单将进对账差异）。'
+    guide: '持有人已完成实物退库或整件报废（结存已归零，持有人无需再扣料）。当前由领料专员在「出入库作业」匹配金蝶退料单或报废单，核销满额后自动结案（超过 7 天或跨月未挂单将进对账差异）。'
   },
   {
     key: 'S7',
@@ -96,7 +96,7 @@ export const SCENARIO_CHEATSHEET = [
   { when: '一盘 / 一件要拆成多份', action: '拆分换码', detail: '拆出 + 损耗 + 余量 = 当前结存；原码失效，子份与余量均换新码并打印新标签。' },
   { when: '暂时不用但后续还要用', action: 'WIP 暂存 / 外出', detail: '不扣结存仅记位置；暂存选固定库位（超 30 天进周报），委外 / 展会 / 出差用「外出」；超期行禁止暂存或外出。' },
   { when: '实物交给同事继续使用', action: '转交他人', detail: '对方确认接收后持有人与超期责任同步转移；通讯录外人员由领料专员先指派账号。' },
-  { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料专员在「退废核销」匹配金蝶退料单结案。' },
+  { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料专员在「出入库作业 → 退库核销」匹配金蝶退料单结案。' },
   { when: '用完残料 或 实物判废', action: '报废', detail: '残料按损耗 L2 直接清零结案；整件报废选报废箱号拍照入箱，待专员按周批次核销。' },
   { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '提交直属上级审核通过后延长归还日；长周期物料每季度初须做「季度在用确认」。' }
 ]
@@ -530,7 +530,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   if (st === 'S6') {
     const what = pendingTxt || '退库 / 报废'
     if (canDispose) {
-      const route = +(line.return_pending || 0) > 0 ? '/dispose?tab=returns' : '/dispose?tab=scrap'
+      const route = +(line.return_pending || 0) > 0 ? '/warehouse?tab=return' : '/warehouse?tab=scrap'
       return {
         ...base,
         urgency: 'action',
@@ -539,8 +539,8 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
         ownerLabel: '待专员核销',
         ownerIsMe: true,
         shortNext: `待匹配金蝶单据（${what}）`,
-        detailTitle: `下一步：前往「退废核销」匹配金蝶单据`,
-        detailGuide: `持有人已完成实物登记且结存归零，当前待核销：${what}。请在金蝶开具退料入库单 / 报废出库单并审核后，于「退废核销」分摊或核销批次，满额后自动结案。`,
+        detailTitle: `下一步：前往「出入库作业」匹配金蝶退废单`,
+        detailGuide: `持有人已完成实物登记且结存归零，当前待核销：${what}。请在金蝶开具退料入库单 / 报废出库单并审核后，于「出入库作业」分摊或核销批次，满额后自动结案。`,
         primaryAction: { key: 'go_dispose', label: '去退废核销', type: 'warning', route }
       }
     }

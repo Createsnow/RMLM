@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import check_photos, s
 from ...core.errors import BizError, forbid
-from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, MaterialCode, User
+from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, MaterialCode, Project, User
 from ...platform import wms
 from ...platform.hooks import emit_line_changed, emit_reversal_decided
 from ...platform.policies import active_delegates, admin_bypasses_sod, can_view_line, has_perm, is_admin, require_perm
@@ -324,6 +324,48 @@ async def conclusion(eid: int, body: ConclusionIn, user: User = Depends(current_
 @router.get("/scan/{code:path}")
 async def scan(code: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     return await scansvc.resolve(db, user, code, format_line=line_out)
+
+
+@router.get("/transfers/{eid}")
+async def transfer_detail(eid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    ev = await get_or_404(db, Event, eid, "转交")
+    if ev.etype != "TRANSFER_REQ":
+        raise BizError("该事件不是转交申请")
+    line = await get_or_404(db, LedgerLine, ev.line_id, "领用行")
+    allowed = (
+        ev.to_user_id == user.id
+        or ev.holder_id == user.id
+        or ev.operator_id == user.id
+        or is_admin(user)
+        or has_perm(user, "transfer:assign")
+        or await can_view_line(db, user, line)
+    )
+    if not allowed:
+        raise forbid("无权查看该转交记录")
+    mat = await db.get(Material, line.material_id)
+    proj = await db.get(Project, line.project_id)
+    from_u = await db.get(User, ev.holder_id)
+    to_u = await db.get(User, ev.to_user_id) if ev.to_user_id else None
+    calc = (await ledger.load(db, [line]))[line.id]
+    return {
+        "id": ev.id,
+        "line_id": line.id,
+        "code": line.code,
+        "material_code": mat.code if mat else None,
+        "material": mat.name if mat else None,
+        "spec": mat.spec if mat else None,
+        "unit": mat.unit if mat else "",
+        "project": proj.code if proj else None,
+        "project_name": proj.name if proj else None,
+        "balance": s(calc.balance),
+        "from_user": from_u.name if from_u else None,
+        "to_user": to_u.name if to_u else ((ev.extra or {}).get("external") or None),
+        "to_user_id": ev.to_user_id,
+        "reason": ev.reason,
+        "status": ev.status,
+        "created_at": s(ev.created_at),
+        "can_decide": ev.status == "PENDING" and ev.to_user_id == user.id,
+    }
 
 
 @router.post("/transfers/{eid}/decide")

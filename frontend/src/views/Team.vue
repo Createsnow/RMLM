@@ -15,24 +15,55 @@
         <el-table-column prop="title" label="岗位" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">{{ row.title || '—' }}</template>
         </el-table-column>
-        <el-table-column label="直属上级" width="120">
+        <el-table-column label="直属上级" width="110">
           <template #default="{ row }">{{ row.manager_name || nameOf(row.manager_id) || '—' }}</template>
         </el-table-column>
-        <el-table-column label="领用状态" width="110">
+        <el-table-column label="在制 / 待签" width="115" align="right">
           <template #default="{ row }">
-            <el-tag v-if="row.frozen" type="danger" size="small">已冻结</el-tag>
-            <el-tag v-else type="success" effect="plain" size="small">正常</el-tag>
+            <span class="num">
+              <b :style="{ color: row.active_lines ? 'var(--brand)' : '' }">{{ row.active_lines ?? 0 }}</b>
+              <span v-if="row.unsigned_lines" class="muted"> · 签{{ row.unsigned_lines }}</span>
+            </span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="210" fixed="right">
+        <el-table-column label="超期未结" width="95" align="right">
           <template #default="{ row }">
             <el-button
-              v-if="row.frozen && (row.manager_id === store.user.id || (hasPerm('team:unfreeze') && (row.id !== store.user.id || adminBypassesSod())))"
+              v-if="row.overdue_lines"
               size="small"
-              type="primary"
-              @click="unfreeze(row)"
-            >解冻</el-button>
-            <el-button size="small" @click="openClearance(row)">名下结存与未结事项</el-button>
+              link
+              type="danger"
+              @click="router.push({ path: '/ledger', query: { scope: 'visible', status: 'S5', holder: row.name } })"
+            ><b>{{ row.overdue_lines }}</b> 行</el-button>
+            <span v-else class="muted num">0</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="领用状态" width="150" show-overflow-tooltip>
+          <template #default="{ row }">
+            <div class="cell-stack">
+              <el-tag v-if="row.frozen" type="danger" size="small" style="width: fit-content">已冻结</el-tag>
+              <el-tag v-else type="success" effect="plain" size="small" style="width: fit-content">正常</el-tag>
+              <span v-if="row.frozen && row.freeze_reason" class="cell-sub">{{ row.freeze_reason }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="265" fixed="right">
+          <template #default="{ row }">
+            <div class="tag-group">
+              <el-button
+                v-if="row.frozen && (row.manager_id === store.user.id || (hasPerm('team:unfreeze') && (row.id !== store.user.id || adminBypassesSod())))"
+                size="small"
+                type="primary"
+                @click="unfreeze(row)"
+              >解冻</el-button>
+              <el-button
+                size="small"
+                link
+                type="primary"
+                @click="router.push({ path: '/ledger', query: { scope: 'visible', status: 'active', holder: row.name } })"
+              >查看台账</el-button>
+              <el-button size="small" @click="openClearance(row)">清零检查</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>

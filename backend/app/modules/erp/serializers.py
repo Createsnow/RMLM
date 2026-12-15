@@ -58,6 +58,10 @@ async def erp_doc_out(
     downstream_doc_ids: set[int] = set()
 
     lines = []
+    bound_line_count = 0
+    total_qty = D(0)
+    alloc_total = D(0)
+    unalloc_total = D(0)
     for ln in doc_lines:
         m = materials_by_id.get(ln.material_id) if materials_by_id is not None else None
         if m is None:
@@ -75,6 +79,9 @@ async def erp_doc_out(
                 ).all()
             )
         bound = "、".join(codes) if codes else None
+        if bound:
+            bound_line_count += 1
+        total_qty += D(ln.qty)
         sinfo = line_sources.get(ln.id)
         down_list = downstream_by_line.get(ln.id, [])
         for it in down_list:
@@ -91,6 +98,8 @@ async def erp_doc_out(
         if doc.doc_type in ("TL", "BF"):
             alloc_q = D(alloc_by_line.get(ln.id, 0))
             unalloc_q = max(D(0), D(ln.qty) - alloc_q)
+            alloc_total += alloc_q
+            unalloc_total += unalloc_q
             row.update({
                 "src_scope": sinfo["src_scope"] if sinfo else "NONE",
                 "src_doc_synced": bool(sinfo and sinfo.get("src_doc_synced")),
@@ -155,5 +164,9 @@ async def erp_doc_out(
         "src_doc_synced": bool(source_scope.get("src_doc_synced")),
         "in_history_baseline": bool(source_scope["in_history_baseline"]),
         "downstream_count": len(downstream_doc_ids),
+        "bound_line_count": bound_line_count,
+        "total_qty": s(total_qty),
+        "allocated_qty": s(alloc_total) if doc.doc_type in ("TL", "BF") else None,
+        "unallocated_qty": s(unalloc_total) if doc.doc_type in ("TL", "BF") else None,
         "lines": lines,
     }

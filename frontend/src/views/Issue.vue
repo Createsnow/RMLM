@@ -1,7 +1,7 @@
 <template>
   <div class="issue-page">
-    <!-- 极简顶栏 -->
-    <header class="page-head">
+    <!-- 独立访问时的极简顶栏（嵌入出入库作业台时由父页统一承载） -->
+    <header v-if="!embedded" class="page-head">
       <div class="head-left">
         <h2>出库配单</h2>
         <el-tooltip
@@ -21,7 +21,7 @@
             <el-icon v-if="!syncing"><Download /></el-icon>同步金蝶
           </el-button>
         </el-tooltip>
-        <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp?tab=issue')">
+        <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp?doc_type=LL')">
           <el-icon><Document /></el-icon>金蝶单据
         </el-button>
         <el-tooltip content="刷新数据" placement="bottom">
@@ -32,18 +32,18 @@
       </div>
     </header>
 
-    <!-- 轻量单行概览条（一条白底细分隔，去除多框重感与说明废话） -->
-    <div class="stat-bar">
+    <!-- 轻量单行概览条（仅独立访问时显示） -->
+    <div v-if="!embedded" class="stat-bar">
       <button type="button" class="stat-item" :class="{ active: queueTab === 'pending' }" @click="switchQueue('pending')">
         <span class="st-label">待开单申请</span>
         <span class="st-val b num">{{ pendingReqs.length }}</span>
         <span class="st-note">待接 {{ unclaimedPendingCount }} · 部分 {{ partialPendingCount }}</span>
       </button>
       <div class="stat-divider" />
-      <button type="button" class="stat-item" @click="switchQueue('pending')">
-        <span class="st-label">待开物料</span>
-        <span class="st-val a num">{{ pendingItemCount }}</span>
-        <span class="st-note">未绑 ERP 单 {{ unboundDocsCount }}</span>
+      <button type="button" class="stat-item" :class="{ active: queueTab === 'unbound' }" @click="switchQueue('unbound')">
+        <span class="st-label">未绑金蝶单</span>
+        <span class="st-val a num">{{ unboundDocsCount }}</span>
+        <span class="st-note">待开物料 {{ pendingItemCount }} 项</span>
       </button>
       <div class="stat-divider" />
       <button
@@ -62,44 +62,6 @@
         <span class="st-val num" :class="totalUnsignedLines ? 'g' : 'muted-v'">{{ totalUnsignedLines }}</span>
         <span class="st-note">{{ unsignedReqs.length }} 条申请</span>
       </button>
-    </div>
-
-    <!-- 外部受让待认领（仅存在时展示） -->
-    <div v-if="ext.length" class="card banner-card warn-card">
-      <div class="banner-head" @click="extExpanded = !extExpanded">
-        <span class="banner-dot warn" />
-        <span class="banner-title">外部受让待认领</span>
-        <span class="count-pill warn">{{ ext.length }}</span>
-        <span class="banner-desc">指派到系统账号后由受让人确认</span>
-        <span class="grow" />
-        <el-button link size="small" type="primary">{{ extExpanded ? '收起' : '展开处理' }}</el-button>
-      </div>
-      <el-table v-show="extExpanded" :data="ext" size="small" style="margin-top: 10px">
-        <el-table-column label="物料码" width="135">
-          <template #default="{ row }">
-            <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
-          </template>
-        </el-table-column>
-        <el-table-column label="物料名称" min-width="150" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.line.material }}</template>
-        </el-table-column>
-        <el-table-column label="结存" width="95" align="right">
-          <template #default="{ row }"><span class="num">{{ row.line.balance }} {{ row.line.unit }}</span></template>
-        </el-table-column>
-        <el-table-column label="持有人" width="84">
-          <template #default="{ row }">{{ row.line.holder }}</template>
-        </el-table-column>
-        <el-table-column prop="external" label="外部受让人" width="120" />
-        <el-table-column prop="reason" label="原因" min-width="120" show-overflow-tooltip />
-        <el-table-column label="指派账号" width="265">
-          <template #default="{ row }">
-            <div style="display: flex; gap: 6px">
-              <RemoteSelect v-model="assign[row.event_id]" kind="user" :exclude="[row.line.holder_id]" />
-              <el-button size="small" type="primary" :disabled="!assign[row.event_id]" @click="doAssign(row)">指派</el-button>
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
     </div>
 
     <!-- 自动匹配建议（仅存在时展示） -->
@@ -183,9 +145,9 @@
 
     <!-- 经典左右分栏主工作台：左侧清爽队列 + 右侧通透统一作业卡 -->
     <div class="workbench" v-loading="loading">
-      <!-- 左侧：轻量申请队列 -->
+      <!-- 左侧：轻量申请队列 / 未绑金蝶单兜底 -->
       <aside class="queue-pane">
-        <div class="q-tabs">
+        <div class="q-tabs q-tabs-4">
           <button
             type="button"
             class="q-tab"
@@ -201,6 +163,12 @@
           <button
             type="button"
             class="q-tab"
+            :class="{ on: queueTab === 'unbound' }"
+            @click="switchQueue('unbound')"
+          >未绑单 <span class="q-cnt" :class="{ 'cnt-warn': docs.length > 0 }">{{ docs.length }}</span></button>
+          <button
+            type="button"
+            class="q-tab"
             :class="{ on: queueTab === 'all' }"
             @click="switchQueue('all')"
           >全部 <span class="q-cnt">{{ reqs.length }}</span></button>
@@ -210,7 +178,7 @@
           v-model="q"
           size="small"
           clearable
-          placeholder="搜索单号、使用人、项目、物料"
+          :placeholder="queueTab === 'unbound' ? '搜单据号、备注、物料编码/名称' : '搜索单号、使用人、项目、物料'"
           class="q-search"
         >
           <template #prefix><el-icon><Search /></el-icon></template>
@@ -230,6 +198,41 @@
         </div>
 
         <div class="q-list">
+          <!-- 未绑金蝶领料单队列（补登兜底 / 处理有单无明细） -->
+          <template v-if="queueTab === 'unbound'">
+            <div
+              v-for="d in filteredUnboundDocs"
+              :key="d.id"
+              class="q-item"
+              :class="{ active: selectedUnboundDoc?.id === d.id }"
+              @click="selectedUnboundDocId = d.id"
+            >
+              <div class="qi-row1">
+                <span class="mono qi-no">{{ d.no }}</span>
+                <span v-if="d.erp_cancel_status === 'B'" class="st-dot-txt bad"><i />已作废</span>
+                <span v-else class="st-dot-txt" :class="d.erp_approved ? 'ok' : 'warn'">
+                  <i />{{ d.erp_doc_status_name || (d.erp_approved ? '已审核' : '未审核') }}
+                </span>
+              </div>
+              <div class="qi-row2">
+                <span class="num">{{ d.doc_date }}</span>
+                <span class="qi-sep">·</span>
+                <span>{{ d.doc_type === 'AB' ? 'A转B' : '领料单' }}</span>
+                <span class="qi-sep">·</span>
+                <span class="num">未绑 {{ unboundLinesOf(d).length }}/{{ d.lines.length }} 行</span>
+              </div>
+              <div v-if="d.remark" class="qi-remark" :title="d.remark">{{ d.remark }}</div>
+            </div>
+            <el-empty
+              v-if="!filteredUnboundDocs.length"
+              description="当前没有未绑定完的金蝶领料单"
+              :image-size="48"
+              class="q-empty"
+            />
+          </template>
+
+          <!-- 申请队列 -->
+          <template v-else>
           <div
             v-for="r in filteredQueue"
             :key="r.id"
@@ -291,12 +294,117 @@
               查看待签收 ({{ unsignedReqs.length }})
             </el-button>
           </el-empty>
+          </template>
         </div>
       </aside>
 
-      <!-- 右侧：通透统一开单工作区（单卡分区分层，告别三卡堆叠与密密麻麻） -->
+      <!-- 右侧：通透统一开单工作区 -->
       <section class="workspace-card">
-        <template v-if="selectedReq">
+        <!-- 视图 B：未绑金蝶领料单反查配单（处理 ERP 有单无明细） -->
+        <template v-if="queueTab === 'unbound'">
+          <template v-if="selectedUnboundDoc">
+            <div class="ws-head">
+              <div class="ws-title">
+                <span class="mono ws-no">{{ selectedUnboundDoc.no }}</span>
+                <el-tooltip content="复制单据号">
+                  <el-button link class="copy-ic-btn" @click="doCopy(selectedUnboundDoc.no, 'ERP 单号')">
+                    <el-icon><CopyDocument /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <span class="status-pill primary">{{ selectedUnboundDoc.doc_type === 'AB' ? 'A转B单' : '领料出库单' }}</span>
+                <span
+                  class="status-pill"
+                  :class="selectedUnboundDoc.erp_cancel_status === 'B' ? 'bad' : selectedUnboundDoc.erp_approved ? 'ok' : 'warn'"
+                >
+                  {{ selectedUnboundDoc.erp_cancel_status === 'B' ? '金蝶已作废' : (selectedUnboundDoc.erp_doc_status_name || (selectedUnboundDoc.erp_approved ? '金蝶已审核' : '金蝶未审核')) }}
+                </span>
+              </div>
+              <div class="ws-actions">
+                <el-button
+                  v-if="hasPerm('erp:view')"
+                  size="small"
+                  @click="router.push({ path: '/erp', query: { q: selectedUnboundDoc.no } })"
+                >查看单据底账</el-button>
+              </div>
+            </div>
+
+            <div class="meta-band">
+              <div class="kv">
+                <div class="kv-k">单据日期</div>
+                <div class="kv-v num">{{ selectedUnboundDoc.doc_date || '—' }}</div>
+              </div>
+              <div class="kv">
+                <div class="kv-k">金蝶类型</div>
+                <div class="kv-v">{{ selectedUnboundDoc.erp_bill_type || '—' }}</div>
+              </div>
+              <div class="kv">
+                <div class="kv-k">未绑明细</div>
+                <div class="kv-v num"><b>{{ unboundLinesOf(selectedUnboundDoc).length }}</b> / {{ selectedUnboundDoc.lines.length }} 行</div>
+              </div>
+              <div class="kv">
+                <div class="kv-k">单据备注</div>
+                <div class="kv-v">{{ selectedUnboundDoc.remark || '—' }}</div>
+              </div>
+            </div>
+
+            <div class="ub-sec">
+              <div class="ub-sec-head">
+                <b>未绑定明细行</b>
+                <span class="muted">先选定下方匹配的待开单申请，接单后即可批量或单行绑定</span>
+              </div>
+              <el-table :data="unboundLinesOf(selectedUnboundDoc)" size="small" border>
+                <el-table-column prop="line_no" label="行" width="54" align="center" />
+                <el-table-column label="物料编码" width="145">
+                  <template #default="{ row: l }"><span class="mono">{{ l.material_code }}</span></template>
+                </el-table-column>
+                <el-table-column prop="material" label="物料名称" min-width="150" show-overflow-tooltip />
+                <el-table-column label="规格型号" min-width="140" show-overflow-tooltip>
+                  <template #default="{ row: l }"><span class="muted">{{ l.spec || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="数量" width="100" align="right">
+                  <template #default="{ row: l }"><b class="num">{{ l.qty }}</b> {{ l.unit }}</template>
+                </el-table-column>
+                <el-table-column label="项目号" width="110" show-overflow-tooltip>
+                  <template #default="{ row: l }"><span class="mono">{{ l.project_code || '—' }}</span></template>
+                </el-table-column>
+              </el-table>
+            </div>
+
+            <div class="ub-sec">
+              <div class="ub-sec-head">
+                <b>可匹配的待开单申请（{{ matchedReqsForUnboundDoc.length }}）</b>
+                <span class="muted">优先展示备注命中或含同物料待开项的已审申请</span>
+              </div>
+              <div v-if="matchedReqsForUnboundDoc.length" class="ub-req-list">
+                <div v-for="m in matchedReqsForUnboundDoc" :key="m.req.id" class="ub-req-card">
+                  <div class="ub-req-info">
+                    <div class="ub-req-top">
+                      <span class="mono ub-req-no">{{ m.req.no }}</span>
+                      <el-tag v-if="m.remarkHit" size="small" type="primary">备注命中</el-tag>
+                      <el-tag size="small" type="success" effect="plain">命中 {{ m.matchedItems }} 项物料</el-tag>
+                      <span class="muted">{{ m.req.user }} · <span class="mono">{{ m.req.project }}</span></span>
+                    </div>
+                    <div class="muted" style="font-size: 12px; margin-top: 3px">
+                      待开 {{ m.req.items.filter(it => !it.issue_done).length }} 项
+                      <template v-if="m.req.issue_claimed_by"> · {{ m.req.issue_claimed_by }} 处理中</template>
+                      <template v-else> · 待接单</template>
+                    </div>
+                  </div>
+                  <el-button size="small" type="primary" plain @click="jumpToReqFromUnbound(m.req)">
+                    前往该申请配单 ›
+                  </el-button>
+                </div>
+              </div>
+              <el-empty v-else description="暂无匹配该单物料的待开单申请（请核对是否漏提申请或已超量）" :image-size="46" />
+            </div>
+          </template>
+          <div v-else class="ws-empty">
+            <el-empty description="当前所有金蝶领料单均已绑定完结" :image-size="64" />
+          </div>
+        </template>
+
+        <!-- 视图 A：选中领料申请的配单工作区 -->
+        <template v-else-if="selectedReq">
           <!-- 区 1：简洁单号头 + 聚焦主操作 + 更多菜单 -->
           <div class="ws-head">
             <div class="ws-title">
@@ -734,7 +842,7 @@
       v-model="batchDlg"
       :req="selectedReq"
       :docs="docs"
-      @bound="load"
+      @bound="afterWrite"
     />
 
     <!-- 弹窗 2：单物料绑定 ERP 单行 -->
@@ -743,16 +851,15 @@
       :req="selectedReq"
       :item="activeItem"
       :docs="docs"
-      @bound="load"
+      @bound="afterWrite"
     />
   </div>
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api } from '../api'
 import {
   bindErpBatch,
   bindErpLine,
@@ -769,10 +876,14 @@ import {
 } from '../apis/requisitions'
 import BatchBindDialog from '../components/issue/BatchBindDialog.vue'
 import ItemBindDialog from '../components/issue/ItemBindDialog.vue'
-import RemoteSelect from '../components/RemoteSelect.vue'
 import { hasPerm, store } from '../store'
 import { useRefresh } from '../useRefresh'
 import { copyText, dictName } from '../utils'
+
+const props = defineProps({
+  embedded: { type: Boolean, default: false }
+})
+const emit = defineEmits(['stats', 'changed'])
 
 const route = useRoute()
 const router = useRouter()
@@ -785,19 +896,17 @@ const batchSugBusy = ref(false)
 const syncStatus = ref({ configured: false })
 
 const reqs = ref([])
-const ext = ref([])
-const assign = reactive({})
 const sug = ref([])
 const docs = ref([])
 
-const queueTab = ref('pending') // pending | unsigned | all
+const queueTab = ref('pending') // pending | unsigned | unbound | all
 const subFilter = ref('all') // all | unclaimed | mine | partial
 const q = ref('')
 const selectedReqId = ref(null)
+const selectedUnboundDocId = ref(null)
 const detailTab = ref('items') // items | docs
 const onlyUnfinishedItems = ref(false)
 const sugExpanded = ref(false)
-const extExpanded = ref(true)
 
 const batchDlg = ref(false)
 const itemDlg = ref(false)
@@ -912,6 +1021,59 @@ const selectedReq = computed(() => {
   }
   return filteredQueue.value[0] || null
 })
+
+function unboundLinesOf(doc) {
+  return (doc?.lines || []).filter(l => !l.bound_line && toMilli(l.qty) > 0)
+}
+
+const filteredUnboundDocs = computed(() => {
+  const kw = q.value.trim().toLowerCase()
+  if (!kw) return docs.value
+  return docs.value.filter(d => {
+    const hay = [d.no, d.remark, d.erp_bill_type, ...(d.lines || []).flatMap(l => [l.material_code, l.material, l.spec, l.project_code])]
+    return hay.some(v => String(v || '').toLowerCase().includes(kw))
+  })
+})
+
+const selectedUnboundDoc = computed(() => {
+  if (selectedUnboundDocId.value) {
+    const found = filteredUnboundDocs.value.find(d => d.id === selectedUnboundDocId.value)
+    if (found) return found
+  }
+  return filteredUnboundDocs.value[0] || null
+})
+
+const matchedReqsForUnboundDoc = computed(() => {
+  const d = selectedUnboundDoc.value
+  if (!d) return []
+  const uLines = unboundLinesOf(d)
+  const matSet = new Set(uLines.map(l => l.material_code))
+  const remark = String(d.remark || '')
+  const out = []
+  for (const r of pendingReqs.value) {
+    const remarkHit = Boolean(r.no && remark.includes(r.no))
+    const matchedItems = (r.items || []).filter(it => !it.issue_done && matSet.has(it.material_code)).length
+    if (remarkHit || matchedItems > 0) {
+      out.push({ req: r, remarkHit, matchedItems })
+    }
+  }
+  out.sort((a, b) => Number(b.remarkHit) - Number(a.remarkHit) || b.matchedItems - a.matchedItems || b.req.id - a.req.id)
+  return out
+})
+
+function openUnboundDocs(keyword = '') {
+  queueTab.value = 'unbound'
+  subFilter.value = 'all'
+  q.value = keyword || ''
+  selectedUnboundDocId.value = filteredUnboundDocs.value[0]?.id ?? null
+}
+
+function jumpToReqFromUnbound(req) {
+  focusReq(req.id)
+  if (canBindReq(req)) {
+    batchDlg.value = true
+  }
+}
 
 const activeItem = computed(() =>
   selectedReq.value?.items?.find(it => it.id === activeItemId.value) || null
@@ -1035,35 +1197,55 @@ function onMoreAction(cmd) {
   else if (cmd === 'return') doReturn(selectedReq.value)
 }
 
+function emitStats() {
+  emit('stats', {
+    pendingReqs: pendingReqs.value.length,
+    unclaimed: unclaimedPendingCount.value,
+    partial: partialPendingCount.value,
+    pendingItems: pendingItemCount.value,
+    unboundDocs: docs.value.length,
+    unsignedLines: totalUnsignedLines.value,
+    sugCount: sug.value.length
+  })
+}
+
+async function afterWrite() {
+  await load()
+  emit('changed')
+}
+
 async function load() {
   loading.value = true
   try {
     const reqListPromise = listRequisitions({ scope: 'issue' })
     const sugPromise = listErpSuggestions()
-    const extPromise = hasPerm('transfer:assign') ? api.get('/api/transfers/external') : Promise.resolve([])
     const docsPromise = hasPerm('erp:view')
       ? Promise.all([
           listErpDocs({ doc_type: 'LL', unbound_only: true }),
           listErpDocs({ doc_type: 'AB', unbound_only: true })
         ]).then(([ll, ab]) => [...ll, ...ab])
       : Promise.resolve([])
-    const syncPromise = hasPerm('erp:manage')
+    const syncPromise = !props.embedded && hasPerm('erp:manage')
       ? getErpDocSyncStatus().catch(() => ({ configured: false }))
       : Promise.resolve({ configured: false })
 
-    const [reqRows, sugRows, extRows, docRows, syncRes] = await Promise.all([
-      reqListPromise, sugPromise, extPromise, docsPromise, syncPromise
+    const [reqRows, sugRows, docRows, syncRes] = await Promise.all([
+      reqListPromise, sugPromise, docsPromise, syncPromise
     ])
     reqs.value = reqRows || []
     sug.value = sugRows || []
-    ext.value = extRows || []
     docs.value = docRows || []
     syncStatus.value = syncRes || { configured: false }
+    emitStats()
 
     if (sug.value.length > 0 && sug.value.length <= 6) {
       sugExpanded.value = true
     }
 
+    if (route.query.view === 'unbound') {
+      openUnboundDocs(typeof route.query.q === 'string' ? route.query.q : '')
+      return
+    }
     const qReq = Number(route.query.req)
     if (qReq && reqById.value.has(qReq) && selectedReqId.value === null) {
       focusReq(qReq)
@@ -1084,7 +1266,7 @@ async function doSyncK3() {
     ElMessage[r.errors?.length ? 'warning' : 'success'](
       `金蝶同步完成：取回 ${r.fetched}，新增 ${r.created}，更新 ${r.updated}，自动绑定 ${r.auto_bound}`
     )
-    await load()
+    await afterWrite()
   } finally {
     syncing.value = false
   }
@@ -1098,7 +1280,7 @@ function openItemBind(item) {
 async function bindSingle(req_item_id, erp_line_id) {
   const l = await bindErpLine(req_item_id, erp_line_id)
   ElMessage.success(`已生成领用行 ${l.code}，已通知使用人签收`)
-  await load()
+  await afterWrite()
 }
 
 async function bindSuggestions(list) {
@@ -1108,7 +1290,7 @@ async function bindSuggestions(list) {
     const pairs = list.map(x => ({ req_item_id: x.req_item_id, erp_line_id: x.erp_line_id }))
     const res = await bindErpBatch(pairs)
     ElMessage.success(`已一键绑定 ${res.count} 条匹配建议`)
-    await load()
+    await afterWrite()
   } finally {
     batchSugBusy.value = false
   }
@@ -1117,19 +1299,19 @@ async function bindSuggestions(list) {
 async function doClaim(req) {
   await claimIssueRequisition(req.id)
   ElMessage.success(`已接单 ${req.no}，现在可以绑定 ERP 领料单`)
-  await load()
+  await afterWrite()
 }
 
 async function doClaimById(id, no) {
   await claimIssueRequisition(id)
   ElMessage.success(`已接单 ${no}`)
-  await load()
+  await afterWrite()
 }
 
 async function doRelease(req) {
   await releaseIssueRequisition(req.id)
   ElMessage.success(`已释放 ${req.no}`)
-  await load()
+  await afterWrite()
 }
 
 async function doReturn(req) {
@@ -1150,7 +1332,7 @@ async function doReturn(req) {
   }
   await returnRequisition(req.id, reason)
   ElMessage.success(`已退单 ${req.no}`)
-  await load()
+  await afterWrite()
 }
 
 async function doUnbindLine(line) {
@@ -1167,7 +1349,7 @@ async function doUnbindLine(line) {
   }
   await unbindErpLine(line.id, reason)
   ElMessage.success(`已撤销 ${line.code} 的开单绑定`)
-  await load()
+  await afterWrite()
 }
 
 async function doUnbindDoc(doc) {
@@ -1190,14 +1372,7 @@ async function doUnbindDoc(doc) {
     await unbindErpBatch(ids, reason)
   }
   ElMessage.success(`已撤销 ${doc.no} 的 ${ids.length} 条未签收绑定`)
-  await load()
-}
-
-async function doAssign(row) {
-  await api.post(`/api/transfers/${row.event_id}/assign?to_user_id=${assign[row.event_id]}`)
-  ElMessage.success('已指派，等待受让人确认')
-  delete assign[row.event_id]
-  ext.value = await api.get('/api/transfers/external')
+  await afterWrite()
 }
 
 async function doCopy(val, label) {
@@ -1211,6 +1386,7 @@ async function doCopy(val, label) {
   }
 }
 
+defineExpose({ load, focusReq, openUnboundDocs })
 useRefresh(load)
 </script>
 
@@ -1362,6 +1538,51 @@ useRefresh(load)
   padding: 3px;
   gap: 2px;
 }
+.q-tabs.q-tabs-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+.q-cnt.cnt-warn { color: var(--warn); font-weight: 700; }
+.qi-remark {
+  font-size: 11.5px;
+  color: var(--ink2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ub-sec {
+  padding: 14px 20px;
+  border-top: 1px solid var(--line-soft);
+}
+.ub-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 13.5px;
+}
+.ub-req-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ub-req-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-sub);
+}
+.ub-req-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ub-req-no { font-weight: 700; color: var(--brand); }
 .q-tab {
   border: none;
   background: transparent;

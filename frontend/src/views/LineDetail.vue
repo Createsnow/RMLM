@@ -419,7 +419,7 @@ function handleGuideAction(key, act) {
     return
   }
   if (key === 'go_dispose') {
-    router.push(act?.route || '/dispose')
+    router.push(act?.route || '/warehouse?tab=return')
     return
   }
   if (key === 'accept_transfer') return decideTransfer(true)

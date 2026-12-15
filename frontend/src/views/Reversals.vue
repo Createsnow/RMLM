@@ -2,9 +2,16 @@
   <div>
     <div v-if="!embedded" class="page-head">
       <div class="head-title">
-        <h2>冲销</h2>
-        <span class="sub">对账专员在物料详情的事件流水上发起，系统管理员（IT）复核后生效；发起人与复核人不能是同一人</span>
+        <h2>冲销复核</h2>
+        <span class="sub">对账专员在物料详情的事件流水上发起，系统管理员（IT）复核后生效；发起人与复核人须为不同人员</span>
       </div>
+    </div>
+
+    <div class="rev-guide">
+      <el-icon><InfoFilled /></el-icon>
+      <span>中台侧误登（耗用、退库、整件报废、未发生后续业务的拆分）请在对应「物料详情 → 事件流水」发起冲销，待复核冲销会阻断当月关账。</span>
+      <span class="grow" />
+      <el-button size="small" link type="primary" @click="router.push('/ledger')">前往领用台账查找物料 ›</el-button>
     </div>
 
     <div class="filter-bar">
@@ -13,6 +20,9 @@
         <el-radio-button value="EFFECTIVE">已生效</el-radio-button>
         <el-radio-button value="REJECTED">已驳回</el-radio-button>
       </el-radio-group>
+      <el-button size="small" :loading="loading" @click="load">
+        <el-icon v-if="!loading"><Refresh /></el-icon>刷新
+      </el-button>
       <span class="grow" />
       <span class="count-hint">共 <b>{{ rows.length }}</b> 条冲销记录</span>
     </div>
@@ -48,8 +58,8 @@
         </el-table-column>
         <el-table-column v-if="status === 'PENDING' && hasPerm('reversal:review')" label="复核操作" width="145" fixed="right" align="center">
           <template #default="{ row }">
-            <el-button size="small" type="primary" @click="decide(row, true)">通过</el-button>
-            <el-button size="small" plain @click="decide(row, false)">驳回</el-button>
+            <el-button size="small" type="primary" :loading="busyId === row.id" @click="decide(row, true)">通过</el-button>
+            <el-button size="small" plain :loading="busyId === row.id" @click="decide(row, false)">驳回</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -58,13 +68,19 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { hasPerm } from '../store'
 import { useRefresh } from '../useRefresh'
 
-defineProps({ embedded: Boolean })
+const props = defineProps({
+  embedded: Boolean,
+  refreshKey: { type: Number, default: 0 }
+})
+const emit = defineEmits(['changed'])
+const router = useRouter()
 
 const ETYPE_NAMES = {
   CONSUME: '耗用 / 损耗',
@@ -74,8 +90,11 @@ const ETYPE_NAMES = {
 }
 
 const loading = ref(false)
+const busyId = ref(null)
 const rows = ref([])
 const status = ref('PENDING')
+
+watch(() => props.refreshKey, () => { load() })
 
 async function load() {
   loading.value = true
@@ -85,10 +104,31 @@ async function load() {
 }
 
 async function decide(row, approve) {
-  await api.post(`/api/reversals/${row.id}/decide`, { approve })
-  ElMessage.success(approve ? '冲销已复核生效' : '已驳回冲销')
-  load()
+  busyId.value = row.id
+  try {
+    await api.post(`/api/reversals/${row.id}/decide`, { approve })
+    ElMessage.success(approve ? '冲销已复核生效并重新对账' : '已驳回冲销')
+    await load()
+    emit('changed')
+  } finally { busyId.value = null }
 }
 
 useRefresh(load)
 </script>
+
+<style scoped>
+.rev-guide {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  margin-bottom: 10px;
+  border-radius: var(--radius);
+  background: #f4f8ff;
+  border: 1px solid #d7e5fb;
+  color: #274c77;
+  font-size: 12.5px;
+}
+.rev-guide .grow { flex: 1; }
+</style>

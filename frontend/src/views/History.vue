@@ -40,7 +40,17 @@
         <div class="table-card" v-loading="loading">
           <el-table :data="rows" size="small" empty-text="暂无历史台账明细">
             <el-table-column label="领料单号" width="160">
-              <template #default="{ row }"><span class="mono">{{ row.doc_no || '—' }}</span></template>
+              <template #default="{ row }">
+                <el-button
+                  v-if="row.doc_no && hasPerm('erp:view')"
+                  size="small"
+                  link
+                  type="primary"
+                  class="mono"
+                  @click="router.push({ path: '/erp', query: { q: row.doc_no } })"
+                >{{ row.doc_no }}</el-button>
+                <span v-else class="mono">{{ row.doc_no || '—' }}</span>
+              </template>
             </el-table-column>
             <el-table-column label="单据日期" width="102">
               <template #default="{ row }"><span class="num muted">{{ row.doc_date || '—' }}</span></template>
@@ -95,6 +105,8 @@
                     size="small"
                     effect="plain"
                     :type="d.doc_type === 'BF' ? 'danger' : 'success'"
+                    :style="hasPerm('erp:view') ? 'cursor: pointer' : ''"
+                    @click="hasPerm('erp:view') && router.push({ path: '/erp', query: { q: d.doc_no } })"
                   >{{ d.doc_no }} ({{ d.qty }})</el-tag>
                 </div>
                 <span v-else class="muted">—</span>
@@ -112,7 +124,19 @@
         </div>
         <div class="table-card" v-loading="loading">
           <el-table :data="chk?.rows || []" size="small" empty-text="暂无总量核对数据">
-            <el-table-column label="单号" width="190"><template #default="{ row }"><span class="mono">{{ row.doc_no }}</span></template></el-table-column>
+            <el-table-column label="单号" width="190">
+              <template #default="{ row }">
+                <el-button
+                  v-if="row.doc_no && hasPerm('erp:view') && row.state !== 'NO_DOC'"
+                  size="small"
+                  link
+                  type="primary"
+                  class="mono"
+                  @click="router.push({ path: '/erp', query: { q: row.doc_no } })"
+                >{{ row.doc_no }}</el-button>
+                <span v-else class="mono">{{ row.doc_no }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="物料编码"><template #default="{ row }"><span class="mono">{{ row.material_code }}</span></template></el-table-column>
             <el-table-column label="旧表合计" width="110" align="right"><template #default="{ row }"><span class="num">{{ row.history_qty }}</span></template></el-table-column>
             <el-table-column label="ERP 数量" width="110" align="right"><template #default="{ row }"><span class="num">{{ row.erp_qty ?? '—' }}</span></template></el-table-column>
@@ -162,11 +186,14 @@
 
 <script setup>
 import { ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { hasPerm } from '../store'
 import { dictName, dictOptions } from '../utils'
 import { useRefresh } from '../useRefresh'
+
+const router = useRouter()
 
 const SRC = { SHEET: '原表', ERP: '按出库单回填', VIRTUAL: '未立项' }
 const tab = ref('rows')

@@ -193,6 +193,76 @@
           <el-empty v-if="!lineReqs.length" description="暂无续期 / 改归还日申请" :image-size="60" />
         </div>
       </el-tab-pane>
+
+      <el-tab-pane name="history">
+        <template #label>
+          <span class="tab-lbl">我已审核 <span class="tab-cnt">{{ reviewedReqs.length }}</span></span>
+        </template>
+
+        <div v-if="!mobile" class="table-card" v-loading="loading">
+          <el-table :data="reviewedReqs" row-key="id" empty-text="暂无我已审核的申请记录" style="cursor: pointer" @row-click="onReqRowClick">
+            <el-table-column label="申请号" width="165">
+              <template #default="{ row }"><span class="mono cell-main">{{ row.no }}</span></template>
+            </el-table-column>
+            <el-table-column label="审批结果" width="95">
+              <template #default="{ row }">
+                <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">
+                  {{ REQ_STATUS[row.status]?.[0] || row.status }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="user" label="申请人" width="88" />
+            <el-table-column label="项目" width="145" show-overflow-tooltip>
+              <template #default="{ row }">
+                <div class="cell-stack">
+                  <span class="mono cell-main">{{ row.project }}</span>
+                  <span v-if="row.project_name" class="cell-sub">{{ row.project_name }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="物料汇总" min-width="175">
+              <template #default="{ row }">
+                <div class="mat-summary">
+                  <span class="count-pill">{{ row.items.length }} 项</span>
+                  <span v-if="row.items.length" class="mat-first">
+                    {{ row.items[0].material }} × {{ row.items[0].qty }}{{ row.items[0].unit }}
+                  </span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="审批说明" min-width="140" show-overflow-tooltip>
+              <template #default="{ row }"><span class="muted">{{ row.decision_note || '—' }}</span></template>
+            </el-table-column>
+            <el-table-column label="审批时间" width="150">
+              <template #default="{ row }"><span class="muted num">{{ row.decided_at || '—' }}</span></template>
+            </el-table-column>
+            <el-table-column label="操作" width="80" fixed="right" align="center">
+              <template #default="{ row }">
+                <el-button size="small" link type="primary" @click.stop="$router.push(`${p}/req/${row.id}`)">详情</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <div v-else v-loading="loading">
+          <div v-for="r in reviewedReqs" :key="r.id" class="m-card" @click="$router.push(`${p}/req/${r.id}`)">
+            <div class="m-card-head">
+              <span class="mono" style="font-weight: 700">{{ r.no }}</span>
+              <el-tag :type="REQ_STATUS[r.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[r.status]?.[0] || r.status }}</el-tag>
+            </div>
+            <div class="m-kv-grid">
+              <div class="m-kv"><span class="k">申请人</span><span class="v">{{ r.user }}</span></div>
+              <div class="m-kv"><span class="k">项目</span><span class="v mono">{{ r.project }}</span></div>
+              <div class="m-kv full"><span class="k">物料（{{ r.items.length }} 项）</span><span class="v">{{ r.items.map(i => `${i.material} × ${i.qty}${i.unit}`).join('；') }}</span></div>
+            </div>
+            <div class="m-card-foot">
+              <span class="muted num">{{ r.decided_at || r.created_at }}</span>
+              <el-button size="small" link type="primary">详情 ›</el-button>
+            </div>
+          </div>
+          <el-empty v-if="!reviewedReqs.length" description="暂无已审核记录" :image-size="60" />
+        </div>
+      </el-tab-pane>
     </el-tabs>
   </div>
 </template>
@@ -202,7 +272,7 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { dictName } from '../utils'
+import { REQ_STATUS, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
 
 const route = useRoute()
@@ -214,18 +284,21 @@ const tab = ref('reqs')
 const loading = ref(false)
 const reqs = ref([])
 const lineReqs = ref([])
+const reviewedReqs = ref([])
 const busyReqId = ref(null)
 const busyLineId = ref(null)
 
 async function load() {
   loading.value = true
   try {
-    const [rList, lList] = await Promise.all([
+    const [rList, lList, hList] = await Promise.all([
       api.get('/api/requisitions?scope=approve'),
-      api.get('/api/line-requests')
+      api.get('/api/line-requests'),
+      api.get('/api/requisitions?scope=approved_by_me')
     ])
     reqs.value = rList
     lineReqs.value = lList
+    reviewedReqs.value = hList
     if (!rList.length && lList.length && tab.value === 'reqs') tab.value = 'lineReqs'
   } finally { loading.value = false }
 }

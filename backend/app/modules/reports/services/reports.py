@@ -423,8 +423,11 @@ async def weekly_hanging(db: AsyncSession, user: User) -> dict:
             b.update({"event_id": e.id, "sent_at": e.created_at.isoformat(sep=" "), "qty": qs(e.qty)})
             out["lab_pending"].append(b)
     for t in (await db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.escalated >= 2))).all():
-        out["level3"].append({"id": t.id, "title": t.title, "owner": users[t.user_id].name,
-                              "created_at": t.created_at.isoformat(sep=" ")})
+        out["level3"].append({
+            "id": t.id, "title": t.title, "owner": users[t.user_id].name,
+            "kind": t.kind, "ref_type": t.ref_type, "ref_id": t.ref_id,
+            "created_at": t.created_at.isoformat(sep=" "),
+        })
     return out
 
 
@@ -482,12 +485,24 @@ async def monthly_lists(db: AsyncSession, period: str) -> dict:
     start = datetime(y, m, 1)
     end = datetime(y + (m == 12), m % 12 + 1, 1)
     users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
-    r06 = [{"no": r.no, "user": users[r.user_id], "remark": r.remark, "created_at": r.created_at.isoformat(sep=" ")}
-           for r in (await db.scalars(select(Requisition).where(Requisition.reason_code == "R06",
-                                                                Requisition.created_at >= start, Requisition.created_at < end))).all()]
-    self_issue = [{"code": l.code, "user": users[l.user_id], "created_at": l.created_at.isoformat(sep=" ")}
-                  for l in (await db.scalars(select(LedgerLine).where(LedgerLine.self_issue.is_(True),
-                                                                      LedgerLine.created_at >= start, LedgerLine.created_at < end))).all()]
+    projects = {p.id: p.code for p in (await db.scalars(select(Project))).all()}
+    mats = {m_obj.id: m_obj.name for m_obj in (await db.scalars(select(Material))).all()}
+    r06 = [
+        {
+            "id": r.id, "no": r.no, "project": projects.get(r.project_id),
+            "user": users[r.user_id], "remark": r.remark, "created_at": r.created_at.isoformat(sep=" "),
+        }
+        for r in (await db.scalars(select(Requisition).where(Requisition.reason_code == "R06",
+                                                             Requisition.created_at >= start, Requisition.created_at < end))).all()
+    ]
+    self_issue = [
+        {
+            "id": l.id, "code": l.code, "material": mats.get(l.material_id),
+            "user": users[l.user_id], "created_at": l.created_at.isoformat(sep=" "),
+        }
+        for l in (await db.scalars(select(LedgerLine).where(LedgerLine.self_issue.is_(True),
+                                                            LedgerLine.created_at >= start, LedgerLine.created_at < end))).all()
+    ]
     return {"period": period, "r06": r06, "self_issue": self_issue}
 
 
@@ -503,12 +518,19 @@ async def quarterly_lists(db: AsyncSession, user: User) -> dict:
         by_proj[l.project_id].append(l)
     rnd = random.Random(q)
     projects = {p.id: p for p in (await db.scalars(select(Project))).all()}
+    mats = {m_obj.id: m_obj for m_obj in (await db.scalars(select(Material))).all()}
+    users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
     sample = []
     for pid, ls in sorted(by_proj.items()):
         k = max(1, round(len(ls) * 0.2))
         for l in rnd.sample(sorted(ls, key=lambda x: x.id), k):
-            sample.append({"project": projects[pid].code, "code": l.code, "balance": str(calcs[l.id].balance),
-                           "location_id": l.location_id})
+            m_obj = mats.get(l.material_id)
+            sample.append({
+                "id": l.id, "project": projects[pid].code, "code": l.code,
+                "material": m_obj.name if m_obj else None, "unit": m_obj.unit if m_obj else "",
+                "holder": users.get(l.holder_id), "balance": str(calcs[l.id].balance),
+                "location_id": l.location_id,
+            })
     qs = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
     usage: dict[str, int] = defaultdict(int)
     reversed_ids = await _reversed_ids(db)

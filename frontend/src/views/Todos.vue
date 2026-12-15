@@ -41,11 +41,35 @@
       </button>
     </div>
 
-    <div v-if="transferId" class="card">
-      <h3>确认接收转交</h3>
-      <div class="muted" style="margin-bottom: 10px">确认后您成为持有人，超期责任随之转移。</div>
-      <el-button type="primary" @click="decideTransfer(true)">确认接收</el-button>
-      <el-button @click="decideTransfer(false)">拒绝</el-button>
+    <div v-if="transferId" class="card transfer-card" v-loading="transferLoading">
+      <div class="section-head">
+        <h3>确认接收转交</h3>
+        <el-tag v-if="transferInfo" size="small" :type="transferInfo.status === 'PENDING' ? 'warning' : 'info'">
+          {{ transferInfo.status === 'PENDING' ? '待您确认' : transferInfo.status === 'EFFECTIVE' ? '已接收' : '已结束' }}
+        </el-tag>
+      </div>
+      <template v-if="transferInfo">
+        <div class="tf-grid">
+          <div class="tf-kv"><span class="k">物料</span><span class="v"><b>{{ transferInfo.material }}</b> <span class="mono muted">{{ transferInfo.material_code }}</span></span></div>
+          <div class="tf-kv"><span class="k">物料码</span><span class="v"><router-link :to="`${mobile ? '/m' : ''}/line/${transferInfo.line_id}`" class="mono">{{ transferInfo.code }}</router-link></span></div>
+          <div class="tf-kv"><span class="k">当前结存</span><span class="v"><b class="num" style="color: var(--brand)">{{ transferInfo.balance }} {{ transferInfo.unit }}</b></span></div>
+          <div class="tf-kv"><span class="k">归属项目</span><span class="v mono">{{ transferInfo.project || '—' }}</span></div>
+          <div class="tf-kv"><span class="k">转出人</span><span class="v">{{ transferInfo.from_user || '—' }}</span></div>
+          <div class="tf-kv"><span class="k">发起时间</span><span class="v muted num">{{ transferInfo.created_at }}</span></div>
+          <div v-if="transferInfo.reason" class="tf-kv full"><span class="k">转交原因</span><span class="v">{{ transferInfo.reason }}</span></div>
+        </div>
+        <div class="muted" style="margin-bottom: 10px">确认接收后您成为当前持有人，后续结存与超期责任随之转移。</div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap">
+          <el-button v-if="transferInfo.can_decide" type="primary" :loading="transferBusy" @click="decideTransfer(true)">确认接收</el-button>
+          <el-button v-if="transferInfo.can_decide" :loading="transferBusy" @click="decideTransfer(false)">拒绝转交</el-button>
+          <el-button link type="primary" @click="router.push(`${mobile ? '/m' : ''}/line/${transferInfo.line_id}`)">查看物料详情 ›</el-button>
+        </div>
+      </template>
+      <template v-else-if="!transferLoading">
+        <div class="muted" style="margin-bottom: 10px">确认后您成为持有人，超期责任随之转移。</div>
+        <el-button type="primary" :loading="transferBusy" @click="decideTransfer(true)">确认接收</el-button>
+        <el-button :loading="transferBusy" @click="decideTransfer(false)">拒绝</el-button>
+      </template>
     </div>
 
     <!-- PC 表格视图 -->
@@ -134,7 +158,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -164,6 +188,22 @@ const kinds = computed(() => {
 })
 const rows = computed(() => kind.value ? all.value.filter(t => t.kind === kind.value) : all.value)
 const transferId = computed(() => route.query.transfer)
+const transferInfo = ref(null)
+const transferLoading = ref(false)
+const transferBusy = ref(false)
+
+async function loadTransfer() {
+  if (!transferId.value) { transferInfo.value = null; return }
+  transferLoading.value = true
+  try {
+    transferInfo.value = await api.get(`/api/transfers/${transferId.value}`, { silent: true })
+  } catch {
+    transferInfo.value = null
+  } finally {
+    transferLoading.value = false
+  }
+}
+watch(transferId, loadTransfer, { immediate: true })
 
 function onScopeChange() {
   if (scope.value !== 'all') filterUserId.value = null
@@ -209,9 +249,12 @@ function go(t) {
   if (link) router.push(link)
 }
 async function decideTransfer(accept) {
-  const line = await api.post(`/api/transfers/${transferId.value}/decide?accept=${accept}`)
-  ElMessage.success(accept ? '已接收' : '已拒绝')
-  router.replace(`${mobile.value ? '/m' : ''}/line/${line.id}`)
+  transferBusy.value = true
+  try {
+    const line = await api.post(`/api/transfers/${transferId.value}/decide?accept=${accept}`)
+    ElMessage.success(accept ? '已接收' : '已拒绝')
+    router.replace(`${mobile.value ? '/m' : ''}/line/${line.id}`)
+  } finally { transferBusy.value = false }
 }
 onMounted(async () => { if (inWx) wxTodoReady.value = await isWeComEnabled(api) })
 useRefresh(load)
@@ -227,4 +270,13 @@ useRefresh(load)
 .kchip:hover { border-color: #a9c8ec; }
 .kchip.on { background: var(--brand); border-color: var(--brand); color: #fff; }
 .kchip.on b { color: #fff; }
+.transfer-card { border-color: #b7d2fa; background: #f8fbff; }
+.tf-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px 14px;
+  padding: 10px 12px; border-radius: 8px; background: #fff; border: 1px solid var(--line); margin-bottom: 10px;
+}
+.tf-kv { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tf-kv.full { grid-column: 1 / -1; }
+.tf-kv .k { font-size: 11.5px; color: var(--ink2); }
+.tf-kv .v { font-size: 13px; color: var(--ink); word-break: break-word; }
 </style>

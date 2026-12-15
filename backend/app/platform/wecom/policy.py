@@ -106,7 +106,7 @@ OPS_ALERT_LABELS: dict[str, str] = {x["code"]: x["name"] for x in OPS_ALERT_META
 
 ERP_LINK_PRESETS = [
     {"value": "/erp", "label": "金蝶单据页（/erp）"},
-    {"value": "/issue", "label": "出库配单页（/issue）"},
+    {"value": "/warehouse", "label": "出入库作业页（/warehouse）"},
     {"value": "/recon", "label": "对账关账页（/recon）"},
     {"value": "/m/todos", "label": "手机端我的待办（/m/todos）"},
 ]

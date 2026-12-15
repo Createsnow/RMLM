@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
 from ...core import clock
-from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, ReconDiff, User
+from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, ReconDiff, User
 from ...platform import wecom
 from ...platform.common import period_of
 from ...platform.policies import require_perm
@@ -115,8 +115,15 @@ async def periods(user: User = Depends(current_user), db: AsyncSession = Depends
             posted_by_period[dp] = posted_by_period.get(dp, 0) + 1
         else:
             unposted_by_period[dp] = unposted_by_period.get(dp, 0) + 1
+    pending_rev_by_period: dict[str, int] = {}
+    for rv in (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all():
+        target_ev = await db.get(Event, rv.reverses_id)
+        if target_ev and target_ev.created_at:
+            rp = period_of(target_ev.created_at)
+            pending_rev_by_period[rp] = pending_rev_by_period.get(rp, 0) + 1
     cur = clock.today()
-    months = set(diff_periods) | set(rows) | set(unposted_by_period) | set(posted_by_period)
+    cur_period = period_of(cur)
+    months = set(diff_periods) | set(rows) | set(unposted_by_period) | set(posted_by_period) | set(pending_rev_by_period)
     for i in range(1, 4):
         y, m = cur.year, cur.month - i
         while m <= 0:
@@ -126,11 +133,15 @@ async def periods(user: User = Depends(current_user), db: AsyncSession = Depends
     for p in sorted(months, reverse=True):
         open_cnt = len((await db.scalars(select(ReconDiff).where(ReconDiff.period == p, ReconDiff.diff != 0))).all())
         pc = rows.get(p)
+        rev_cnt = pending_rev_by_period.get(p, 0)
+        unpost_cnt = unposted_by_period.get(p, 0)
         out.append({
             "period": p, "closed": bool(pc and pc.get("closed")),
             "closed_at": pc.get("closed_at") if pc else None, "open_diffs": open_cnt,
-            "unposted_docs": unposted_by_period.get(p, 0),
+            "pending_reversals": rev_cnt,
+            "unposted_docs": unpost_cnt,
             "posted_docs": posted_by_period.get(p, 0),
+            "is_current_or_future": p >= cur_period,
         })
     return out
 

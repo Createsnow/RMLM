@@ -59,6 +59,44 @@
       </div>
     </header>
 
+    <!-- 外部受让待认领（仅存在待指派记录且具备指派权限时展示；归属领用流转异常） -->
+    <section v-if="extTransfers.length" class="ext-card">
+      <div class="ext-head" @click="extExpanded = !extExpanded">
+        <span class="ext-dot" />
+        <b class="ext-title">外部受让待认领</b>
+        <span class="ext-pill">{{ extTransfers.length }}</span>
+        <span class="muted">持有人转交给了通讯录外人员，请指派系统账号承接确认</span>
+        <span class="grow" />
+        <el-button link size="small" type="primary">{{ extExpanded ? '收起' : '展开处理' }}</el-button>
+      </div>
+      <el-table v-show="extExpanded" :data="extTransfers" size="small" style="margin-top: 10px">
+        <el-table-column label="物料码" width="135">
+          <template #default="{ row }">
+            <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
+          </template>
+        </el-table-column>
+        <el-table-column label="物料名称" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.line.material }}</template>
+        </el-table-column>
+        <el-table-column label="结存" width="95" align="right">
+          <template #default="{ row }"><span class="num">{{ row.line.balance }} {{ row.line.unit }}</span></template>
+        </el-table-column>
+        <el-table-column label="持有人" width="84">
+          <template #default="{ row }">{{ row.line.holder }}</template>
+        </el-table-column>
+        <el-table-column prop="external" label="外部受让人" width="120" />
+        <el-table-column prop="reason" label="原因" min-width="120" show-overflow-tooltip />
+        <el-table-column label="指派账号" width="265">
+          <template #default="{ row }">
+            <div style="display: flex; gap: 6px">
+              <RemoteSelect v-model="extAssign[row.event_id]" kind="user" :exclude="[row.line.holder_id]" />
+              <el-button size="small" type="primary" :disabled="!extAssign[row.event_id]" @click="doAssignExternal(row)">指派</el-button>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </section>
+
     <!-- 2. 交互式全生命周期流程条（一眼看清物料走到哪一步、每阶段有多少条、该谁做什么） -->
     <section class="pipeline-card">
       <div class="pipeline-track">
@@ -150,8 +188,8 @@
           size="small"
           type="warning"
           plain
-          @click="$router.push('/dispose')"
-        >前往退废核销 ›</el-button>
+          @click="$router.push('/warehouse?tab=return')"
+        >前往出入库作业核销 ›</el-button>
       </div>
     </section>
 
@@ -422,7 +460,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -444,12 +482,16 @@ import {
 import BalanceBar from '../components/BalanceBar.vue'
 import LineOps from '../components/LineOps.vue'
 import LineQuickDrawer from '../components/ledger/LineQuickDrawer.vue'
+import RemoteSelect from '../components/RemoteSelect.vue'
 
 const route = useRoute()
 const router = useRouter()
 
 const loading = ref(false)
 const rawRows = ref([])
+const extTransfers = ref([])
+const extAssign = reactive({})
+const extExpanded = ref(route.query.ext === '1')
 
 const scope = ref(route.query.scope === 'mine' ? 'mine' : 'visible')
 const stage = ref('active') // todo | S0 | in_use | S5 | S6 | S7 | active | all
@@ -472,6 +514,12 @@ const canDispose = computed(() => hasPerm('disposal:allocate') || hasPerm('dispo
 function applyRouteQuery(query) {
   if (query.scope === 'mine' || query.scope === 'visible') {
     scope.value = query.scope
+  }
+  if (typeof query.project === 'string') {
+    projectFilter.value = query.project
+  }
+  if (typeof query.holder === 'string') {
+    holderFilter.value = query.holder
   }
   const st = typeof query.status === 'string' ? query.status : undefined
   if (st === undefined) {
@@ -496,13 +544,13 @@ function applyRouteQuery(query) {
 // 首次初始化解析路由参数
 applyRouteQuery(route.query)
 
-// 缓存页签下从首页 KPI 卡片带参数跳转时同步切换阶段/范围
+// 缓存页签下从首页/报表/团队带参数跳转时同步切换阶段/范围/筛选
 watch(
-  () => [route.path, route.query.scope, route.query.status],
-  ([path, newScope, newStatus], oldVal) => {
+  () => [route.path, route.query.scope, route.query.status, route.query.project, route.query.holder],
+  ([path, newScope, newStatus, newProj, newHolder], oldVal) => {
     if (path !== '/ledger') return
     const prevScope = oldVal?.[1]
-    if (newScope !== undefined || newStatus !== undefined) {
+    if (newScope !== undefined || newStatus !== undefined || newProj !== undefined || newHolder !== undefined) {
       const beforeScope = scope.value
       applyRouteQuery(route.query)
       if (scope.value !== beforeScope && scope.value !== prevScope) {
@@ -679,13 +727,29 @@ function resetLocalFilters() {
   subStatus.value = ''
 }
 
+watch(
+  () => route.query.ext,
+  v => { if (v === '1') extExpanded.value = true }
+)
+
 async function load() {
   loading.value = true
   try {
-    rawRows.value = await api.get(`/api/lines?scope=${scope.value}`)
+    const extPromise = hasPerm('transfer:assign') ? api.get('/api/transfers/external').catch(() => []) : Promise.resolve([])
+    const [lines, extRows] = await Promise.all([api.get(`/api/lines?scope=${scope.value}`), extPromise])
+    rawRows.value = lines || []
+    extTransfers.value = extRows || []
+    if (route.query.ext === '1' && extTransfers.value.length) extExpanded.value = true
   } finally {
     loading.value = false
   }
+}
+
+async function doAssignExternal(row) {
+  await api.post(`/api/transfers/${row.event_id}/assign?to_user_id=${extAssign[row.event_id]}`)
+  ElMessage.success('已指派，等待受让人确认')
+  delete extAssign[row.event_id]
+  await load()
 }
 
 function openDrawer(row) {
@@ -709,7 +773,7 @@ async function runRowAction(row, key, act) {
     return router.push(`/labels?ids=${row.id}`)
   }
   if (key === 'go_dispose') {
-    return router.push(act?.route || '/dispose')
+    return router.push(act?.route || '/warehouse?tab=return')
   }
   if (key === 'accept_transfer' && row.pending_transfer) {
     try {
@@ -767,6 +831,35 @@ useRefresh(load)
 
 <style scoped>
 .ledger-page { display: flex; flex-direction: column; gap: 12px; }
+.ext-card {
+  background: #fffdf8;
+  border: 1px solid #f3d7a8;
+  border-radius: var(--radius);
+  padding: 10px 14px;
+}
+.ext-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+.ext-head .grow { flex: 1; }
+.ext-dot { width: 7px; height: 7px; border-radius: 50%; background: #d9822b; flex: none; }
+.ext-title { font-size: 13.5px; color: var(--ink); }
+.ext-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: #fef3c7;
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 700;
+}
 .ledger-page .page-head { margin-bottom: 0; }
 .ledger-page .filter-bar { margin-bottom: 0; }
 .ledger-page .table-card { margin-bottom: 0; }

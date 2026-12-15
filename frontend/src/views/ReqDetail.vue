@@ -35,7 +35,7 @@
           v-if="!mobile && hasPerm('issue:view') && r.status === 'APPROVED' && !r.issue_done"
           type="primary"
           size="small"
-          @click="router.push(`/issue?req=${r.id}`)"
+          @click="router.push(`/warehouse?tab=issue&req=${r.id}`)"
         >前往出库配单</el-button>
         <el-button v-if="r.can_claim_issue" type="primary" plain size="small" @click="doClaimIssue">接单开单</el-button>
         <el-button v-if="r.can_release_issue" type="warning" plain size="small" @click="doReleaseIssue">释放接单</el-button>

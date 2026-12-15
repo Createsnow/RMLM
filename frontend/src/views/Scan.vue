@@ -1,11 +1,50 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head"><h2>扫码</h2><span class="sub">扫物料码 / ERP 单据号 / 库位码 → 带出全部字段 → 选动作 → 拍照 → 提交</span></div>
+    <div v-if="!mobile" class="page-head">
+      <div class="head-title">
+        <div class="head-row">
+          <h2>扫码</h2>
+          <el-popover placement="bottom-start" :width="480" trigger="click">
+            <template #reference>
+              <button type="button" class="guide-trigger">
+                <el-icon :size="14"><QuestionFilled /></el-icon>
+                <span>支持扫哪些码？</span>
+              </button>
+            </template>
+            <div style="font-size: 12.5px; line-height: 1.65; color: var(--ink2)">
+              <div><b style="color: var(--ink)">① 物料码 / 仓储条码</b>：签收时扫实物条码自动绑定「单、行、物」；已签收物料扫码直达详情登记流向。</div>
+              <div><b style="color: var(--ink)">② 金蝶 ERP 单据号</b>：列出该单各领用行，支持逐行或<b>整单批量签收</b>（本人名下、金蝶已审核）。</div>
+              <div><b style="color: var(--ink)">③ 申请号 / 库位码</b>：申请号直达申请详情；库位码列出该库位全部在制物料。</div>
+            </div>
+          </el-popover>
+        </div>
+        <span class="sub">扫物料码 / ERP 单据号 / 库位码 / 仓储条码，或从下方直接点选待签收领料单</span>
+      </div>
+    </div>
     <div class="card">
-      <ScanInput placeholder="扫描或输入仓储码 / ERP 单据号 / 库位码" @scan="onScan" />
-      <div class="muted tips">
-        扫码为主：物料码由仓储系统赋码，签收时扫实物上的仓储条码，一次就把“单、行、物”绑住；一张单据行出了几个码就逐个扫，系统按码分成几条行。
-        也可以扫或输入 ERP 单据号，系统列出这张单上的各行，可逐行确认签收；一人领整单时可用<b>整单签收</b>一次确认多行（签收时仍要扫仓储条码，同一套校验）。签收必须本人操作；其他动作替他人登记会留痕并通知持有人。
+      <ScanInput placeholder="扫描或输入仓储码 / ERP 单据号 / 库位码 / 申请号" @scan="onScan" />
+    </div>
+
+    <!-- 快捷入口：我名下待签收的领料单（无需手输单号即可点选整单/逐行签收） -->
+    <div v-if="!res && pendingSignDocs.length" class="card">
+      <div class="section-head">
+        <h3>我当前待签收的领料单 <span class="count-pill warn">{{ pendingSignDocs.length }}</span></h3>
+        <span class="muted">点击单号直接展开逐行或整单签收</span>
+      </div>
+      <div class="sign-doc-list">
+        <div v-for="d in pendingSignDocs" :key="d.docNo" class="item" @click="onScan(d.docNo)">
+          <div class="grow-min">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <span class="mono" style="font-weight: 700; color: var(--ink)">{{ d.docNo }}</span>
+              <el-tag size="small" type="warning" effect="plain">待签 {{ d.lines.length }} 行</el-tag>
+              <el-tag v-if="!d.approved" size="small" type="info" effect="plain">金蝶未审</el-tag>
+            </div>
+            <div class="muted" style="margin-top: 3px">
+              {{ d.lines[0].material }} × {{ d.lines[0].qty }} {{ d.lines[0].unit }}<template v-if="d.lines.length > 1"> 等 {{ d.lines.length }} 项</template>
+            </div>
+          </div>
+          <el-button size="small" type="primary" plain @click.stop="onScan(d.docNo)">打开签收 ›</el-button>
+        </div>
       </div>
     </div>
 
@@ -106,6 +145,27 @@ const mobile = computed(() => route.path.startsWith('/m'))
 const p = computed(() => mobile.value ? '/m' : '')
 const res = ref(null)
 const history = ref([])
+const mineLines = ref([])
+
+const pendingSignDocs = computed(() => {
+  const byDoc = new Map()
+  for (const l of mineLines.value) {
+    if (l.signed || l.voided || !l.erp_doc_no) continue
+    if (!byDoc.has(l.erp_doc_no)) {
+      byDoc.set(l.erp_doc_no, { docNo: l.erp_doc_no, approved: l.erp_approved !== false, lines: [] })
+    }
+    const g = byDoc.get(l.erp_doc_no)
+    g.lines.push(l)
+    if (l.erp_approved === false) g.approved = false
+  }
+  return [...byDoc.values()]
+})
+
+async function loadPendingSign() {
+  try {
+    mineLines.value = await api.get('/api/lines?scope=mine', { silent: true })
+  } catch { mineLines.value = [] }
+}
 
 async function onScan(code) {
   history.value = [code, ...history.value.filter(h => h !== code)].slice(0, 5)
@@ -115,7 +175,10 @@ async function onScan(code) {
   res.value = r
 }
 // 顶栏「扫码查找」带过来的单据号 / 条码 / 库位码：打开页面时直接查
-onMounted(() => { if (route.query.code) onScan(String(route.query.code)) })
+onMounted(() => {
+  loadPendingSign()
+  if (route.query.code) onScan(String(route.query.code))
+})
 const signable = computed(() => (res.value?.rows || []).flatMap(r => r.lines.filter(l => l.can_sign)
   .map(l => ({ ...l, line_no: r.line_no, material_code: r.material_code, material: r.material }))))
 const batch = reactive({ visible: false, ids: [], codes: [], photos: [], note: '', saving: false })
@@ -142,6 +205,7 @@ async function submitBatch() {
       photos: batch.photos, note: batch.note })
     ElMessage.success(`已签收 ${r.signed} 条领用行`)
     batch.visible = false
+    loadPendingSign()
     onScan(res.value.code)
   } finally { batch.saving = false }
 }
@@ -161,4 +225,10 @@ function openSign(l, code = '') {
 .hist { margin-left: 8px; cursor: pointer; color: var(--brand); }
 .code-row { display: flex; gap: 12px; align-items: center; padding: 4px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
 .code-row .num { margin-left: auto; }
+.guide-trigger {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid #d5e4fa; background: var(--brand-soft); color: var(--brand); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.guide-trigger:hover { background: #e1eeff; }
+.sign-doc-list { display: flex; flex-direction: column; gap: 6px; }
 </style>

@@ -116,6 +116,11 @@
               </el-tag>
             </template>
           </el-table-column>
+          <el-table-column v-if="hasPerm('master:edit')" label="操作" width="90" fixed="right" align="center">
+            <template #default="{ row }">
+              <el-button size="small" link type="primary" @click.stop="edit(row)">编辑</el-button>
+            </template>
+          </el-table-column>
         </template>
 
         <template v-if="tab === 'location'">
@@ -131,6 +136,11 @@
               <el-tag :type="row.active === false ? 'info' : 'success'" size="small" effect="plain">
                 {{ row.active === false ? '已停用' : '启用' }}
               </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="hasPerm('wh:location')" label="操作" width="90" fixed="right" align="center">
+            <template #default="{ row }">
+              <el-button size="small" link type="primary" @click.stop="edit(row)">编辑</el-button>
             </template>
           </el-table-column>
         </template>

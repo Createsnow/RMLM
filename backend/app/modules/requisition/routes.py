@@ -77,6 +77,8 @@ async def list_reqs(
                 or_(Requisition.approver_id.in_(principals), Requisition.escalated_to_id == user.id),
                 Requisition.user_id != user.id,
             )
+    elif scope == "approved_by_me":
+        stmt = stmt.where(Requisition.decided_by == user.id)
     elif scope == "issue":
         require_perm(user, "issue:view")
         stmt = stmt.where(Requisition.status == "APPROVED")
@@ -121,6 +123,8 @@ async def list_reqs(
             active_stmt = active_stmt.where(Requisition.id.not_in(recent_ids))
         extra = list((await db.scalars(active_stmt.order_by(Requisition.id.desc()))).all())
         rows = sorted([*recent, *extra], key=lambda r: r.id, reverse=True)
+    elif scope == "approved_by_me":
+        rows = list((await db.scalars(stmt.order_by(Requisition.decided_at.desc(), Requisition.id.desc()).limit(200))).all())
     else:
         rows = list((await db.scalars(stmt.order_by(Requisition.id.desc()).limit(300))).all())
     return [await req_out(db, r, viewer=user) for r in rows]
