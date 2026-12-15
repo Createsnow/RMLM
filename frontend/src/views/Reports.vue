@@ -46,7 +46,7 @@
                   type="primary"
                   plain
                   @click="router.push('/warehouse?tab=return')"
-                >前往退废核销 ›</el-button>
+                >前往退库核销 ›</el-button>
                 <span class="muted">点击行可直达对应明细办理</span>
               </div>
             </div>
@@ -242,7 +242,7 @@
               <el-table-column label="物料名称" min-width="180" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.material || '—' }}</template>
               </el-table-column>
-              <el-table-column prop="user" label="领料专员" width="120" />
+              <el-table-column prop="user" label="领料对账员" width="120" />
               <el-table-column label="开单时间" width="165"><template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template></el-table-column>
             </el-table>
           </div>
@@ -505,8 +505,8 @@ const metricRows = computed(() => {
     row('项目关联率', true, '100%', g.project_link_rate, g.project_link_rate === 100, '领用行项目命中 ERP 项目档案的占比'),
     row('码绑定率', true, '≥ 95%', g.code_bind_rate, g.code_bind_rate >= 95, '已绑仓储条码的行 / 已签收行'),
     row('代录率（签收除外）', true, '< 10%', g.proxy_rate, g.proxy_rate < 10, '经手人 ≠ 持有人的事件占比'),
-    row('对账差异关闭率', false, '月末 100%', o.recon_close_rate, o.recon_close_rate === 100, '对账差异中已平的占比'),
-    row('报废单据覆盖率', false, '≥ 95%', o.scrap_doc_rate, o.scrap_doc_rate >= 95, '已挂 ERP 报废单的整件报废 / 已判废'),
+    row('单据对账关账率', false, '月末 100%', o.recon_close_rate, o.recon_close_rate === 100, '已对平或财务已关账的单据占比'),
+    row('报废退库单据覆盖率', false, '≥ 95%', o.scrap_doc_rate, o.scrap_doc_rate >= 95, '已挂金蝶退库单（其他入库单）的报废退库 / 已判废'),
     row('超期挂账清理率', false, '首季 ≥ 80%', o.overdue_clear_rate, o.overdue_clear_rate >= 80, '本季清理行数 / 季初挂账行数')
   ]
 })
@@ -518,7 +518,7 @@ const monthly = ref(null)
 const quarterly = ref(null)
 const d = new Date(); d.setMonth(d.getMonth() - 1)
 const period = ref(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`)
-const DICT_NAMES = { DEST: '去向', REASON: '领料原因', LOSS_REASON: '损耗原因', SCRAP_REASON: '报废原因', RECON_REASON: '差异原因码' }
+const DICT_NAMES = { DEST: '去向', REASON: '领料原因', LOSS_REASON: '损耗原因', SCRAP_REASON: '报废原因' }
 const par = ref(null)
 const weekDate = ref(null)
 

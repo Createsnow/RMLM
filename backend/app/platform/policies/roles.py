@@ -7,13 +7,11 @@ from ...core.errors import forbid
 from ...db.models import User
 from .permissions import ALL_PERMISSIONS, PERMISSIONS, ROLE_DESC, ROLE_PERMS, ROLES, role_perms, roles_with_perm
 
-# 可查看业务范围内全部台账的岗位（其中管理员、关账复核员等按原子权限点另行区分读写权限）
+# 可查看业务范围内全部台账的岗位（对账视图由 recon:view_all 另行区分全量与本人经手）
 ALL_SCOPE_ROLES = {
     "APPROVER",
     "KEEPER",
-    "RECON",
     "FINANCE",
-    "MANAGER",
     "ADMIN",
 }
 
@@ -107,13 +105,13 @@ def same_group(a: User, b: User) -> bool:
 def proxy_check(db: AsyncSession, op: User, holder: User) -> bool:
     """代登校验。返回 True 表示本次为代登（需留痕并通知持有人）。
 
-    代登范围：同组成员、持有人的直属上级、具备代录权限的岗位（领料专员）。
+    代登范围：同组成员、持有人的直属上级、具备代录权限的岗位（领料对账员）。
     """
     if op.id == holder.id:
         return False
     if holder.manager_id == op.id or same_group(op, holder) or has_perm(op, "proxy:operate"):
         return True
-    raise forbid("只能操作本人持有的物料；代录仅限同组成员、直属上级或领料专员")
+    raise forbid("只能操作本人持有的物料；代录仅限同组成员、直属上级或领料对账员")
 
 
 __all__ = [

@@ -17,7 +17,7 @@ export const PIPELINE_STAGES = [
     sub: '本人拍照签收',
     tone: 'warning',
     guideTitle: '① 实物交接签收阶段',
-    guide: '领料专员已在金蝶开单并绑定生成台账行。收到实物后由使用人本人点击「立即签收」拍照留证（接仓储须扫实物条码）；签收后自动进入「在制流转」。若绑错单据请联系领料专员撤销绑定。'
+    guide: '领料对账员已在金蝶开单并绑定生成台账行。收到实物后由使用人本人点击「立即签收」拍照留证（接仓储须扫实物条码）；签收后自动进入「在制流转」。若绑错单据请联系领料对账员撤销绑定。'
   },
   {
     key: 'in_use',
@@ -45,10 +45,10 @@ export const PIPELINE_STAGES = [
     step: 3,
     label: '待单据核销',
     short: '待单据',
-    sub: '等专员挂金蝶单',
+    sub: '等领料对账员核销退库单',
     tone: 'warning',
-    guideTitle: '③ 等待金蝶退废单核销阶段',
-    guide: '持有人已完成实物退库或整件报废（结存已归零，持有人无需再扣料）。当前由领料专员在「出入库作业」匹配金蝶退料单或报废单，核销满额后自动结案（超过 7 天或跨月未挂单将进对账差异）。'
+    guideTitle: '③ 等待金蝶退库单核销阶段',
+    guide: '持有人已完成实物退库或报废退库（结存已归零，持有人无需再扣料）。当前由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单），核销满额后自动结案。'
   },
   {
     key: 'S7',
@@ -58,7 +58,7 @@ export const PIPELINE_STAGES = [
     sub: '结存归零闭环',
     tone: 'success',
     guideTitle: '④ 已结案归档',
-    guide: '实物结存已归零且关联单据齐全，全生命周期已闭环。可点开任意行追溯事件流水与现场照片；若确属历史误登请联系对账专员发起冲销。'
+    guide: '实物结存已归零且关联单据齐全，全生命周期已闭环。可点开任意行追溯事件流水与现场照片；若确属历史误登请联系领料对账员或关账复核员发起冲销。'
   }
 ]
 
@@ -66,7 +66,7 @@ export const STAGE_GUIDE_MAP = {
   todo: {
     tone: 'primary',
     guideTitle: '待我立即处理的台账',
-    guide: '聚合当前需要您本人操作或确认的物料（待本人签收、待确认接收转交、超期未结案、7 日内到期、待回填实验结论、待核销退废单、待指派外部转交等），按紧急程度排序，办结后自动移出。'
+    guide: '聚合当前需要您本人操作或确认的物料（待本人签收、待确认接收转交、超期未结案、7 日内到期、待回填实验结论、待核销退库单、待指派外部转交等），按紧急程度排序，办结后自动移出。'
   },
   active: {
     tone: 'neutral',
@@ -95,9 +95,9 @@ export const SCENARIO_CHEATSHEET = [
   { when: '研发用掉了 / 送实验 / 送样', action: '使用 / 损耗', detail: '扣减结存并拍照：D01 填出货单、D02 须 30 天内回填实验结论、D03 选产线工位、D10 写收样方；损耗选 L1–L5。' },
   { when: '一盘 / 一件要拆成多份', action: '拆分换码', detail: '拆出 + 损耗 + 余量 = 当前结存；原码失效，子份与余量均换新码并打印新标签。' },
   { when: '暂时不用但后续还要用', action: 'WIP 暂存 / 外出', detail: '不扣结存仅记位置；暂存选固定库位（超 30 天进周报），委外 / 展会 / 出差用「外出」；超期行禁止暂存或外出。' },
-  { when: '实物交给同事继续使用', action: '转交他人', detail: '对方确认接收后持有人与超期责任同步转移；通讯录外人员由领料专员先指派账号。' },
-  { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料专员在「出入库作业 → 退库核销」匹配金蝶退料单结案。' },
-  { when: '用完残料 或 实物判废', action: '报废', detail: '残料按损耗 L2 直接清零结案；整件报废选报废箱号拍照入箱，待专员按周批次核销。' },
+  { when: '实物交给同事继续使用', action: '转交他人', detail: '对方确认接收后持有人与超期责任同步转移；通讯录外人员由领料对账员先指派账号。' },
+  { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单）结案。' },
+  { when: '用完残料 或 实物判废', action: '报废退库', detail: '残料按损耗 L2 直接清零结案；整件报废拍照后实物交仓，由领料对账员在「出入库作业 → 退库核销」统一匹配金蝶退库单（其他入库单）核销。' },
   { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '提交直属上级审核通过后延长归还日；长周期物料每季度初须做「季度在用确认」。' }
 ]
 
@@ -190,15 +190,15 @@ export function buildLifecycleSteps(line) {
     s3Desc = '该行已作废'
   }
 
-  // 4. 退废核销
+  // 4. 退库核销
   let s4Status = 'wait'
-  let s4Desc = pendingTxt ? `含待核销：${pendingTxt}` : '退库 / 整件报废时触发'
+  let s4Desc = pendingTxt ? `含待核销：${pendingTxt}` : '退库 / 报废退库时触发'
   if (st === 'S6') {
     s4Status = 'warning'
-    s4Desc = pendingTxt ? `待专员挂单（${pendingTxt}）` : '待专员匹配金蝶单'
+    s4Desc = pendingTxt ? `待领料对账员核销（${pendingTxt}）` : '待领料对账员匹配退库单'
   } else if (st === 'S7') {
     s4Status = 'done'
-    s4Desc = hasDispose ? '退废单已核销齐全' : '全耗用 / 残料，无需退废单'
+    s4Desc = hasDispose ? '退库单已核销齐全' : '全耗用 / 残料，无需退库单'
   }
 
   // 5. 已结案
@@ -216,7 +216,7 @@ export function buildLifecycleSteps(line) {
     { no: 1, title: '开单绑定', desc: s1Desc, status: s1Status },
     { no: 2, title: '本人签收', desc: s2Desc, status: s2Status },
     { no: 3, title: '在制流转', desc: s3Desc, status: s3Status },
-    { no: 4, title: '退废核销', desc: s4Desc, status: s4Status },
+    { no: 4, title: '退库核销', desc: s4Desc, status: s4Status },
     { no: 5, title: '已结案', desc: s5Desc, status: s5Status }
   ]
 }
@@ -368,7 +368,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       detailTitle: `该行已锁定（${line.lock_reason || '结存异常'}）`,
       detailGuide: a.unlock
         ? '请核查事件流水并通过冲销修正结存至正常范围后，点击「管理员解锁」恢复操作。'
-        : '系统检测到结存异常并自动锁定，暂不可继续操作；请联系对账专员或系统管理员（IT）核查修正。',
+        : '系统检测到结存异常并自动锁定，暂不可继续操作；请联系领料对账员或系统管理员（IT）核查修正。',
       primaryAction: a.unlock ? { key: 'unlock', label: '管理员解锁', type: 'danger' } : null
     }
   }
@@ -397,7 +397,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
         ownerLabel: '待金蝶审核',
         shortNext: '金蝶领料单未审核 / 已作废，暂不可签收',
         detailTitle: '等待金蝶领料单审核生效',
-        detailGuide: '关联的金蝶领料出库单尚未审核或已作废，系统限制暂不可签收；请在金蝶审核过账后再由使用人签收，若绑错单据可由领料专员撤销绑定。',
+        detailGuide: '关联的金蝶领料出库单尚未审核或已作废，系统限制暂不可签收；请在金蝶审核过账后再由使用人签收，若绑错单据可由领料对账员撤销绑定。',
         primaryAction: a.unbind ? { key: 'unbind', label: '撤销绑定', type: 'danger', plain: true } : null
       }
     }
@@ -425,7 +425,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       ownerLabel: `待 ${line.holder} 签收`,
       shortNext: `等待使用人 ${line.holder} 本人拍照签收`,
       detailTitle: `等待使用人「${line.holder}」本人签收`,
-      detailGuide: '签收必须由使用人本人完成，不支持普通同事或领料专员代签；如确属开单绑定错误，领料专员可执行「撤销绑定」退回待开单队列。',
+      detailGuide: '签收必须由使用人本人完成，不支持普通同事或领料对账员代签；如确属开单绑定错误，领料对账员可执行「撤销绑定」退回待开单队列。',
       primaryAction: a.sign
         ? { key: 'sign', label: '代签收', type: 'primary', plain: true }
         : (a.unbind ? { key: 'unbind', label: '撤销绑定', type: 'danger', plain: true } : null)
@@ -468,10 +468,10 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
         urgency: 'waiting',
         needsMyAction: false,
         priority: 64,
-        ownerLabel: '待领料专员',
-        shortNext: `外部转交（${pt.external}）等待专员指派账号`,
+        ownerLabel: '待领料对账员',
+        shortNext: `外部转交（${pt.external}）等待领料对账员指派账号`,
         detailTitle: `外部转交待认领（${pt.external}）`,
-        detailGuide: '在领料专员指派系统账号并经对方确认前，持有人仍保持不变；如不再转交可点「撤回转交」。',
+        detailGuide: '在领料对账员指派系统账号并经对方确认前，持有人仍保持不变；如不再转交可点「撤回转交」。',
         primaryAction: a.cancel_transfer ? { key: 'cancel_transfer', label: '撤回转交', type: 'default' } : null
       }
     }
@@ -521,7 +521,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
         ? `已超期 ${daysOver} 天 · 延期审核中`
         : `已超期 ${daysOver} 天 · 待持有人清零或改期`,
       detailTitle: `已超预计归还日 ${daysOver} 天（持有人：${line.holder}）`,
-      detailGuide: '该物料已超期且仍有结存，请提醒持有人及时登记消耗、退库 / 报废或提交延期申请；同组成员、直属上级或领料专员可代录（将留痕并通知持有人）。',
+      detailGuide: '该物料已超期且仍有结存，请提醒持有人及时登记消耗、退库 / 报废或提交延期申请；同组成员、直属上级或领料对账员可代录（将留痕并通知持有人）。',
       primaryAction: a.consume ? { key: 'consume', label: '代记使用', type: 'danger', plain: true } : null
     }
   }
@@ -530,18 +530,18 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   if (st === 'S6') {
     const what = pendingTxt || '退库 / 报废'
     if (canDispose) {
-      const route = +(line.return_pending || 0) > 0 ? '/warehouse?tab=return' : '/warehouse?tab=scrap'
+      const route = '/warehouse?tab=return'
       return {
         ...base,
         urgency: 'action',
         needsMyAction: true,
         priority: 80,
-        ownerLabel: '待专员核销',
+        ownerLabel: '待核销退库单',
         ownerIsMe: true,
-        shortNext: `待匹配金蝶单据（${what}）`,
-        detailTitle: `下一步：前往「出入库作业」匹配金蝶退废单`,
-        detailGuide: `持有人已完成实物登记且结存归零，当前待核销：${what}。请在金蝶开具退料入库单 / 报废出库单并审核后，于「出入库作业」分摊或核销批次，满额后自动结案。`,
-        primaryAction: { key: 'go_dispose', label: '去退废核销', type: 'warning', route }
+        shortNext: `待匹配金蝶退库单（${what}）`,
+        detailTitle: `下一步：前往「出入库作业 → 退库核销」匹配金蝶退库单`,
+        detailGuide: `持有人已完成实物退库或报废退库登记且结存归零，当前待核销：${what}。请在金蝶开具退库单（其他入库单）并审核后，于「出入库作业 → 退库核销」匹配核销，满额后自动结案。`,
+        primaryAction: { key: 'go_dispose', label: '去退库核销', type: 'warning', route }
       }
     }
     return {
@@ -549,10 +549,10 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       urgency: 'waiting',
       needsMyAction: false,
       priority: 40,
-      ownerLabel: '待领料专员',
-      shortNext: `结存已归零 · 等领料专员挂金蝶单（${what}）`,
-      detailTitle: '实物已处置清零，等待领料专员挂金蝶单结案',
-      detailGuide: `您已完成退库或整件报废登记（待核销：${what}），当前结存为 0，无需持有人再进行扣料操作。待领料专员匹配已审核的金蝶单据后，本行将自动变为「已结案」。`,
+      ownerLabel: '待领料对账员',
+      shortNext: `结存已归零 · 等领料对账员核销退库单（${what}）`,
+      detailTitle: '实物已处置清零，等待领料对账员核销退库单结案',
+      detailGuide: `您已完成良品退库或报废退库登记（待核销：${what}），当前结存为 0，无需持有人再进行扣料操作。待领料对账员匹配已审核的金蝶退库单（其他入库单）后，本行将自动变为「已结案」。`,
       primaryAction: null
     }
   }
@@ -582,7 +582,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       ownerLabel: '已闭环',
       shortNext: '结存已归零且单据齐全，流程闭环',
       detailTitle: '全生命周期已结案',
-      detailGuide: '该领用行结存已为 0 且关联金蝶单据已齐全，无需再操作。可查阅下方事件流水与现场照片，如确属录错请联系对账专员发起冲销。'
+      detailGuide: '该领用行结存已为 0 且关联金蝶单据已齐全，无需再操作。可查阅下方事件流水与现场照片，如确属录错请联系领料对账员或关账复核员发起冲销。'
     }
   }
 

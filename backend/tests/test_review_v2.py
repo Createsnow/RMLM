@@ -8,7 +8,7 @@ from app.core import clock
 from app import db as dbmod
 from app.db.models import LedgerLine
 
-from .helpers import erp_doc, issue, make_req, post_doc
+from .helpers import close_all_recon_docs, erp_doc, issue, make_req
 
 
 def _event(org, line_id, etype, who="a1"):
@@ -25,34 +25,27 @@ def _scrap(org, line_id, qty):
                     {"mode": "WHOLE", "qty": qty, "reason": "F01", "box": "BOX-1", "photos": [org.photo("a1")]}))
 
 
-def test_scrap_batch_with_reversed_event_can_still_bind(org, ref):
-    """批次里有一笔整件报废被冲销后，其余明细仍要能挂报废单核销；否则它们既不进新批次、也挂不了单，
-    行永远停在 S6，"中台已报废、ERP 无单"差异永远平不掉，月份关不了账。"""
+def test_scrap_return_with_reversed_event_can_still_allocate(org, ref):
+    """两笔报废退库中一笔被冲销后，其余报废退库仍可挂金蝶退库单（TL）核销，结存同步恢复。"""
     l1 = issue(org, ref, qty=10)
     _scrap(org, l1["id"], 2)
     _scrap(org, l1["id"], 3)
-    org.ok(org.post("keeper", "/api/scrap/batches/build"))
-    batch = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
-    assert len(batch["items"]) == 2
-    first = min(e["id"] for e in _event(org, l1["id"], "SCRAP"))
-    _reverse(org, first)
-    bf = erp_doc(org, "BF", [{"material_code": "M-CABLE", "qty": 3}])
-    res = org.ok(org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf['id']}"))
-    assert res["batch_rest"] == "0"
-    assert org.ok(org.get("keeper", "/api/scrap/batches"))[0]["status"] == "BOUND"
+    evs = sorted(e["id"] for e in _event(org, l1["id"], "SCRAP"))
+    _reverse(org, evs[0])
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 3, "src_bill_no": l1["_doc"]["no"]}])
+    org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": tl["id"], "event_ids": [evs[1]]}))
     out = org.ok(org.get("a1", f"/api/lines/{l1['id']}"))
     assert out["scrap_pending"] == "0" and out["balance"] == "7"
 
 
-def test_scrap_batch_all_reversed_is_rejected_clearly(org, ref):
+def test_scrap_return_reversed_event_cannot_be_allocated(org, ref):
     l1 = issue(org, ref, qty=10)
     _scrap(org, l1["id"], 2)
-    org.ok(org.post("keeper", "/api/scrap/batches/build"))
-    batch = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
-    _reverse(org, _event(org, l1["id"], "SCRAP")[0]["id"])
-    bf = erp_doc(org, "BF", [{"material_code": "M-CABLE", "qty": 2}])
-    r = org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf['id']}")
-    assert r.status_code == 400 and "已全部冲销" in r.json()["detail"]
+    ev_id = _event(org, l1["id"], "SCRAP")[0]["id"]
+    _reverse(org, ev_id)
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 2}])
+    r = org.post("keeper", "/api/returns/allocate", {"erp_doc_id": tl["id"], "event_ids": [ev_id]})
+    assert r.status_code == 400
 
 
 def test_pending_reversal_cannot_take_effect_after_period_closed(org, ref):
@@ -97,26 +90,25 @@ def test_receiver_can_reject_transfer_on_locked_line(org, ref):
     assert not any(t["kind"] == "TRANSFER_CONFIRM" for t in org.ok(org.get("a2", "/api/todos")))
 
 
-def test_cannot_toggle_posted_on_closed_period_doc(org, ref):
-    """关账后该月单据不能再变：手工改过账状态同样要拦住（否则已关账月份冒出新差异）。"""
+def test_cannot_reopen_doc_on_closed_period(org, ref):
+    """月末总关账后该月单据不能再撤销单据关账。"""
     l1 = issue(org, ref, qty=10)
     clock.set_now(datetime(2026, 12, 2, 9, 0))
-    post_doc(org, l1["_doc"]["id"])
+    close_all_recon_docs(org, period="2026-11")
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
-    r = org.post("keeper", f"/api/erp/docs/{l1['_doc']['id']}/posted?posted=false")
-    assert r.status_code == 400 and "已关账" in r.json()["detail"]
+    rec = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == l1["_doc"]["no"])
+    r = org.post("fin", f"/api/recon/docs/{rec['id']}/reopen")
+    assert r.status_code == 400 and "关账" in r.json()["detail"]
 
 
 def test_scrap_doc_rate_ignores_reversed_events(org, ref):
-    """报废单据覆盖率 = 整件报废已摊满报废单的占比；被冲销的报废不再需要报废单，不能算进分母。"""
+    """报废退库单据覆盖率 = 整件报废已摊满退库单（TL）的占比；被冲销的报废不再计入分母。"""
     l1 = issue(org, ref, qty=10)
     _scrap(org, l1["id"], 2)
     _scrap(org, l1["id"], 3)
     evs = sorted(e["id"] for e in _event(org, l1["id"], "SCRAP"))
-    bf = erp_doc(org, "BF", [{"material_code": "M-CABLE", "qty": 2}])
-    org.ok(org.post("keeper", "/api/scrap/batches/build"))
-    batch = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
-    org.ok(org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf['id']}"))
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 2, "src_bill_no": l1["_doc"]["no"]}])
+    org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": tl["id"], "event_ids": [evs[0]]}))
     _reverse(org, evs[1])
     obs = org.ok(org.get("vp", "/api/reports/dashboard"))["observe"]
     assert obs["scrap_doc_rate"] == 100.0

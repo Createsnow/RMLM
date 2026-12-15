@@ -12,6 +12,7 @@ from ....core.config import settings
 from ....db.models import (
     DictItem,
     DocAlloc,
+    DocRecon,
     ErpDoc,
     ErpLine,
     Event,
@@ -20,7 +21,6 @@ from ....db.models import (
     Material,
     MaterialCode,
     Project,
-    ReconDiff,
     Requisition,
     Todo,
     User,
@@ -289,13 +289,18 @@ async def dashboard(db: AsyncSession, user: User, period: str = "year") -> dict:
     today_events = await db.scalar(select(func.count()).select_from(Event).where(
         Event.line_id.in_(line_ids or [0]), Event.created_at >= start_of_day,
         Event.etype.notin_(("SPLIT_IN", "REVERSAL"))))
-    recon_open = await db.scalar(select(func.count()).select_from(ReconDiff).where(ReconDiff.state != "RESOLVED",
-                                                                                   ReconDiff.diff != 0))
+    recon_open = await db.scalar(
+        select(func.count()).select_from(DocRecon).where(DocRecon.state != "CLOSED", DocRecon.issue_count > 0)
+    ) or 0
+    recon_pending_close = await db.scalar(
+        select(func.count()).select_from(DocRecon).where(DocRecon.state == "CONFIRMED")
+    ) or 0
     return {
         "today": today.isoformat(),
         "counts": {"lines": len(lines), "active": active, "overdue": overdue,
                    "doc_pending": status_cnt.get("S6", 0), "to_sign": status_cnt.get("S0", 0),
-                   "scrap_pending": scrap_wait, "recon_open": recon_open, "today_events": today_events,
+                   "scrap_pending": scrap_wait, "recon_open": recon_open,
+                   "recon_pending_close": recon_pending_close, "today_events": today_events,
                    "projects": len(by_project), "balance_amount": str(amount.quantize(Decimal("0.01")))},
         "status": dict(status_cnt),
         "gate": gate,
@@ -359,8 +364,8 @@ async def recent_events(db: AsyncSession, lines: list[LedgerLine], users: dict, 
 
 async def observe(db: AsyncSession, lines: list[LedgerLine], calcs) -> dict:
     today = clock.today()
-    diffs = list((await db.scalars(select(ReconDiff))).all())
-    # 被冲销的整件报废不再需要报废单，不算进覆盖率分母
+    recons = list((await db.scalars(select(DocRecon))).all())
+    # 被冲销的报废退库不再需要退库单，不算进覆盖率分母
     reversed_ids = await _reversed_ids(db)
     scrap_events = [e for e in (await db.scalars(select(Event).where(Event.etype == "SCRAP", Event.status == "EFFECTIVE",
                                                                      Event.scrap_mode == "WHOLE"))).all()
@@ -377,7 +382,7 @@ async def observe(db: AsyncSession, lines: list[LedgerLine], calcs) -> dict:
     issued = sum(D(l.qty) for l in lines if l.level == 1)
     loss = sum(calcs[l.id].loss for l in lines)
     return {
-        "recon_close_rate": _pct(sum(1 for d in diffs if d.diff == 0), len(diffs)),
+        "recon_close_rate": _pct(sum(1 for r in recons if r.state == "CLOSED" or r.issue_count == 0), len(recons)),
         "scrap_doc_rate": _pct(covered, len(scrap_events)),
         "overdue_clear_rate": _pct(cleared, len(snap)),
         "approve_24h_rate": _pct(in24, len(reqs)),
@@ -542,13 +547,11 @@ async def quarterly_lists(db: AsyncSession, user: User) -> dict:
                 usage[code] += 1
     for r in (await db.scalars(select(Requisition).where(Requisition.created_at >= qs))).all():
         usage[r.reason_code] += 1
-    for d in (await db.scalars(select(ReconDiff).where(ReconDiff.resolved_at >= qs, ReconDiff.reason_code.is_not(None)))).all():
-        usage[d.reason_code] += 1
     return {"quarter": q, "stocktake_sample": sample, "dict_usage": dict(usage),
             "dict_review": await dict_review(db, usage)}
 
 
-REVIEW_DICTS = ("DEST", "REASON", "LOSS_REASON", "SCRAP_REASON", "RECON_REASON")
+REVIEW_DICTS = ("DEST", "REASON", "LOSS_REASON", "SCRAP_REASON")
 
 
 async def dict_review(db: AsyncSession, usage: dict[str, int]) -> list[dict]:

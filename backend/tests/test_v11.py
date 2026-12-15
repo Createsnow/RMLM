@@ -219,7 +219,7 @@ def test_dashboard_recon_summary_and_dict_review(org, ref):
     erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}])  # 有单无明细
     org.ok(org.post("keeper", "/api/recon/run"))
     s = org.ok(org.get("keeper", "/api/recon/summary"))
-    assert s["docs"] == 3 and s["diff_docs"] == 1 and s["balanced"] == 2 and s["diff_rate"] == 33.3
+    assert s["docs"] == 3 and s["issue_docs"] == 2 and s["in_use_docs"] == 1 and s["diff_rate"] == 66.7
     assert org.ok(org.get("head", "/api/reports/dashboard"))["counts"]["recon_open"] >= 1
 
     q = org.ok(org.get("head", "/api/reports/quarterly"))

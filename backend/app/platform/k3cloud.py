@@ -224,9 +224,8 @@ def material_row(r: dict) -> dict:
 
 # ------------------------------------------------------------------ 单据
 # 研发领料 = 其他出库单 STK_MisDelivery 中单据类型为"研发测试其他出库单""客供领料其他出库单"（K3_LL_BILL_TYPES）的单据，定时批量拉；
-# 退料 / 报废 = 其他入库单 STK_MISCELLANEOUS，定时增量拉取：K3_TL_BILL_TYPES 为空时不筛选单据类型，命中 K3_BF_BILL_TYPES
-# （默认「报废品其他入库单」）归类为 BF，其余归类为 TL；同时也保留按单号即时取单（fetch_doc）。
-# A 转 B 单、调整单一期不接，继续手工录入 / Excel 导入。
+# 退库（含良品退库与报废退库）= 其他入库单 STK_MISCELLANEOUS，定时增量拉取，全部统一映射为退库单（TL）；
+# 同时也保留按单号即时取单（fetch_doc）。A 转 B 单一期不接，继续手工录入 / Excel 导入。
 MIS_OUT = "STK_MisDelivery"  # 其他出库单，单号 QTCK 开头
 MIS_IN = "STK_MISCELLANEOUS"  # 其他入库单，单号 QTRK 开头
 DOC_FIELDS = {
@@ -296,14 +295,9 @@ def _num(v):
         return 0.0
 
 
-def _misc_in_doc_type(r: dict, bf_bill_types: list[str]) -> str:
-    """其他入库单归类：命中 K3_BF_BILL_TYPES（名称或编码）归为报废单 BF，其余归为退料单 TL。"""
-    bf_set = set(bf_bill_types)
-    if not bf_set:
-        return "TL"
-    name = _text(r.get("FBillTypeID.FName"))
-    number = _text(r.get("FBillTypeID.FNumber"))
-    return "BF" if (name in bf_set or number in bf_set) else "TL"
+def _misc_in_doc_type(_r: dict) -> str:
+    """其他入库单统一归类为退库单 TL（退库与报废在金蝶均只开其他入库单）。"""
+    return "TL"
 
 
 def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> list[dict]:
@@ -331,7 +325,7 @@ def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> l
                 "erp_cancel_status": cancel,
                 "erp_bill_type": bill_type,
                 "erp_modified_at": mod,
-                "remark": _text(r.get("FNote") or r.get("FNOTE")) or None, "ref_doc_no": None,
+                "remark": _text(r.get("FNote") or r.get("FNOTE")) or None,
                 "modified_at": mod, "bill_type": bill_type or "",
                 "lines": [],
             }
@@ -360,7 +354,7 @@ def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> l
             "material_code": _text(r.get("FMaterialId.FNumber") or r.get("FMATERIALID.FNumber")),
             # 退货方向的其他出库单数量可能为负，中台单据行只记绝对值
             "qty": abs(_num(r.get("FBaseQty"))), "unit_price": price if price > 0 else None,
-            "project_code": project, "ref_line_no": None,
+            "project_code": project,
             "erp_entry_id": _int_id(r.get("FEntity_FEntryId")),
             "src_bill_type": src_bill_type,
             "src_bill_no": src_bill_no,
@@ -488,12 +482,9 @@ class K3CloudReader:
         *,
         known_ll_nos: set[str] | None = None,
     ) -> tuple[list[dict], list[dict]]:
-        """拉取退废其他入库单，同时按单号自动拉回本地缺失的源领料其他出库单（如超出同步起始日期的历史源单）。
+        """拉取退库其他入库单（统一映射为 TL），同时按单号自动拉回本地缺失的源领料其他出库单（如超出同步起始日期的历史源单）。
         返回 (过滤后的其他入库单列表, 待自动补拉的缺失源领料单列表)。"""
-        bill_types = (
-            list(dict.fromkeys([*settings.k3_tl_bill_types, *settings.k3_bf_bill_types]))
-            if settings.k3_tl_bill_types else []
-        )
+        bill_types = list(settings.k3_tl_bill_types) if settings.k3_tl_bill_types else []
         src_type = MIS_OUT if settings.k3_in_only_linked_ll else ""
         rows = await self.client.query(
             MIS_IN,
@@ -501,7 +492,7 @@ class K3CloudReader:
             doc_filter(self.use_org, bill_types, since, src_bill_type=src_type),
             "FBillNo ASC, FEntity_FEntryId ASC",
         )
-        docs = merge_doc_rows(rows, lambda r: _misc_in_doc_type(r, settings.k3_bf_bill_types))
+        docs = merge_doc_rows(rows, _misc_in_doc_type)
         if not docs:
             return [], []
         all_src_nos = {
@@ -539,8 +530,8 @@ class K3CloudReader:
         in_docs, _ = await self.fetch_in_docs_with_sources(since, known_ll_nos=known_ll_nos)
         return in_docs
 
-    async def fetch_doc(self, bill_no: str, doc_type: str) -> dict | None:
-        """按单号取一张退料（TL）/ 报废（BF）单，不限单据类型：QTRK 开头查其他入库单、QTCK 开头查其他出库单，
+    async def fetch_doc(self, bill_no: str, doc_type: str = "TL") -> dict | None:
+        """按单号取一张退库单（TL，其他入库单）：QTRK 开头查其他入库单、QTCK 开头查其他出库单，
         都不是就两张表单各查一次。没找到返回 None。"""
         no = bill_no.strip()
         forms = ([MIS_IN] if no.upper().startswith("QTRK") else [MIS_OUT] if no.upper().startswith("QTCK")

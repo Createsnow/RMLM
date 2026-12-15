@@ -250,7 +250,8 @@ async def request_dict_change(body: DictChangeIn, user: User = Depends(current_u
         }
     )
     await kv_set(db, DICT_CHANGES_KEY, store, updated_by=user.id)
-    for mgr in await users_with_role(db, "MANAGER"):
+    approvers = await users_with_role(db, "APPROVER") or await users_with_role(db, "ADMIN")
+    for mgr in approvers:
         await add_todo(db, mgr.id, "DICT_APPROVE", f"字典变更待批准：{body.dict_type} {body.action} {body.code}", "dictchange", cid)
     return {"id": cid}
 

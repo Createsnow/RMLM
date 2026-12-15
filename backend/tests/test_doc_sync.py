@@ -114,12 +114,13 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     assert any(t["kind"] == "SIGN" for t in org.ok(org.get("a1", "/api/todos")))
     org.ok(org.post("a1", f"/api/lines/{line.id}/sign", {"photos": [org.photo("a1")]}))
 
-    # 生成领用行后金蝶又改数量：镜像跟着改，对账出差异
+    # 生成领用行后金蝶又改数量：镜像跟着改，对账标出数量未平
     reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 9, "unit_price": 2.5}],
                        erp_doc_status="C", modified=datetime(2026, 11, 2, 9, 50))]
     org.ok(org.post("keeper", "/api/erp/docs/sync"))
-    diffs = org.ok(org.get("fin", "/api/recon/diffs?period=2026-11"))
-    assert [(d["kind"], d["diff"]) for d in diffs] == [("LL_MISMATCH", "1")]
+    recons = org.ok(org.get("fin", "/api/recon/docs?period=2026-11"))
+    rec = next(d for d in recons if d["erp_doc_no"] == "QTCK-0002")
+    assert rec["check_status"] == "QTY_MISMATCH" and rec["qty_ok"] is False
 
     # 金蝶删掉这一行：镜像数量置 0，对账出差异
     reader.rows = [_ll("QTCK-0002", req["no"], [], erp_doc_status="C", modified=datetime(2026, 11, 2, 10, 0))]
@@ -200,10 +201,11 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
 
     doc_id = asyncio.run(_zero_doc())
     clock.set_now(datetime(2026, 12, 2, 10, 0))
-    # 账虽已平，但未确认过账前不能关账
-    r_unposted = org.post("fin", "/api/recon/close/2026-11")
-    assert r_unposted.status_code == 400 and "未确认过账" in r_unposted.json()["detail"]
-    org.ok(org.post("keeper", f"/api/erp/docs/{doc_id}/posted?posted=true"))
+    # 逐单关账前不能月末总关账
+    r_unclosed = org.post("fin", "/api/recon/close/2026-11")
+    assert r_unclosed.status_code == 400 and "未逐单关账" in r_unclosed.json()["detail"]
+    rec_q = next(d for d in org.ok(org.get("fin", "/api/recon/docs?period=2026-11")) if d["erp_doc_no"] == "QTCK-0008")
+    org.ok(org.post("fin", f"/api/recon/docs/{rec_q['id']}/close"))
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
     reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))

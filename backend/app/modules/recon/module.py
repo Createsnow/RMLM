@@ -11,9 +11,9 @@ def _on_startup() -> None:
 
 MODULE = ModuleSpec(
     name="recon",
-    title="对账、差异池与月末关账",
+    title="单据对账与逐单/月末关账",
     routers=(router,),
-    owned_tables=("recon_diff",),
+    owned_tables=("doc_recon",),
     depends_on=(),
     on_startup=_on_startup,
 )

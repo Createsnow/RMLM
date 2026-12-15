@@ -59,7 +59,7 @@
             :closable="false"
             :title="detail.pending_transfer.to_user
               ? `已发起转交给 ${detail.pending_transfer.to_user}${detail.pending_transfer.external ? `（外部：${detail.pending_transfer.external}）` : ''}，等待对方确认`
-              : `外部·待认领：${detail.pending_transfer.external}。等待领料专员指派系统账号`"
+              : `外部·待认领：${detail.pending_transfer.external}。等待领料对账员指派系统账号`"
           >
             <div v-if="detail.actions?.assign_transfer || detail.actions?.cancel_transfer" class="tr-ops">
               <template v-if="detail.actions?.assign_transfer">
@@ -92,7 +92,7 @@
             v-if="+(detail.erp_downstream_unallocated || 0) > 0 && +detail.balance > 0"
             type="warning"
             :closable="false"
-            :title="`金蝶已存在已审核的关联退废单（待核销 ${detail.erp_downstream_unallocated} ${detail.unit}），若实物已退仓或报废请及时登记退库 / 报废`"
+            :title="`金蝶已存在已审核的关联退库单（待核销 ${detail.erp_downstream_unallocated} ${detail.unit}），若实物已退仓或报废退库请及时登记退库 / 报废`"
           />
         </section>
 

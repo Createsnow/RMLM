@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, ReconDiff, User
+from ...db.models import DocRecon, ErpDoc, ErpLine, LedgerLine, Material, User
 from ...platform.common import D
 from ...platform.k3cloud import K3Error
 from ...platform.policies import has_perm, require_perm
@@ -37,7 +37,6 @@ class ErpLineIn(BaseModel):
     qty: float
     unit_price: float | None = None
     project_code: str | None = None
-    ref_line_no: int | None = None
     erp_entry_id: int | None = None
     src_bill_type: str | None = None
     src_bill_no: str | None = None
@@ -52,7 +51,6 @@ class ErpDocIn(BaseModel):
     erp_cancel_status: str = "A"
     erp_bill_type: str | None = None
     remark: str | None = None
-    ref_doc_no: str | None = None
     lines: list[ErpLineIn]
 
 
@@ -69,25 +67,21 @@ async def docs_summary(
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
     docs = list((await db.scalars(select(ErpDoc))).all())
-    by_type = {t: 0 for t in ("LL", "AB", "TL", "BF", "TZ")}
+    by_type = {t: 0 for t in ("LL", "AB", "TL")}
     for d in docs:
         if d.doc_type in by_type:
             by_type[d.doc_type] += 1
     issue = by_type["LL"] + by_type["AB"]
-    ret = by_type["TL"] + by_type["BF"]
-    adjust = by_type["TZ"]
-    pending_receive = sum(1 for d in docs if d.doc_type in ("TL", "BF") and d.erp_approved and not d.received)
-    received_docs = sum(1 for d in docs if d.doc_type in ("TL", "BF") and d.received)
-    pending_tz = sum(1 for d in docs if d.doc_type == "TZ" and not d.finance_approved)
+    ret = by_type["TL"]
+    pending_receive = sum(1 for d in docs if d.doc_type == "TL" and d.erp_approved and not d.received)
+    received_docs = sum(1 for d in docs if d.doc_type == "TL" and d.received)
     return {
         "issue": issue,
         "return": ret,
-        "adjust": adjust,
         "total": len(docs),
         "by_type": by_type,
         "pending_receive": pending_receive,
         "received_docs": received_docs,
-        "pending_tz": pending_tz,
     }
 
 
@@ -97,11 +91,8 @@ async def list_docs(
     doc_types: str = "",
     q: str = "",
     erp_doc_status: str = "",
-    posted: str = "",
     erp_approved: str = "",
     received: str = "",
-    finance_approved: str = "",
-    exclude_tz: bool = False,
     period: str = "",
     unbound_only: bool = False,
     biz_state: str = "",
@@ -125,22 +116,12 @@ async def list_docs(
         types = [t.strip().upper() for t in doc_types.split(",") if t.strip()]
         if types:
             stmt = stmt.where(ErpDoc.doc_type.in_(types))
-    if exclude_tz:
-        stmt = stmt.where(ErpDoc.doc_type != "TZ")
     if erp_doc_status:
         stmt = stmt.where(ErpDoc.erp_doc_status == erp_doc_status.strip().upper())
-    if posted in ("1", "true", "True"):
-        stmt = stmt.where(ErpDoc.posted.is_(True))
-    elif posted in ("0", "false", "False"):
-        stmt = stmt.where(ErpDoc.posted.is_(False))
     if received in ("1", "true", "True"):
         stmt = stmt.where(ErpDoc.received.is_(True))
     elif received in ("0", "false", "False"):
         stmt = stmt.where(ErpDoc.received.is_(False))
-    if finance_approved in ("1", "true", "True"):
-        stmt = stmt.where(ErpDoc.finance_approved.is_(True))
-    elif finance_approved in ("0", "false", "False"):
-        stmt = stmt.where(ErpDoc.finance_approved.is_(False))
     if erp_approved in ("1", "true", "True", "0", "false", "False"):
         if erp_approved in ("1", "true", "True"):
             stmt = stmt.where(approved_expr)
@@ -162,18 +143,15 @@ async def list_docs(
         has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
         stmt = stmt.where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source != "API_REF", ErpDoc.id.in_(has_unbound))
     elif biz_filter == "UNALLOC":
-        stmt = stmt.where(ErpDoc.doc_type.in_(("TL", "BF")))
+        stmt = stmt.where(ErpDoc.doc_type == "TL")
     elif biz_filter == "PENDING_RECEIVE":
-        stmt = stmt.where(ErpDoc.doc_type.in_(("TL", "BF")), approved_expr, ErpDoc.received.is_(False))
-    elif biz_filter == "UNPOSTED":
-        stmt = stmt.where(ErpDoc.doc_type != "TZ", approved_expr, ErpDoc.posted.is_(False))
-    elif biz_filter == "POSTED":
-        stmt = stmt.where(ErpDoc.posted.is_(True))
+        stmt = stmt.where(ErpDoc.doc_type == "TL", approved_expr, ErpDoc.received.is_(False))
+    elif biz_filter == "RECON_CLOSED":
+        closed_ids = select(DocRecon.erp_doc_id).where(DocRecon.state == "CLOSED")
+        stmt = stmt.where(ErpDoc.id.in_(closed_ids))
     elif biz_filter == "HAS_DIFF":
-        diff_doc_nos = select(ReconDiff.erp_doc_no).where(
-            ReconDiff.erp_doc_no.is_not(None), ReconDiff.diff != 0, ReconDiff.state != "RESOLVED"
-        )
-        stmt = stmt.where(ErpDoc.no.in_(diff_doc_nos))
+        issue_ids = select(DocRecon.erp_doc_id).where(DocRecon.issue_count > 0, DocRecon.state != "CLOSED")
+        stmt = stmt.where(ErpDoc.id.in_(issue_ids))
     if q:
         kw = f"%{q.strip()}%"
         by_src = select(ErpLine.doc_id).where(ErpLine.src_bill_no.like(kw))
@@ -186,7 +164,6 @@ async def list_docs(
             or_(
                 ErpDoc.no.like(kw),
                 ErpDoc.remark.like(kw),
-                ErpDoc.ref_doc_no.like(kw),
                 ErpDoc.id.in_(by_src),
                 ErpDoc.id.in_(by_mat),
             )
@@ -215,7 +192,7 @@ async def list_docs(
         for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(dids)).order_by(ErpLine.line_no, ErpLine.id))).all():
             lines_map[ln.doc_id].append(ln)
 
-    dispose_lines = [ln for d in docs if d.doc_type in ("TL", "BF") for ln in lines_map.get(d.id, [])]
+    dispose_lines = [ln for d in docs if d.doc_type == "TL" for ln in lines_map.get(d.id, [])]
     alloc_map = await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines]) if dispose_lines else {}
     scopes = await doc_source_scopes(db, docs, lines_map, alloc_map) if docs else {}
 
@@ -274,30 +251,22 @@ async def list_docs(
                 bound_codes_by_line[int(elid)].append(code)
     closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
 
-    uid_set = {uid for d in docs for uid in (d.posted_by, d.received_by, d.finance_by) if uid}
+    uid_set = {d.received_by for d in docs if d.received_by}
     user_names = (
         dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
         if uid_set else {}
     )
-    doc_nos = [d.no for d in docs]
-    open_diffs_by_doc = (
-        dict(
-            (
-                await db.execute(
-                    select(ReconDiff.erp_doc_no, func.count())
-                    .where(ReconDiff.erp_doc_no.in_(doc_nos), ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
-                    .group_by(ReconDiff.erp_doc_no)
-                )
-            ).all()
-        )
-        if doc_nos else {}
+    doc_ids = [d.id for d in docs]
+    recon_by_doc = (
+        {r.erp_doc_id: r for r in (await db.scalars(select(DocRecon).where(DocRecon.erp_doc_id.in_(doc_ids)))).all()}
+        if doc_ids else {}
     )
     items = [
         await erp_doc_out(
             db,
             d,
             user_names=user_names,
-            open_diffs_by_doc=open_diffs_by_doc,
+            recon_by_doc=recon_by_doc,
             doc_lines_override=lines_map.get(d.id, []),
             source_scope=scopes.get(d.id),
             downstream_by_line=downstream_map,
@@ -333,35 +302,9 @@ async def import_docs(file: UploadFile = File(...), user: User = Depends(current
     return {"count": n}
 
 
-class BatchPostedIn(BaseModel):
-    doc_ids: list[int]
-    posted: bool = True
-
-
-@router.post("/erp/docs/posted-batch")
-async def set_posted_batch(body: BatchPostedIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    docs = await erpsvc.set_posted_batch(db, user, body.doc_ids, body.posted)
-    await recon_api.run(db)
-    return {"count": len(docs), "docs": [await erp_doc_out(db, d) for d in docs]}
-
-
 @router.post("/erp/docs/{did}/erp-status")
 async def set_erp_status(did: int, body: ErpStatusIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     doc = await erpsvc.set_erp_status(db, user, await get_or_404(db, ErpDoc, did, "单据"), body.erp_doc_status, body.erp_cancel_status)
-    await recon_api.run(db)
-    return await erp_doc_out(db, doc)
-
-
-@router.post("/erp/docs/{did}/posted")
-async def set_posted(did: int, posted: bool, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    doc = await erpsvc.set_posted(db, user, await get_or_404(db, ErpDoc, did, "单据"), posted)
-    await recon_api.run(db)
-    return await erp_doc_out(db, doc)
-
-
-@router.post("/erp/docs/{did}/finance-approve")
-async def finance_approve(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    doc = await erpsvc.finance_approve(db, user, await get_or_404(db, ErpDoc, did, "单据"))
     await recon_api.run(db)
     return await erp_doc_out(db, doc)
 
@@ -373,12 +316,15 @@ class BatchReceiveIn(BaseModel):
 @router.post("/erp/docs/receive-batch")
 async def receive_batch(body: BatchReceiveIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     docs = await erpsvc.warehouse_receive_batch(db, user, body.doc_ids)
+    await recon_api.run(db)
     return {"count": len(docs), "docs": [await erp_doc_out(db, d) for d in docs]}
 
 
 @router.post("/erp/docs/{did}/receive")
 async def receive(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    return await erp_doc_out(db, await erpsvc.warehouse_receive(db, user, await get_or_404(db, ErpDoc, did, "单据")))
+    doc = await erpsvc.warehouse_receive(db, user, await get_or_404(db, ErpDoc, did, "单据"))
+    await recon_api.run(db)
+    return await erp_doc_out(db, doc)
 
 
 @router.get("/erp/docs/sync/status")
@@ -413,7 +359,7 @@ async def erp_doc_sync(full: bool = False, user: User = Depends(current_user), d
 
 class FetchDocIn(BaseModel):
     no: str
-    doc_type: str
+    doc_type: str = "TL"
 
 
 @router.post("/erp/docs/fetch")
@@ -426,6 +372,7 @@ async def erp_doc_fetch(body: FetchDocIn, user: User = Depends(current_user), db
     except K3Error as e:
         raise BizError(str(e), 502)
     await db.flush()
+    await recon_api.run(db)
     return await erp_doc_out(db, doc)
 
 

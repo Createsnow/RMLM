@@ -22,9 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import Material, ReconDiff, SysSetting, Todo, User
+from ...db.models import DocRecon, SysSetting, Todo, User
 from ..common import JobState, get_job, put_job, users_with_role
-from ..policies import ROLES, admin_bypasses_sod
+from ..policies import ROLES
 from .client import WeComClient, make_client
 from .constants import MAX_TRIES, WeComError
 
@@ -33,14 +33,16 @@ log = logging.getLogger("rmlm.wecom.recon_card")
 CONFIG_KEY = "recon_card_push_config"
 DIGEST_JOB = "recon_card_digest"
 
-# 与 services/recon.py KIND_NAMES 保持一致（不反向导入 services.recon，满足架构分层约束）
+# 与 services/recon.py CHECK_STATUS_NAMES 异常类型保持一致（不反向导入 services.recon，满足架构分层约束）
 DIFF_KIND_LABELS: dict[str, str] = {
-    "LL_UNBOUND": "ERP 有单、中台无明细",
-    "LL_MISMATCH": "领料数量不一致",
-    "TL_MISMATCH": "退料分摊不平",
-    "BF_MISMATCH": "报废分摊不平",
-    "EVT_NO_ERP": "中台已退/报废、ERP 无单",
-    "ERP_UNPOSTED": "ERP 单据已反审核 / 作废",
+    "ERP_INVALID": "金蝶未审/已作废",
+    "MAT_MISMATCH": "物料编码不符",
+    "OVER_RETURN": "退库超量",
+    "SRC_MISMATCH": "源单不符",
+    "UNBOUND": "出库未绑定",
+    "RETURN_NO_DOC": "退库未核销单据",
+    "UNALLOCATED": "退库单待核销",
+    "QTY_MISMATCH": "数量未平",
 }
 DIFF_KINDS: tuple[str, ...] = tuple(DIFF_KIND_LABELS.keys())
 
@@ -63,13 +65,13 @@ WEEKDAY_OPTIONS = [
 
 LINK_PRESETS = [
     {"value": "/recon", "label": "对账关账页（/recon）"},
-    {"value": "/recon?tab=diffs", "label": "对账差异页签（/recon?tab=diffs）"},
+    {"value": "/recon?tab=docs", "label": "单据对账页签（/recon?tab=docs）"},
     {"value": "/m/todos", "label": "手机端我的待办（/m/todos）"},
 ]
 
 SCENE_LABELS = {
-    "claim": "待认领差异",
-    "resolve": "待关闭差异",
+    "claim": "待确认对账",
+    "resolve": "待财务关账",
     "escalate": "超时升级 / 三级挂账",
 }
 
@@ -95,12 +97,12 @@ DEFAULT_CONFIG: dict = {
     },
     "diff_kinds": list(DIFF_KINDS),
     "recipient_mode": "default",  # default 按系统默认岗位 / custom 自定义岗位与人员
-    "claim_roles": ["RECON"],
+    "claim_roles": ["KEEPER"],
     "claim_user_ids": [],
     "resolve_roles": ["FINANCE", "ADMIN"],
     "resolve_user_ids": [],
     "extra_user_ids": [],
-    "title_prefix": "【对账差异】",
+    "title_prefix": "【对账提醒】",
     "btn_text": "查看",
     "link_path": "/recon",
     "digest_max_items": 5,
@@ -110,14 +112,14 @@ DEFAULT_CONFIG: dict = {
 
 # ------------------------------------------------------------------ 辅助判定
 def is_recon_diff_todo(t: Todo) -> bool:
-    """是否为对账差异相关待办/通知（不涉及月末关账提醒 CLOSE_REMIND 或其他业务待办）。"""
-    return t.ref_type == "diff" or t.kind in ("RECON_CLAIM", "RECON_RESOLVE")
+    """是否为单据对账相关待办/通知（不涉及月末关账提醒 CLOSE_REMIND 或其他业务待办）。"""
+    return t.ref_type in ("docrecon", "diff") or t.kind in ("RECON_CONFIRM", "RECON_CLOSE", "RECON_CLAIM", "RECON_RESOLVE")
 
 
 def todo_scene(t: Todo) -> str:
     if t.is_notice or (t.level or 1) >= 2:
         return "escalate"
-    if t.kind == "RECON_RESOLVE":
+    if t.kind in ("RECON_CLOSE", "RECON_RESOLVE"):
         return "resolve"
     return "claim"
 
@@ -173,6 +175,23 @@ def _norm_str_list(raw, *, allowed: set[str] | tuple[str, ...], field_label: str
         if val not in out:
             out.append(val)
     return out
+
+
+_LEGACY_DIFF_KIND_MAP: dict[str, str] = {
+    "LL_UNBOUND": "UNBOUND",
+    "LL_MISMATCH": "QTY_MISMATCH",
+    "TL_MISMATCH": "UNALLOCATED",
+    "BF_MISMATCH": "UNALLOCATED",
+    "EVT_NO_ERP": "RETURN_NO_DOC",
+    "ERP_UNPOSTED": "ERP_INVALID",
+}
+_LEGACY_ROLE_MAP: dict[str, str] = {
+    "RECON": "KEEPER",
+    "WAREHOUSE": "KEEPER",
+    "MANAGER": "APPROVER",
+    "DEPT_HEAD": "APPROVER",
+    "VP": "APPROVER",
+}
 
 
 def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
@@ -270,7 +289,10 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
             raise BizError("触发环节配置格式不正确")
 
     if "diff_kinds" in src:
-        cfg["diff_kinds"] = _norm_str_list(src["diff_kinds"], allowed=DIFF_KINDS, field_label="差异类型", strict=strict)
+        raw_kinds = src["diff_kinds"]
+        if isinstance(raw_kinds, (list, tuple, set)):
+            raw_kinds = [_LEGACY_DIFF_KIND_MAP.get(str(x or "").strip(), x) for x in raw_kinds]
+        cfg["diff_kinds"] = _norm_str_list(raw_kinds, allowed=DIFF_KINDS, field_label="差异类型", strict=strict)
 
     if "recipient_mode" in src:
         rm = str(src["recipient_mode"] or "").strip()
@@ -281,7 +303,10 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
 
     for field, label in (("claim_roles", "待认领接收岗位"), ("resolve_roles", "待关闭接收岗位")):
         if field in src:
-            cfg[field] = _norm_str_list(src[field], allowed=set(ROLES), field_label=label, strict=strict)
+            raw_roles = src[field]
+            if isinstance(raw_roles, (list, tuple, set)):
+                raw_roles = [_LEGACY_ROLE_MAP.get(str(x or "").strip(), x) for x in raw_roles]
+            cfg[field] = _norm_str_list(raw_roles, allowed=set(ROLES), field_label=label, strict=strict)
 
     for field, label in (
         ("claim_user_ids", "待认领指定人员"),
@@ -509,9 +534,9 @@ async def todo_matches_config(db: AsyncSession, cfg: dict, t: Todo) -> bool:
     allowed_kinds = set(cfg.get("diff_kinds") or [])
     if not allowed_kinds:
         return False
-    if t.ref_type == "diff" and t.ref_id:
-        d = await db.get(ReconDiff, t.ref_id)
-        if d is not None and d.kind not in allowed_kinds:
+    if t.ref_type in ("docrecon", "diff") and t.ref_id:
+        rec = await db.get(DocRecon, t.ref_id)
+        if rec is not None and rec.issue_count > 0 and rec.check_status not in allowed_kinds:
             return False
     return True
 
@@ -606,13 +631,11 @@ async def _realtime_card_of(db: AsyncSession, cfg: dict, t: Todo) -> tuple[str, 
     scene = todo_scene(t)
     head = "通知" if t.is_notice else SCENE_LABELS.get(scene, "对账差异")
     lines = [f"{head} · {t.created_at:%m-%d %H:%M}"]
-    if t.ref_type == "diff" and t.ref_id:
-        d = await db.get(ReconDiff, t.ref_id)
-        if d is not None:
-            mat = await db.get(Material, d.material_id) if d.material_id else None
-            ref = f"{d.erp_doc_no} 第{d.erp_line_no}行" if d.erp_doc_no else d.key
-            mat_name = f" · {mat.name}" if mat else ""
-            lines.append(f"{ref}{mat_name}（差额 {d.diff.normalize():f}）")
+    if t.ref_type in ("docrecon", "diff") and t.ref_id:
+        rec = await db.get(DocRecon, t.ref_id)
+        if rec is not None:
+            st_name = DIFF_KIND_LABELS.get(rec.check_status, rec.check_status)
+            lines.append(f"{rec.erp_doc_no}（{st_name} · 异常 {rec.issue_count} 项）")
     if t.due_at:
         lines.append(f"请在 {t.due_at:%m-%d %H:%M} 前处理")
     if (t.level or 1) >= 2:
@@ -808,12 +831,9 @@ def _fmt_qty(v) -> str:
     return "0" if t in ("-0", "") else t
 
 
-def _diff_brief(d: ReconDiff, mat_names: dict[int, str]) -> str:
-    kname = DIFF_KIND_LABELS.get(d.kind, d.kind)
-    ref = f"{d.erp_doc_no}#{d.erp_line_no}" if d.erp_doc_no and d.erp_line_no else (d.erp_doc_no or d.key)
-    mat = mat_names.get(d.material_id, "") if d.material_id else ""
-    mat_part = f" {mat[:12]}" if mat else ""
-    return f"[{kname}] {ref}{mat_part} 差{_fmt_qty(d.diff)}"
+def _recon_brief(rec: DocRecon) -> str:
+    kname = DIFF_KIND_LABELS.get(rec.check_status, rec.check_status)
+    return f"[{kname}] {rec.erp_doc_no}（异常 {rec.issue_count} 项）" if rec.issue_count > 0 else f"[待关账] {rec.erp_doc_no}"
 
 
 async def _job(db: AsyncSession) -> JobState:
@@ -821,65 +841,61 @@ async def _job(db: AsyncSession) -> JobState:
 
 
 async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
-    """按配置聚合当前未平对账差异与升级待办，生成按人合并的汇总消息卡列表（纯只读，可用于预览或发送）。"""
+    """按配置聚合当前待确认对账/待关账单据与升级待办，生成按人合并的汇总消息卡列表（纯只读）。"""
     scenes = cfg.get("scenes") or {}
     allowed_kinds = set(cfg.get("diff_kinds") or [])
     now = clock.now()
 
-    open_diffs = list(
+    open_recons = list(
         (
             await db.scalars(
-                select(ReconDiff)
-                .where(ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
-                .order_by(ReconDiff.id.desc())
+                select(DocRecon)
+                .where(DocRecon.state != "CLOSED")
+                .order_by(DocRecon.id.desc())
             )
         ).all()
     )
-    filtered_diffs = [d for d in open_diffs if d.kind in allowed_kinds]
-    claim_diffs = [d for d in filtered_diffs if d.state == "OPEN"] if scenes.get("claim") else []
-    resolve_diffs = [d for d in filtered_diffs if d.state == "CLAIMED"] if scenes.get("resolve") else []
+    claim_recons = [
+        r for r in open_recons
+        if r.state == "PENDING" and r.issue_count > 0 and r.check_status in allowed_kinds
+    ] if scenes.get("claim") else []
+    resolve_recons = [
+        r for r in open_recons
+        if r.state == "CONFIRMED"
+    ] if scenes.get("resolve") else []
 
-    diff_by_id = {d.id: d for d in open_diffs}
+    rec_by_id = {r.id: r for r in open_recons}
     escalate_todos: list[Todo] = []
     if scenes.get("escalate"):
         for t in (
             await db.scalars(
                 select(Todo)
-                .where(Todo.ref_type == "diff", Todo.state == "OPEN")
+                .where(Todo.ref_type.in_(("docrecon", "diff")), Todo.state == "OPEN")
                 .order_by(Todo.id.desc())
             )
         ).all():
             if not (t.is_notice or (t.level or 1) >= 2):
                 continue
-            d = diff_by_id.get(t.ref_id) if t.ref_id else None
-            if d is None or d.kind not in allowed_kinds:
+            r = rec_by_id.get(t.ref_id) if t.ref_id else None
+            if r is not None and r.issue_count > 0 and r.check_status not in allowed_kinds:
                 continue
             escalate_todos.append(t)
 
-    matched_diffs = claim_diffs + resolve_diffs
-    # 供 only_on_change 比对的确定性指纹
+    matched_recons = claim_recons + resolve_recons
     sig_obj = {
-        "diffs": sorted((d.id, d.state, _fmt_qty(d.diff), d.kind, d.owner_id or 0) for d in matched_diffs),
+        "recons": sorted((r.id, r.state, r.check_status, r.issue_count, r.owner_id or 0) for r in matched_recons),
         "escalates": sorted((t.id, t.user_id, t.level, t.is_notice) for t in escalate_todos),
     }
     signature = hashlib.sha1(json.dumps(sig_obj, separators=(",", ":")).encode()).hexdigest()[:16]
 
-    mat_ids = {d.material_id for d in filtered_diffs if d.material_id}
-    mat_names = (
-        {m.id: m.name for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()}
-        if mat_ids else {}
-    )
-
-    # 计算各类接收人
     extra_users = await _resolve_users_by_roles_and_ids(db, [], list(cfg.get("extra_user_ids") or []))
     if cfg.get("recipient_mode") == "custom":
         claim_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], cfg.get("claim_user_ids") or [])
         resolve_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], cfg.get("resolve_user_ids") or [])
     else:
-        claim_pool = await users_with_role(db, "RECON") or await users_with_role(db, "KEEPER")
+        claim_pool = await users_with_role(db, "KEEPER")
         resolve_pool = await _resolve_users_by_roles_and_ids(db, ["FINANCE", "ADMIN"], [])
 
-    # 每个接收人聚合：claim_diffs / resolve_diffs / escalate_todos
     per_user: dict[int, dict] = {}
     user_cache: dict[int, User] = {}
 
@@ -887,29 +903,25 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         user_cache[u.id] = u
         return per_user.setdefault(u.id, {"claim": [], "resolve": [], "escalate": []})
 
-    # 待认领差异
-    for d in claim_diffs:
-        targets = {u.id: u for u in claim_pool}
-        if cfg.get("recipient_mode") == "default" and d.owner_id:
-            owner = await db.get(User, d.owner_id)
-            if owner and owner.active:
-                targets[owner.id] = owner
+    # 待对账确认：优先发给经手领料对账员本人；无归属则发领料对账员池
+    for r in claim_recons:
+        if cfg.get("recipient_mode") == "default" and r.owner_id:
+            owner = await db.get(User, r.owner_id)
+            targets = {owner.id: owner} if (owner and owner.active) else {u.id: u for u in claim_pool}
+        else:
+            targets = {u.id: u for u in claim_pool}
         for u in extra_users:
             targets[u.id] = u
         for u in targets.values():
-            _slot(u)["claim"].append(d)
+            _slot(u)["claim"].append(r)
 
-    # 待关闭差异
-    for d in resolve_diffs:
+    # 待财务关账
+    for r in resolve_recons:
         targets = {u.id: u for u in resolve_pool}
-        if cfg.get("recipient_mode") == "default":
-            # 尊重职责分离：认领人不收到自己待关闭的提醒（除非管理员在开发模式下豁免）
-            if d.owner_id and d.owner_id in targets and not admin_bypasses_sod(targets[d.owner_id]):
-                targets.pop(d.owner_id, None)
         for u in extra_users:
             targets[u.id] = u
         for u in targets.values():
-            _slot(u)["resolve"].append(d)
+            _slot(u)["resolve"].append(r)
 
     # 超时升级 / 三级挂账
     for t in escalate_todos:
@@ -922,8 +934,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         for tu in targets.values():
             _slot(tu)["escalate"].append(t)
 
-    # 无差异但关闭了「无差异跳过」时，仍给配置的汇总接收人发一条正常日报卡片
-    total_items = len(claim_diffs) + len(resolve_diffs) + len(escalate_todos)
+    total_items = len(claim_recons) + len(resolve_recons) + len(escalate_todos)
     if total_items == 0 and not cfg.get("skip_when_empty", True):
         fallback_users: dict[int, User] = {}
         if scenes.get("claim"):
@@ -958,39 +969,37 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         seen_wx.add(u.wecom_userid)
 
         bucket = per_user[uid]
-        c_list: list[ReconDiff] = bucket["claim"]
-        r_list: list[ReconDiff] = bucket["resolve"]
+        c_list: list[DocRecon] = bucket["claim"]
+        r_list: list[DocRecon] = bucket["resolve"]
         e_list: list[Todo] = bucket["escalate"]
 
-        # 去重统计当前用户涉及的差异总数
-        uniq_diff_ids = {d.id for d in c_list} | {d.id for d in r_list}
-        if not uniq_diff_ids and not e_list:
-            title = _prefixed_title(prefix, f"对账正常（{now:%m-%d %H:%M} 无未平差异）")
-            desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无符合条件的未平对账差异。\n点击进入对账关账页查看详情。"
+        uniq_ids = {r.id for r in c_list} | {r.id for r in r_list}
+        if not uniq_ids and not e_list:
+            title = _prefixed_title(prefix, f"对账正常（{now:%m-%d %H:%M} 无待处理单据）")
+            desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无待确认或待关账的对账单据。\n点击进入对账关账页查看详情。"
             diff_count = 0
         else:
-            count_for_title = len(uniq_diff_ids) if uniq_diff_ids else len(e_list)
-            title = _prefixed_title(prefix, f"待处理对账差异汇总（共 {count_for_title} 条）")
+            count_for_title = len(uniq_ids) if uniq_ids else len(e_list)
+            title = _prefixed_title(prefix, f"单据对账汇总（共 {count_for_title} 单）")
             parts: list[str] = []
             if c_list:
-                parts.append(f"待认领 {len(c_list)} 条")
+                parts.append(f"待对账异常 {len(c_list)} 单")
             if r_list:
-                parts.append(f"待关闭 {len(r_list)} 条")
+                parts.append(f"待财务关账 {len(r_list)} 单")
             if e_list:
                 parts.append(f"升级督办 {len(e_list)} 条")
             lines = [f"{' · '.join(parts)}（{now:%m-%d %H:%M}）"]
 
-            # 按待认领 → 待关闭 → 升级顺序摘录前 max_items 条
-            shown_diffs: list[ReconDiff] = []
-            seen_dids: set[int] = set()
-            for d in c_list + r_list:
-                if d.id not in seen_dids:
-                    seen_dids.add(d.id)
-                    shown_diffs.append(d)
+            shown: list[DocRecon] = []
+            seen_rids: set[int] = set()
+            for r in c_list + r_list:
+                if r.id not in seen_rids:
+                    seen_rids.add(r.id)
+                    shown.append(r)
 
             item_lines: list[str] = []
-            for d in shown_diffs[:max_items]:
-                item_lines.append(_diff_brief(d, mat_names))
+            for r in shown[:max_items]:
+                item_lines.append(_recon_brief(r))
             if len(item_lines) < max_items and e_list:
                 for t in e_list[: max_items - len(item_lines)]:
                     item_lines.append(t.title[:40])
@@ -998,9 +1007,9 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
             for idx, txt in enumerate(item_lines, start=1):
                 lines.append(f"{idx}. {txt}")
 
-            total_listed = len(shown_diffs) if shown_diffs else len(e_list)
+            total_listed = len(shown) if shown else len(e_list)
             if total_listed > len(item_lines):
-                lines.append(f"……另有 {total_listed - len(item_lines)} 条，点击进入系统处理")
+                lines.append(f"……另有 {total_listed - len(item_lines)} 项，点击进入系统处理")
             else:
                 lines.append("点击直接进入系统处理")
             desc = "\n".join(lines)[:250]
@@ -1021,9 +1030,9 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         })
 
     return {
-        "matched_diffs": len(matched_diffs),
-        "claim_count": len(claim_diffs),
-        "resolve_count": len(resolve_diffs),
+        "matched_diffs": len(matched_recons),
+        "claim_count": len(claim_recons),
+        "resolve_count": len(resolve_recons),
         "escalate_count": len(escalate_todos),
         "signature": signature,
         "messages": messages,
@@ -1228,10 +1237,10 @@ async def status(db: AsyncSession) -> dict:
         if is_recon_diff_todo(t)
     )
     open_claim = await db.scalar(
-        select(func.count()).select_from(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state == "OPEN")
+        select(func.count()).select_from(DocRecon).where(DocRecon.state == "PENDING", DocRecon.issue_count > 0)
     ) or 0
     open_resolve = await db.scalar(
-        select(func.count()).select_from(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state == "CLAIMED")
+        select(func.count()).select_from(DocRecon).where(DocRecon.state == "CONFIRMED")
     ) or 0
 
     updated_by_name = None

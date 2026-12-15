@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 from app.core import clock
 
-from .helpers import erp_doc, issue, make_req, post_doc
+from .helpers import close_all_recon_docs, erp_doc, issue, make_req
 
 
 # ------------------------------------------------------------------ 申请与审核
@@ -182,25 +182,16 @@ def test_return_many_to_many_and_recon(org, ref):
     t1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 8}])
     res = org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": ev_ids}))
     assert not res["cross_doc"] and not res["leftover"]
-    # 第二张退料单 8 米：摊到两张领料单（跨单），只剩 7 米可摊 → 差 1 进差异池
+    # 第二张退料单 8 米：摊到两张领料单（跨单），只剩 7 米可摊 → 退库单有未核销余量 1
     t2 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 8}])
     res = org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t2["id"], "event_ids": ev_ids}))
     assert res["cross_doc"] and res["leftover"] == [{"line_no": 1, "unallocated": "1.000"}]
     assert org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["status"] == "S7"
-    diffs = [d for d in org.ok(org.get("keeper", "/api/recon/diffs")) if d["erp_doc_no"] == t2["no"]]
-    assert diffs and diffs[0]["diff"] == "1"
-    d = diffs[0]
-    # 领料专员认领；关闭差异由关账复核员 / IT 完成。差额不为 0 不能关闭；ERP 侧开调整单并经关账复核员复核后才平
-    org.ok(org.post("keeper", f"/api/recon/diffs/{d['id']}/claim"))
-    r = org.post("fin", f"/api/recon/diffs/{d['id']}/resolve", {"reason_code": "C03", "method": "BIND"})
-    assert r.status_code == 400 and "差额" in r.json()["detail"]
-    tz = erp_doc(org, "TZ", [{"material_code": "M-CABLE", "qty": -1, "ref_line_no": 1}], ref_doc_no=t2["no"])
-    r = org.post("fin", f"/api/recon/diffs/{d['id']}/resolve",
-                 {"reason_code": "C03", "method": "ADJUST", "ref": tz["no"]})
-    assert "关账复核员" in r.json()["detail"]
-    org.ok(org.post("fin", f"/api/erp/docs/{tz['id']}/finance-approve"))
-    org.ok(org.post("fin", f"/api/recon/diffs/{d['id']}/resolve",
-                    {"reason_code": "C03", "method": "ADJUST", "ref": tz["no"]}))
+    # 对账检出 l1 关联的退库单缺源单号（SRC_MISSING）
+    l1_rec = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == l1["_doc"]["no"])
+    assert l1_rec["src_ok"] is False and l1_rec["check_status"] == "SRC_MISMATCH"
+    org.ok(org.post("keeper", f"/api/recon/docs/{l1_rec['id']}/confirm", {"note": "多单合并退库已核实"}))
+    org.ok(org.post("fin", f"/api/recon/docs/{l1_rec['id']}/close", {"note": "财务复核同意关账"}))
 
 
 def test_close_requires_balanced_books(org, ref):
@@ -210,14 +201,14 @@ def test_close_requires_balanced_books(org, ref):
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     assert org.post("keeper", "/api/recon/close/2026-11").status_code == 403  # 仅财务
     r = org.post("fin", "/api/recon/close/2026-11")
-    assert r.status_code == 400 and "账不平" in r.json()["detail"]
-    diffs = org.ok(org.get("fin", "/api/recon/diffs?period=2026-11"))
-    assert diffs[0]["kind"] == "LL_UNBOUND"
-    # 补登后自动平账，对账专员确认过账后才能关账
+    assert r.status_code == 400 and "未逐单关账" in r.json()["detail"]
+    recons = org.ok(org.get("fin", "/api/recon/docs?period=2026-11"))
+    assert recons[0]["check_status"] == "UNBOUND"
+    # 补绑后，关账复核员逐单关账后允许月度总关账
     docs = org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL"))
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": docs[0]["lines"][0]["id"]}))
-    post_doc(org, docs[0]["id"])
+    close_all_recon_docs(org, period="2026-11")
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
     # 已关账月份不能再录单
     r = org.post("keeper", "/api/erp/docs", {"no": "LL-X", "doc_type": "LL", "doc_date": "2026-11-20",
@@ -226,25 +217,23 @@ def test_close_requires_balanced_books(org, ref):
     assert "关账" in r.json()["detail"]
 
 
-# ------------------------------------------------------------------ 报废两条路
+# ------------------------------------------------------------------ 报废两条路（残料直接损耗清零；整件报废统一走退库单 TL）
 def test_scrap_residue_and_whole(org, ref):
     l1 = issue(org, ref, qty=1)
     p = org.photo("a1")
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/consume", {"qty": 0.7, "dest": "D01", "ship_no": "XSCK-T001", "photos": [p]}))
     out = org.ok(org.post("a1", f"/api/lines/{l1['id']}/scrap", {"mode": "RESIDUE", "photos": [p]}))
-    assert out["status"] == "S7" and out["loss"] == "0.3"  # 残料不开报废单，直接结案
+    assert out["status"] == "S7" and out["loss"] == "0.3"  # 残料不开退库单，直接结案
     assert out["codes"][0]["state"] == "B5"
     l2 = issue(org, ref, qty=5)
-    r = org.post("a1", f"/api/lines/{l2['id']}/scrap", {"mode": "WHOLE", "qty": 5, "reason": "F01", "photos": [p]})
-    assert "箱号" in r.json()["detail"]
+    # 整件报废箱号改为选填，归口至退库待核销列表，统一用退库单（其他入库单 TL）核销
     out = org.ok(org.post("a1", f"/api/lines/{l2['id']}/scrap",
-                          {"mode": "WHOLE", "qty": 5, "reason": "F01", "box": "BOX-1", "photos": [p]}))
+                          {"mode": "WHOLE", "qty": 5, "reason": "F01", "photos": [p]}))
     assert out["status"] == "S6" and out["codes"][0]["state"] == "B7"
-    built = org.ok(org.post("keeper", "/api/scrap/batches/build"))["created"]
-    assert len(built) == 1
-    batch = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
-    bf = erp_doc(org, "BF", [{"material_code": "M-CABLE", "qty": 5}])
-    org.ok(org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf['id']}"))
+    pending = org.ok(org.get("keeper", "/api/returns/pending?kind=SCRAP"))
+    assert len(pending) == 1 and pending[0]["return_kind"] == "SCRAP"
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 5, "src_bill_no": l2["_doc"]["no"]}])
+    org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": tl["id"], "event_ids": [pending[0]["event_id"]]}))
     assert org.ok(org.get("a1", f"/api/lines/{l2['id']}"))["status"] == "S7"
     obs = org.ok(org.get("head", "/api/reports/dashboard"))["observe"]
     assert obs["scrap_doc_rate"] == 100.0

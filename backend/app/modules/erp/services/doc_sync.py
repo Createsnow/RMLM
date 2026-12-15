@@ -138,9 +138,7 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
     mode_in, next_since_in = _next_sync_since(jr_in)
     use_org = settings.k3_use_org
     bill_types = list(settings.k3_ll_bill_types)
-    bf_types = list(settings.k3_bf_bill_types)
     tl_types = list(settings.k3_tl_bill_types)
-    in_filter_types = list(dict.fromkeys([*tl_types, *bf_types])) if tl_types else []
     next_since_str = next_since.isoformat(sep=" ", timespec="seconds") if next_since else None
     next_since_in_str = next_since_in.isoformat(sep=" ", timespec="seconds") if next_since_in else None
     start_date_str = _start_date_text()
@@ -160,12 +158,9 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
         modify_desc_in = f">= {next_since_in_str or '—'}（首次/全量：{start_rule}）"
 
     if tl_types:
-        in_bt_display = f"{'、'.join(in_filter_types)}（其中 {'、'.join(bf_types) if bf_types else '无'} 归类为 BF，其余归类为 TL）"
+        in_bt_display = f"{'、'.join(tl_types)}（统一同步为退库单 TL）"
     else:
-        in_bt_display = (
-            f"不筛选（全部其他入库单均同步；其中 {'、'.join(bf_types)} 归类为 BF，其余归类为 TL）"
-            if bf_types else "不筛选（全部其他入库单均同步为 TL）"
-        )
+        in_bt_display = "不筛选（全部满足源单条件的其他入库单均统一同步为退库单 TL）"
 
     return {
         "k3_batch": {
@@ -183,7 +178,7 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                     "field": "FDocumentStatus",
                     "label": "单据状态",
                     "value": "ALL",
-                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与对账并在「对账关账」确认过账）",
+                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步，可任意绑定；仅已审核 C 且未作废的参与签收与对账）",
                 },
                 {
                     "field": "FStockOrgId.FNumber",
@@ -210,21 +205,20 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
         "k3_batch_in": {
             "form_id": MIS_IN,
             "form_name": "其他入库单",
-            "doc_types": ["TL", "BF"],
-            "bf_bill_types": bf_types,
+            "doc_types": ["TL"],
             "tl_bill_types": tl_types,
             "fields": [
                 {
                     "field": "FormId",
                     "label": "金蝶表单",
                     "value": MIS_IN,
-                    "display": f"{MIS_IN}（其他入库单 → 命中报废类型映射为 BF，其余映射为 TL）",
+                    "display": f"{MIS_IN}（其他入库单 → 统一映射为退库单 TL，含良品退库与报废退库）",
                 },
                 {
                     "field": "FDocumentStatus",
                     "label": "单据状态",
                     "value": "ALL",
-                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步；仅已审核 C 且未作废的参与分摊、核销与对账）",
+                    "display": "不限（暂存/创建/审核中/已审核/重新审核及作废均同步；仅已审核 C 且未作废的参与退库核销与对账）",
                 },
                 {
                     "field": "FStockOrgId.FNumber",
@@ -235,7 +229,7 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                 {
                     "field": "FBillTypeID.FName / FBillTypeID.FNumber",
                     "label": "单据类型",
-                    "value": in_filter_types,
+                    "value": tl_types,
                     "display": in_bt_display,
                 },
                 {
@@ -259,14 +253,14 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
             "only_linked_ll": settings.k3_in_only_linked_ll,
             "filter_string": doc_filter(
                 use_org,
-                in_filter_types,
+                tl_types,
                 next_since_in,
                 src_bill_type=MIS_OUT if settings.k3_in_only_linked_ll else "",
             ),
         },
         "k3_fetch_one": {
             "forms": [MIS_IN, MIS_OUT],
-            "doc_types": ["TL", "BF"],
+            "doc_types": ["TL"],
             "fields": [
                 {
                     "field": "FormId",
@@ -295,8 +289,8 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                 {
                     "field": "doc_type",
                     "label": "单据类型",
-                    "options": ["LL", "AB", "TL", "BF", "TZ"],
-                    "display": "全部 / LL 领料出库单 / AB A 转 B 单 / TL 退料入库单 / BF 报废出库单 / TZ 调整单",
+                    "options": ["LL", "AB", "TL"],
+                    "display": "全部 / LL 领料出库单 / AB A 转 B 单 / TL 退库单（其他入库单）",
                 },
                 {
                     "field": "erp_doc_status",
@@ -454,7 +448,7 @@ async def _update(db: AsyncSession, doc: ErpDoc, row: dict, *, ref_backfill: boo
         src_entry_id = _int_opt(ln.get("src_entry_id")) if "src_entry_id" in ln else None
         cur = have.get(no)
         if cur is None:
-            changes.append(("add", no, m, qty, price, proj, ln.get("ref_line_no"),
+            changes.append(("add", no, m, qty, price, proj,
                             erp_entry_id, src_bill_type, src_bill_no, src_entry_id))
             only_meta_backfill = False
         else:
@@ -491,7 +485,7 @@ async def _update(db: AsyncSession, doc: ErpDoc, row: dict, *, ref_backfill: boo
         return False
     is_unbound_ref = doc.source == "API_REF" and not any([await erp.line_bound(db, cur.id) for cur in have.values()])
     if not only_meta_backfill and not is_unbound_ref and await period_closed(db, doc.doc_date):
-        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，请开具调整单")
+        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，无法自动同步")
     for c in changes:
         if c[0] == "promote_source":
             doc.source = c[1]
@@ -506,10 +500,9 @@ async def _update(db: AsyncSession, doc: ErpDoc, row: dict, *, ref_backfill: boo
         elif c[0] == "remark":
             doc.remark = c[1]
         elif c[0] == "add":
-            _, no, m, qty, price, proj, ref, erp_entry_id, src_bill_type, src_bill_no, src_entry_id = c
+            _, no, m, qty, price, proj, erp_entry_id, src_bill_type, src_bill_no, src_entry_id = c
             doc.lines.append(ErpLine(
                 line_no=no, material_id=m.id, qty=qty, unit_price=price, project_code=proj,
-                ref_line_no=int(ref) if ref else None,
                 erp_entry_id=erp_entry_id, src_bill_type=src_bill_type,
                 src_bill_no=src_bill_no, src_entry_id=src_entry_id,
             ))
@@ -756,11 +749,11 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
     return stats
 
 
-async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str, reader=None) -> ErpDoc:
-    """按单号从金蝶取一张退料 / 报废单写进单据镜像（领料专员分摊时用，不用先录入或导入）。
+async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "TL", reader=None) -> ErpDoc:
+    """按单号从金蝶取一张退库单（其他入库单 TL）写进单据镜像（领料对账员核销时用，不用先录入或导入）。
     中台已有这张单就按金蝶最新内容更新；若引用了本地缺失的物料会自动补齐。"""
-    if doc_type not in ("TL", "BF"):
-        raise BizError("按单号取单只用于退料单 / 报废单")
+    if doc_type != "TL":
+        raise BizError("按单号取单只用于退库单（其他入库单 TL）")
     no = (bill_no or "").strip()
     if not no:
         raise BizError("请输入金蝶单号")

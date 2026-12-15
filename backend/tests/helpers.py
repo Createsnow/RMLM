@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import timedelta
 
 from app.core import clock
 
@@ -22,7 +22,6 @@ def erp_doc(
     erp_doc_status="C",
     erp_cancel_status="A",
     remark=None,
-    ref_doc_no=None,
     who="keeper",
     doc_date=None,
 ):
@@ -35,23 +34,34 @@ def erp_doc(
         "erp_doc_status": erp_doc_status,
         "erp_cancel_status": erp_cancel_status,
         "remark": remark,
-        "ref_doc_no": ref_doc_no,
         "lines": [{"line_no": i + 1, **ln} for i, ln in enumerate(lines)],
     }
     return api.ok(api.post(who, "/api/erp/docs", body))
 
 
-def post_doc(api, doc_id, who="keeper"):
-    return api.ok(api.post(who, f"/api/erp/docs/{doc_id}/posted?posted=true"))
+def close_recon_doc(api, doc_no, who="fin", note=None):
+    """按单据号找到对账记录并由关账复核员执行逐单关账。"""
+    docs = api.ok(api.get(who, "/api/recon/docs"))
+    rec = next(d for d in docs if d["erp_doc_no"] == doc_no)
+    return api.ok(api.post(who, f"/api/recon/docs/{rec['id']}/close", {"note": note}))
 
 
-def issue(api, ref, who="a1", approver="lead_a", material="M-CABLE", qty=10, sign=True, **kw):
-    """申请 → 直属上级审核 → 领料专员接单、开金蝶单并绑定 → 使用人签收。返回行详情。"""
+def close_all_recon_docs(api, period="", who="fin"):
+    """将指定账期（或全部）未关账单据批量由关账复核员逐单关账。"""
+    q = f"?period={period}" if period else ""
+    docs = [d for d in api.ok(api.get(who, f"/api/recon/docs{q}")) if d["state"] != "CLOSED"]
+    if not docs:
+        return {"ok": True, "count": 0}
+    return api.ok(api.post(who, "/api/recon/docs/close-batch", {"ids": [d["id"] for d in docs]}))
+
+
+def issue(api, ref, who="a1", approver="lead_a", keeper="keeper", material="M-CABLE", qty=10, sign=True, **kw):
+    """申请 → 直属上级审核 → 领料对账员接单、开金蝶单并绑定 → 使用人签收。返回行详情。"""
     req = make_req(api, ref, who=who, material=material, qty=qty, **kw)
     api.ok(api.post(approver, f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    api.ok(api.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
-    doc = erp_doc(api, "LL", [{"material_code": material, "qty": qty, "unit_price": 2.5}], remark=req["no"])
-    line = api.ok(api.post("keeper", "/api/erp/bind",
+    api.ok(api.post(keeper, f"/api/requisitions/{req['id']}/issue-claim"))
+    doc = erp_doc(api, "LL", [{"material_code": material, "qty": qty, "unit_price": 2.5}], remark=req["no"], who=keeper)
+    line = api.ok(api.post(keeper, "/api/erp/bind",
                            {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
     if sign:
         line = api.ok(api.post(who, f"/api/lines/{line['id']}/sign", {"photos": [api.photo(who)]}))

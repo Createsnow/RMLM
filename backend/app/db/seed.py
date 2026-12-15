@@ -25,25 +25,40 @@ async def seed_initial_data() -> None:
                     password_hash=await hash_password_async(settings.admin_password),
                 )
             )
-        if not await db.get(SysSetting, "migrated_role_split_recon_v1"):
-            for u in (await db.scalars(select(User).where(User.roles.like("%KEEPER%")))).all():
-                if "KEEPER" in u.role_set and "RECON" not in u.role_set:
-                    u.roles = ",".join(sorted(u.role_set | {"RECON"}))
-            db.add(SysSetting(key="migrated_role_split_recon_v1", value="1"))
-        if not await db.get(SysSetting, "migrated_role_merge_warehouse_v1"):
-            for u in (await db.scalars(select(User).where(User.roles.like("%WAREHOUSE%")))).all():
-                if "WAREHOUSE" in u.role_set:
-                    u.roles = ",".join(sorted((u.role_set - {"WAREHOUSE"}) | {"KEEPER"}))
-            db.add(SysSetting(key="migrated_role_merge_warehouse_v1", value="1"))
-        if not await db.get(SysSetting, "migrated_role_simplify_manager_v1"):
-            legacy_mgr = {"DEPT_HEAD", "VP"}
-            legacy_all = legacy_mgr | {"PROJECT_VIEW"}
+        if not await db.get(SysSetting, "migrated_role_reorg_v2"):
+            legacy_keeper = {"WAREHOUSE", "RECON"}
+            legacy_approver = {"MANAGER", "DEPT_HEAD", "VP"}
+            legacy_drop = {"PROJECT_VIEW"}
             for u in (await db.scalars(select(User))).all():
-                if u.role_set & legacy_all:
-                    roles = u.role_set - legacy_all
-                    if u.role_set & legacy_mgr:
-                        roles.add("MANAGER")
-                    roles.add("USER")
-                    u.roles = ",".join(sorted(roles))
-            db.add(SysSetting(key="migrated_role_simplify_manager_v1", value="1"))
+                rs = set(u.role_set)
+                changed = False
+                if rs & legacy_keeper:
+                    rs = (rs - legacy_keeper) | {"KEEPER"}
+                    changed = True
+                if rs & legacy_approver:
+                    rs = (rs - legacy_approver) | {"APPROVER"}
+                    changed = True
+                if rs & legacy_drop:
+                    rs = rs - legacy_drop
+                    changed = True
+                if changed:
+                    rs.add("USER")
+                    u.roles = ",".join(sorted(rs))
+            db.add(SysSetting(key="migrated_role_reorg_v2", value="1"))
+        if not await db.get(SysSetting, "migrated_dict_unify_tl_v1"):
+            for dtype, code, name, meaning in (
+                ("DOC_TYPE", "TL", "退库单", "QTRK 其他入库单（退库与报废统一开具）"),
+                ("DEST", "D05", "报废退库", "整件报废退回仓库，统一开具退库单（其他入库单）核销；残料按损耗清零"),
+                ("DEST", "D06", "良品退库", "完好物料退回仓库，开具退库单（其他入库单）核销；扣减结存"),
+                ("LINE_STATUS", "S6", "待退库核销", "已登记退库或报废退库，但未核销退库单（其他入库单）"),
+            ):
+                item = await db.scalar(select(DictItem).where(DictItem.dict_type == dtype, DictItem.code == code))
+                if item:
+                    item.name = name
+                    item.meaning = meaning
+            for obsolete_code in ("BF", "TZ"):
+                ob = await db.scalar(select(DictItem).where(DictItem.dict_type == "DOC_TYPE", DictItem.code == obsolete_code))
+                if ob:
+                    ob.active = False
+            db.add(SysSetting(key="migrated_dict_unify_tl_v1", value="1"))
         await db.commit()

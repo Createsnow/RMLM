@@ -169,7 +169,7 @@ const statusTip = computed(() => {
     const why = r.return_note ? `（退单原因：${r.return_note}）` : ''
     return {
       type: 'warning',
-      text: `该申请已被领料专员退单${why}，修改保存后将重新提交审核。`
+      text: `该申请已被领料对账员退单${why}，修改保存后将重新提交审核。`
     }
   }
   if (r.status === 'CANCELLED') {

@@ -8,7 +8,7 @@
    绝不在运行时执行 ALTER TABLE 补列或改列；
 3. 尚未创建的业务表由服务启动时直接执行 app/db/migration/V1__init.sql 中对应的完整建表语句一次性创建
    （独立表、不分表、无物理外键、无后置补字段 SQL）；
-4. 建表完成后全量复核全部 23 张模型定义表，确保库内结构与 models.py / V1__init.sql 完全一致。
+4. 建表完成后全量复核全部 22 张模型定义表，确保库内结构与 models.py / V1__init.sql 完全一致。
 """
 from __future__ import annotations
 

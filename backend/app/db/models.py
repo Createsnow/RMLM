@@ -190,30 +190,24 @@ class ErpDoc(Base):
     __tablename__ = "erp_doc"
     id: Mapped[int] = mapped_column(primary_key=True)
     no: Mapped[str] = mapped_column(String(64), unique=True)
-    doc_type: Mapped[str] = mapped_column(String(8))  # LL 领料 / AB A转B / TL 退料 / BF 报废 / TZ 调整
+    doc_type: Mapped[str] = mapped_column(String(8))  # LL 领料 / AB A转B / TL 退库（其他入库单）
     doc_date: Mapped[date] = mapped_column(Date)
-    posted: Mapped[bool] = mapped_column(Boolean, default=False)  # 本系统对账人员手动确认的过账状态
-    posted_by: Mapped[int | None] = mapped_column(Integer)  # 过账确认人 users.id
-    posted_at: Mapped[datetime | None] = mapped_column(DateTime)  # 过账确认时间
     erp_doc_status: Mapped[str | None] = mapped_column(String(8))  # 金蝶单据状态 FDocumentStatus：Z暂存/A创建/B审核中/C已审核/D重新审核
     erp_cancel_status: Mapped[str | None] = mapped_column(String(8))  # 金蝶作废状态 FCancelStatus：A未作废/B已作废
     erp_bill_type: Mapped[str | None] = mapped_column(String(64))  # 金蝶单据类型 FBillTypeID.FName
     erp_modified_at: Mapped[datetime | None] = mapped_column(DateTime)  # 金蝶修改时间 FModifyDate
     remark: Mapped[str | None] = mapped_column(String(255))
-    ref_doc_no: Mapped[str | None] = mapped_column(String(64))  # 调整单所调整的原单
-    finance_approved: Mapped[bool] = mapped_column(Boolean, default=False)
-    finance_by: Mapped[int | None] = mapped_column(Integer)
-    received: Mapped[bool] = mapped_column(Boolean, default=False)  # 退料/报废：实物收货确认（领料执行岗）
+    received: Mapped[bool] = mapped_column(Boolean, default=False)  # 退库单：实物收货确认（领料对账员）
     received_by: Mapped[int | None] = mapped_column(Integer)
     received_at: Mapped[datetime | None] = mapped_column(DateTime)
-    source: Mapped[str] = mapped_column(String(16), default="MANUAL")  # MANUAL / IMPORT / API
+    source: Mapped[str] = mapped_column(String(16), default="MANUAL")  # MANUAL / IMPORT / API / API_REF
     created_by: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     @property
     def erp_approved(self) -> bool:
         """金蝶审核有效状态（仅当 erp_doc_status == 'C' 且 erp_cancel_status != 'B'）：
-        用于签收、分摊核销、实物确认、参与对账与确认过账前置校验，与本系统对账过账状态 posted 完全解耦。"""
+        用于签收、退库核销、实物确认与对账前置校验。"""
         return self.erp_doc_status == "C" and self.erp_cancel_status != "B"
 
     lines: Mapped[list["ErpLine"]] = relationship(
@@ -231,10 +225,9 @@ class ErpLine(Base):
     doc_id: Mapped[int] = mapped_column(Integer)
     line_no: Mapped[int] = mapped_column(Integer)
     material_id: Mapped[int] = mapped_column(Integer, index=True)
-    qty: Mapped[Decimal] = mapped_column(Qty)  # 调整单可为负
+    qty: Mapped[Decimal] = mapped_column(Qty)
     project_code: Mapped[str | None] = mapped_column(String(64))
     unit_price: Mapped[Decimal | None] = mapped_column(Money)
-    ref_line_no: Mapped[int | None] = mapped_column(Integer)  # 调整单所调整的原单行
     erp_entry_id: Mapped[int | None] = mapped_column(Integer, index=True)  # 金蝶明细行分录内码 FEntity_FEntryId
     src_bill_type: Mapped[str | None] = mapped_column(String(64))  # 金蝶源单类型 FSrcBillTypeId（如 STK_MisDelivery）
     src_bill_no: Mapped[str | None] = mapped_column(String(64), index=True)  # 金蝶源单编号 FSrcBillNo
@@ -339,10 +332,10 @@ class Event(Base):
 
 
 class DocAlloc(Base):
-    """退料单 / 报废单行 ↔ 中台事件 的分摊（多对多）。"""
+    """退库单（其他入库单 TL）行 ↔ 中台退库/报废退库事件 的分摊（多对多）。"""
     __tablename__ = "doc_alloc"
     id: Mapped[int] = mapped_column(primary_key=True)
-    kind: Mapped[str] = mapped_column(String(8))  # RET / SCRAP
+    kind: Mapped[str] = mapped_column(String(8))  # RET 良品退库 / SCRAP 报废退库
     erp_line_id: Mapped[int] = mapped_column(Integer, index=True)
     event_id: Mapped[int] = mapped_column(Integer, index=True)
     qty: Mapped[Decimal] = mapped_column(Qty)
@@ -351,43 +344,31 @@ class DocAlloc(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
-class ScrapBatch(Base):
-    __tablename__ = "scrap_batch"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    no: Mapped[str] = mapped_column(String(32), unique=True)
-    box: Mapped[str] = mapped_column(String(32))
-    week: Mapped[str] = mapped_column(String(10))
-    status: Mapped[str] = mapped_column(String(16), default="OPEN")  # OPEN / BOUND
-    erp_doc_id: Mapped[int | None] = mapped_column(Integer, index=True)
-    event_ids: Mapped[list] = mapped_column(JSON)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
-
-
 # ---------------------------------------------------------------- 对账与关账
-class ReconDiff(Base):
-    __tablename__ = "recon_diff"
+class DocRecon(Base):
+    """单据级对账与关账记录（以在管其他出库单为主锚点，孤立退库单兜底）。"""
+    __tablename__ = "doc_recon"
     id: Mapped[int] = mapped_column(primary_key=True)
-    key: Mapped[str] = mapped_column(String(64), unique=True)
+    erp_doc_id: Mapped[int] = mapped_column(Integer, unique=True)  # 主单据 erp_doc.id
+    erp_doc_no: Mapped[str] = mapped_column(String(64), index=True)
+    doc_type: Mapped[str] = mapped_column(String(8))  # LL / AB / TL（孤立退库单）
     period: Mapped[str] = mapped_column(String(7), index=True)
-    kind: Mapped[str] = mapped_column(String(16))
-    erp_doc_no: Mapped[str | None] = mapped_column(String(64))
-    erp_line_no: Mapped[int | None] = mapped_column(Integer)
-    line_id: Mapped[int | None] = mapped_column(Integer)
-    event_id: Mapped[int | None] = mapped_column(Integer)
-    material_id: Mapped[int | None] = mapped_column(Integer)
-    erp_qty: Mapped[Decimal] = mapped_column(Qty, default=0)
-    detail_qty: Mapped[Decimal] = mapped_column(Qty, default=0)
-    diff: Mapped[Decimal] = mapped_column(Qty, default=0)
-    owner_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    owner_id: Mapped[int | None] = mapped_column(Integer, index=True)  # 经手/认领的领料对账员 users.id
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    reason_code: Mapped[str | None] = mapped_column(String(8))
-    method: Mapped[str | None] = mapped_column(String(16))  # REVERSAL / ADJUST
-    method_ref: Mapped[str | None] = mapped_column(String(64))
-    note: Mapped[str | None] = mapped_column(String(255))
-    state: Mapped[str] = mapped_column(String(16), default="OPEN")  # OPEN / CLAIMED / RESOLVED
-    escalation: Mapped[int] = mapped_column(Integer, default=0)
+    check_status: Mapped[str] = mapped_column(String(24), default="UNBOUND")
+    src_ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    mat_ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    qty_ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    issue_count: Mapped[int] = mapped_column(Integer, default=0)
+    state: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)  # PENDING / CONFIRMED / CLOSED
+    confirmed_by: Mapped[int | None] = mapped_column(Integer)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    confirm_note: Mapped[str | None] = mapped_column(String(255))
+    closed_by: Mapped[int | None] = mapped_column(Integer)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    close_note: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
 
 
 # ---------------------------------------------------------------- 待办、照片、审计

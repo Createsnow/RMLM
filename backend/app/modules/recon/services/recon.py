@@ -1,283 +1,1005 @@
-"""对账与关账：单据号 + 行号 + 数量 三字段逐单核对；差额必须为 0 才能关账。"""
+"""单据级对账与逐单/月度关账引擎。
+
+核心口径（业务与财务对齐版）：
+1. 以每张在管其他出库单（LL / AB，排除未绑定历史补拉单）为主锚点构建单据对账组；
+   未关联任何出库单的在管退库单（其他入库单 TL）以孤立退库单兜底纳入，确保零遗漏；
+2. 领料对账员（KEEPER）只看本人经手的单据（接单/绑定人、退库核销人或已认领归属本人），
+   无人工经手人（如系统按备注自动绑定或尚未绑定）的进入公共待认领池供认领；
+   核对两大核心：① 单对单（其他入库单源单号是否对得上绑定的其他出库单）；
+   ② 单下物料编码对物料编码、数量对数量（三方对照：出库量 / 中台已耗用 / 退库入库量 / 结存）；
+   核对后点击「确认对账」流转给关账复核员；
+3. 关账复核员（FINANCE）查看全部单据对账信息（含完整时间链、单对单、物料编码与数量对照），
+   自主决定逐单「关账」（不因合理差异硬拦截）或「退回重对」，并在当月单据均逐单关账且无待审冲销后执行月末总关账。
+"""
+from __future__ import annotations
+
 import re
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import func, select, true
+from sqlalchemy import delete as sql_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ....api.serial import s
 from ....core import clock
-from ....core.errors import BizError
-from ....db.models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, ReconDiff, User
-from ....platform.common import D, add_todo, close_todos, dict_codes, period_of, users_with_role
-from ....platform.policies import admin_bypasses_sod, has_perm, require_perm
-from ....platform.queries import doc_source_scopes, period_closed, resolve_erp_line_sources, set_period_close
+from ....core.errors import BizError, forbid
+from ....db.models import (
+    DocAlloc,
+    DocRecon,
+    ErpDoc,
+    ErpLine,
+    Event,
+    LedgerLine,
+    Material,
+    Project,
+    Requisition,
+    User,
+)
+from ....platform.common import D, add_todo, close_todos, notify, period_of, qs, users_with_role
+from ....platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
+from ....platform.policies import has_perm, is_admin, require_perm
+from ....platform.queries import doc_source_scopes, list_period_closes, live_alloc_by_erp_line, period_closed, set_period_close
 
-KIND_NAMES = {
-    "LL_UNBOUND": "ERP 有单、中台无明细",
-    "LL_MISMATCH": "领料数量不一致",
-    "TL_MISMATCH": "退料分摊不平",
-    "BF_MISMATCH": "报废分摊不平",
-    "EVT_NO_ERP": "中台已退/报废、ERP 无单",
-    "ERP_UNPOSTED": "ERP 单据已反审核 / 作废",
+CHECK_STATUS_NAMES: dict[str, str] = {
+    "MATCHED": "已对平",
+    "IN_USE": "在制使用中",
+    "ERP_INVALID": "金蝶未审/已作废",
+    "MAT_MISMATCH": "物料编码不符",
+    "OVER_RETURN": "退库超量",
+    "SRC_MISMATCH": "源单不符",
+    "UNBOUND": "出库未绑定",
+    "RETURN_NO_DOC": "退库未核销单据",
+    "UNALLOCATED": "退库单待核销",
+    "QTY_MISMATCH": "数量未平",
 }
 
+LINK_STATUS_NAMES: dict[str, str] = {
+    "MATCH": "源单一致",
+    "SRC_MISMATCH": "源单不符",
+    "SRC_MISSING": "退库单缺源单",
+    "UNALLOCATED": "有源单待核销",
+    "ERP_INVALID": "金蝶未审/作废",
+}
 
-async def _lines_by_doc(db: AsyncSession, doc_ids: list[int]) -> dict[int, list[ErpLine]]:
-    if not doc_ids:
+STATE_NAMES: dict[str, str] = {
+    "PENDING": "待对账",
+    "CONFIRMED": "待财务关账",
+    "CLOSED": "已关账",
+}
+
+# 单据级核对结论严重度排序（靠前者优先上浮为整单核对状态）
+_STATUS_PRIORITY = (
+    "ERP_INVALID",
+    "MAT_MISMATCH",
+    "OVER_RETURN",
+    "SRC_MISMATCH",
+    "UNBOUND",
+    "RETURN_NO_DOC",
+    "UNALLOCATED",
+    "QTY_MISMATCH",
+    "IN_USE",
+    "MATCHED",
+)
+_PRIO_RANK = {k: i for i, k in enumerate(_STATUS_PRIORITY)}
+_OK_STATUSES = {"MATCHED", "IN_USE"}
+
+
+def _dt_str(v: datetime | date | None) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.isoformat(sep=" ", timespec="seconds")
+    return v.isoformat()
+
+
+def _min_dt(vals: list[datetime | None]) -> datetime | None:
+    clean = [v for v in vals if v is not None]
+    return min(clean) if clean else None
+
+
+def _max_dt(vals: list[datetime | None]) -> datetime | None:
+    clean = [v for v in vals if v is not None]
+    return max(clean) if clean else None
+
+
+def _pick_worst(statuses: list[str]) -> str:
+    if not statuses:
+        return "MATCHED"
+    return min(statuses, key=lambda st: _PRIO_RANK.get(st, 99))
+
+
+async def _compute_all(db: AsyncSession) -> dict[int, dict]:
+    """全量计算在管单据（其他出库单为主，孤立退库单兜底）的三方对账详情。
+
+    返回 {erp_doc.id: detail_dict}。
+    """
+    docs = list((await db.scalars(select(ErpDoc).order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc()))).all())
+    if not docs:
         return {}
-    out: dict[int, list[ErpLine]] = defaultdict(list)
-    for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(doc_ids)).order_by(ErpLine.line_no, ErpLine.id))).all():
-        out[ln.doc_id].append(ln)
-    return out
+    doc_by_id = {d.id: d for d in docs}
+    doc_by_no = {d.no: d for d in docs}
 
+    all_erp_lines = list((await db.scalars(select(ErpLine).order_by(ErpLine.doc_id, ErpLine.line_no, ErpLine.id))).all())
+    lines_by_doc: dict[int, list[ErpLine]] = defaultdict(list)
+    erp_line_by_id: dict[int, ErpLine] = {}
+    for ln in all_erp_lines:
+        lines_by_doc[ln.doc_id].append(ln)
+        erp_line_by_id[ln.id] = ln
 
-async def _adjustments(db: AsyncSession) -> dict[tuple[str, int], Decimal]:
-    adj: dict[tuple[str, int], Decimal] = defaultdict(lambda: D(0))
-    docs = list((await db.scalars(select(ErpDoc).where(ErpDoc.doc_type == "TZ", ErpDoc.finance_approved.is_(True)))).all())
-    lines_map = await _lines_by_doc(db, [d.id for d in docs])
-    for doc in docs:
-        for ln in lines_map.get(doc.id, []):
-            adj[(doc.ref_doc_no, ln.ref_line_no or ln.line_no)] += D(ln.qty)
-    return adj
+    # 排除已生效冲销的事件及其分摊
+    reversed_ids = set(
+        (await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE"))).all()
+    )
+    all_allocs = list((await db.scalars(select(DocAlloc).order_by(DocAlloc.id))).all())
+    live_allocs = [a for a in all_allocs if a.event_id not in reversed_ids]
 
+    alloc_by_erp_line: dict[int, Decimal] = defaultdict(lambda: D(0))
+    allocs_by_event: dict[int, list[DocAlloc]] = defaultdict(list)
+    allocs_by_erp_line: dict[int, list[DocAlloc]] = defaultdict(list)
+    for a in live_allocs:
+        alloc_by_erp_line[a.erp_line_id] += D(a.qty)
+        allocs_by_event[a.event_id].append(a)
+        allocs_by_erp_line[a.erp_line_id].append(a)
 
-async def _compute(db: AsyncSession) -> tuple[dict[str, dict], set[str]]:
-    now = clock.now()
-    cur_period = period_of(now)
-    adj = await _adjustments(db)
-    rows: dict[str, dict] = {}
-    history_skip_keys: set[str] = set()
-    # 被有效冲销的事件，其分摊不再算作中台明细：ERP 单据上的数量没有了中台对应，差额要进差异池
-    reversed_ids = set((await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE"))).all())
-    live = DocAlloc.event_id.not_in(reversed_ids) if reversed_ids else true()
-    alloc_by_line = dict((await db.execute(select(DocAlloc.erp_line_id, func.sum(DocAlloc.qty)).where(live)
-                                           .group_by(DocAlloc.erp_line_id))).all())
-    alloc_by_event = dict((await db.execute(select(DocAlloc.event_id, func.sum(DocAlloc.qty)).group_by(DocAlloc.event_id))).all())
-    # 未审核 / 已作废的单据也要检查：若金蝶反审核 / 作废了一张中台已经用过的单（领料行已签收、退料报废已分摊），
-    # 在金蝶这边数量就算 0，差额进差异池；重新审核后自动平。没用过的未审核 / 已作废单据差额为 0，不进入对账差异
-    docs = list((await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all())
-    lines_map = await _lines_by_doc(db, [d.id for d in docs])
-    dispose_lines = [ln for d in docs if d.doc_type in ("TL", "BF") for ln in lines_map.get(d.id, [])]
-    line_sources = await resolve_erp_line_sources(db, dispose_lines) if dispose_lines else {}
-    for doc in docs:
-        approved = doc.erp_approved
-        for ln in lines_map.get(doc.id, []):
-            erp_qty = (D(ln.qty) + adj.get((doc.no, ln.line_no), D(0))) if approved else D(0)
-            base = {"period": period_of(doc.doc_date), "erp_doc_no": doc.no, "erp_line_no": ln.line_no,
-                    "material_id": ln.material_id, "erp_qty": erp_qty}
-            if doc.doc_type in ("LL", "AB"):
-                # 一张单据行可能出了多个仓储条码 → 多条领用行，合计后再比
-                bound = list((await db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id,
-                                                                        LedgerLine.level == 1).order_by(LedgerLine.id))).all())
-                if doc.source == "API_REF" and not bound:
-                    # 超出同步起始日期、按退废单源单号自动补拉的历史源领料单（未绑定新台账领用行）：
-                    # 仅作双向追溯与历史核对镜像，不产生旧月份 LL_UNBOUND 差异阻断关账；一旦绑定或晋升为 API 则自动纳入。
-                    history_skip_keys.add(f"ERP:{ln.id}")
-                    continue
-                if not approved:
-                    bound = [x for x in bound if x.signed]  # 未审核/已作废时只有已签收的行才说明单据曾经生效
-                line = bound[0] if bound else None
-                detail = sum((D(x.qty) for x in bound), D(0))
-                kind = ("ERP_UNPOSTED" if not approved else "LL_MISMATCH" if line else "LL_UNBOUND")
-                rows[f"ERP:{ln.id}"] = {**base, "kind": kind, "detail_qty": detail, "line_id": line.id if line else None,
-                                       "owner_hint": line.issued_by if line else None}
+    scopes = await doc_source_scopes(db, docs, lines_by_doc, alloc_by_erp_line)
+
+    out_docs = [d for d in docs if d.doc_type in ("LL", "AB") and not scopes[d.id]["history_source_only"]]
+    tl_docs = [d for d in docs if d.doc_type == "TL" and not scopes[d.id]["history_source_only"]]
+    out_doc_ids = {d.id for d in out_docs}
+
+    # 预加载台账、申请、事件、物料、项目、用户
+    all_ledgers = list((await db.scalars(select(LedgerLine).where(LedgerLine.voided.is_(False)).order_by(LedgerLine.id))).all())
+    roots_by_erp_line: dict[int, list[LedgerLine]] = defaultdict(list)
+    ledgers_by_root: dict[int, list[LedgerLine]] = defaultdict(list)
+    for ll in all_ledgers:
+        rid = ll.root_id or ll.id
+        ledgers_by_root[rid].append(ll)
+        if ll.level == 1 and ll.erp_line_id:
+            roots_by_erp_line[ll.erp_line_id].append(ll)
+
+    all_events = list(
+        (
+            await db.scalars(
+                select(Event)
+                .where(Event.status == "EFFECTIVE", Event.etype != "REVERSAL")
+                .order_by(Event.id)
+            )
+        ).all()
+    )
+    events_by_line: dict[int, list[Event]] = defaultdict(list)
+    for ev in all_events:
+        if ev.id not in reversed_ids:
+            events_by_line[ev.line_id].append(ev)
+
+    reqs_by_id = {r.id: r for r in (await db.scalars(select(Requisition))).all()}
+    mats_by_id = {m.id: m for m in (await db.scalars(select(Material))).all()}
+    projs_by_id = {p.id: p for p in (await db.scalars(select(Project))).all()}
+    users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()}
+
+    def uname(uid: int | None) -> str | None:
+        u = users_by_id.get(uid) if uid else None
+        return u.name if u else None
+
+    # 为金蝶源单快速索引：src_bill_no -> [ErpLine(TL)], src_entry_id -> [ErpLine(TL)]
+    tl_lines_by_src_no: dict[str, list[ErpLine]] = defaultdict(list)
+    tl_lines_by_src_entry: dict[int, list[ErpLine]] = defaultdict(list)
+    for td in tl_docs:
+        for tln in lines_by_doc.get(td.id, []):
+            if D(tln.qty) <= 0:
+                continue
+            if tln.src_bill_no:
+                tl_lines_by_src_no[tln.src_bill_no.strip()].append(tln)
+            if tln.src_entry_id:
+                tl_lines_by_src_entry[int(tln.src_entry_id)].append(tln)
+
+    linked_tl_doc_ids: set[int] = set()
+    computed: dict[int, dict] = {}
+
+    for out_doc in out_docs:
+        out_lines = [ln for ln in lines_by_doc.get(out_doc.id, []) if D(ln.qty) > 0]
+        out_entry_ids = {int(ln.erp_entry_id) for ln in out_lines if ln.erp_entry_id}
+
+        # 收集绑定的一级领用行与完整子行家族
+        bound_roots: list[LedgerLine] = []
+        bound_roots_by_mat: dict[int, list[LedgerLine]] = defaultdict(list)
+        for ln in out_lines:
+            for root in roots_by_erp_line.get(ln.id, []):
+                bound_roots.append(root)
+                bound_roots_by_mat[root.material_id].append(root)
+
+        family_lines: list[LedgerLine] = []
+        seen_ll: set[int] = set()
+        for root in bound_roots:
+            for ll in ledgers_by_root.get(root.id, [root]):
+                if ll.id not in seen_ll:
+                    seen_ll.add(ll.id)
+                    family_lines.append(ll)
+
+        family_by_mat: dict[int, list[LedgerLine]] = defaultdict(list)
+        for ll in family_lines:
+            family_by_mat[ll.material_id].append(ll)
+
+        # 申请、项目、领用人、经手人收集
+        req_ids = sorted({r.requisition_id for r in bound_roots if r.requisition_id})
+        reqs = [reqs_by_id[rid] for rid in req_ids if rid in reqs_by_id]
+        proj_codes = sorted({projs_by_id[r.project_id].code for r in bound_roots if r.project_id in projs_by_id})
+        if not proj_codes:
+            proj_codes = sorted({ln.project_code for ln in out_lines if ln.project_code})
+        applicants = sorted({uname(r.user_id) for r in bound_roots if uname(r.user_id)})
+        holders = sorted({uname(ll.holder_id) for ll in family_lines if uname(ll.holder_id)})
+
+        handler_ids: set[int] = set()
+        for root in bound_roots:
+            if root.issued_by:
+                handler_ids.add(root.issued_by)
+        for r in reqs:
+            if r.issue_claimed_by:
+                handler_ids.add(r.issue_claimed_by)
+        if out_doc.source == "MANUAL" and out_doc.created_by:
+            handler_ids.add(out_doc.created_by)
+
+        # 收集通过中台核销（DocAlloc）关联到本出库单的退库单行
+        alloc_for_out_by_tl_line: dict[int, Decimal] = defaultdict(lambda: D(0))
+        alloc_times_by_tl_doc: dict[int, list[datetime]] = defaultdict(list)
+        alloc_users_by_tl_doc: dict[int, set[int]] = defaultdict(set)
+        return_events: list[Event] = []
+        for ll in family_lines:
+            for ev in events_by_line.get(ll.id, []):
+                if ev.etype == "RETURN" or (ev.etype == "SCRAP" and ev.scrap_mode == "WHOLE"):
+                    return_events.append(ev)
+                    for a in allocs_by_event.get(ev.id, []):
+                        tln = erp_line_by_id.get(a.erp_line_id)
+                        if not tln:
+                            continue
+                        tdoc = doc_by_id.get(tln.doc_id)
+                        if not tdoc or tdoc.doc_type != "TL":
+                            continue
+                        alloc_for_out_by_tl_line[tln.id] += D(a.qty)
+                        if a.created_at:
+                            alloc_times_by_tl_doc[tdoc.id].append(a.created_at)
+                        if a.created_by:
+                            alloc_users_by_tl_doc[tdoc.id].add(a.created_by)
+                            handler_ids.add(a.created_by)
+
+        # 收集通过金蝶源单号 / 源分录内码指向本出库单的退库单行
+        src_tl_lines_by_id: dict[int, ErpLine] = {}
+        for tln in tl_lines_by_src_no.get(out_doc.no, []):
+            src_tl_lines_by_id[tln.id] = tln
+        for eid in out_entry_ids:
+            for tln in tl_lines_by_src_entry.get(eid, []):
+                src_tl_lines_by_id[tln.id] = tln
+
+        # 并集：与本出库单有关的所有退库单行
+        relevant_tl_line_ids = set(alloc_for_out_by_tl_line.keys()) | set(src_tl_lines_by_id.keys())
+        tl_lines_by_tdoc: dict[int, list[ErpLine]] = defaultdict(list)
+        for tlid in sorted(relevant_tl_line_ids):
+            tln = erp_line_by_id.get(tlid)
+            if tln and tln.doc_id in doc_by_id:
+                tl_lines_by_tdoc[tln.doc_id].append(tln)
+                linked_tl_doc_ids.add(tln.doc_id)
+
+        # ---- 单对单（其他入库单 vs 绑定其他出库单）校验 ----
+        in_docs_out: list[dict] = []
+        doc_src_ok = True
+        link_issue_count = 0
+        for tdid, tlines in sorted(tl_lines_by_tdoc.items(), key=lambda kv: (doc_by_id[kv[0]].doc_date, kv[0])):
+            tdoc = doc_by_id[tdid]
+            tlines.sort(key=lambda x: (x.line_no, x.id))
+            if tdoc.received_by:
+                handler_ids.add(tdoc.received_by)
+            src_nos = sorted({(ln.src_bill_no or "").strip() for ln in tlines if (ln.src_bill_no or "").strip()})
+            alloc_sum = sum((alloc_for_out_by_tl_line.get(ln.id, D(0)) for ln in tlines), D(0))
+            # 对本出库单归属的退库单数量：源单指向本单的按原单行量，跨单核销的按分摊到本单的量
+            doc_qty_for_out = D(0)
+            unalloc_for_out = D(0)
+            has_src_mismatch = False
+            has_src_missing = False
+            has_unalloc = False
+            for ln in tlines:
+                is_src_hit = (ln.src_bill_no or "").strip() == out_doc.no or (
+                    bool(ln.src_entry_id) and int(ln.src_entry_id) in out_entry_ids
+                )
+                al = alloc_for_out_by_tl_line.get(ln.id, D(0))
+                if is_src_hit:
+                    doc_qty_for_out += D(ln.qty)
+                    line_total_alloc = alloc_by_erp_line.get(ln.id, D(0))
+                    rem = max(D(0), D(ln.qty) - line_total_alloc)
+                    unalloc_for_out += rem
+                    if rem > 0 or al == 0:
+                        has_unalloc = True
+                else:
+                    doc_qty_for_out += al
+                    if (ln.src_bill_no or "").strip():
+                        has_src_mismatch = True
+                    else:
+                        has_src_missing = True
+
+            if not tdoc.erp_approved:
+                lstatus = "ERP_INVALID"
+                doc_src_ok = False
+                link_issue_count += 1
+            elif has_src_mismatch:
+                lstatus = "SRC_MISMATCH"
+                doc_src_ok = False
+                link_issue_count += 1
+            elif has_src_missing:
+                lstatus = "SRC_MISSING"
+                doc_src_ok = False
+                link_issue_count += 1
+            elif has_unalloc or alloc_sum <= 0:
+                lstatus = "UNALLOCATED"
+                link_issue_count += 1
             else:
-                detail = D(alloc_by_line.get(ln.id, 0))
-                sinfo = line_sources.get(ln.id)
-                # 动态历史源单规则：退废明细有明确源领料单号但该源单不在本地在管 erp_doc 中且无分摊时，
-                # 属于历史基线领料的后续退废，保留镜像追溯展示但不产生虚假新台账对账差异；
-                # 一旦后续源单补齐进本地 erp_doc 或发生分摊，下次对账自动动态纳入。
-                if sinfo and sinfo["src_scope"] == "HISTORY" and detail == 0:
-                    history_skip_keys.add(f"ERP:{ln.id}")
-                    continue
-                ledgers = (sinfo or {}).get("ledger_lines") or []
-                ll0 = ledgers[0] if ledgers else None
-                kind = ("ERP_UNPOSTED" if not approved else "TL_MISMATCH" if doc.doc_type == "TL"
-                        else "BF_MISMATCH")
-                rows[f"ERP:{ln.id}"] = {**base, "kind": kind, "detail_qty": detail,
-                                       "line_id": ll0["id"] if ll0 else None,
-                                       "owner_hint": ll0["issued_by"] if ll0 else None}
-    # 中台有、ERP 无：退库与整件报废事件在 7 天或跨月后仍未挂单
-    for e in (await db.scalars(select(Event).where(Event.etype.in_(("RETURN", "SCRAP")), Event.status == "EFFECTIVE"))).all():
-        if e.id in reversed_ids or (e.etype == "SCRAP" and e.scrap_mode != "WHOLE"):
+                lstatus = "MATCH"
+
+            in_docs_out.append({
+                "doc_id": tdoc.id,
+                "doc_no": tdoc.no,
+                "doc_date": s(tdoc.doc_date),
+                "erp_bill_type": tdoc.erp_bill_type,
+                "erp_doc_status": tdoc.erp_doc_status,
+                "erp_doc_status_name": DOC_STATUS_NAMES.get(tdoc.erp_doc_status, tdoc.erp_doc_status) if tdoc.erp_doc_status else None,
+                "erp_cancel_status": tdoc.erp_cancel_status,
+                "erp_cancel_status_name": CANCEL_STATUS_NAMES.get(tdoc.erp_cancel_status, tdoc.erp_cancel_status) if tdoc.erp_cancel_status else None,
+                "erp_approved": tdoc.erp_approved,
+                "src_bill_nos": src_nos,
+                "src_matched": lstatus == "MATCH",
+                "link_status": lstatus,
+                "link_status_name": LINK_STATUS_NAMES.get(lstatus, lstatus),
+                "qty": qs(doc_qty_for_out),
+                "allocated_qty": qs(alloc_sum),
+                "unallocated_qty": qs(unalloc_for_out),
+                "received": tdoc.received,
+                "received_at": _dt_str(tdoc.received_at),
+                "allocated_at": _dt_str(_max_dt(alloc_times_by_tl_doc.get(tdoc.id, []))),
+                "allocated_by": "、".join(sorted({uname(uid) for uid in alloc_users_by_tl_doc.get(tdoc.id, set()) if uname(uid)})) or None,
+            })
+
+        # ---- 单下物料编码对物料编码、数量对数量（三方对照） ----
+        out_lines_by_mat: dict[int, list[ErpLine]] = defaultdict(list)
+        mat_order: list[int] = []
+        for ln in out_lines:
+            out_lines_by_mat[ln.material_id].append(ln)
+            if ln.material_id not in mat_order:
+                mat_order.append(ln.material_id)
+
+        tl_lines_by_mat: dict[int, list[ErpLine]] = defaultdict(list)
+        for tlid in sorted(relevant_tl_line_ids):
+            tln = erp_line_by_id.get(tlid)
+            if not tln:
+                continue
+            tl_lines_by_mat[tln.material_id].append(tln)
+            if tln.material_id not in mat_order:
+                mat_order.append(tln.material_id)
+
+        mat_rows: list[dict] = []
+        mat_statuses: list[str] = []
+        doc_mat_ok = True
+        doc_qty_ok = True
+        issue_count = 0
+        total_out_qty = D(0)
+        total_consumed_qty = D(0)
+        total_reg_return_qty = D(0)
+        total_in_qty = D(0)
+        total_balance_qty = D(0)
+
+        for mid in mat_order:
+            m = mats_by_id.get(mid)
+            o_lns = out_lines_by_mat.get(mid, [])
+            t_lns = tl_lines_by_mat.get(mid, [])
+            in_out = bool(o_lns)
+            out_q = sum((D(ln.qty) for ln in o_lns), D(0))
+            bound_roots_m = bound_roots_by_mat.get(mid, [])
+            bound_q = sum((D(r.qty) for r in bound_roots_m), D(0))
+
+            consumed_q = D(0)
+            loss_q = D(0)
+            reg_good_q = D(0)
+            reg_scrap_q = D(0)
+            for ll in family_by_mat.get(mid, []):
+                for ev in events_by_line.get(ll.id, []):
+                    eq = D(ev.qty)
+                    if ev.etype == "CONSUME":
+                        consumed_q += eq
+                        if ev.is_loss:
+                            loss_q += eq
+                    elif ev.etype == "RETURN":
+                        reg_good_q += eq
+                    elif ev.etype == "SCRAP" and ev.scrap_mode == "WHOLE":
+                        reg_scrap_q += eq
+            reg_ret_q = reg_good_q + reg_scrap_q
+            balance_q = bound_q - consumed_q - reg_ret_q
+
+            in_doc_q = D(0)
+            alloc_q = D(0)
+            mat_src_ok = True
+            mat_erp_ok = out_doc.erp_approved
+            in_refs: list[dict] = []
+            for tln in t_lns:
+                tdoc = doc_by_id[tln.doc_id]
+                if not tdoc.erp_approved:
+                    mat_erp_ok = False
+                al = alloc_for_out_by_tl_line.get(tln.id, D(0))
+                is_src_hit = (tln.src_bill_no or "").strip() == out_doc.no or (
+                    bool(tln.src_entry_id) and int(tln.src_entry_id) in out_entry_ids
+                )
+                if not is_src_hit:
+                    mat_src_ok = False
+                eff_in_q = D(tln.qty) if is_src_hit else al
+                in_doc_q += eff_in_q
+                alloc_q += al
+                in_refs.append({
+                    "doc_id": tdoc.id,
+                    "doc_no": tdoc.no,
+                    "line_no": tln.line_no,
+                    "doc_date": s(tdoc.doc_date),
+                    "qty": qs(eff_in_q),
+                    "doc_line_qty": qs(D(tln.qty)),
+                    "allocated_qty": qs(al),
+                    "src_bill_no": tln.src_bill_no,
+                    "src_matched": is_src_hit,
+                    "erp_approved": tdoc.erp_approved,
+                })
+
+            over_ret = in_doc_q > out_q
+            mat_ok = in_out
+            qty_ok = (
+                mat_erp_ok
+                and mat_ok
+                and not over_ret
+                and bound_q == out_q
+                and reg_ret_q == alloc_q
+                and in_doc_q == alloc_q
+            )
+
+            if not mat_erp_ok:
+                istatus = "ERP_INVALID"
+            elif not mat_ok:
+                istatus = "MAT_MISMATCH"
+            elif over_ret:
+                istatus = "OVER_RETURN"
+            elif not mat_src_ok:
+                istatus = "SRC_MISMATCH"
+            elif bound_q == 0 and out_q > 0:
+                istatus = "UNBOUND"
+            elif reg_ret_q > alloc_q:
+                istatus = "RETURN_NO_DOC"
+            elif in_doc_q > alloc_q:
+                istatus = "UNALLOCATED"
+            elif bound_q != out_q or reg_ret_q != alloc_q:
+                istatus = "QTY_MISMATCH"
+            elif balance_q > 0:
+                istatus = "IN_USE"
+            else:
+                istatus = "MATCHED"
+
+            if not mat_ok:
+                doc_mat_ok = False
+            if not mat_src_ok:
+                doc_src_ok = False
+            if not qty_ok:
+                doc_qty_ok = False
+            if istatus not in _OK_STATUSES:
+                issue_count += 1
+            mat_statuses.append(istatus)
+
+            total_out_qty += out_q
+            total_consumed_qty += consumed_q
+            total_reg_return_qty += reg_ret_q
+            total_in_qty += in_doc_q
+            total_balance_qty += balance_q
+
+            mat_rows.append({
+                "material_id": mid,
+                "material_code": m.code if m else "",
+                "material_name": m.name if m else "",
+                "spec": m.spec if m else None,
+                "unit": m.unit if m else "",
+                "out_line_nos": [ln.line_no for ln in o_lns],
+                "in_out_doc": in_out,
+                "out_qty": qs(out_q),
+                "bound_qty": qs(bound_q),
+                "consumed_qty": qs(consumed_q),
+                "loss_qty": qs(loss_q),
+                "reg_good_return_qty": qs(reg_good_q),
+                "reg_scrap_return_qty": qs(reg_scrap_q),
+                "reg_return_qty": qs(reg_ret_q),
+                "in_qty": qs(in_doc_q),
+                "allocated_qty": qs(alloc_q),
+                "out_minus_in": qs(out_q - in_doc_q),
+                "balance_qty": qs(balance_q),
+                "src_ok": mat_src_ok,
+                "mat_ok": mat_ok,
+                "qty_ok": qty_ok,
+                "status": istatus,
+                "status_name": CHECK_STATUS_NAMES.get(istatus, istatus),
+                "in_refs": in_refs,
+                "ledger_line_ids": [r.id for r in bound_roots_m],
+                "ledger_codes": [r.code for r in bound_roots_m],
+            })
+
+        if not out_doc.erp_approved:
+            doc_status = "ERP_INVALID"
+            doc_qty_ok = False
+            issue_count = max(issue_count, 1)
+        else:
+            doc_status = _pick_worst(mat_statuses)
+        if not doc_src_ok and doc_status in _OK_STATUSES:
+            doc_status = "SRC_MISMATCH"
+        issue_count = max(issue_count, link_issue_count)
+
+        all_alloc_times = [dt for dts in alloc_times_by_tl_doc.values() for dt in dts]
+        in_doc_dates = sorted({d["doc_date"] for d in in_docs_out if d.get("doc_date")})
+
+        computed[out_doc.id] = {
+            "erp_doc_id": out_doc.id,
+            "erp_doc_no": out_doc.no,
+            "doc_type": out_doc.doc_type,
+            "erp_bill_type": out_doc.erp_bill_type,
+            "doc_date": s(out_doc.doc_date),
+            "period": period_of(out_doc.doc_date),
+            "erp_doc_status": out_doc.erp_doc_status,
+            "erp_doc_status_name": DOC_STATUS_NAMES.get(out_doc.erp_doc_status, out_doc.erp_doc_status) if out_doc.erp_doc_status else None,
+            "erp_cancel_status": out_doc.erp_cancel_status,
+            "erp_approved": out_doc.erp_approved,
+            "remark": out_doc.remark,
+            "req_nos": [r.no for r in reqs],
+            "req_ids": [r.id for r in reqs],
+            "projects": proj_codes,
+            "applicants": applicants,
+            "holders": holders,
+            "handler_ids": sorted(handler_ids),
+            "handlers": [uname(uid) for uid in sorted(handler_ids) if uname(uid)],
+            "in_docs": in_docs_out,
+            "in_doc_count": len(in_docs_out),
+            "materials": mat_rows,
+            "material_count": len(mat_rows),
+            "totals": {
+                "out_qty": qs(total_out_qty),
+                "consumed_qty": qs(total_consumed_qty),
+                "reg_return_qty": qs(total_reg_return_qty),
+                "in_qty": qs(total_in_qty),
+                "out_minus_in": qs(total_out_qty - total_in_qty),
+                "balance_qty": qs(total_balance_qty),
+            },
+            "check_status": doc_status,
+            "check_status_name": CHECK_STATUS_NAMES.get(doc_status, doc_status),
+            "src_ok": doc_src_ok,
+            "mat_ok": doc_mat_ok,
+            "qty_ok": doc_qty_ok,
+            "issue_count": issue_count,
+            "times": {
+                "req_created_at": _dt_str(_min_dt([r.created_at for r in reqs])),
+                "req_approved_at": _dt_str(_max_dt([r.decided_at for r in reqs])),
+                "out_doc_date": s(out_doc.doc_date),
+                "out_synced_at": _dt_str(out_doc.created_at),
+                "erp_modified_at": _dt_str(out_doc.erp_modified_at),
+                "bound_at": _dt_str(_min_dt([r.created_at for r in bound_roots])),
+                "signed_at": _dt_str(_max_dt([r.signed_at for r in bound_roots])),
+                "return_event_at": _dt_str(_max_dt([e.created_at for e in return_events])),
+                "in_doc_dates": in_doc_dates,
+                "latest_in_doc_date": in_doc_dates[-1] if in_doc_dates else None,
+                "allocated_at": _dt_str(_max_dt(all_alloc_times)),
+            },
+        }
+
+    # ---- 孤立退库单兜底（既未核销到任何出库单、源单也不在在管出库单中的退库单） ----
+    for tdoc in tl_docs:
+        if tdoc.id in linked_tl_doc_ids:
             continue
-        rest = D(e.qty) - D(alloc_by_event.get(e.id, 0))
-        aged = e.created_at < now - timedelta(days=7) or period_of(e.created_at) < cur_period
-        key = f"EVT:{e.id}"
-        if aged or key in rows:
-            line = await db.get(LedgerLine, e.line_id)
-            rows[key] = {"period": period_of(e.created_at), "kind": "EVT_NO_ERP", "erp_doc_no": None, "erp_line_no": None,
-                         "material_id": line.material_id, "erp_qty": D(0), "detail_qty": rest, "line_id": line.id,
-                         "event_id": e.id, "owner_hint": line.issued_by}
-    return rows, history_skip_keys
+        tlines = [ln for ln in lines_by_doc.get(tdoc.id, []) if D(ln.qty) > 0]
+        if not tlines:
+            continue
+        handler_ids: set[int] = set()
+        if tdoc.received_by:
+            handler_ids.add(tdoc.received_by)
+        if tdoc.source == "MANUAL" and tdoc.created_by:
+            handler_ids.add(tdoc.created_by)
+        for tln in tlines:
+            for a in allocs_by_erp_line.get(tln.id, []):
+                if a.created_by:
+                    handler_ids.add(a.created_by)
+
+        src_nos = sorted({(ln.src_bill_no or "").strip() for ln in tlines if (ln.src_bill_no or "").strip()})
+        istatus = "ERP_INVALID" if not tdoc.erp_approved else ("SRC_MISMATCH" if src_nos else "UNALLOCATED")
+        total_in_q = D(0)
+        mat_rows = []
+        for tln in tlines:
+            m = mats_by_id.get(tln.material_id)
+            q = D(tln.qty)
+            total_in_q += q
+            mat_rows.append({
+                "material_id": tln.material_id,
+                "material_code": m.code if m else "",
+                "material_name": m.name if m else "",
+                "spec": m.spec if m else None,
+                "unit": m.unit if m else "",
+                "out_line_nos": [],
+                "in_out_doc": False,
+                "out_qty": "0",
+                "bound_qty": "0",
+                "consumed_qty": "0",
+                "loss_qty": "0",
+                "reg_good_return_qty": "0",
+                "reg_scrap_return_qty": "0",
+                "reg_return_qty": "0",
+                "in_qty": qs(q),
+                "allocated_qty": qs(alloc_by_erp_line.get(tln.id, D(0))),
+                "out_minus_in": qs(-q),
+                "balance_qty": "0",
+                "src_ok": False,
+                "mat_ok": False,
+                "qty_ok": False,
+                "status": istatus,
+                "status_name": CHECK_STATUS_NAMES.get(istatus, istatus),
+                "in_refs": [{
+                    "doc_id": tdoc.id,
+                    "doc_no": tdoc.no,
+                    "line_no": tln.line_no,
+                    "doc_date": s(tdoc.doc_date),
+                    "qty": qs(q),
+                    "doc_line_qty": qs(q),
+                    "allocated_qty": qs(alloc_by_erp_line.get(tln.id, D(0))),
+                    "src_bill_no": tln.src_bill_no,
+                    "src_matched": False,
+                    "erp_approved": tdoc.erp_approved,
+                }],
+                "ledger_line_ids": [],
+                "ledger_codes": [],
+            })
+
+        computed[tdoc.id] = {
+            "erp_doc_id": tdoc.id,
+            "erp_doc_no": tdoc.no,
+            "doc_type": "TL",
+            "erp_bill_type": tdoc.erp_bill_type,
+            "doc_date": s(tdoc.doc_date),
+            "period": period_of(tdoc.doc_date),
+            "erp_doc_status": tdoc.erp_doc_status,
+            "erp_doc_status_name": DOC_STATUS_NAMES.get(tdoc.erp_doc_status, tdoc.erp_doc_status) if tdoc.erp_doc_status else None,
+            "erp_cancel_status": tdoc.erp_cancel_status,
+            "erp_approved": tdoc.erp_approved,
+            "remark": tdoc.remark,
+            "req_nos": [],
+            "req_ids": [],
+            "projects": sorted({ln.project_code for ln in tlines if ln.project_code}),
+            "applicants": [],
+            "holders": [],
+            "handler_ids": sorted(handler_ids),
+            "handlers": [uname(uid) for uid in sorted(handler_ids) if uname(uid)],
+            "in_docs": [{
+                "doc_id": tdoc.id,
+                "doc_no": tdoc.no,
+                "doc_date": s(tdoc.doc_date),
+                "erp_bill_type": tdoc.erp_bill_type,
+                "erp_doc_status": tdoc.erp_doc_status,
+                "erp_doc_status_name": DOC_STATUS_NAMES.get(tdoc.erp_doc_status, tdoc.erp_doc_status) if tdoc.erp_doc_status else None,
+                "erp_cancel_status": tdoc.erp_cancel_status,
+                "erp_cancel_status_name": CANCEL_STATUS_NAMES.get(tdoc.erp_cancel_status, tdoc.erp_cancel_status) if tdoc.erp_cancel_status else None,
+                "erp_approved": tdoc.erp_approved,
+                "src_bill_nos": src_nos,
+                "src_matched": False,
+                "link_status": "ERP_INVALID" if not tdoc.erp_approved else ("SRC_MISMATCH" if src_nos else "UNALLOCATED"),
+                "link_status_name": LINK_STATUS_NAMES["ERP_INVALID" if not tdoc.erp_approved else ("SRC_MISMATCH" if src_nos else "UNALLOCATED")],
+                "qty": qs(total_in_q),
+                "allocated_qty": "0",
+                "unallocated_qty": qs(total_in_q),
+                "received": tdoc.received,
+                "received_at": _dt_str(tdoc.received_at),
+                "allocated_at": None,
+                "allocated_by": None,
+            }],
+            "in_doc_count": 1,
+            "materials": mat_rows,
+            "material_count": len(mat_rows),
+            "totals": {
+                "out_qty": "0",
+                "consumed_qty": "0",
+                "reg_return_qty": "0",
+                "in_qty": qs(total_in_q),
+                "out_minus_in": qs(-total_in_q),
+                "balance_qty": "0",
+            },
+            "check_status": istatus,
+            "check_status_name": CHECK_STATUS_NAMES.get(istatus, istatus),
+            "src_ok": False,
+            "mat_ok": False,
+            "qty_ok": False,
+            "issue_count": len(mat_rows),
+            "times": {
+                "req_created_at": None,
+                "req_approved_at": None,
+                "out_doc_date": None,
+                "out_synced_at": _dt_str(tdoc.created_at),
+                "erp_modified_at": _dt_str(tdoc.erp_modified_at),
+                "bound_at": None,
+                "signed_at": None,
+                "return_event_at": None,
+                "in_doc_dates": [s(tdoc.doc_date)] if tdoc.doc_date else [],
+                "latest_in_doc_date": s(tdoc.doc_date),
+                "allocated_at": None,
+            },
+        }
+
+    return computed
 
 
 async def run(db: AsyncSession) -> dict:
-    rows, history_skip_keys = await _compute(db)
-    existing = {d.key: d for d in (await db.scalars(select(ReconDiff))).all()}
-    # 按岗派单：优先派给「对账专员」岗任务池，若未配置则兜底「领料专员」岗（绝不写死单个具体人）
-    recon_pool = await users_with_role(db, "RECON") or await users_with_role(db, "KEEPER")
-    opened = 0
-    for key, r in rows.items():
-        diff = D(r["erp_qty"]) - D(r["detail_qty"])
-        d = existing.get(key)
-        if d is None:
-            if diff == 0:
-                continue
-            hint_id = r.get("owner_hint")
-            hint_user = await db.get(User, hint_id) if hint_id else None
-            owner = hint_user.id if (hint_user and hint_user.active and has_perm(hint_user, "recon:claim")) else None
-            d = ReconDiff(key=key, period=r["period"], kind=r["kind"], erp_doc_no=r["erp_doc_no"],
-                          erp_line_no=r["erp_line_no"], line_id=r.get("line_id"), event_id=r.get("event_id"),
-                          material_id=r["material_id"], owner_id=owner)
-            db.add(d)
+    """刷新全部在管单据的对账快照与异常提醒待办。"""
+    computed = await _compute_all(db)
+    existing = {r.erp_doc_id: r for r in (await db.scalars(select(DocRecon))).all()}
+    keepers = await users_with_role(db, "KEEPER")
+    active_keeper_ids = {u.id for u in keepers}
+
+    created = 0
+    issues = 0
+    for doc_id, info in computed.items():
+        rec = existing.get(doc_id)
+        # 若尚无人工认领，自动带入唯一或首位经手人作为默认归属；保持手工认领人不被覆盖
+        auto_owner = None
+        for hid in info["handler_ids"]:
+            if hid in active_keeper_ids:
+                auto_owner = hid
+                break
+        if auto_owner is None and info["handler_ids"]:
+            auto_owner = info["handler_ids"][0]
+
+        if rec is None:
+            rec = DocRecon(
+                erp_doc_id=doc_id,
+                erp_doc_no=info["erp_doc_no"],
+                doc_type=info["doc_type"],
+                period=info["period"],
+                owner_id=auto_owner,
+                check_status=info["check_status"],
+                src_ok=info["src_ok"],
+                mat_ok=info["mat_ok"],
+                qty_ok=info["qty_ok"],
+                issue_count=info["issue_count"],
+                state="PENDING",
+            )
+            db.add(rec)
             await db.flush()
-            targets = {u.id for u in recon_pool}
-            if owner:
-                targets.add(owner)
-            for uid in sorted(targets):
-                await add_todo(db, uid, "RECON_CLAIM", f"对账差异待认领：{KIND_NAMES[r['kind']]} {r['erp_doc_no'] or key}",
-                               "diff", d.id, due_hours=48, dedupe=True)
-            opened += 1
-        d.kind, d.erp_qty, d.detail_qty, d.diff = r["kind"], r["erp_qty"], r["detail_qty"], diff
-        d.line_id = r.get("line_id")
-        if diff == 0 and d.state != "RESOLVED":
-            d.state, d.resolved_at = "RESOLVED", clock.now()
-            if not d.reason_code:
-                d.note = d.note or "系统自动平账（单据已补齐）"
-            await close_todos(db, "diff", d.id)
-        elif diff != 0 and d.state == "RESOLVED":
-            d.state, d.resolved_at = ("CLAIMED" if d.claimed_at else "OPEN"), None
-    # 差异的来源已不存在：退库 / 报废事件已被冲销，或退废单行动态识别为历史源单（不纳入新台账差异）。
-    # 这类差异不会再被算出来，必须在这里平掉，否则差额永远不为 0、月份永远关不了账。
-    # 普通 ERP 单据行（ERP: 开头且不在 history_skip_keys）消失只可能是金蝶反审核，保持原样由人工核对。
-    for key, d in existing.items():
-        if key in rows or d.state == "RESOLVED":
-            continue
-        if key.startswith("EVT:"):
-            d.detail_qty, d.diff = d.erp_qty, D(0)
-            d.state, d.resolved_at = "RESOLVED", clock.now()
-            if not d.reason_code:
-                d.note = d.note or "系统自动平账（事件已冲销）"
-            await close_todos(db, "diff", d.id)
-        elif key in history_skip_keys:
-            d.erp_qty, d.detail_qty, d.diff = D(0), D(0), D(0)
-            d.state, d.resolved_at = "RESOLVED", clock.now()
-            if not d.reason_code:
-                d.note = d.note or "系统自动平账（源单属于历史基线）"
-            await close_todos(db, "diff", d.id)
+            created += 1
+        else:
+            rec.erp_doc_no = info["erp_doc_no"]
+            rec.doc_type = info["doc_type"]
+            rec.period = info["period"]
+            if rec.owner_id is None and auto_owner is not None:
+                rec.owner_id = auto_owner
+            rec.check_status = info["check_status"]
+            rec.src_ok = info["src_ok"]
+            rec.mat_ok = info["mat_ok"]
+            rec.qty_ok = info["qty_ok"]
+            rec.issue_count = info["issue_count"]
+
+        if info["issue_count"] > 0:
+            issues += 1
+            if rec.state == "PENDING":
+                targets = set(info["handler_ids"])
+                if rec.owner_id:
+                    targets.add(rec.owner_id)
+                if not targets:
+                    targets = set(active_keeper_ids)
+                for uid in sorted(targets):
+                    await add_todo(
+                        db,
+                        uid,
+                        "RECON_CONFIRM",
+                        f"单据对账异常待核对：{rec.erp_doc_no}（{CHECK_STATUS_NAMES.get(rec.check_status, rec.check_status)}）",
+                        "docrecon",
+                        rec.id,
+                        due_hours=48,
+                        dedupe=True,
+                    )
+        else:
+            await close_todos(db, "docrecon", rec.id, ("RECON_CONFIRM",))
+
+    # 清理不再独立存在的记录（例如孤立退库单完成核销并入出库单组，或转为历史基线）
+    stale_ids = [rec.id for doc_id, rec in existing.items() if doc_id not in computed]
+    for sid in stale_ids:
+        await close_todos(db, "docrecon", sid)
+    if stale_ids:
+        await db.execute(sql_delete(DocRecon).where(DocRecon.id.in_(stale_ids)))
+
     await db.flush()
-    return {"checked": len(rows), "opened": opened}
+    return {"checked": len(computed), "created": created, "issues": issues}
 
 
-async def claim(db: AsyncSession, op: User, d: ReconDiff) -> ReconDiff:
-    require_perm(op, "recon:claim")
-    if d.state == "RESOLVED":
-        raise BizError("该差异已平")
-    d.owner_id, d.claimed_at, d.state = op.id, clock.now(), "CLAIMED"
-    await close_todos(db, "diff", d.id, ("RECON_CLAIM",))
-    # 蓝图表 3-7：对账专员认领、处理；关闭差异由关账复核员 + 系统管理员完成（认领人与关闭人不同）
-    title = f"对账差异待关闭：{KIND_NAMES.get(d.kind, d.kind)} {d.erp_doc_no or d.key}（认领人 {op.name}）"
-    closers = {u.id for role in ("FINANCE", "ADMIN") for u in await users_with_role(db, role)}
-    if not admin_bypasses_sod(op):
-        closers.discard(op.id)
-    for uid in sorted(closers):
-        await add_todo(db, uid, "RECON_RESOLVE", title, "diff", d.id, dedupe=True)
-    return d
+def _effective_handlers(rec: DocRecon, info: dict) -> set[int]:
+    ids = set(info.get("handler_ids") or [])
+    if rec.owner_id:
+        ids.add(rec.owner_id)
+    if rec.confirmed_by:
+        ids.add(rec.confirmed_by)
+    return ids
 
 
-async def resolve(db: AsyncSession, op: User, d: ReconDiff, reason_code: str, method: str, ref: str | None, note: str | None) -> ReconDiff:
-    # 蓝图表 3-7 第⑤步：关闭差异由关账复核员 + 系统管理员完成；对账专员只负责第④步认领
-    require_perm(op, "recon:resolve")
-    if not d.claimed_at:
-        raise BizError("该差异还没有对账专员认领，请先认领处理后再关闭")
-    if d.owner_id == op.id and not admin_bypasses_sod(op):
-        raise BizError("认领人不能关闭自己认领的差异，请由其他关账复核员或系统管理员关闭")
-    if reason_code not in await dict_codes(db, "RECON_REASON"):
-        raise BizError("请选择差异原因码（不允许「其他」）")
-    if method not in ("REVERSAL", "ADJUST", "BIND", "ALLOC"):
-        raise BizError("消差方式不正确")
-    if method == "ADJUST":
-        doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == (ref or "")))
-        if not doc or doc.doc_type != "TZ":
-            raise BizError("ERP 侧差错须引用调整单号")
-        if not doc.finance_approved:
-            raise BizError("调整单尚未经关账复核员复核")
-    if method == "REVERSAL":
-        ev = await db.get(Event, int(ref)) if (ref or "").isdigit() else None
-        if not ev or ev.etype != "REVERSAL" or ev.status != "EFFECTIVE":
-            raise BizError("中台侧差错须引用已复核生效的冲销事件编号")
-    d.reason_code, d.method, d.method_ref, d.note = reason_code, method, ref, note
+def _can_access_doc(user: User, rec: DocRecon, handlers: set[int]) -> bool:
+    if has_perm(user, "recon:view_all"):
+        return True
+    if user.id in handlers:
+        return True
+    # 公共待认领池中的单据，领料对账员可见并可认领
+    if not handlers and has_perm(user, "recon:confirm"):
+        return True
+    return False
+
+
+async def list_doc_recons(
+    db: AsyncSession,
+    user: User,
+    *,
+    scope: str = "",
+    period: str = "",
+    state: str = "",
+    check_status: str = "",
+    owner_id: int | None = None,
+    only_issues: bool = False,
+    q: str = "",
+) -> list[dict]:
+    """查询单据对账列表（含完整时间链、单对单关联、单下物料编码与数量对照）。"""
+    require_perm(user, "recon:view")
     await run(db)
-    await db.refresh(d)
-    if d.diff != 0:
-        raise BizError(f"差额仍为 {d.diff}，账未平，不能关闭；请先完成冲销 / 调整单 / 补登 / 分摊")
-    return d
+    computed = await _compute_all(db)
+    recs = list((await db.scalars(select(DocRecon).order_by(DocRecon.period.desc(), DocRecon.id.desc()))).all())
+
+    can_all = has_perm(user, "recon:view_all")
+    eff_scope = (scope or "").strip().lower()
+    if can_all:
+        eff_scope = eff_scope or "all"
+    else:
+        eff_scope = "unclaimed" if eff_scope == "unclaimed" else "mine"
+
+    users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
+    closed_periods_set: set[str] = set()
+
+    for p, pc in (await list_period_closes(db)).items():
+        if pc.get("closed"):
+            closed_periods_set.add(p)
+
+    kw = (q or "").strip().lower()
+    out: list[dict] = []
+    for rec in recs:
+        info = computed.get(rec.erp_doc_id)
+        if not info:
+            continue
+        handlers = _effective_handlers(rec, info)
+        is_unclaimed = len(handlers) == 0
+
+        if eff_scope == "mine":
+            if user.id not in handlers:
+                continue
+        elif eff_scope == "unclaimed":
+            if not is_unclaimed:
+                continue
+        elif not can_all:
+            continue
+
+        if period and rec.period != period:
+            continue
+        if state and rec.state != state:
+            continue
+        if check_status and rec.check_status != check_status:
+            continue
+        if only_issues and rec.issue_count <= 0:
+            continue
+        if owner_id is not None and owner_id not in handlers:
+            continue
+
+        if kw:
+            hay = " ".join(
+                filter(
+                    None,
+                    [
+                        rec.erp_doc_no,
+                        info.get("remark"),
+                        " ".join(info.get("req_nos") or []),
+                        " ".join(info.get("projects") or []),
+                        " ".join(info.get("applicants") or []),
+                        " ".join(info.get("holders") or []),
+                        " ".join(info.get("handlers") or []),
+                        users.get(rec.owner_id),
+                        users.get(rec.confirmed_by),
+                        users.get(rec.closed_by),
+                        " ".join(d["doc_no"] for d in info["in_docs"]),
+                        " ".join(sn for d in info["in_docs"] for sn in d.get("src_bill_nos") or []),
+                        " ".join(f"{m['material_code']} {m['material_name']}" for m in info["materials"]),
+                    ],
+                )
+            ).lower()
+            if kw not in hay:
+                continue
+
+        is_p_closed = rec.period in closed_periods_set
+        handler_names = [users[uid] for uid in sorted(handlers) if uid in users]
+        times = {
+            **info["times"],
+            "claimed_at": _dt_str(rec.claimed_at),
+            "confirmed_at": _dt_str(rec.confirmed_at),
+            "closed_at": _dt_str(rec.closed_at),
+        }
+        out.append({
+            **info,
+            "id": rec.id,
+            "owner_id": rec.owner_id,
+            "owner": users.get(rec.owner_id),
+            "handler_ids": sorted(handlers),
+            "handlers": handler_names,
+            "is_unclaimed": is_unclaimed,
+            "state": rec.state,
+            "state_name": STATE_NAMES.get(rec.state, rec.state),
+            "confirmed_by_id": rec.confirmed_by,
+            "confirmed_by": users.get(rec.confirmed_by),
+            "confirmed_at": _dt_str(rec.confirmed_at),
+            "confirm_note": rec.confirm_note,
+            "closed_by_id": rec.closed_by,
+            "closed_by": users.get(rec.closed_by),
+            "closed_at": _dt_str(rec.closed_at),
+            "close_note": rec.close_note,
+            "period_closed": is_p_closed,
+            "times": times,
+            "can_claim": bool(is_unclaimed and has_perm(user, "recon:confirm") and not is_p_closed),
+            "can_confirm": bool(
+                rec.state == "PENDING"
+                and not is_p_closed
+                and has_perm(user, "recon:confirm")
+                and (user.id in handlers or is_unclaimed or is_admin(user))
+            ),
+            "can_unconfirm": bool(
+                rec.state == "CONFIRMED"
+                and not is_p_closed
+                and has_perm(user, "recon:confirm")
+                and (user.id in handlers or is_admin(user))
+            ),
+            "can_close": bool(rec.state != "CLOSED" and not is_p_closed and has_perm(user, "recon:close")),
+            "can_reopen": bool(rec.state in ("CONFIRMED", "CLOSED") and not is_p_closed and has_perm(user, "recon:close")),
+        })
+    return out
 
 
-async def close_period(db: AsyncSession, op: User, period: str) -> dict:
-    require_perm(op, "recon:close")
-    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period or ""):
-        raise BizError("关账月份格式应为 YYYY-MM，如 2026-11")
-    if period >= period_of(clock.today()):
-        raise BizError("只能关已结束的月份")
-    # 业务确认（2026-11-25）：该月及之前还有待 IT 复核的冲销，先复核再关账（关账后该冲销只能驳回，误登就改不了了）
-    pending = []
-    for r in (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all():
-        target_ev = await db.get(Event, r.reverses_id)
-        if target_ev and period_of(target_ev.created_at) <= period:
-            pending.append(r)
-    if pending:
-        raise BizError(f"{period} 及之前还有 {len(pending)} 笔待复核的冲销，请先由 IT 复核后再关账")
+async def summary(db: AsyncSession, user: User, period: str = "", scope: str = "") -> dict:
+    """对账与关账汇总态势（按岗位数据范围统计）。"""
+    require_perm(user, "recon:view")
     await run(db)
-    open_cnt = await db.scalar(select(func.count()).select_from(ReconDiff).where(ReconDiff.period <= period,
-                                                                                 ReconDiff.diff != 0))
-    if open_cnt:
-        raise BizError(f"{period} 及之前还有 {open_cnt} 条差额不为 0 的差异，账不平不能关账")
-    cand_unposted = [
-        d for d in (await db.scalars(
-            select(ErpDoc).where(ErpDoc.doc_type != "TZ", ErpDoc.posted.is_(False)).order_by(ErpDoc.doc_date, ErpDoc.id)
-        )).all()
-        if d.erp_approved and period_of(d.doc_date) <= period
-    ]
-    unposted_scopes = await doc_source_scopes(db, cand_unposted) if cand_unposted else {}
-    unposted = [d for d in cand_unposted if not unposted_scopes[d.id]["history_source_only"]]
-    if unposted:
-        sample = "、".join(d.no for d in unposted[:3])
-        more = f" 等 {len(unposted)} 张" if len(unposted) > 3 else ""
-        raise BizError(
-            f"{period} 及之前还有 {len(unposted)} 张已审核 ERP 单据未确认过账（{sample}{more}），请由对账专员确认过账后再关账"
-        )
-    pc = await set_period_close(db, period, closed=True, closed_by=op.id, closed_at=clock.now())
-    await close_todos(db, "period", int(period.replace("-", "")))
-    return pc
+    computed = await _compute_all(db)
+    recs = list((await db.scalars(select(DocRecon))).all())
 
+    can_all = has_perm(user, "recon:view_all")
+    eff_scope = (scope or "").strip().lower()
+    if can_all:
+        eff_scope = eff_scope or "all"
+    else:
+        eff_scope = "unclaimed" if eff_scope == "unclaimed" else "mine"
 
-async def summary(db: AsyncSession, period: str = "") -> dict:
-    """原型「ERP 对账中心」汇总：已平单据 / 差异单据 / 差异率（目标 < 2%），仅统计金蝶已审核且未作废、纳入当期台账对账的单据。"""
-    approved_docs = [d for d in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all()
-                     if d.erp_approved and (not period or period_of(d.doc_date) == period)]
-    scopes = await doc_source_scopes(db, approved_docs) if approved_docs else {}
-    docs = [d for d in approved_docs if not scopes[d.id]["history_source_only"]]
-    history_src_docs = len(approved_docs) - len(docs)
-    nos = {d.no for d in docs}
-    q = select(ReconDiff).where(ReconDiff.diff != 0, ReconDiff.state != "RESOLVED")
-    if period:
-        q = q.where(ReconDiff.period == period)
-    open_diffs = list((await db.scalars(q)).all())
-    diff_docs = {d.erp_doc_no for d in open_diffs if d.erp_doc_no in nos}
-    no_doc = sum(1 for d in open_diffs if not d.erp_doc_no)
-    total = len(nos)
-    posted_docs = sum(1 for d in docs if d.posted)
-    unposted_docs = total - posted_docs
-    pending_tz = int(
-        await db.scalar(
-            select(func.count()).select_from(ErpDoc).where(ErpDoc.doc_type == "TZ", ErpDoc.finance_approved.is_(False))
-        )
-        or 0
-    )
+    unclaimed_docs = 0
+    in_scope: list[DocRecon] = []
+    for rec in recs:
+        info = computed.get(rec.erp_doc_id)
+        if not info:
+            continue
+        if period and rec.period != period:
+            continue
+        handlers = _effective_handlers(rec, info)
+        if not handlers:
+            unclaimed_docs += 1
+        if eff_scope == "all":
+            in_scope.append(rec)
+        elif eff_scope == "unclaimed":
+            if not handlers:
+                in_scope.append(rec)
+        elif user.id in handlers:
+            in_scope.append(rec)
+
+    total = len(in_scope)
+    matched = sum(1 for r in in_scope if r.check_status == "MATCHED")
+    in_use = sum(1 for r in in_scope if r.check_status == "IN_USE")
+    issue_docs = sum(1 for r in in_scope if r.issue_count > 0)
+    pending_confirm = sum(1 for r in in_scope if r.state == "PENDING")
+    pending_close = sum(1 for r in in_scope if r.state == "CONFIRMED")
+    closed_docs = sum(1 for r in in_scope if r.state == "CLOSED")
+
     pending_revs = list(
         (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
     )
@@ -289,9 +1011,178 @@ async def summary(db: AsyncSession, period: str = "") -> dict:
                 pending_reversals += 1
     else:
         pending_reversals = len(pending_revs)
-    return {"period": period or None, "docs": total, "balanced": total - len(diff_docs), "diff_docs": len(diff_docs),
-            "posted_docs": posted_docs, "unposted_docs": unposted_docs, "pending_tz": pending_tz,
-            "pending_reversals": pending_reversals,
-            "history_src_docs": history_src_docs,
-            "no_doc_diffs": no_doc, "open_diffs": len(open_diffs),
-            "diff_rate": round(len(diff_docs) / total * 100, 1) if total else None, "target": 2}
+
+    return {
+        "period": period or None,
+        "scope": eff_scope,
+        "can_view_all": can_all,
+        "docs": total,
+        "matched_docs": matched,
+        "in_use_docs": in_use,
+        "issue_docs": issue_docs,
+        "pending_confirm": pending_confirm,
+        "pending_close": pending_close,
+        "closed_docs": closed_docs,
+        "unclaimed_docs": unclaimed_docs,
+        "pending_reversals": pending_reversals,
+        "diff_rate": round(issue_docs / total * 100, 1) if total else None,
+        "target": 2,
+    }
+
+
+async def claim_doc(db: AsyncSession, op: User, rec: DocRecon) -> DocRecon:
+    """领料对账员从公共待认领池认领单据归属本人。"""
+    require_perm(op, "recon:confirm")
+    if await period_closed(db, date.fromisoformat(f"{rec.period}-01")):
+        raise BizError(f"{rec.period} 已月度关账，不能修改")
+    computed = await _compute_all(db)
+    info = computed.get(rec.erp_doc_id)
+    handlers = _effective_handlers(rec, info or {})
+    if handlers and op.id not in handlers and not is_admin(op):
+        raise BizError("该单据已有对应经手领料对账员，无需重复认领")
+    rec.owner_id = op.id
+    rec.claimed_at = clock.now()
+    await db.flush()
+    return rec
+
+
+async def confirm_doc(db: AsyncSession, op: User, rec: DocRecon, note: str | None = None) -> DocRecon:
+    """领料对账员核对后点击「确认对账」，流转给关账复核员决定是否关账。"""
+    require_perm(op, "recon:confirm")
+    if rec.state == "CLOSED":
+        raise BizError("该单据已关账，无需再确认对账")
+    if await period_closed(db, date.fromisoformat(f"{rec.period}-01")):
+        raise BizError(f"{rec.period} 已月度关账，不能修改")
+    computed = await _compute_all(db)
+    info = computed.get(rec.erp_doc_id)
+    handlers = _effective_handlers(rec, info or {})
+    if handlers and op.id not in handlers and not is_admin(op):
+        raise forbid("仅该单据的经手领料对账员可确认对账")
+    if rec.owner_id is None:
+        rec.owner_id = op.id
+        rec.claimed_at = rec.claimed_at or clock.now()
+    rec.state = "CONFIRMED"
+    rec.confirmed_by = op.id
+    rec.confirmed_at = clock.now()
+    rec.confirm_note = (note or "").strip()[:255] or None
+    await close_todos(db, "docrecon", rec.id, ("RECON_CONFIRM",))
+    fin_pool = await users_with_role(db, "FINANCE")
+    status_lbl = CHECK_STATUS_NAMES.get(rec.check_status, rec.check_status)
+    title = f"单据对账待关账：{rec.erp_doc_no}（{status_lbl} · {op.name} 已确认）"
+    for f in fin_pool:
+        await add_todo(db, f.id, "RECON_CLOSE", title, "docrecon", rec.id, dedupe=True)
+    await db.flush()
+    return rec
+
+
+async def unconfirm_doc(db: AsyncSession, op: User, rec: DocRecon) -> DocRecon:
+    """领料对账员在财务关账前撤回对账确认。"""
+    require_perm(op, "recon:confirm")
+    if rec.state != "CONFIRMED":
+        raise BizError("仅「待财务关账」状态的单据可撤回确认")
+    if await period_closed(db, date.fromisoformat(f"{rec.period}-01")):
+        raise BizError(f"{rec.period} 已月度关账，不能撤回")
+    computed = await _compute_all(db)
+    info = computed.get(rec.erp_doc_id)
+    handlers = _effective_handlers(rec, info or {})
+    if op.id not in handlers and not is_admin(op):
+        raise forbid("仅该单据的经手领料对账员可撤回对账确认")
+    rec.state = "PENDING"
+    rec.confirmed_by = None
+    rec.confirmed_at = None
+    await close_todos(db, "docrecon", rec.id, ("RECON_CLOSE",))
+    await db.flush()
+    return rec
+
+
+async def close_doc(db: AsyncSession, op: User, rec: DocRecon, note: str | None = None) -> DocRecon:
+    """关账复核员自主决定对单据执行关账（不因合理差异硬拦截）。"""
+    require_perm(op, "recon:close", msg="仅关账复核员可执行单据关账")
+    if rec.state == "CLOSED":
+        raise BizError(f"单据 {rec.erp_doc_no} 已关账")
+    if await period_closed(db, date.fromisoformat(f"{rec.period}-01")):
+        raise BizError(f"{rec.period} 已月度关账")
+    rec.state = "CLOSED"
+    rec.closed_by = op.id
+    rec.closed_at = clock.now()
+    rec.close_note = (note or "").strip()[:255] or None
+    await close_todos(db, "docrecon", rec.id)
+    if rec.owner_id and rec.owner_id != op.id:
+        await notify(db, rec.owner_id, f"关账复核员 {op.name} 已关账单据 {rec.erp_doc_no}", "docrecon", rec.id)
+    await db.flush()
+    return rec
+
+
+async def close_docs_batch(db: AsyncSession, op: User, ids: list[int], note: str | None = None) -> list[DocRecon]:
+    """关账复核员批量逐单关账（整批原子生效）。"""
+    require_perm(op, "recon:close", msg="仅关账复核员可执行单据关账")
+    uniq = list(dict.fromkeys(int(i) for i in ids))
+    if not uniq:
+        raise BizError("请至少选择一张要关账的单据")
+    closed: list[DocRecon] = []
+    async with db.begin_nested():
+        for rid in uniq:
+            rec = await db.get(DocRecon, rid)
+            if not rec:
+                raise BizError(f"对账记录 #{rid} 不存在", 404)
+            if rec.state == "CLOSED":
+                continue
+            closed.append(await close_doc(db, op, rec, note))
+    return closed
+
+
+async def reopen_doc(db: AsyncSession, op: User, rec: DocRecon, note: str | None = None) -> DocRecon:
+    """关账复核员退回重对（待关账 → 待对账）或撤销单据关账（已关账 → 待对账，限未月度关账月份）。"""
+    require_perm(op, "recon:close", msg="仅关账复核员可执行退回或撤销关账")
+    if rec.state == "PENDING":
+        raise BizError("该单据已处于待对账状态")
+    if await period_closed(db, date.fromisoformat(f"{rec.period}-01")):
+        raise BizError(f"{rec.period} 已月度总关账，不可撤销单据关账")
+    was_closed = rec.state == "CLOSED"
+    reason = (note or "").strip()[:255] or None
+    rec.state = "PENDING"
+    rec.closed_by = None
+    rec.closed_at = None
+    rec.close_note = reason
+    rec.confirmed_by = None
+    rec.confirmed_at = None
+    await close_todos(db, "docrecon", rec.id, ("RECON_CLOSE",))
+    if rec.owner_id and rec.owner_id != op.id:
+        act = "撤销关账并退回重对" if was_closed else "退回重新对账"
+        suffix = f"（{reason}）" if reason else ""
+        await notify(db, rec.owner_id, f"关账复核员 {op.name} 将单据 {rec.erp_doc_no} {act}{suffix}", "docrecon", rec.id)
+    await db.flush()
+    return rec
+
+
+async def close_period(db: AsyncSession, op: User, period: str) -> dict:
+    """月末总关账：仅可关闭已结束月份，要求当月及之前无待复核冲销，且全部单据已由关账复核员逐单关账。"""
+    require_perm(op, "recon:close", msg="仅关账复核员可执行月末关账")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period or ""):
+        raise BizError("关账月份格式应为 YYYY-MM，如 2026-11")
+    if period >= period_of(clock.today()):
+        raise BizError("只能关已结束的月份")
+    pending_revs = []
+    for r in (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all():
+        target_ev = await db.get(Event, r.reverses_id)
+        if target_ev and period_of(target_ev.created_at) <= period:
+            pending_revs.append(r)
+    if pending_revs:
+        raise BizError(f"{period} 及之前还有 {len(pending_revs)} 笔待复核的冲销，请先由系统管理员复核后再关账")
+    await run(db)
+    unclosed = list(
+        (
+            await db.scalars(
+                select(DocRecon)
+                .where(DocRecon.period <= period, DocRecon.state != "CLOSED")
+                .order_by(DocRecon.period, DocRecon.id)
+            )
+        ).all()
+    )
+    if unclosed:
+        sample = "、".join(r.erp_doc_no for r in unclosed[:3])
+        more = f" 等 {len(unclosed)} 张" if len(unclosed) > 3 else ""
+        raise BizError(f"{period} 及之前还有 {len(unclosed)} 张单据未逐单关账（{sample}{more}），请先完成单据关账后再月结")
+    pc = await set_period_close(db, period, closed=True, closed_by=op.id, closed_at=clock.now())
+    await close_todos(db, "period", int(period.replace("-", "")))
+    return pc

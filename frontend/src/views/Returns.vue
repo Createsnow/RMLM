@@ -3,7 +3,7 @@
     <div v-if="!embedded" class="page-head">
       <div class="head-title">
         <h2>退库核销</h2>
-        <span class="sub">左看待核销退库任务，右配金蝶退料单（TL）试算分摊，并可一步勾选确认实物收货</span>
+        <span class="sub">退库与报废统一开具退库单（其他入库单 TL）：左选待核销记录（含良品退库与报废退库），右配退库单试算分摊并确认实物</span>
       </div>
     </div>
 
@@ -39,14 +39,20 @@
 
           <div class="q-meta-row">
             <div class="mini-seg">
-              <button type="button" class="ms-btn" :class="{ on: !onlyOverdue }" @click="onlyOverdue = false">
+              <button type="button" class="ms-btn" :class="{ on: kindFilter === 'ALL' && !onlyOverdue }" @click="kindFilter = 'ALL'; onlyOverdue = false">
                 全部 {{ rows.length }}
+              </button>
+              <button type="button" class="ms-btn" :class="{ on: kindFilter === 'GOOD' && !onlyOverdue }" @click="kindFilter = 'GOOD'; onlyOverdue = false">
+                良品 {{ goodCount }}
+              </button>
+              <button type="button" class="ms-btn" :class="{ on: kindFilter === 'SCRAP' && !onlyOverdue }" @click="kindFilter = 'SCRAP'; onlyOverdue = false">
+                报废 {{ scrapCount }}
               </button>
               <button
                 type="button"
                 class="ms-btn"
                 :class="{ on: onlyOverdue, bad: overdueCount > 0 }"
-                @click="onlyOverdue = true"
+                @click="kindFilter = 'ALL'; onlyOverdue = true"
               >超期 {{ overdueCount }}</button>
             </div>
             <span class="grow" />
@@ -73,6 +79,9 @@
                   @change="val => setEventSelected(ev.event_id, val)"
                 />
                 <span class="qi-mat" :title="ev.material">{{ ev.material }}</span>
+                <span class="mini-pill" :class="ev.return_kind === 'SCRAP' ? 'bad' : 'ok'">
+                  {{ ev.return_kind === 'SCRAP' ? '报废退库' : '良品退库' }}
+                </span>
                 <span class="grow" />
                 <b class="num qi-qty">{{ ev.rest }} {{ ev.unit }}</b>
               </div>
@@ -81,6 +90,10 @@
                 <span class="mono">{{ ev.material_code }}</span>
                 <span class="qi-sep">·</span>
                 <span>{{ ev.holder || '—' }}</span>
+                <template v-if="ev.return_kind === 'SCRAP' && ev.scrap_reason">
+                  <span class="qi-sep">·</span>
+                  <span>{{ dictName('SCRAP_REASON', ev.scrap_reason) }}</span>
+                </template>
                 <span class="qi-sep">·</span>
                 <span class="num">{{ shortTime(ev.created_at) }}</span>
               </div>
@@ -219,8 +232,8 @@
                 size="small"
                 type="warning"
                 plain
-                @click="router.push('/recon?tab=diffs')"
-              >查看差异 ›</el-button>
+                @click="router.push('/recon')"
+              >前往对账关账 ›</el-button>
               <el-button size="small" link @click="lastReceipt = null">关闭</el-button>
             </div>
           </div>
@@ -264,6 +277,9 @@
                 <div v-for="ev in selectedEvents" :key="ev.event_id" class="ev-chip" :class="{ bad: ev.overdue_diff }">
                   <div class="ev-chip-top">
                     <span class="ev-chip-name">{{ ev.material }}</span>
+                    <span class="mini-pill" :class="ev.return_kind === 'SCRAP' ? 'bad' : 'ok'">
+                      {{ ev.return_kind === 'SCRAP' ? '报废' : '良品' }}
+                    </span>
                     <span class="mono muted">{{ ev.material_code }}</span>
                     <b class="num" style="color: var(--brand)">{{ ev.rest }} {{ ev.unit }}</b>
                     <template v-if="selectedDoc && sim.eventPreviews[ev.event_id]">
@@ -293,7 +309,7 @@
             <div class="ws-section">
               <div class="sec-head">
                 <span class="sec-title">
-                  匹配金蝶退料单（TL）
+                  匹配金蝶退库单（其他入库单 TL）
                   <span class="count-pill">{{ candidateDocs.length }} 张待摊</span>
                 </span>
                 <div class="sec-tools">
@@ -573,7 +589,7 @@ import {
 } from '../disposalFlow'
 import { hasPerm } from '../store'
 import { useRefresh } from '../useRefresh'
-import { copyText } from '../utils'
+import { copyText, dictName } from '../utils'
 
 const props = defineProps({ embedded: { type: Boolean, default: false } })
 const emit = defineEmits(['changed', 'open-fetch'])
@@ -589,6 +605,7 @@ const docs = ref([]) // TL docs
 
 const mode = ref('pending') // pending | receive
 const evQ = ref('')
+const kindFilter = ref('ALL') // ALL | GOOD | SCRAP
 const onlyOverdue = ref(false)
 const docQ = ref('')
 const recvQ = ref('')
@@ -620,6 +637,8 @@ const pendingReceiveDocs = computed(() =>
   docs.value.filter(d => d.erp_approved && !d.received)
 )
 const overdueCount = computed(() => rows.value.filter(r => r.overdue_diff).length)
+const goodCount = computed(() => rows.value.filter(r => r.return_kind !== 'SCRAP').length)
+const scrapCount = computed(() => rows.value.filter(r => r.return_kind === 'SCRAP').length)
 
 // 每条待退库记录匹配到的可摊退料单数
 const eventMatchSummary = computed(() => {
@@ -641,8 +660,10 @@ const filteredEvents = computed(() => {
   const kw = evQ.value.trim().toLowerCase()
   return rows.value.filter(ev => {
     if (onlyOverdue.value && !ev.overdue_diff) return false
+    if (kindFilter.value === 'GOOD' && ev.return_kind === 'SCRAP') return false
+    if (kindFilter.value === 'SCRAP' && ev.return_kind !== 'SCRAP') return false
     if (!kw) return true
-    return [ev.material, ev.material_code, ev.code, ev.holder, ev.source_doc, ev.project_code]
+    return [ev.material, ev.material_code, ev.code, ev.holder, ev.source_doc, ev.project_code, ev.return_kind_name]
       .some(v => String(v || '').toLowerCase().includes(kw))
   })
 })
@@ -708,10 +729,10 @@ const canAllocate = computed(() =>
   Boolean(hasPerm('disposal:allocate') && selectedDoc.value?.erp_approved && selectedEvents.value.length && sim.value.allocCount > 0)
 )
 const allocateBlockedReason = computed(() => {
-  if (!selectedDoc.value) return '请先选择金蝶退料单'
-  if (!selectedDoc.value.erp_approved) return '该退料单在金蝶尚未审核或已作废'
+  if (!selectedDoc.value) return '请先选择金蝶退库单'
+  if (!selectedDoc.value.erp_approved) return '该退库单在金蝶尚未审核或已作废'
   if (!selectedEvents.value.length) return '请先勾选待核销退库记录'
-  if (sim.value.allocCount <= 0) return '所选退库物料与该退料单不匹配'
+  if (sim.value.allocCount <= 0) return '所选退库物料与该退库单不匹配'
   return ''
 })
 

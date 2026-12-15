@@ -96,7 +96,7 @@
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="关联退废单" min-width="175" show-overflow-tooltip>
+            <el-table-column label="关联退库单" min-width="175" show-overflow-tooltip>
               <template #default="{ row }">
                 <div v-if="row.linked_dispose_docs?.length" class="tag-group">
                   <el-tag
@@ -104,7 +104,7 @@
                     :key="`${d.doc_id}-${d.line_no}`"
                     size="small"
                     effect="plain"
-                    :type="d.doc_type === 'BF' ? 'danger' : 'success'"
+                    type="success"
                     :style="hasPerm('erp:view') ? 'cursor: pointer' : ''"
                     @click="hasPerm('erp:view') && router.push({ path: '/erp', query: { q: d.doc_no } })"
                   >{{ d.doc_no }} ({{ d.qty }})</el-tag>

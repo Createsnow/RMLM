@@ -29,12 +29,13 @@ export const REQ_STATUS = {
   CANCELLED: ['已撤回', 'info']
 }
 
-export const DOC_TYPES = { LL: '领料出库单', AB: 'A 转 B 单', TL: '退料入库单', BF: '报废出库单', TZ: '调整单' }
+export const DOC_TYPES = { LL: '领料出库单', AB: 'A 转 B 单', TL: '退库单（其他入库单）' }
 
 export const TODO_KINDS = {
   APPROVE: '审核申请', ISSUE: '待开单', SIGN: '签收', TRANSFER_CONFIRM: '确认转交', QCONFIRM: '季度在用确认', LINE_APPROVE: '续期/改期审核',
-  RETURN_DOC: '退料开单', MUST_RETURN: '须全额退库', OVERDUE: '超期处理', UNFREEZE: '解冻',
-  RECON_CLAIM: '认领差异', RECON_RESOLVE: '关闭差异', ERP_UNBOUND: '补登', REVERSAL_REVIEW: '冲销复核', LOCKED_LINE: '锁行修正', RENEW_REMIND: '续期提醒',
+  RETURN_DOC: '退库核销', MUST_RETURN: '须全额退库', OVERDUE: '超期处理', UNFREEZE: '解冻',
+  RECON_CONFIRM: '单据对账', RECON_CLOSE: '单据关账', RECON_CLAIM: '单据对账', RECON_RESOLVE: '单据关账',
+  ERP_UNBOUND: '补登', REVERSAL_REVIEW: '冲销复核', LOCKED_LINE: '锁行修正', RENEW_REMIND: '续期提醒',
   PROJECT_CLOSED: '结项清零', CLOSE_REMIND: '关账', DICT_APPROVE: '字典变更', NOTICE: '通知',
   LAB_CONCLUSION: '回填实验结论', TRANSFER_ASSIGN: '外部受让认领', SYNC_FAIL: '同步失败', JOB_FAIL: '定时任务出错',
   ERP_UNPOSTED: '单据反审核'
@@ -54,7 +55,7 @@ export function todoLink(t, mobile = false) {
     if (t.kind === 'RETURN_DOC') return '/warehouse?tab=return'
     if (t.kind === 'TRANSFER_ASSIGN') return '/ledger?ext=1'
   }
-  if (t.ref_type === 'diff') return '/recon'
+  if (t.ref_type === 'diff' || t.ref_type === 'docrecon') return '/recon'
   if (t.ref_type === 'erpdoc') return '/erp'
   if (t.ref_type === 'erpline') return '/warehouse?tab=issue&view=unbound'
   if (t.ref_type === 'user') return '/team'

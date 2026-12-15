@@ -29,7 +29,7 @@ async def _manager_or_head(db: AsyncSession, user_id: int) -> int | None:
     u = await db.get(User, user_id)
     if u and u.manager_id:
         return u.manager_id
-    heads = await users_with_role(db, "MANAGER")
+    heads = await users_with_role(db, "APPROVER")
     return heads[0].id if heads and heads[0].id != user_id else None
 
 
@@ -128,7 +128,8 @@ async def _escalate_todos(db: AsyncSession) -> dict:
             out["todo_l2"] += 1
         if age >= timedelta(days=3) and t.escalated < 2:
             t.escalated = 2
-            for mgr in await users_with_role(db, "MANAGER"):
+            esc_targets = await users_with_role(db, "APPROVER") or await users_with_role(db, "ADMIN")
+            for mgr in esc_targets:
                 await notify(db, mgr.id, f"【三级挂账】{t.title}", t.ref_type, t.ref_id)
             out["todo_l3"] += 1
     await db.flush()
@@ -272,7 +273,8 @@ async def daily(db: AsyncSession, *, material_sync_res=_UNSET) -> dict:
 
 
 async def weekly(db: AsyncSession) -> dict:
-    return {"batches": len(await disposal.build_batches(db))}
+    """退库与报废已统一走退库单（其他入库单）实时核销，不再生成报废周批次。"""
+    return {"batches": 0}
 
 
 async def quarterly(db: AsyncSession) -> dict:

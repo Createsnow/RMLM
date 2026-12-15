@@ -1416,9 +1416,9 @@ async def full_status(db: AsyncSession) -> dict:
         })
     # 2. 对账差异
     for code, name, desc, recips in (
-        ("claim", "对账差异待认领（RECON_CLAIM）", "每日/手动对账发现新差异，待认领处理", "对账专员 / 经手人"),
-        ("resolve", "对账差异待关闭（RECON_RESOLVE）", "差异已认领，待关账复核员/管理员复核关闭", "关账复核员 / 系统管理员"),
-        ("escalate", "对账差异超时升级与三级挂账", "差异待办满 48h 二级升级、满 3 天三级挂账", "直属上级 / 管理员"),
+        ("claim", "单据对账待核对（RECON_CONFIRM）", "单据对账存在异常待领料对账员核对确认", "领料对账员 / 经手人"),
+        ("resolve", "单据对账待关账（RECON_CLOSE）", "领料对账员已确认对账，待关账复核员复核关账", "关账复核员 / 系统管理员"),
+        ("escalate", "对账超时升级与三级挂账", "对账待办满 48h 二级升级、满 3 天三级挂账", "直属上级 / 审核人"),
     ):
         enabled_scene = bool(rcfg.get("enabled") and (rcfg.get("scenes") or {}).get(code))
         catalog.append({

@@ -3,7 +3,7 @@
     <div class="page-head">
       <div v-if="!mobile" class="head-title">
         <h2>领料申请</h2>
-        <span class="sub">查看审核与开单进度；未通过首个审核节点的申请可修改、撤回或删除，审核通过后如需改动须由领料专员退单打回</span>
+        <span class="sub">查看审核与开单进度；未通过首个审核节点的申请可修改、撤回或删除，审核通过后如需改动须由领料对账员退单打回</span>
       </div>
       <div class="head-actions">
         <el-button type="primary" @click="router.push(`${prefix}/apply`)">

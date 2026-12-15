@@ -118,10 +118,10 @@ def test_sign_requires_wms_codes_and_splits_by_code(org, ref, fake):
             assert {c.source for c in (await db.scalars(select(MaterialCode))).all()} == {"WMS"}
 
     asyncio.run(_check_wms_rows())
-    # 对账：同一单据行的两条领用行合计 = 金蝶数量，不产生差异
+    # 对账：同一单据行的两条领用行合计 = 金蝶数量，不产生异常
     org.ok(org.post("keeper", "/api/recon/run"))
-    diffs = [d for d in org.ok(org.get("keeper", "/api/recon/diffs")) if d["erp_doc_no"] == doc_no]
-    assert all(d["diff"] == "0" and d["state"] == "RESOLVED" and d["detail_qty"] == "200" for d in diffs)
+    rec = next(d for d in org.ok(org.get("keeper", "/api/recon/docs")) if d["erp_doc_no"] == doc_no)
+    assert rec["issue_count"] == 0 and rec["qty_ok"] is True and rec["totals"]["out_qty"] == "200"
     assert org.ok(org.get("head", "/api/reports/dashboard"))["gate"]["code_bind_rate"] == 100.0
     # 扫码直接找到这条行
     assert org.ok(org.get("a1", "/api/lines/by-code/WMS-B"))["code"] == "WMS-B"

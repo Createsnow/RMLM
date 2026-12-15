@@ -2,7 +2,7 @@
 -- 研发物料管家（RMLM）数据库初始化建表脚本（MySQL 8.0+）
 --
 -- 设计规范：
---   1. 共 23 张独立业务表，不做水平分表或分区表；
+--   1. 共 22 张独立业务表，不做水平分表或分区表；
 --   2. 不使用数据库物理外键（关联关系与引用完整性由应用层维护，查询列显式建索引）；
 --   3. 每张表一次性建齐全部完整字段与索引，不包含任何 ALTER TABLE 补列/改列语句；
 --   4. 全部使用 CREATE TABLE IF NOT EXISTS，支持在目标空库或已建库中幂等执行。
@@ -173,23 +173,17 @@ CREATE TABLE IF NOT EXISTS `req_item` (
 CREATE TABLE IF NOT EXISTS `erp_doc` (
     `id` INT NOT NULL AUTO_INCREMENT COMMENT '主键 ID',
     `no` VARCHAR(64) NOT NULL COMMENT '金蝶单据号',
-    `doc_type` VARCHAR(8) NOT NULL COMMENT '单据类型：LL 领料 / AB A转B / TL 退料 / BF 报废 / TZ 调整',
+    `doc_type` VARCHAR(8) NOT NULL COMMENT '单据类型：LL 领料 / AB A转B / TL 退库（其他入库单）',
     `doc_date` DATE NOT NULL COMMENT '单据日期',
-    `posted` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已过账（对账专员确认）',
-    `posted_by` INT NULL COMMENT '过账确认人 users.id',
-    `posted_at` DATETIME NULL COMMENT '过账确认时间',
     `erp_doc_status` VARCHAR(8) NULL COMMENT '金蝶单据状态 FDocumentStatus（Z暂存/A创建/B审核中/C已审核/D重新审核）',
     `erp_cancel_status` VARCHAR(8) NULL COMMENT '金蝶作废状态 FCancelStatus（A未作废/B已作废）',
     `erp_bill_type` VARCHAR(64) NULL COMMENT '金蝶单据类型名称 FBillTypeID.FName',
     `erp_modified_at` DATETIME NULL COMMENT '金蝶修改时间 FModifyDate',
     `remark` VARCHAR(255) NULL COMMENT '备注',
-    `ref_doc_no` VARCHAR(64) NULL COMMENT '调整单所调整的原单号',
-    `finance_approved` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '调整单财务/关账复核标记',
-    `finance_by` INT NULL COMMENT '关账复核人 users.id',
-    `received` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '退料/报废实物收货确认标记',
+    `received` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '退库单实物收货确认标记',
     `received_by` INT NULL COMMENT '实物收货确认人 users.id',
     `received_at` DATETIME NULL COMMENT '实物收货确认时间',
-    `source` VARCHAR(16) NOT NULL DEFAULT 'MANUAL' COMMENT '来源：MANUAL / IMPORT / API',
+    `source` VARCHAR(16) NOT NULL DEFAULT 'MANUAL' COMMENT '来源：MANUAL / IMPORT / API / API_REF',
     `created_by` INT NULL COMMENT '录入人 users.id',
     `created_at` DATETIME NOT NULL COMMENT '创建时间',
     PRIMARY KEY (`id`),
@@ -201,10 +195,9 @@ CREATE TABLE IF NOT EXISTS `erp_line` (
     `doc_id` INT NOT NULL COMMENT '所属单据头 erp_doc.id',
     `line_no` INT NOT NULL COMMENT '单据行号',
     `material_id` INT NOT NULL COMMENT '物料 material.id',
-    `qty` DECIMAL(14, 3) NOT NULL COMMENT '单据数量（调整单可为负）',
+    `qty` DECIMAL(14, 3) NOT NULL COMMENT '单据数量',
     `project_code` VARCHAR(64) NULL COMMENT '金蝶单据上的项目编码',
     `unit_price` DECIMAL(14, 4) NULL COMMENT '单价',
-    `ref_line_no` INT NULL COMMENT '调整单所调整的原单行号',
     `erp_entry_id` INT NULL COMMENT '金蝶明细行分录内码 FEntity_FEntryId',
     `src_bill_type` VARCHAR(64) NULL COMMENT '金蝶源单类型 FSrcBillTypeId',
     `src_bill_no` VARCHAR(64) NULL COMMENT '金蝶源单编号 FSrcBillNo',
@@ -316,9 +309,9 @@ CREATE TABLE IF NOT EXISTS `event` (
 
 CREATE TABLE IF NOT EXISTS `doc_alloc` (
     `id` INT NOT NULL AUTO_INCREMENT COMMENT '主键 ID',
-    `kind` VARCHAR(8) NOT NULL COMMENT '类型：RET 退料 / SCRAP 报废',
-    `erp_line_id` INT NOT NULL COMMENT '金蝶退料/报废单行 erp_line.id',
-    `event_id` INT NOT NULL COMMENT '中台退库/报废事件 event.id',
+    `kind` VARCHAR(8) NOT NULL COMMENT '性质：RET 良品退库 / SCRAP 报废退库',
+    `erp_line_id` INT NOT NULL COMMENT '金蝶退库单行 erp_line.id',
+    `event_id` INT NOT NULL COMMENT '中台退库/报废退库事件 event.id',
     `qty` DECIMAL(14, 3) NOT NULL COMMENT '分摊数量',
     `cross_doc` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否跨原领料单分摊',
     `created_by` INT NOT NULL COMMENT '分摊操作人 users.id',
@@ -326,54 +319,41 @@ CREATE TABLE IF NOT EXISTS `doc_alloc` (
     PRIMARY KEY (`id`),
     KEY `ix_doc_alloc_erp_line_id` (`erp_line_id`),
     KEY `ix_doc_alloc_event_id` (`event_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='退料单/报废单行与中台事件多对多分摊表';
-
-CREATE TABLE IF NOT EXISTS `scrap_batch` (
-    `id` INT NOT NULL AUTO_INCREMENT COMMENT '主键 ID',
-    `no` VARCHAR(32) NOT NULL COMMENT '报废批次号',
-    `box` VARCHAR(32) NOT NULL COMMENT '报废箱编码',
-    `week` VARCHAR(10) NOT NULL COMMENT '所属周期（如 2026-W49）',
-    `status` VARCHAR(16) NOT NULL DEFAULT 'OPEN' COMMENT '状态：OPEN / BOUND',
-    `erp_doc_id` INT NULL COMMENT '关联金蝶报废单 erp_doc.id',
-    `event_ids` JSON NOT NULL COMMENT '包含的整件报废事件 ID 列表',
-    `created_at` DATETIME NOT NULL COMMENT '创建时间',
-    PRIMARY KEY (`id`),
-    UNIQUE KEY `ux_scrap_batch_no` (`no`),
-    KEY `ix_scrap_batch_erp_doc_id` (`erp_doc_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='整件报废周批次清单';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='退库单（其他入库单）行与中台退库/报废事件多对多分摊表';
 
 -- ----------------------------------------------------------------------------
 -- 6. 对账与关账
 -- ----------------------------------------------------------------------------
 
-CREATE TABLE IF NOT EXISTS `recon_diff` (
+CREATE TABLE IF NOT EXISTS `doc_recon` (
     `id` INT NOT NULL AUTO_INCREMENT COMMENT '主键 ID',
-    `key` VARCHAR(64) NOT NULL COMMENT '差异唯一键',
+    `erp_doc_id` INT NOT NULL COMMENT '主单据 erp_doc.id（在管出库单或孤立退库单）',
+    `erp_doc_no` VARCHAR(64) NOT NULL COMMENT '主单据号',
+    `doc_type` VARCHAR(8) NOT NULL COMMENT '主单据类型：LL / AB / TL',
     `period` VARCHAR(7) NOT NULL COMMENT '账期（YYYY-MM）',
-    `kind` VARCHAR(16) NOT NULL COMMENT '差异类型',
-    `erp_doc_no` VARCHAR(64) NULL COMMENT '金蝶单据号',
-    `erp_line_no` INT NULL COMMENT '金蝶单据行号',
-    `line_id` INT NULL COMMENT '台账行 ledger_line.id',
-    `event_id` INT NULL COMMENT '事件 event.id',
-    `material_id` INT NULL COMMENT '物料 material.id',
-    `erp_qty` DECIMAL(14, 3) NOT NULL DEFAULT 0.000 COMMENT 'ERP 数量',
-    `detail_qty` DECIMAL(14, 3) NOT NULL DEFAULT 0.000 COMMENT '中台明细数量',
-    `diff` DECIMAL(14, 3) NOT NULL DEFAULT 0.000 COMMENT '差额（ERP - 中台）',
-    `owner_id` INT NULL COMMENT '差异认领人 users.id',
+    `owner_id` INT NULL COMMENT '经手/认领的领料对账员 users.id',
     `claimed_at` DATETIME NULL COMMENT '认领时间',
-    `reason_code` VARCHAR(8) NULL COMMENT '差异原因码（C01-C06）',
-    `method` VARCHAR(16) NULL COMMENT '消差方式：REVERSAL / ADJUST',
-    `method_ref` VARCHAR(64) NULL COMMENT '关联冲销或调整单号',
-    `note` VARCHAR(255) NULL COMMENT '备注',
-    `state` VARCHAR(16) NOT NULL DEFAULT 'OPEN' COMMENT '状态：OPEN / CLAIMED / RESOLVED',
-    `escalation` INT NOT NULL DEFAULT 0 COMMENT '升级级别',
+    `check_status` VARCHAR(24) NOT NULL DEFAULT 'UNBOUND' COMMENT '自动核对结论（MATCHED/IN_USE/SRC_MISMATCH/MAT_MISMATCH/OVER_RETURN/QTY_MISMATCH/UNALLOCATED/RETURN_NO_DOC/UNBOUND/ERP_INVALID）',
+    `src_ok` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '单对单源单是否一致',
+    `mat_ok` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '单下物料编码是否对齐',
+    `qty_ok` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '数量是否对平',
+    `issue_count` INT NOT NULL DEFAULT 0 COMMENT '异常项数',
+    `state` VARCHAR(16) NOT NULL DEFAULT 'PENDING' COMMENT '流转状态：PENDING 待对账 / CONFIRMED 已确认待关账 / CLOSED 已关账',
+    `confirmed_by` INT NULL COMMENT '领料对账员确认人 users.id',
+    `confirmed_at` DATETIME NULL COMMENT '对账确认时间',
+    `confirm_note` VARCHAR(255) NULL COMMENT '对账说明',
+    `closed_by` INT NULL COMMENT '关账复核员关账人 users.id',
+    `closed_at` DATETIME NULL COMMENT '单据关账时间',
+    `close_note` VARCHAR(255) NULL COMMENT '关账/退回说明',
     `created_at` DATETIME NOT NULL COMMENT '创建时间',
-    `resolved_at` DATETIME NULL COMMENT '关闭时间',
+    `updated_at` DATETIME NOT NULL COMMENT '更新时间',
     PRIMARY KEY (`id`),
-    UNIQUE KEY `ux_recon_diff_key` (`key`),
-    KEY `ix_recon_diff_period` (`period`),
-    KEY `ix_recon_diff_owner_id` (`owner_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='对账差异池';
+    UNIQUE KEY `ux_doc_recon_erp_doc_id` (`erp_doc_id`),
+    KEY `ix_doc_recon_erp_doc_no` (`erp_doc_no`),
+    KEY `ix_doc_recon_period` (`period`),
+    KEY `ix_doc_recon_owner_id` (`owner_id`),
+    KEY `ix_doc_recon_state` (`state`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='单据级对账与逐单关账记录';
 
 -- ----------------------------------------------------------------------------
 -- 7. 待办、照片、审计与系统设置

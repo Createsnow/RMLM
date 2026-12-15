@@ -115,7 +115,7 @@
         <el-form-item v-if="!f.external" label="受让人" required><RemoteSelect v-model="f.to_user_id" kind="user" :exclude="[line.holder_id]" /></el-form-item>
         <el-form-item v-else label="外部受让人" required>
           <el-input v-model="f.external_name" placeholder="姓名与单位，如：王工（供应商驻场）" />
-          <div class="muted">登记为“外部·待认领”，持有人不变；由领料专员指派到系统账号后，再由受让人确认。</div>
+          <div class="muted">登记为“外部·待认领”，持有人不变；由领料对账员指派到系统账号后，再由受让人确认。</div>
         </el-form-item>
         <el-form-item label="转交原因" required><el-input v-model="f.reason" /></el-form-item>
         <div class="muted">受让人确认前不生效，原持有人仍担责；确认后超期责任随新持有人。</div>
@@ -123,32 +123,32 @@
 
       <template v-if="kind === 'return'">
         <el-form-item label="实退数量" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
-        <div class="muted">还能用的料必须退库。登记后由领料专员合并开金蝶退料单并分摊。</div>
+        <div class="muted">完好物料退回仓库（良品退库）。登记后由领料对账员在金蝶开具退库单（其他入库单）并核销。</div>
       </template>
 
       <template v-if="kind === 'scrap'">
         <el-form-item label="报废方式" required>
           <el-radio-group v-model="f.mode">
             <el-radio-button value="RESIDUE">残料（用完后剩余）</el-radio-button>
-            <el-radio-button value="WHOLE">整件报废</el-radio-button>
+            <el-radio-button value="WHOLE">报废退库（整件）</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <template v-if="f.mode === 'RESIDUE'">
-          <el-alert type="info" :closable="false" :title="`将按损耗（L2 残料无法回收）清零 ${line.balance} ${line.unit}，不隔离、不开 ERP 报废单`" />
+          <el-alert type="info" :closable="false" :title="`将按损耗（L2 残料无法回收）清零 ${line.balance} ${line.unit}，直接结案、不开退库单`" />
         </template>
         <template v-else>
-          <el-form-item label="数量" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
+          <el-form-item label="报废退库数量" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
           <el-form-item label="报废原因" required>
             <el-select v-model="f.reason" style="width: 100%">
               <el-option v-for="d in dictOptions('SCRAP_REASON')" :key="d.code" :value="d.code" :label="d.name" />
             </el-select>
           </el-form-item>
-          <el-form-item label="报废暂存箱号" required>
-            <el-select v-model="f.box" style="width: 100%">
+          <el-form-item v-if="boxes.length" label="暂存箱号（选填）">
+            <el-select v-model="f.box" clearable style="width: 100%" placeholder="选填，便于现场物理暂存">
               <el-option v-for="b in boxes" :key="b.id" :value="b.code" :label="`${b.code} ${b.name}`" />
             </el-select>
           </el-form-item>
-          <div class="muted">贴标入箱，每周按批次统一开 ERP 报废单；未挂单前不能结案。</div>
+          <div class="muted">退库与报废在金蝶统一开具「退库单（其他入库单）」，登记后直接进入退库核销队列，由领料对账员核销退库单结案。</div>
         </template>
       </template>
 
@@ -200,7 +200,7 @@ const stations = ref([])
 const f = reactive({})
 const USE_DESTS = ['D01', 'D02', 'D03', 'D10']
 const titles = { sign: '签收', consume: '使用登记', split: '拆分换码', hold: 'WIP 暂存', out: '外出（委外加工 / 展会 / 出差）', move: '更新位置', transfer: '转交他人',
-  return: '退库', scrap: '报废', qconfirm: '季度在用确认', renew: '长周期续期', due_change: '申请改归还日' }
+  return: '良品退库', scrap: '报废退库 / 残料', qconfirm: '季度在用确认', renew: '长周期续期', due_change: '申请改归还日' }
 const needPhoto = computed(() => ['sign', 'consume', 'split', 'hold', 'out', 'scrap'].includes(kind.value))
 const isProxy = computed(() => store.user && props.line.holder_id !== store.user.id)
 const sumPieces = computed(() => +(f.pieces || []).reduce((a, b) => a + (+b || 0), 0).toFixed(3))
@@ -212,16 +212,16 @@ const codeSum = computed(() => +(f.codes || []).reduce((a, c) => a + (+c.qty || 
 const outcomeHint = computed(() => {
   const k = kind.value
   if (k === 'sign') return '效果：确认实物已收到，状态进入「在制未使用」，解锁后续流转操作。'
-  if (k === 'consume') return '效果：扣减当前结存；若结存归零且无待挂退废单，本行将自动结案。'
+  if (k === 'consume') return '效果：扣减当前结存；若结存归零且无待核销退库单，本行将自动结案。'
   if (k === 'split') return '效果：拆出部分生成独立子行与新码，原码失效；有余量时原行同步换发新码。'
   if (k === 'hold') return '效果：仅记录存放库位、不扣结存，状态变为「WIP 暂存」（超 30 天进周报）。'
   if (k === 'out') return '效果：不扣结存、持有人不变，状态标记为「外出」；返回后更新位置或直接登记使用 / 退库。'
   if (k === 'move') return '效果：仅更新存放位置，不扣结存。'
   if (k === 'transfer') return '效果：对方确认接收后持有人与超期责任同步转移；确认前原持有人仍担责。'
-  if (k === 'return') return '效果：立即扣减结存；结存归零后进入「待单据核销」，由领料专员匹配金蝶退料单结案。'
+  if (k === 'return') return '效果：立即扣减结存；结存归零后进入「待退库核销」，由领料对账员匹配金蝶退库单（其他入库单）结案。'
   if (k === 'scrap') return f.mode === 'RESIDUE'
-    ? '效果：按残料损耗（L2）一次性清零结存，直接结案，无需开金蝶报废单。'
-    : '效果：扣减结存并入报废暂存箱，进入「待单据核销」，由领料专员按周批次挂金蝶报废单结案。'
+    ? '效果：按残料损耗（L2）一次性清零结存，直接结案，无需开退库单。'
+    : '效果：扣减结存并标记为「报废退库」，由领料对账员统一匹配金蝶退库单（其他入库单）核销结案。'
   if (k === 'qconfirm') return '效果：完成本季度在用确认，保留长周期管控规则并通知直属上级。'
   if (k === 'renew') return '效果：提交直属上级审核，通过后延长长周期最长期限与预计归还日。'
   if (k === 'due_change') return '效果：提交直属上级审核，通过后更新预计归还日（超期行审批后解除超期）。'
@@ -272,7 +272,7 @@ async function submit() {
   saving.value = true
   try {
     const res = await api.post(`/api/lines/${id}/${body[0]}`, body[1])
-    ElMessage.success(kind.value === 'transfer' ? (f.external ? '已登记外部转交，等待领料专员认领指派' : '已发起转交，等待对方确认') : (kind.value === 'renew' || kind.value === 'due_change') ? '已提交，等待直属上级审核' : '已登记')
+    ElMessage.success(kind.value === 'transfer' ? (f.external ? '已登记外部转交，等待领料对账员认领指派' : '已发起转交，等待对方确认') : (kind.value === 'renew' || kind.value === 'due_change') ? '已提交，等待直属上级审核' : '已登记')
     visible.value = false
     emit('done', res, kind.value)
   } finally { saving.value = false }

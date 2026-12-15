@@ -9,11 +9,11 @@ from app.core.errors import BizError
 from app.db.models import Event, LedgerLine, User
 from app.modules.ledger.services import lineops
 
-from .helpers import erp_doc, issue, post_doc
+from .helpers import close_all_recon_docs, erp_doc, issue
 
 
-def _diffs(org):
-    return org.ok(org.get("fin", "/api/recon/diffs"))
+def _recons(org):
+    return org.ok(org.get("fin", "/api/recon/docs"))
 
 
 def _event(org, line_id, etype):
@@ -26,44 +26,46 @@ def _reverse(org, event_id):
 
 
 def test_return_without_erp_diff_clears_after_reversal(org, ref):
-    """退库登记 7 天未挂退料单进差异池；领料专员冲销这次误登后差异平掉，可以关账。"""
+    """退库登记未挂退库单标记 RETURN_NO_DOC；领料对账员冲销这次误登后异常清零，财务逐单关账后可月结。"""
     l1 = issue(org, ref, qty=10)
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/return", {"qty": 4}))
     clock.set_now(datetime(2026, 11, 10, 9, 0))
     org.ok(org.post("keeper", "/api/recon/run"))
-    assert any(d["kind"] == "EVT_NO_ERP" and d["diff"] == "-4" for d in _diffs(org))
+    rec = next(d for d in _recons(org) if d["erp_doc_no"] == l1["_doc"]["no"])
+    assert rec["check_status"] == "RETURN_NO_DOC" and rec["issue_count"] >= 1
     _reverse(org, _event(org, l1["id"], "RETURN")["id"])
     org.ok(org.post("keeper", "/api/recon/run"))
-    assert all(d["diff"] == "0" for d in _diffs(org))
+    rec2 = next(d for d in _recons(org) if d["erp_doc_no"] == l1["_doc"]["no"])
+    assert rec2["check_status"] == "IN_USE" and rec2["issue_count"] == 0
     clock.set_now(datetime(2026, 12, 2, 9, 0))
-    post_doc(org, l1["_doc"]["id"])
+    close_all_recon_docs(org, period="2026-11")
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
 
 def test_reversing_allocated_return_surfaces_diff_and_frees_doc(org, ref):
-    """已挂退料单的退库被冲销：ERP 上的 4 不再有中台对应，必须进差异池；单据行空出的数量可以重新分摊。"""
+    """已挂退库单的退库被冲销：退库单变为未核销异常，单据行空出的数量可以重新分摊并自动恢复对平。"""
     l1 = issue(org, ref, qty=10)
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/return", {"qty": 4}))
     ev = _event(org, l1["id"], "RETURN")
-    t1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4}])
+    t1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 4, "src_bill_no": l1["_doc"]["no"]}])
     org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev["id"]]}))
     _reverse(org, ev["id"])
     org.ok(org.post("keeper", "/api/recon/run"))
     out = org.ok(org.get("a1", f"/api/lines/{l1['id']}"))
     assert out["balance"] == "10"
-    tl = [d for d in _diffs(org) if d["erp_doc_no"] == t1["no"]]
-    assert tl and tl[0]["kind"] == "TL_MISMATCH" and tl[0]["diff"] == "4"
+    rec = next(d for d in _recons(org) if d["erp_doc_no"] == l1["_doc"]["no"])
+    assert rec["check_status"] == "UNALLOCATED" and rec["issue_count"] >= 1
     # 被冲销的事件不能再拿来分摊
     r = org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev["id"]]})
     assert r.status_code == 400
-    # 重新正确登记退库后，原退料单可以摊给新事件，差异自动平
+    # 重新正确登记退库后，原退库单可以摊给新事件，核对自动恢复正常
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/return", {"qty": 4}))
     ev2 = [e for e in org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["events"]
            if e["etype"] == "RETURN" and e["id"] != ev["id"]][0]
     res = org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": t1["id"], "event_ids": [ev2["id"]]}))
     assert res["allocations"] == 1 and not res["leftover"]
-    tl = [d for d in _diffs(org) if d["erp_doc_no"] == t1["no"]]
-    assert tl[0]["diff"] == "0" and tl[0]["state"] == "RESOLVED"
+    rec2 = next(d for d in _recons(org) if d["erp_doc_no"] == l1["_doc"]["no"])
+    assert rec2["check_status"] == "IN_USE" and rec2["issue_count"] == 0
 
 
 def test_unposted_doc_cannot_be_allocated(org, ref):
@@ -80,24 +82,19 @@ def test_unposted_doc_cannot_be_allocated(org, ref):
     assert org.ok(org.get("a1", f"/api/lines/{l1['id']}"))["status"] == "S7"
 
 
-def test_scrap_batch_partial_bind_can_take_second_doc(org, ref):
-    """报废单数量不够摊完批次：批次保持未核销，可再挂一张报废单，摊完才算已核销。"""
+def test_scrap_return_partial_allocate_can_take_second_tl_doc(org, ref):
+    """退库单数量不够核销整件报废：行保持 S6，可再挂第二张退库单（TL），核销满额才自动结案。"""
     p = org.photo("a1")
     l2 = issue(org, ref, qty=5)
     org.ok(org.post("a1", f"/api/lines/{l2['id']}/scrap",
-                    {"mode": "WHOLE", "qty": 5, "reason": "F01", "box": "BOX-1", "photos": [p]}))
-    org.ok(org.post("keeper", "/api/scrap/batches/build"))
-    batch = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
-    bf = erp_doc(org, "BF", [{"material_code": "M-CABLE", "qty": 3}])
-    res = org.ok(org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf['id']}"))
-    assert res["batch_rest"] == "2"
-    b = org.ok(org.get("keeper", "/api/scrap/batches"))[0]
-    assert b["status"] == "OPEN" and b["erp_doc_no"] == bf["no"]
+                    {"mode": "WHOLE", "qty": 5, "reason": "F01", "photos": [p]}))
+    ev_id = org.ok(org.get("keeper", "/api/returns/pending?kind=SCRAP"))[0]["event_id"]
+    tl1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 3, "src_bill_no": l2["_doc"]["no"]}])
+    org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": tl1["id"], "event_ids": [ev_id]}))
     assert org.ok(org.get("a1", f"/api/lines/{l2['id']}"))["status"] == "S6"
-    bf2 = erp_doc(org, "BF", [{"material_code": "M-CABLE", "qty": 2}])
-    res = org.ok(org.post("keeper", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf2['id']}"))
-    assert res["batch_rest"] == "0" and not res["leftover"]
-    assert org.ok(org.get("keeper", "/api/scrap/batches"))[0]["status"] == "BOUND"
+    tl2 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 2, "src_bill_no": l2["_doc"]["no"]}])
+    res = org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": tl2["id"], "event_ids": [ev_id]}))
+    assert not res["leftover"]
     assert org.ok(org.get("a1", f"/api/lines/{l2['id']}"))["status"] == "S7"
 
 

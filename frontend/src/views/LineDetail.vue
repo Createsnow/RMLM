@@ -109,7 +109,7 @@
         style="margin-top: 12px"
         :title="l.pending_transfer.to_user
           ? `已发起转交给 ${l.pending_transfer.to_user}${l.pending_transfer.external ? `（外部：${l.pending_transfer.external}）` : ''}，等待对方确认`
-          : `外部·待认领：${l.pending_transfer.external}。持有人不变，等待领料专员指派到系统账号`"
+          : `外部·待认领：${l.pending_transfer.external}。持有人不变，等待领料对账员指派到系统账号`"
       >
         <div v-if="l.actions.assign_transfer || l.actions.cancel_transfer" class="tr-ops">
           <template v-if="l.actions.assign_transfer">
@@ -145,7 +145,7 @@
         type="warning"
         :closable="false"
         style="margin-top: 12px"
-        :title="`金蝶已存在已审核的关联退废单（待核销 ${l.erp_downstream_unallocated} ${l.unit}），若实物已退仓或报废，请及时在本页登记退库或报废`"
+        :title="`金蝶已存在已审核的关联退库单（待核销 ${l.erp_downstream_unallocated} ${l.unit}），若实物已退仓或报废退库，请及时在本页登记退库或报废`"
       />
     </div>
 
@@ -219,7 +219,6 @@
                 <el-tag :type="l.erp_approved === false ? 'warning' : 'success'" size="small" effect="plain">
                   {{ l.erp_approved === false ? '金蝶未审核 / 作废' : '金蝶审核有效' }}
                 </el-tag>
-                <el-tag v-if="l.erp_posted" type="success" size="small" effect="plain">对账已过账</el-tag>
               </div>
             </el-descriptions-item>
             <el-descriptions-item label="预计归还日">
@@ -237,14 +236,14 @@
       </el-col>
     </el-row>
 
-    <!-- 2.5 金蝶关联退废单据（通过源单绑定关系动态穿透） -->
+    <!-- 2.5 金蝶关联退库单据（通过源单绑定关系动态穿透） -->
     <div v-if="l.erp_downstream_docs?.length" class="card">
       <div class="section-head">
-        <h3>金蝶关联退废单据 <span class="count-pill">{{ l.erp_downstream_docs.length }}</span></h3>
+        <h3>金蝶关联退库单据 <span class="count-pill">{{ l.erp_downstream_docs.length }}</span></h3>
         <span class="muted" style="font-size: 12px">通过金蝶源单绑定关系自动关联</span>
       </div>
       <el-table :data="l.erp_downstream_docs" size="small" border>
-        <el-table-column label="退废单号" width="175">
+        <el-table-column label="退库单号" width="175">
           <template #default="{ row }">
             <span class="mono">{{ row.doc_no }}</span>
             <span class="muted"> #{{ row.line_no }}</span>
@@ -252,7 +251,7 @@
         </el-table-column>
         <el-table-column label="类型" width="110">
           <template #default="{ row }">
-            <el-tag size="small" effect="plain" :type="row.doc_type === 'BF' ? 'danger' : 'success'">
+            <el-tag size="small" effect="plain" type="success">
               {{ DOC_TYPES[row.doc_type] || row.doc_type }}
             </el-tag>
           </template>
@@ -283,7 +282,7 @@
     <div class="card">
       <div class="section-head">
         <h3>事件流水（只增不改） <span class="count-pill">{{ l.events.length }}</span></h3>
-        <span class="muted" style="font-size: 12px">所有流转按时间留痕；如确属录错请联系对账专员发起冲销</span>
+        <span class="muted" style="font-size: 12px">所有流转按时间留痕；如确属录错请联系领料对账员或关账复核员发起冲销</span>
       </div>
       <el-timeline v-if="l.events.length">
         <el-timeline-item

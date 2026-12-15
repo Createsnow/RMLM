@@ -49,7 +49,7 @@ def etype_name(t: str) -> str:
     return {
         "SIGN": "签收", "CONSUME": "耗用", "SPLIT_OUT": "拆出", "SPLIT_IN": "拆入", "HOLD": "暂存",
         "MOVE": "更新位置", "TRANSFER_REQ": "发起转交", "TRANSFER_OK": "转交确认", "TRANSFER_REJ": "转交拒绝",
-        "RETURN": "退库", "SCRAP": "报废", "REVERSAL": "冲销", "QCONFIRM": "季度在用确认",
+        "RETURN": "良品退库", "SCRAP": "报废退库", "REVERSAL": "冲销", "QCONFIRM": "季度在用确认",
         "RENEW": "续期申请", "DUE_CHANGE": "改归还日申请", "CONCLUSION": "回填实验结论",
         "UNLOCK": "管理员解锁",
     }.get(t, t)
@@ -498,8 +498,8 @@ async def transfer_request(db: AsyncSession, line: LedgerLine, op: User, to_user
 
 
 async def transfer_assign(db: AsyncSession, req: Event, op: User, to_user_id: int) -> Event:
-    """领料专员把"外部 · 待认领"的转交指派给系统账号，之后走受让人确认。"""
-    require_perm(op, "transfer:assign", msg="外部受让由领料专员认领指派")
+    """领料对账员把"外部 · 待认领"的转交指派给系统账号，之后走受让人确认。"""
+    require_perm(op, "transfer:assign", msg="外部受让由领料对账员认领指派")
     if req.etype != "TRANSFER_REQ" or req.status != "PENDING" or not (req.extra or {}).get("external"):
         raise BizError("只有待认领的外部转交可以指派")
     line = await db.get(LedgerLine, req.line_id)
@@ -594,7 +594,7 @@ async def _reassign_line_requests(db: AsyncSession, line: LedgerLine, why: str =
         await add_todo(db, approver.id, "LINE_APPROVE", what + why, "event", r.id, due_hours=24)
 
 
-# ------------------------------------------------------------------ 退库 / 报废
+# ------------------------------------------------------------------ 退库 / 报废退库（统一开具退库单 TL）
 async def return_(db: AsyncSession, line: LedgerLine, op: User, qty, note: str | None, photos: list[int] | None) -> Event:
     await _guard(db, line)
     proxy = await _operator(db, line, op)
@@ -602,7 +602,7 @@ async def return_(db: AsyncSession, line: LedgerLine, op: User, qty, note: str |
     q = _check_qty(qty, c.balance)
     e = await _event(db, line, "RETURN", op, proxy, qty=q, dest="D06", note=note, photos=photos or None)
     for k in await users_with_role(db, "KEEPER"):
-        await add_todo(db, k.id, "RETURN_DOC", f"待开退料单：{line.code} 退 {q}", "event", e.id, due_hours=48)
+        await add_todo(db, k.id, "RETURN_DOC", f"待核销退库（良品）：{line.code} 退 {q}", "event", e.id, due_hours=48)
     return e
 
 
@@ -613,7 +613,7 @@ async def scrap(db: AsyncSession, line: LedgerLine, op: User, mode: str, qty, re
     c = await ledger.load_one(db, line, lock=True)
     _require_photos(photos, "报废")
     if mode == "RESIDUE":
-        # 路径 A：用完后的残料，按损耗清零；不隔离、不开 ERP 报废单
+        # 路径 A：用完后的残料，按损耗清零；不开退库单
         if c.balance <= 0:
             raise BizError("结存已为 0")
         return await _event(db, line, "CONSUME", op, proxy, qty=c.balance, is_loss=True, loss_reason="L2",
@@ -623,12 +623,21 @@ async def scrap(db: AsyncSession, line: LedgerLine, op: User, mode: str, qty, re
     q = _check_qty(qty, c.balance)
     if reason not in await dict_codes(db, "SCRAP_REASON"):
         raise BizError("请选择报废原因")
-    box_loc = await db.scalar(select(Location).where(Location.code == box, Location.kind == "SCRAP_BOX",
-                                                     Location.active.is_(True))) if box else None
-    if not box_loc:
-        raise BizError("整件报废必须选择报废暂存箱号")
-    return await _event(db, line, "SCRAP", op, proxy, qty=q, dest="D05", scrap_mode="WHOLE", scrap_reason=reason,
-                        box=box_loc.code, location_id=box_loc.id, note=note, photos=photos)
+    box_loc = None
+    if box:
+        box_loc = await db.scalar(select(Location).where(Location.code == box, Location.kind == "SCRAP_BOX",
+                                                         Location.active.is_(True)))
+        if not box_loc:
+            raise BizError("所选暂存箱号无效")
+    e = await _event(
+        db, line, "SCRAP", op, proxy, qty=q, dest="D05", scrap_mode="WHOLE", scrap_reason=reason,
+        box=box_loc.code if box_loc else None,
+        location_id=box_loc.id if box_loc else None,
+        note=note, photos=photos,
+    )
+    for k in await users_with_role(db, "KEEPER"):
+        await add_todo(db, k.id, "RETURN_DOC", f"待核销退库（报废）：{line.code} 退 {q}", "event", e.id, due_hours=48)
+    return e
 
 
 # ------------------------------------------------------------------ 长周期：季度确认、续期；标准类：改归还日
@@ -718,7 +727,7 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
             or op.id in await active_delegates(db, approver.id)
             or has_perm(op, "req:approve")
         ):
-            raise forbid("只有持有人的直属上级（或其代理人）或审核员可以审核")
+            raise forbid("只有持有人的直属上级（或其代理人）或审核人可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
     req.status = "EFFECTIVE" if approve else "REJECTED"
@@ -740,7 +749,7 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
 
 # ------------------------------------------------------------------ 冲销（中台侧差错）
 async def reversal_request(db: AsyncSession, target: Event, op: User, reason: str) -> Event:
-    require_perm(op, "reversal:request", msg="冲销由对账专员发起")
+    require_perm(op, "reversal:request", msg="冲销由领料对账员发起")
     if target.etype not in ("CONSUME", "RETURN", "SCRAP", "SPLIT_OUT") or target.status != "EFFECTIVE":
         raise BizError("只能冲销有效的耗用 / 退库 / 报废 / 拆分事件")
     if await db.scalar(select(Event.id).where(Event.reverses_id == target.id, Event.status.in_(("PENDING", "EFFECTIVE")))):
@@ -788,8 +797,8 @@ async def reversal_decide(db: AsyncSession, rev: Event, op: User, approve: bool,
     rev.status = "EFFECTIVE" if approve else "REJECTED"
     rev.reviewed_by, rev.reviewed_at, rev.note = op.id, clock.now(), note
     await close_todos(db, "event", rev.id)
-    if approve and target.etype == "RETURN":
-        await close_todos(db, "event", target.id, ("RETURN_DOC",))  # 退库已冲销，不再需要开退料单
+    if approve and target.etype in ("RETURN", "SCRAP"):
+        await close_todos(db, "event", target.id, ("RETURN_DOC",))  # 退库/报废退库已冲销，关闭待核销待办
     if approve:
         c = await ledger.load_one(db, line, lock=True)
         if c.balance < 0 or c.balance > D(line.qty):

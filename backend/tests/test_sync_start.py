@@ -149,7 +149,6 @@ def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
     assert batch_in0["FSrcBillTypeId"]["value"] == "STK_MisDelivery"
     assert batch_in0["FModifyDate"]["mode"] == "initial"
     assert batch_in0["FModifyDate"]["value"] == "2026-08-01 00:00:00"
-    assert flt0["k3_batch_in"]["bf_bill_types"] == ["报废品其他入库单"]
     assert flt0["k3_batch_in"]["only_linked_ll"] is True
     assert "FBillTypeID" not in flt0["k3_batch_in"]["filter_string"]
     assert "FSrcBillTypeId='STK_MisDelivery'" in flt0["k3_batch_in"]["filter_string"]
@@ -158,7 +157,7 @@ def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
     fetch_one_fields = {x["field"] for x in flt0["k3_fetch_one"]["fields"]}
     assert fetch_one_fields == {"FormId", "FStockOrgId.FNumber", "FBillNo"}
     page_fields = {x["field"]: x for x in flt0["page_query"]["fields"]}
-    assert page_fields["doc_type"]["options"] == ["LL", "AB", "TL", "BF", "TZ"]
+    assert page_fields["doc_type"]["options"] == ["LL", "AB", "TL"]
     assert page_fields["erp_doc_status"]["options"] == ["Z", "A", "B", "C", "D"]
     assert "posted" not in page_fields
     assert page_fields["q"]["targets"] == ["no", "remark", "src_bill_no"]

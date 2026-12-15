@@ -26,19 +26,19 @@ from ....platform.queries import issued_qty, period_closed
 from ...ledger import api as ledger_api
 from ...requisition import api as reqsvc
 
-DOC_TYPES = {"LL", "AB", "TL", "BF", "TZ"}
+DOC_TYPES = {"LL", "AB", "TL"}
 
 
 class ErpReader(Protocol):
     """金蝶只读接口约定。
 
     fetch_materials 每行：code, name, spec, unit, category, erp_id, forbidden(bool), modified_at(datetime|None)。
-    fetch_docs 每张单据：no, doc_type(LL/AB/TL/BF/TZ), doc_date, erp_doc_status, erp_cancel_status,
-        erp_bill_type, erp_modified_at, remark, ref_doc_no, modified_at(datetime|None),
-        lines=[{line_no, material_code, qty, unit_price, project_code, ref_line_no}]。
+    fetch_docs 每张单据：no, doc_type(LL/AB/TL), doc_date, erp_doc_status, erp_cancel_status,
+        erp_bill_type, erp_modified_at, remark, modified_at(datetime|None),
+        lines=[{line_no, material_code, qty, unit_price, project_code}]。
         since 为空表示全量；否则只要修改时间 >= since 的单据。只返回研发领料（LL）。
-    fetch_in_docs 其他入库单增量拉取，格式同上；命中报废单据类型返回 BF，其余返回 TL。
-    fetch_doc 按单号取一张退料（TL）/ 报废（BF）单，格式同上；没有返回 None。
+    fetch_in_docs 其他入库单增量拉取，格式同上；统一返回退库单 TL。
+    fetch_doc 按单号取一张退库单（TL，其他入库单），格式同上；没有返回 None。
     """
 
     def fetch_docs(self, since: datetime | None = None) -> list[dict]: ...
@@ -75,17 +75,11 @@ async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = 
         erp_mod = raw_mod.replace(microsecond=0)
     else:
         erp_mod = None
-    # 无论金蝶同步、手工录入还是 Excel 导入，新建单据一律未过账；
-    # 过账状态仅由本系统对账专员（RECON）或管理员在「对账与关账」核对后确认。
-    doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate, posted=False,
-                 posted_by=None, posted_at=None,
+    doc = ErpDoc(no=no, doc_type=dtype, doc_date=ddate,
                  erp_doc_status=doc_status, erp_cancel_status=cancel_status,
                  erp_bill_type=bill_type, erp_modified_at=erp_mod,
-                 remark=data.get("remark"), ref_doc_no=data.get("ref_doc_no"), source=source,
+                 remark=data.get("remark"), source=source,
                  created_by=op.id if op else None)
-    if dtype == "TZ":
-        if not doc.ref_doc_no or not await db.scalar(select(ErpDoc.id).where(ErpDoc.no == doc.ref_doc_no)):
-            raise BizError("调整单必须填写被调整的原单号")
     lines = data.get("lines") or []
     if not lines:
         raise BizError("单据至少一行")
@@ -99,7 +93,7 @@ async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = 
         if not m:
             raise BizError(f"第 {line_no} 行物料编码不存在：{ln.get('material_code')}")
         q = D(ln.get("qty"))
-        if q == 0 or (q < 0 and dtype != "TZ"):
+        if q <= 0:
             raise BizError(f"第 {line_no} 行数量不正确")
         price = ln.get("unit_price")
         raw_entry_id = ln.get("erp_entry_id")
@@ -111,7 +105,6 @@ async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = 
         doc.lines.append(ErpLine(
             line_no=line_no, material_id=m.id, qty=q, project_code=ln.get("project_code"),
             unit_price=D(price) if price not in (None, "") else None,
-            ref_line_no=int(ln["ref_line_no"]) if ln.get("ref_line_no") else None,
             erp_entry_id=erp_entry_id,
             src_bill_type=src_bill_type,
             src_bill_no=src_bill_no,
@@ -143,46 +136,11 @@ async def set_erp_status(
     if cancel not in CANCEL_STATUS_NAMES:
         raise BizError(f"金蝶作废状态不正确：{erp_cancel_status}")
     if (doc.erp_doc_status != st or doc.erp_cancel_status != cancel) and await period_closed(db, doc.doc_date):
-        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再修改该月单据的金蝶状态，请开具调整单")
+        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再修改该月单据的金蝶状态")
     doc.erp_doc_status = st
     doc.erp_cancel_status = cancel
     await after_doc_change(db, doc)
     return doc
-
-
-async def set_posted(db: AsyncSession, op: User, doc: ErpDoc, posted: bool) -> ErpDoc:
-    """确认或撤回本系统 ERP 单据过账状态（仅对账专员或系统管理员）。"""
-    require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
-    if posted and not doc.erp_approved:
-        raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，不能确认过账")
-    if doc.posted != posted and await period_closed(db, doc.doc_date):
-        # 关账后该月单据不能再变（同录入、金蝶同步的口径），否则已关账月份冒出新差异
-        raise BizError(f"{doc.doc_date:%Y-%m} 已关账，不能再改该月单据的过账状态，请开具调整单")
-    doc.posted = posted
-    if posted:
-        doc.posted_by = op.id
-        doc.posted_at = clock.now()
-    else:
-        doc.posted_by = None
-        doc.posted_at = None
-    await after_doc_change(db, doc)
-    return doc
-
-
-async def set_posted_batch(db: AsyncSession, op: User, doc_ids: list[int], posted: bool) -> list[ErpDoc]:
-    """批量确认或撤回 ERP 单据过账状态（整批原子生效，任一单据不符合条件则全部回滚）。"""
-    require_perm(op, "erp:post", msg="仅对账专员或系统管理员可确认过账状态")
-    unique_ids = list(dict.fromkeys(int(i) for i in doc_ids))
-    if not unique_ids:
-        raise BizError("请至少选择一张单据")
-    updated: list[ErpDoc] = []
-    async with db.begin_nested():
-        for did in unique_ids:
-            doc = await db.get(ErpDoc, did)
-            if not doc:
-                raise BizError(f"单据 #{did} 不存在", 404)
-            updated.append(await set_posted(db, op, doc, posted))
-    return updated
 
 
 async def after_doc_change(db: AsyncSession, doc: ErpDoc) -> None:
@@ -194,19 +152,10 @@ async def after_doc_change(db: AsyncSession, doc: ErpDoc) -> None:
                     await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
 
 
-async def finance_approve(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
-    require_perm(op, "erp:finance_approve")
-    if doc.doc_type != "TZ":
-        raise BizError("只有调整单需要关账复核员复核")
-    doc.finance_approved, doc.finance_by = True, op.id
-    await close_todos(db, "erpdoc", doc.id)
-    return doc
-
-
 async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
     require_perm(op, "wh:receive")
-    if doc.doc_type not in ("TL", "BF"):
-        raise BizError("只有退料单 / 报废单需要确认实物")
+    if doc.doc_type != "TL":
+        raise BizError("只有退库单（其他入库单）需要确认实物")
     if not doc.erp_approved:
         raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后再确认实物")
     doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()
@@ -214,19 +163,19 @@ async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
 
 
 async def warehouse_receive_batch(db: AsyncSession, op: User, doc_ids: list[int]) -> list[ErpDoc]:
-    """批量确认退料 / 报废单实物收货（整批原子生效，任一单据不符合条件则全部回滚）。"""
+    """批量确认退库单实物收货（整批原子生效，任一单据不符合条件则全部回滚）。"""
     require_perm(op, "wh:receive")
     unique_ids = list(dict.fromkeys(int(i) for i in doc_ids))
     if not unique_ids:
-        raise BizError("请至少选择一张退料或报废单")
+        raise BizError("请至少选择一张退库单")
     updated: list[ErpDoc] = []
     async with db.begin_nested():
         for did in unique_ids:
             doc = await db.get(ErpDoc, did)
             if not doc:
                 raise BizError(f"单据 #{did} 不存在", 404)
-            if doc.doc_type not in ("TL", "BF"):
-                raise BizError(f"单据 {doc.no} 不是退料单或报废单，不能确认实物")
+            if doc.doc_type != "TL":
+                raise BizError(f"单据 {doc.no} 不是退库单，不能确认实物")
             if not doc.erp_approved:
                 raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后再确认实物")
             if not doc.received:
@@ -306,7 +255,6 @@ async def suggestions(db: AsyncSession) -> list[dict]:
                         "erp_cancel_status": doc.erp_cancel_status,
                         "erp_cancel_status_name": cancel_name,
                         "erp_approved": doc.erp_approved,
-                        "posted": doc.posted,
                         "erp_remark": doc.remark,
                         "erp_line_no": ln.line_no,
                         "req_id": r.id,
@@ -538,17 +486,21 @@ def _parse_docs_xlsx(fileobj) -> dict[str, dict]:
                 "doc_date": (row[2].date().isoformat() if hasattr(row[2], "date") else str(row[2])),
                 "erp_doc_status": "C" if approved else "A",
                 "erp_cancel_status": "A",
-                "remark": row[4], "ref_doc_no": row[5], "lines": [],
+                "remark": row[4], "lines": [],
             })
-            d["lines"].append({"line_no": row[6], "material_code": row[7], "qty": row[8], "unit_price": row[9],
-                               "project_code": row[10], "ref_line_no": row[11] if len(row) > 11 else None})
+            src_bill_no = str(row[5]).strip() if len(row) > 5 and row[5] not in (None, "") else None
+            d["lines"].append({
+                "line_no": row[6], "material_code": row[7], "qty": row[8], "unit_price": row[9],
+                "project_code": row[10] if len(row) > 10 else None,
+                "src_bill_no": src_bill_no,
+            })
         return docs
     finally:
         wb.close()
 
 
 async def import_docs_xlsx(db: AsyncSession, op: User, fileobj) -> int:
-    """应急兜底（金蝶接口未通或故障时）。列：单据号 | 类型(LL/AB/TL/BF/TZ) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号"""
+    """应急兜底（金蝶接口未通或故障时）。列：单据号 | 类型(LL/AB/TL) | 日期 | 金蝶已审核(是/否) | 备注 | 源出库单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号"""
     require_perm(op, "erp:manage")
     docs = await asyncio.to_thread(_parse_docs_xlsx, fileobj)
     for d in docs.values():

@@ -46,8 +46,8 @@ def _sync(reader):
     return asyncio.run(_run())
 
 
-def _diffs(org, no):
-    return [d for d in org.ok(org.get("fin", "/api/recon/diffs")) if d["erp_doc_no"] == no]
+def _recons(org, no):
+    return [d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == no]
 
 
 def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(org, ref, reader):
@@ -62,32 +62,32 @@ def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(o
     _sync(reader)
     assert any(t["kind"] == "ERP_UNPOSTED" for t in org.ok(org.get("keeper", "/api/todos")))
     org.ok(org.post("keeper", "/api/recon/run"))
-    d = _diffs(org, "QTCK-1")[0]
-    assert (d["kind"], d["erp_qty"], d["detail_qty"], d["diff"]) == ("ERP_UNPOSTED", "0", "10", "-10")
+    rec = _recons(org, "QTCK-1")[0]
+    assert rec["check_status"] == "ERP_INVALID" and rec["issue_count"] >= 1
     clock.set_now(datetime(2026, 12, 2, 9, 0))
     assert org.post("fin", "/api/recon/close/2026-11").status_code == 400
-    # 重新审核后自动平，待办关闭；但对账专员确认过账前仍拦截关账，确认后可以关账
+    # 重新审核后自动恢复正常，待办关闭；逐单关账后可执行月末总关账
     reader.rows = [_ll("QTCK-1", req["no"], 10, modified=datetime(2026, 11, 4, 9, 0))]
     _sync(reader)
     org.ok(org.post("keeper", "/api/recon/run"))
-    d = _diffs(org, "QTCK-1")[0]
-    assert d["diff"] == "0" and d["state"] == "RESOLVED"
+    rec = _recons(org, "QTCK-1")[0]
+    assert rec["check_status"] == "IN_USE" and rec["issue_count"] == 0
     assert not any(t["kind"] == "ERP_UNPOSTED" for t in org.ok(org.get("keeper", "/api/todos")))
     r_close = org.post("fin", "/api/recon/close/2026-11")
-    assert r_close.status_code == 400 and "未确认过账" in r_close.json()["detail"]
-    doc_id = next(x["id"] for x in org.ok(org.get("keeper", "/api/erp/docs")) if x["no"] == "QTCK-1")
-    org.ok(org.post("keeper", f"/api/erp/docs/{doc_id}/posted?posted=true"))
+    assert r_close.status_code == 400 and "未逐单关账" in r_close.json()["detail"]
+    org.ok(org.post("fin", f"/api/recon/docs/{rec['id']}/close"))
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
 
-def test_unposted_doc_never_used_makes_no_diff(org, ref):
+def test_unposted_doc_never_used_shows_erp_invalid_in_recon(org, ref):
     req = make_req(org, ref, qty=5)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}], erp_doc_status="A", remark=req["no"])
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
     org.ok(org.post("keeper", "/api/recon/run"))
-    assert _diffs(org, doc["no"]) == []  # 未审核、未签收：不算差异
+    rec = _recons(org, doc["no"])[0]
+    assert rec["check_status"] == "ERP_INVALID" and rec["erp_approved"] is False
 
 
 def test_scanning_replaced_parent_code_asks_for_new_code(org, ref):

@@ -244,7 +244,7 @@ def test_table_write_ownership():
 
 
 def test_consolidated_schema_table_count_and_no_legacy_columns():
-    """校验数据表精简结果（23 张核心表）且已移除历史废弃列。"""
+    """校验数据表精简结果（22 张核心表）且已移除历史废弃列。"""
     import app.db.models  # noqa: F401
     from app.db import Base
 
@@ -252,11 +252,11 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
     expected = {
         "users", "delegate", "project", "material", "location", "dict_item", "seq",
         "requisition", "req_item", "erp_doc", "erp_line", "ledger_line", "material_code",
-        "event", "doc_alloc", "scrap_batch", "recon_diff", "todo", "photo",
+        "event", "doc_alloc", "doc_recon", "todo", "photo",
         "audit_log", "sys_setting", "history_line", "wecom_member",
     }
     assert tables == expected
-    assert len(tables) == 23
+    assert len(tables) == 22
 
     assert not ({"must_change_pw", "failed_logins", "locked_until"} & set(Base.metadata.tables["users"].columns.keys()))
     assert "customer_code" not in Base.metadata.tables["project"].columns.keys()
@@ -266,6 +266,11 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
         {"urgent", "urgent_deadline", "urgent_resolved", "urgent_overdue"}
         & set(Base.metadata.tables["ledger_line"].columns.keys())
     )
+    assert not (
+        {"posted", "posted_by", "posted_at", "ref_doc_no", "finance_approved", "finance_by"}
+        & set(Base.metadata.tables["erp_doc"].columns.keys())
+    )
+    assert "ref_line_no" not in Base.metadata.tables["erp_line"].columns.keys()
 
 
 def test_no_foreign_keys_and_no_runtime_schema_alter():

@@ -1,8 +1,8 @@
 """审批路由与代理策略（按岗路由 + 组织汇报链扩展位）。
 
 现行口径：
-1. 默认优先按组织汇报链路由到直属上级；无直属上级时按岗位顺序兜底（MANAGER → APPROVER → ADMIN）；
-2. 静态授予 APPROVER（审核员）岗位的用户可协同审核非本人申请（按岗审批池）；
+1. 默认优先按组织汇报链路由到直属上级；无直属上级时按岗位顺序兜底（APPROVER → ADMIN）；
+2. 静态授予 APPROVER（审核人）岗位的用户可协同审核非本人申请（按岗审批池）；
 3. 代理审核人限同级或上级（系统管理员在非严格 SoD 模式下放开限制）。
 """
 from sqlalchemy import select
@@ -20,14 +20,14 @@ async def default_approver(db: AsyncSession, applicant: User) -> User:
         if mgr and mgr.active:
             return mgr
     subs = await descendants(db, applicant.id)
-    for role in ("MANAGER", "APPROVER", "ADMIN"):
+    for role in ("APPROVER", "ADMIN"):
         rows = (await db.scalars(select(User).where(User.active.is_(True), User.roles.like(f"%{role}%")))).all()
         for u in rows:
             if role in u.role_set and u.id != applicant.id and u.id not in subs:
                 return u
     if admin_bypasses_sod(applicant):
         return applicant
-    raise BizError("找不到审核人：请先为该账号设置直属上级，或配置审核员 / 管理员岗位")
+    raise BizError("找不到审核人：请先为该账号设置直属上级，或配置审核人 / 系统管理员岗位")
 
 
 async def active_delegates(db: AsyncSession, principal_id: int) -> list[int]:

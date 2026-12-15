@@ -5,7 +5,7 @@
       <div class="head-title">
         <h2>金蝶单据</h2>
         <span class="sub">
-          全系统统一的只读同步单据底账（单页签总表）；发料与退废核销请在「出入库作业」，过账与调整复核请在「对账关账」
+          全系统统一的只读同步单据底账（单页签总表）；出库配单与退库核销请在「出入库作业」，单对单对账与逐单/月度关账请在「对账关账」
         </span>
       </div>
 
@@ -104,12 +104,11 @@
           style="width: 132px"
           @change="onFilterChange"
         >
-          <el-option value="UNBOUND" label="未绑完领料单" />
-          <el-option value="UNALLOC" label="待核销退废单" />
+          <el-option value="UNBOUND" label="未绑完出库单" />
+          <el-option value="UNALLOC" label="待核销退库单" />
           <el-option value="PENDING_RECEIVE" label="待确认实物" />
-          <el-option value="UNPOSTED" label="待确认过账" />
-          <el-option value="POSTED" label="已过账单据" />
-          <el-option value="HAS_DIFF" label="有对账差异" />
+          <el-option value="RECON_CLOSED" label="对账已关账" />
+          <el-option value="HAS_DIFF" label="对账有异常" />
         </el-select>
 
         <el-select
@@ -179,14 +178,10 @@
               <div class="expand-wrap">
                 <div class="expand-title">
                   <span>单据明细（{{ row.lines.length }} 行）</span>
-                  <span v-if="row.ref_doc_no" class="muted">被调整原单：<b class="mono">{{ row.ref_doc_no }}</b></span>
                   <span v-if="row.erp_modified_at" class="muted">金蝶修改时间：{{ row.erp_modified_at }}</span>
                 </div>
                 <el-table :data="row.lines" size="small" border>
                   <el-table-column prop="line_no" label="行号" width="60" align="center" />
-                  <el-table-column v-if="row.doc_type === 'TZ'" label="原单行" width="76" align="center">
-                    <template #default="{ row: l }">{{ l.ref_line_no ?? l.line_no }}</template>
-                  </el-table-column>
                   <el-table-column label="物料编码" width="148">
                     <template #default="{ row: l }"><span class="mono">{{ l.material_code }}</span></template>
                   </el-table-column>
@@ -212,7 +207,7 @@
                         <span v-else class="muted">未绑定</span>
                       </template>
                     </el-table-column>
-                    <el-table-column label="关联退废单" min-width="185">
+                    <el-table-column label="关联退库单" min-width="185">
                       <template #default="{ row: l }">
                         <div v-if="l.downstream_docs?.length" class="tag-group">
                           <el-button
@@ -224,7 +219,7 @@
                             class="mono"
                             @click="locateDoc(d.doc_no)"
                           >
-                            {{ d.doc_no }}（{{ DOC_TYPES[d.doc_type] || d.doc_type }} {{ d.qty }}）
+                            {{ d.doc_no }}（退库 {{ d.qty }}）
                           </el-button>
                         </div>
                         <span v-else class="muted">—</span>
@@ -232,8 +227,8 @@
                     </el-table-column>
                   </template>
 
-                  <!-- 退废单行关联 -->
-                  <template v-else-if="row.doc_type === 'TL' || row.doc_type === 'BF'">
+                  <!-- 退库单行关联 -->
+                  <template v-else-if="row.doc_type === 'TL'">
                     <el-table-column label="源领料单" min-width="175">
                       <template #default="{ row: l }">
                         <div v-if="l.src_bill_no" class="cell-stack">
@@ -333,10 +328,10 @@
                   link
                   type="primary"
                   @click="locateDoc(row.no)"
-                >关联 {{ row.downstream_count }} 张退废单</el-button>
+                >关联 {{ row.downstream_count }} 张退库单</el-button>
                 <span v-else class="muted">—</span>
               </template>
-              <template v-else-if="row.doc_type === 'TL' || row.doc_type === 'BF'">
+              <template v-else-if="row.doc_type === 'TL'">
                 <div v-if="row.src_bill_nos?.length" class="cell-stack">
                   <div>
                     <el-button
@@ -360,11 +355,6 @@
                   </div>
                 </div>
                 <span v-else class="muted">—</span>
-              </template>
-              <template v-else-if="row.doc_type === 'TZ' && row.ref_doc_no">
-                <el-button size="small" link type="primary" class="mono" @click="locateDoc(row.ref_doc_no)">
-                  调 {{ row.ref_doc_no }}
-                </el-button>
               </template>
               <span v-else class="muted">—</span>
             </template>
@@ -391,8 +381,8 @@
                   >已绑 {{ row.bound_line_count || 0 }}/{{ row.lines.length }}</el-tag>
                 </template>
 
-                <!-- 退废单核销与实物进度 -->
-                <template v-else-if="row.doc_type === 'TL' || row.doc_type === 'BF'">
+                <!-- 退库单核销与实物进度 -->
+                <template v-else-if="row.doc_type === 'TL'">
                   <el-tag v-if="row.history_source_only" size="small" type="info" effect="plain">免核销</el-tag>
                   <el-tag
                     v-else-if="Number(row.unallocated_qty || 0) <= 0"
@@ -411,21 +401,11 @@
                   <el-tag v-else-if="row.erp_approved" size="small" type="warning" effect="plain">待收实物</el-tag>
                 </template>
 
-                <!-- 调整单复核进度 -->
-                <template v-else-if="row.doc_type === 'TZ'">
-                  <el-tag :type="row.finance_approved ? 'success' : 'warning'" size="small" effect="plain">
-                    {{ row.finance_approved ? '复核已审' : '待财务复核' }}
-                  </el-tag>
-                </template>
-
-                <!-- 过账与差异（非调整单） -->
-                <template v-if="row.doc_type !== 'TZ'">
-                  <el-tag v-if="row.posted" size="small" type="success" effect="plain">已过账</el-tag>
-                  <span v-else class="mini-muted">未过账</span>
-                </template>
-
+                <!-- 对账与关账状态 -->
+                <el-tag v-if="row.recon_state === 'CLOSED'" size="small" type="success" effect="plain">已关账</el-tag>
+                <el-tag v-else-if="row.recon_state === 'CONFIRMED'" size="small" type="primary" effect="plain">待财务关账</el-tag>
                 <el-tag v-if="row.open_diff_count > 0" size="small" type="danger">
-                  差异 {{ row.open_diff_count }}
+                  {{ row.recon_check_status_name || `异常 ${row.open_diff_count}` }}
                 </el-tag>
               </div>
             </template>
@@ -464,33 +444,19 @@
                   @click="goWorkDispose('return', row)"
                 >去核销</el-button>
                 <el-button
-                  v-else-if="row.doc_type === 'BF' && (!row.history_source_only && Number(row.unallocated_qty || 0) > 0 || (row.erp_approved && !row.received)) && hasPerm('disposal:view')"
-                  size="small"
-                  link
-                  type="primary"
-                  @click="goWorkDispose('scrap', row)"
-                >去核销</el-button>
-                <el-button
-                  v-else-if="row.doc_type === 'TZ' && hasPerm('recon:view')"
-                  size="small"
-                  link
-                  type="primary"
-                  @click="router.push('/recon?tab=adjust')"
-                >去复核</el-button>
-                <el-button
                   v-else-if="row.open_diff_count > 0 && hasPerm('recon:view')"
                   size="small"
                   link
                   type="danger"
-                  @click="router.push('/recon?tab=diffs')"
-                >看差异</el-button>
+                  @click="router.push({ path: '/recon', query: { q: row.no } })"
+                >去对账</el-button>
                 <el-button
-                  v-else-if="row.doc_type !== 'TZ' && row.erp_approved && !row.posted && hasPerm('recon:view')"
+                  v-else-if="row.recon_state && row.recon_state !== 'CLOSED' && hasPerm('recon:view')"
                   size="small"
                   link
                   type="primary"
-                  @click="router.push('/recon?tab=unposted')"
-                >去过账</el-button>
+                  @click="router.push({ path: '/recon', query: { q: row.no } })"
+                >看对账</el-button>
 
                 <el-dropdown
                   v-if="hasPerm('erp:manage') && row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed"
@@ -513,10 +479,9 @@
                 <span
                   v-if="!(
                     ((row.doc_type === 'LL' || row.doc_type === 'AB') && row.source !== 'API_REF' && !isFullyBound(row) && hasPerm('issue:view'))
-                    || ((row.doc_type === 'TL' || row.doc_type === 'BF') && (!row.history_source_only && Number(row.unallocated_qty || 0) > 0 || (row.erp_approved && !row.received)) && hasPerm('disposal:view'))
-                    || (row.doc_type === 'TZ' && hasPerm('recon:view'))
+                    || (row.doc_type === 'TL' && (!row.history_source_only && Number(row.unallocated_qty || 0) > 0 || (row.erp_approved && !row.received)) && hasPerm('disposal:view'))
                     || (row.open_diff_count > 0 && hasPerm('recon:view'))
-                    || (row.doc_type !== 'TZ' && row.erp_approved && !row.posted && hasPerm('recon:view'))
+                    || (row.recon_state && row.recon_state !== 'CLOSED' && hasPerm('recon:view'))
                     || (hasPerm('erp:manage') && row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed)
                   )"
                   class="muted"
@@ -597,6 +562,9 @@
           <el-table-column label="项目号" width="120">
             <template #default="{ row }"><el-input v-model="row.project_code" size="small" /></template>
           </el-table-column>
+          <el-table-column v-if="f.doc_type === 'TL'" label="源出库单号" width="150">
+            <template #default="{ row }"><el-input v-model="row.src_bill_no" size="small" placeholder="QTCK..." /></template>
+          </el-table-column>
           <el-table-column width="54" align="center">
             <template #default="{ $index }">
               <el-button v-if="f.lines.length > 1" size="small" link type="danger" @click="f.lines.splice($index, 1)">删</el-button>
@@ -613,17 +581,14 @@
       </template>
     </el-dialog>
 
-    <!-- 弹窗 2：按单号从金蝶即时取回单据 -->
-    <el-dialog v-model="fetchDlg" title="按单号从金蝶取单" width="460px" destroy-on-close>
+    <!-- 弹窗 2：按单号从金蝶即时取回退库单 -->
+    <el-dialog v-model="fetchDlg" title="按单号从金蝶取退库单" width="460px" destroy-on-close>
       <el-form label-width="88px">
-        <el-form-item label="单据类型" required>
-          <el-radio-group v-model="fetchForm.doc_type">
-            <el-radio-button value="TL">TL 退料入库单</el-radio-button>
-            <el-radio-button value="BF">BF 报废出库单</el-radio-button>
-          </el-radio-group>
+        <el-form-item label="单据类型">
+          <el-tag type="success" effect="plain">TL 退库单（其他入库单，退库与报废通用）</el-tag>
         </el-form-item>
         <el-form-item label="金蝶单号" required>
-          <el-input v-model="fetchForm.no" placeholder="如 QTRK… 或 QTCK…" @keyup.enter="doFetchOne" />
+          <el-input v-model="fetchForm.no" placeholder="如 QTRK…（其他入库单）" @keyup.enter="doFetchOne" />
         </el-form-item>
       </el-form>
       <div class="muted">将按输入单号从金蝶拉取并写入单据镜像；已有同号单据时同步更新最新状态与明细。</div>
@@ -657,10 +622,10 @@
       <div style="font-size: 13px; line-height: 1.7">
         <div style="font-weight: 600; margin-bottom: 6px">列顺序（.xlsx 首个工作表，首行为表头）</div>
         <div class="tpl-cols">
-          单据号 | 类型(LL/AB/TL/BF) | 日期 | 金蝶已审核(是/否) | 备注 | 原单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号 | 原单行号
+          单据号 | 类型(LL/AB/TL) | 日期 | 金蝶已审核(是/否) | 备注 | 源出库单号 | 行号 | 物料编码 | 数量 | 单价 | 项目号
         </div>
         <div class="muted" style="margin-top: 8px">
-          每行一条明细，同单据号自动合并；导入后默认未过账，由对账专员在「对账关账」确认过账。调整单（TZ）请在「对账关账 → 调整单复核」录入。
+          每行一条明细，同单据号自动合并；退库与报废统一按退库单（TL，其他入库单）导入，建议填写源出库单号以便自动单对单核对。
         </div>
       </div>
       <template #footer>
@@ -688,18 +653,15 @@ const SOURCE_NAMES = { API: '金蝶同步', API_REF: '源单补拉', IMPORT: 'Ex
 const MANUAL_DOC_TYPES = {
   LL: DOC_TYPES.LL,
   AB: DOC_TYPES.AB,
-  TL: DOC_TYPES.TL,
-  BF: DOC_TYPES.BF
+  TL: DOC_TYPES.TL
 }
 const TYPE_PILLS = [
   { code: '', label: '全部' },
   { code: 'LL', label: '领料出库' },
   { code: 'AB', label: 'A 转 B' },
-  { code: 'TL', label: '退料入库' },
-  { code: 'BF', label: '报废出库' },
-  { code: 'TZ', label: '调整单' }
+  { code: 'TL', label: '退库单（其他入库）' }
 ]
-const VALID_TYPES = new Set(['', 'LL', 'AB', 'TL', 'BF', 'TZ'])
+const VALID_TYPES = new Set(['', 'LL', 'AB', 'TL'])
 
 const DEFAULT_PAGE_SIZE = 500
 const PAGE_SIZE_OPTIONS = [100, 200, 500, 1000]
@@ -708,8 +670,7 @@ const summary = reactive({
   total: 0,
   issue: 0,
   return: 0,
-  adjust: 0,
-  by_type: { LL: 0, AB: 0, TL: 0, BF: 0, TZ: 0 }
+  by_type: { LL: 0, AB: 0, TL: 0 }
 })
 
 const filter = reactive({
@@ -791,8 +752,6 @@ function docTypeTag(code) {
   if (code === 'LL') return 'primary'
   if (code === 'AB') return 'info'
   if (code === 'TL') return 'success'
-  if (code === 'BF') return 'danger'
-  if (code === 'TZ') return 'warning'
   return 'info'
 }
 function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
@@ -801,7 +760,7 @@ function scrollTableTop() { tableRef.value?.setScrollTop?.(0) }
 async function loadSummary() {
   const s = await api.get('/api/erp/docs/summary')
   Object.assign(summary, s)
-  if (s.by_type) summary.by_type = { LL: 0, AB: 0, TL: 0, BF: 0, TZ: 0, ...s.by_type }
+  if (s.by_type) summary.by_type = { LL: 0, AB: 0, TL: 0, ...s.by_type }
 }
 async function loadSync() { sync.value = await api.get('/api/erp/docs/sync/status') }
 
@@ -917,7 +876,7 @@ async function syncK3(full) {
   if (full) {
     try {
       await ElMessageBox.confirm(
-        '全量同步会忽略增量水位，从金蝶重新拉取起始日期（.env 的 K3_SYNC_START_DATE，默认今天往前 3 个月）之后的领料出库单（研发测试、客供领料其他出库单）与退废其他入库单（含报废品其他入库单），耗时较长。继续？',
+        '全量同步会忽略增量水位，从金蝶重新拉取起始日期（.env 的 K3_SYNC_START_DATE，默认今天往前 3 个月）之后的领料出库单（研发测试、客供领料其他出库单）与退库其他入库单，耗时较长。继续？',
         '全量同步',
         { type: 'warning' }
       )
@@ -927,14 +886,14 @@ async function syncK3(full) {
   try {
     const r = await api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)
     ElMessage[r.errors?.length ? 'warning' : 'success'](
-      `金蝶单据：取回 ${r.fetched}（领料 ${r.out_fetched ?? r.fetched}${r.ref_out_fetched ? `，补拉源单 ${r.ref_out_fetched}` : ''}，退废 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
+      `金蝶单据：取回 ${r.fetched}（出库 ${r.out_fetched ?? r.fetched}${r.ref_out_fetched ? `，补拉源单 ${r.ref_out_fetched}` : ''}，退库 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
     )
     loadAll()
   } finally { syncing.value = false }
 }
 
 function openFetchDlg() {
-  fetchForm.doc_type = filter.docType === 'BF' ? 'BF' : 'TL'
+  fetchForm.doc_type = 'TL'
   fetchForm.no = ''
   fetchDlg.value = true
 }
@@ -994,7 +953,8 @@ async function save() {
         material_code: l.material_code,
         qty: +l.qty,
         unit_price: l.unit_price ? +l.unit_price : null,
-        project_code: l.project_code || null
+        project_code: l.project_code || null,
+        src_bill_no: f.doc_type === 'TL' ? (l.src_bill_no || null) : null
       }))
     }
     await api.post('/api/erp/docs', body)

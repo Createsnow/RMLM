@@ -117,7 +117,7 @@ async def _can_sync_wecom_todo(db: AsyncSession, user: User, t: Todo) -> bool:
             return True
         ln = await db.get(LedgerLine, ev.line_id)
         return bool(ln and await can_view_line(db, user, ln))
-    if t.ref_type == "diff":
+    if t.ref_type in ("diff", "docrecon"):
         return has_perm(user, "recon:view")
     if t.ref_type in ("erpline", "erpdoc"):
         return has_perm(user, "erp:view")

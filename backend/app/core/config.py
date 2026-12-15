@@ -110,12 +110,10 @@ class Settings:
         self.k3_ll_bill_types: list[str] = [t.strip() for t in _env("K3_LL_BILL_TYPES", "研发测试其他出库单,客供领料其他出库单").split(",")
                                             if t.strip()]
         # 其他入库单（STK_MISCELLANEOUS）自动同步时的单据类型与源单过滤规则：
-        # - K3_BF_BILL_TYPES：命中的单据类型映射为报废单（BF），默认「报废品其他入库单」；
-        # - K3_TL_BILL_TYPES：退料单（TL）单据类型筛选，默认留空（不筛选，除 BF 外均同步为 TL）；
+        # 退库与报废在金蝶统一只开一种「退库单（其他入库单）」，全部映射为 TL：
+        # - K3_TL_BILL_TYPES：可选单据类型筛选，默认留空（不筛选，所有满足源单条件的其他入库单均同步为 TL）；
         # - K3_IN_ONLY_LINKED_LL：1（默认）= 仅同步源单为其他出库单（STK_MisDelivery）且源单属于研发领料类型（K3_LL_BILL_TYPES）
         #   的其他入库单，避免车间生产补料报废（PRD_FeedMtrl）与非研发入库灌爆镜像与对账池；0 = 不按源单过滤。
-        self.k3_bf_bill_types: list[str] = [t.strip() for t in _env("K3_BF_BILL_TYPES", "报废品其他入库单").split(",")
-                                            if t.strip()]
         self.k3_tl_bill_types: list[str] = [t.strip() for t in _env("K3_TL_BILL_TYPES", "").split(",")
                                             if t.strip()]
         self.k3_in_only_linked_ll: bool = _env("K3_IN_ONLY_LINKED_LL", "1") == "1"

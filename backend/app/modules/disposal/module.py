@@ -1,11 +1,11 @@
-"""退库分摊与整件报废模块装配声明。"""
+"""退库核销模块装配声明（良品退库与报废退库统一核销退库单 TL）。"""
 from ...platform.registry import ModuleSpec
 from .routes import router
 
 MODULE = ModuleSpec(
     name="disposal",
-    title="退库分摊与报废核销",
+    title="退库核销（退库与报废统一核销退库单）",
     routers=(router,),
-    owned_tables=("doc_alloc", "scrap_batch"),
+    owned_tables=("doc_alloc",),
     depends_on=("recon",),
 )

@@ -3,7 +3,7 @@
     <div class="page-head">
       <div class="head-title">
         <h2>业务字典</h2>
-        <span class="sub">业务端只能选、不能自由录入；字典变更由系统管理员提出、管理员批准，只能新增 / 停用 / 改名，不可删除</span>
+        <span class="sub">业务端只能选、不能自由录入；字典变更由系统管理员提出、审核人批准，只能新增 / 停用 / 改名，不可删除</span>
       </div>
       <div class="head-actions">
         <el-button v-if="hasPerm('dict:propose')" type="primary" @click="dlg = true">

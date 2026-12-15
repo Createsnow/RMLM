@@ -1,11 +1,11 @@
 """测试使用独立的 MySQL 库（默认 rmlm_test），每个用例前清空数据。
 
 组织（全部为虚构人员）：
-    顶层管理员 vp
-    └─ 部门经理 head
+    顶层审核人 vp
+    └─ 部门审核人 head
        ├─ 组长 lead_a ── 组员 a1, a2
        ├─ 组长 lead_b ── 组员 b1
-       └─ 领料专员 keeper
+       └─ 领料对账员 keeper
     关账复核员 fin、系统管理员 admin、admin2
 """
 import asyncio
@@ -131,14 +131,14 @@ def org(api):
                 await db.flush()
                 return u
 
-            vp = await mk("vp", "副总", "USER,MANAGER")
-            head = await mk("head", "负责人", "USER,MANAGER", vp)
+            vp = await mk("vp", "副总", "USER,APPROVER")
+            head = await mk("head", "负责人", "USER,APPROVER", vp)
             lead_a = await mk("lead_a", "组长甲", "USER", head)
             lead_b = await mk("lead_b", "组长乙", "USER", head)
             a1 = await mk("a1", "组员甲一", "USER", lead_a)
             a2 = await mk("a2", "组员甲二", "USER", lead_a)
             b1 = await mk("b1", "组员乙一", "USER", lead_b)
-            keeper = await mk("keeper", "领料员", "USER,KEEPER,RECON", head)
+            keeper = await mk("keeper", "领料对账员", "USER,KEEPER", head)
             await mk("fin", "关账复核员", "USER,FINANCE")
             await mk("admin", "管理员", "USER,ADMIN")
             await mk("admin2", "管理员二", "USER,ADMIN")

@@ -70,53 +70,33 @@ def test_admin_single_account_full_workflow(api):
     api.ok(api.post("solo_admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
     assert api.ok(api.get("solo_admin", f"/api/lines/{line['id']}"))["balance"] == "10"
 
-    # 4. 退库分摊 + 实物收货确认 + 整件报废批次生成与核销
+    # 4. 退库分摊（良品退库 + 报废退库统一匹配单退库单 TL）+ 实物收货确认
     out = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/return", {"qty": 4, "photos": [api.photo("solo_admin")]}))
     ret_ev = [e for e in out["events"] if e["etype"] == "RETURN"][0]
+    out2 = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/scrap", {
+        "mode": "WHOLE", "qty": 6, "reason": "F01", "photos": [api.photo("solo_admin")],
+    }))
+    scrap_ev = [e for e in out2["events"] if e["etype"] == "SCRAP"][0]
     tl = api.ok(api.post("solo_admin", "/api/erp/docs", {
         "no": "QTRK-SOLO-001", "doc_type": "TL", "doc_date": clock.today().isoformat(),
         "erp_doc_status": "C", "erp_cancel_status": "A",
-        "lines": [{"material_code": "M-SOLO", "qty": 4}],
+        "lines": [{"material_code": "M-SOLO", "qty": 10, "src_bill_no": ll["no"]}],
     }))
-    api.ok(api.post("solo_admin", "/api/returns/allocate", {"erp_doc_id": tl["id"], "event_ids": [ret_ev["id"]]}))
+    api.ok(api.post("solo_admin", "/api/returns/allocate", {"erp_doc_id": tl["id"], "event_ids": [ret_ev["id"], scrap_ev["id"]]}))
     tl_recv = api.ok(api.post("solo_admin", f"/api/erp/docs/{tl['id']}/receive"))
     assert tl_recv["received"] is True
 
-    api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/scrap", {
-        "mode": "WHOLE", "qty": 6, "reason": "F01", "box": "BOX-SOLO", "photos": [api.photo("solo_admin")],
-    }))
-    built = api.ok(api.post("solo_admin", "/api/scrap/batches/build"))
-    assert len(built["created"]) == 1
-    batch = api.ok(api.get("solo_admin", "/api/scrap/batches"))[0]
-    bf = api.ok(api.post("solo_admin", "/api/erp/docs", {
-        "no": "BF-SOLO-001", "doc_type": "BF", "doc_date": clock.today().isoformat(),
-        "erp_doc_status": "C", "erp_cancel_status": "A",
-        "lines": [{"material_code": "M-SOLO", "qty": 6}],
-    }))
-    api.ok(api.post("solo_admin", f"/api/scrap/batches/{batch['id']}/bind?erp_doc_id={bf['id']}"))
-    assert api.ok(api.post("solo_admin", f"/api/erp/docs/{bf['id']}/receive"))["received"] is True
-
-    # 5. 对账差异：自认领 + 财务审核调整单 + 自关闭差异 + 关账
+    # 5. 单据对账确认 + 财务逐单关账 + 月末总关账
     ll_extra = api.ok(api.post("solo_admin", "/api/erp/docs", {
         "no": "QTCK-SOLO-DIFF", "doc_type": "LL", "doc_date": "2026-10-15",
         "erp_doc_status": "C", "erp_cancel_status": "A",
         "lines": [{"material_code": "M-SOLO", "qty": 5}],
     }))
     api.ok(api.post("solo_admin", "/api/recon/run"))
-    diff = next(d for d in api.ok(api.get("solo_admin", "/api/recon/diffs")) if d["erp_doc_no"] == ll_extra["no"])
-    api.ok(api.post("solo_admin", f"/api/recon/diffs/{diff['id']}/claim"))
-    tz = api.ok(api.post("solo_admin", "/api/erp/docs", {
-        "no": "TZ-SOLO-001", "doc_type": "TZ", "doc_date": "2026-10-20",
-        "erp_doc_status": "C", "erp_cancel_status": "A",
-        "ref_doc_no": ll_extra["no"], "lines": [{"material_code": "M-SOLO", "qty": -5, "ref_line_no": 1}],
-    }))
-    tz = api.ok(api.post("solo_admin", f"/api/erp/docs/{tz['id']}/finance-approve"))
-    assert tz["finance_approved"] is True
-    resolved = api.ok(api.post("solo_admin", f"/api/recon/diffs/{diff['id']}/resolve", {
-        "reason_code": "C03", "method": "ADJUST", "ref": tz["no"],
-    }))
-    assert resolved["state"] == "RESOLVED"
-    api.ok(api.post("solo_admin", f"/api/erp/docs/{ll_extra['id']}/posted?posted=true"))
+    rec = next(d for d in api.ok(api.get("solo_admin", "/api/recon/docs")) if d["erp_doc_no"] == ll_extra["no"])
+    api.ok(api.post("solo_admin", f"/api/recon/docs/{rec['id']}/confirm", {"note": "单账号核对确认"}))
+    res_close = api.ok(api.post("solo_admin", f"/api/recon/docs/{rec['id']}/close", {"note": "单账号财务关账"}))
+    assert res_close["state"] == "CLOSED"
     closed = api.ok(api.post("solo_admin", "/api/recon/close/2026-10"))
     assert closed["closed"] is True
 
@@ -229,13 +209,13 @@ def test_non_admin_restrictions_unchanged(org, ref):
     assert org.post("a1", f"/api/requisitions/{req['id']}/decide", {"approve": True}).status_code == 403
     assert org.post("keeper", f"/api/requisitions/{req['id']}/decide", {"approve": True}).status_code == 403
     assert org.get("a1", "/api/requisitions?scope=issue").status_code == 403
-    assert org.post("a1", "/api/scrap/batches/build").status_code == 403
+    assert org.post("a1", "/api/returns/allocate", {"erp_doc_id": 1, "event_ids": [1]}).status_code == 403
     assert org.post("keeper", "/api/recon/close/2026-10").status_code == 403
     assert org.post("vp", "/api/recon/close/2026-10").status_code == 403
 
     ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
-    tz = erp_doc(org, "TZ", [{"material_code": "M-CABLE", "qty": -5, "ref_line_no": 1}], ref_doc_no=ll["no"])
-    assert org.post("keeper", f"/api/erp/docs/{tz['id']}/finance-approve").status_code == 403
+    rec = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == ll["no"])
+    assert org.post("keeper", f"/api/recon/docs/{rec['id']}/close").status_code == 403
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 5}])
     assert org.post("fin", f"/api/erp/docs/{tl['id']}/receive").status_code == 403
     assert org.ok(org.post("keeper", f"/api/erp/docs/{tl['id']}/receive"))["received"] is True
@@ -496,7 +476,7 @@ def test_admin_global_todos_read_and_force_close(org, ref, monkeypatch):
 
     # 管理员可看全员待办并按人员筛选，返回 user_id 与 user_name
     all_todos = org.ok(org.get("admin", "/api/todos?scope=all"))
-    assert any(t["user_id"] == ref.user("keeper") and t["kind"] == "ISSUE" and t["user_name"] == "领料员" for t in all_todos)
+    assert any(t["user_id"] == ref.user("keeper") and t["kind"] == "ISSUE" and t["user_name"] == "领料对账员" for t in all_todos)
     assert any(t["user_id"] == ref.user("a1") and t["is_notice"] and t["user_name"] == "组员甲一" for t in all_todos)
     only_keeper = org.ok(org.get("admin", f"/api/todos?scope=all&user_id={ref.user('keeper')}"))
     assert only_keeper and all(t["user_id"] == ref.user("keeper") for t in only_keeper)

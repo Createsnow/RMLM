@@ -10,7 +10,7 @@ import { hasPerm, hasRole, store } from './store'
 const perms = (...p) => () => hasPerm(...p)
 
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
-export const isOps = () => hasRole('APPROVER', 'KEEPER', 'RECON', 'FINANCE', 'MANAGER', 'ADMIN')
+export const isOps = () => hasRole('APPROVER', 'KEEPER', 'FINANCE', 'ADMIN')
 
 /** 默认静态快照（向后兼容旧导入）；响应式导航请使用 visibleModules() */
 export const MODULES = localizedModules()
@@ -71,12 +71,12 @@ export function quickEntries(mods = visibleModules()) {
  */
 export const FLOW = [
   { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
-  { name: '审核把关', who: '直属上级 / 审核员', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
-  { name: '出库配单', who: '领料专员', hint: '接单配单、绑定或退单打回', paths: ['/warehouse?tab=issue'], mine: perms('issue:view') },
+  { name: '审核把关', who: '直属上级 / 审核人', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
+  { name: '出库配单', who: '领料对账员', hint: '接单配单、绑定出库单或退单打回', paths: ['/warehouse?tab=issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
-  { name: '退库 · 报废', who: '持有人 → 领料专员', hint: '登记后开退料 / 报废单核销', paths: ['/warehouse?tab=return', '/ledger'], mine: () => true },
-  { name: '对账关账', who: '对账专员 · 关账复核员', hint: '差异认领、复核关闭、差额为 0 关账', paths: ['/recon'], mine: perms('recon:claim', 'recon:resolve', 'recon:close') }
+  { name: '退库 · 报废退库', who: '持有人 → 领料对账员', hint: '退库与报废统一开具退库单（其他入库单）核销', paths: ['/warehouse?tab=return', '/ledger'], mine: () => true },
+  { name: '对账关账', who: '领料对账员 · 关账复核员', hint: '单对单/物料/数量核对确认，财务复核关账', paths: ['/recon'], mine: perms('recon:confirm', 'recon:close') }
 ]
 
 export function flowSteps(mods = visibleModules()) {

@@ -64,12 +64,15 @@ def test_edit_pending_requisition_and_permissions(org, ref):
     assert updated["created_at"] == old_created_at
     assert [(it["material_code"], it["qty"]) for it in updated["items"]] == [("M-CABLE", "15"), ("M-MPO", "3")]
 
+    lead_a_id = ref.user("lead_a")
+
     async def _check_approve_todo():
         async with dbmod.SessionLocal() as db:
             todos = list((await db.scalars(select(Todo).where(
                 Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "APPROVE", Todo.state == "OPEN"
             ))).all())
-            assert len(todos) == 1 and "长周期" in todos[0].title
+            assert todos and all("长周期" in t.title for t in todos)
+            assert any(t.user_id == lead_a_id for t in todos)
 
     asyncio.run(_check_approve_todo())
 

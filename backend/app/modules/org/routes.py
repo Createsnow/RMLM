@@ -23,12 +23,12 @@ from ...core.security import (
 from ...db.models import (
     Delegate,
     DocAlloc,
+    DocRecon,
     ErpDoc,
     Event,
     HistoryLine,
     LedgerLine,
     Photo,
-    ReconDiff,
     Requisition,
     User,
 )
@@ -271,11 +271,12 @@ async def _user_biz_refs(db: AsyncSession, uid: int) -> list[str]:
             LedgerLine.user_id == uid, LedgerLine.holder_id == uid, LedgerLine.issued_by == uid))),
         ("流转记录", select(Event.id).where(or_(
             Event.to_user_id == uid, Event.operator_id == uid, Event.holder_id == uid, Event.reviewed_by == uid))),
-        ("退料/报废分摊", select(DocAlloc.id).where(DocAlloc.created_by == uid)),
+        ("退库核销分摊", select(DocAlloc.id).where(DocAlloc.created_by == uid)),
         ("ERP 单据", select(ErpDoc.id).where(or_(
-            ErpDoc.created_by == uid, ErpDoc.finance_by == uid, ErpDoc.received_by == uid))),
+            ErpDoc.created_by == uid, ErpDoc.received_by == uid))),
         ("照片", select(Photo.id).where(Photo.uploader_id == uid)),
-        ("对账差异", select(ReconDiff.id).where(ReconDiff.owner_id == uid)),
+        ("单据对账", select(DocRecon.id).where(or_(
+            DocRecon.owner_id == uid, DocRecon.confirmed_by == uid, DocRecon.closed_by == uid))),
         ("历史台账", select(HistoryLine.id).where(HistoryLine.imported_by == uid)),
         ("冻结记录", select(User.id).where(or_(
             and_(User.id == uid, or_(User.frozen.is_(True), User.frozen_at.is_not(None), User.unfrozen_at.is_not(None))),
@@ -392,7 +393,7 @@ async def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user
 @router.get("/users/{uid}/clearance")
 async def clearance(uid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     u = await get_or_404(db, User, uid, "账号")
-    if not (has_role(user, "ADMIN", "MANAGER") or u.manager_id == user.id or u.id == user.id):
+    if not (has_role(user, "ADMIN", "APPROVER") or u.manager_id == user.id or u.id == user.id):
         raise forbid()
     c = await build_clearance_report(db, u.id)
     return {"user": u.name, "clear": not c["text"], **c}
@@ -406,7 +407,7 @@ async def unfreeze(uid: int, user: User = Depends(current_user), db: AsyncSessio
         or (has_perm(user, "team:unfreeze") and (u.id != user.id or admin_bypasses_sod(user)))
     )
     if not can_unfreeze:
-        raise forbid("冻结后由直属上级或审核员确认解冻")
+        raise forbid("冻结后由直属上级或审核人确认解冻")
     if not u.frozen:
         raise BizError("该账号未冻结")
     u.frozen = False

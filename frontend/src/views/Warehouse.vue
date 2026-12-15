@@ -29,7 +29,7 @@
             </div>
           </el-popover>
         </div>
-        <span class="sub">领料专员统一作业台：左看中台待办任务、右配金蝶同步单据，一站完成出库配单、退废核销与实物收货确认</span>
+        <span class="sub">领料对账员统一作业台：左看中台待办任务、右配金蝶同步单据，一站完成出库配单、退库核销（含良品与报废）及实物收货确认</span>
       </div>
 
       <div class="head-actions">
@@ -67,7 +67,7 @@
           {{ issueStats.pendingReqs }}
         </span>
         <span class="st-note">
-          待接 {{ issueStats.unclaimed }} · 未绑金蝶单 {{ issueStats.unboundDocs }}
+          待接 {{ issueStats.unclaimed }} · 未绑出库单 {{ issueStats.unboundDocs }}
           <template v-if="issueStats.sugCount"> · 建议 {{ issueStats.sugCount }}</template>
         </span>
       </button>
@@ -81,33 +81,13 @@
         :class="{ active: activeTab === 'return' }"
         @click="jumpTab('return')"
       >
-        <span class="st-label">待核销退库</span>
+        <span class="st-label">待核销退库（良品 + 报废）</span>
         <span class="st-val num" :class="dispSummary.return_pending_events ? 'b' : 'muted-v'">
           {{ dispSummary.return_pending_events }}
         </span>
         <span class="st-note">
-          待摊退料单 {{ dispSummary.return_unalloc_docs }} 张
+          良品 {{ dispSummary.return_good_events }} · 报废 {{ dispSummary.return_scrap_events }} · 待摊退库单 {{ dispSummary.return_unalloc_docs }} 张
           <template v-if="dispSummary.return_overdue_events"> · 超期 {{ dispSummary.return_overdue_events }}</template>
-        </span>
-      </button>
-
-      <div v-if="canDispose" class="stat-divider" />
-
-      <button
-        v-if="canDispose"
-        type="button"
-        class="stat-item"
-        :class="{ active: activeTab === 'scrap' }"
-        @click="jumpTab('scrap')"
-      >
-        <span class="st-label">待核销报废</span>
-        <span class="st-val num" :class="scrapActionTotal ? 'a' : 'muted-v'">
-          {{ dispSummary.scrap_open_batches }}
-        </span>
-        <span class="st-note">
-          待入批 {{ dispSummary.scrap_unbatched_events }} 项
-          <template v-if="dispSummary.scrap_unbatched_boxes"> ({{ dispSummary.scrap_unbatched_boxes }}箱)</template>
-          · 报废单 {{ dispSummary.scrap_unalloc_docs }} 张
         </span>
       </button>
 
@@ -120,18 +100,18 @@
         :class="{ highlight: dispSummary.pending_receive_managed > 0, danger: dispSummary.overdue_total > 0 && !dispSummary.pending_receive_managed }"
         @click="jumpReceiveQueue"
       >
-        <span class="st-label">待确认实物</span>
+        <span class="st-label">待确认实物（退库单）</span>
         <span class="st-val num" :class="dispSummary.pending_receive_managed ? 'g' : 'muted-v'">
           {{ dispSummary.pending_receive_managed }}
         </span>
         <span class="st-note">
-          退料 {{ dispSummary.return_pending_receive }} · 报废 {{ dispSummary.scrap_pending_receive }}
+          待收退库单 {{ dispSummary.return_pending_receive }} 张
           <template v-if="dispSummary.overdue_total"> · 超期预警 {{ dispSummary.overdue_total }}</template>
         </span>
       </button>
     </div>
 
-    <!-- 三平级页签：出库配单 | 退库核销 | 报废核销 -->
+    <!-- 两平级页签：出库配单 | 退库核销（良品退库与报废退库统一核销退库单） -->
     <el-tabs v-model="activeTab" class="page-tabs">
       <el-tab-pane v-if="canIssue" name="issue">
         <template #label>
@@ -161,46 +141,27 @@
           ref="returnsRef"
           embedded
           @changed="loadHeaderMeta"
-          @open-fetch="openFetchDlg('TL')"
-        />
-      </el-tab-pane>
-
-      <el-tab-pane v-if="canDispose" name="scrap">
-        <template #label>
-          <span class="tab-lbl">
-            报废核销
-            <span v-if="scrapActionTotal" class="tab-badge warn">{{ scrapActionTotal }}</span>
-            <span v-else-if="dispSummary.scrap_pending_receive" class="tab-badge ok">收 {{ dispSummary.scrap_pending_receive }}</span>
-          </span>
-        </template>
-        <Scrap
-          ref="scrapRef"
-          embedded
-          @changed="loadHeaderMeta"
-          @open-fetch="openFetchDlg('BF')"
+          @open-fetch="openFetchDlg"
         />
       </el-tab-pane>
     </el-tabs>
 
-    <!-- 共享轻量弹窗：核销缺单时按单号从金蝶即时取单 -->
-    <el-dialog v-model="fetchDlg" title="按单号从金蝶取单" width="460px" destroy-on-close>
+    <!-- 共享轻量弹窗：核销缺单时按单号从金蝶即时取回退库单（其他入库单） -->
+    <el-dialog v-model="fetchDlg" title="按单号从金蝶取退库单" width="460px" destroy-on-close>
       <el-form label-width="88px">
-        <el-form-item label="单据类型" required>
-          <el-radio-group v-model="fetchForm.doc_type">
-            <el-radio-button value="TL">TL 退料入库单</el-radio-button>
-            <el-radio-button value="BF">BF 报废出库单</el-radio-button>
-          </el-radio-group>
+        <el-form-item label="单据类型">
+          <el-tag type="success" effect="plain">TL 退库单（其他入库单，退库与报废通用）</el-tag>
         </el-form-item>
         <el-form-item label="金蝶单号" required>
           <el-input
             v-model="fetchForm.no"
-            placeholder="如 QTRK…（其他入库单）或 QTCK…"
+            placeholder="如 QTRK…（其他入库单）"
             @keyup.enter="doFetchOne"
           />
         </el-form-item>
       </el-form>
       <div class="muted" style="line-height: 1.55">
-        按输入单号从金蝶拉取并更新本地单据镜像；取回后将自动切至对应页签并定位该单据。
+        按输入单号从金蝶拉取并更新本地单据镜像；取回后将自动切至「退库核销」并定位该退库单。
       </div>
       <template #footer>
         <el-button @click="fetchDlg = false">取消</el-button>
@@ -221,7 +182,6 @@ import { hasPerm } from '../store'
 import { useRefresh } from '../useRefresh'
 import Issue from './Issue.vue'
 import Returns from './Returns.vue'
-import Scrap from './Scrap.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -230,20 +190,14 @@ const GUIDE_ITEMS = [
   {
     title: '出库配单',
     tone: 'primary',
-    steps: '左选待开单申请 → 接单锁定 → 右侧绑定金蝶领料单（LL / AB）生成领用行 → 通知使用人签收',
-    rule: '支持备注自动匹配一键绑、多单分批补齐、未签收错绑撤绑及退单打回；切至「未绑金蝶单」可直接处理有单无明细补登。'
+    steps: '左选待开单申请 → 接单锁定 → 右侧绑定金蝶其他出库单（LL / AB）生成领用行 → 通知使用人签收',
+    rule: '支持备注自动匹配一键绑、多单分批补齐、未签收错绑撤绑及退单打回；切至「未绑金蝶单」可直接补登。'
   },
   {
-    title: '退库核销',
+    title: '退库核销（含良品与报废）',
     tone: 'ok',
-    steps: '左看待核销退库记录 → 右选同源金蝶退料单（TL）试算分摊 → 勾选「同时确认实物已收货」一步闭环',
-    rule: '优先按源领料单精确匹配，其次按时间先进先出；已核销但未确认收货或历史源单可在「待收实物单」批量勾选确认。'
-  },
-  {
-    title: '报废核销',
-    tone: 'warn',
-    steps: '整件报废按箱一键生成批次 → 选批次匹配同源金蝶报废单（BF）核销 → 同步确认实物交仓',
-    rule: '仅整件报废走本流程（残料已在台账按损耗清零）；报废单量不足时可分次挂单直至摊满。'
+    steps: '左看待核销记录（良品退库 & 报废退库统一队列） → 右选同源金蝶退库单（其他入库单 TL）试算分摊 → 同步确认实物收货',
+    rule: '退库与报废在金蝶统一只开一种退库单（其他入库单）；优先按源出库单精确匹配，其次按时间先进先出。核销后自动进入「对账关账」核对源单、物料与数量。'
   }
 ]
 
@@ -252,8 +206,7 @@ const canDispose = computed(() => hasPerm('disposal:view'))
 
 function resolveTab(raw) {
   const v = String(raw || '').toLowerCase()
-  if ((v === 'return' || v === 'returns' || v === 'receive') && canDispose.value) return 'return'
-  if (v === 'scrap' && canDispose.value) return 'scrap'
+  if ((v === 'return' || v === 'returns' || v === 'receive' || v === 'scrap') && canDispose.value) return 'return'
   if (v === 'issue' && canIssue.value) return 'issue'
   if (canIssue.value) return 'issue'
   if (canDispose.value) return 'return'
@@ -263,7 +216,6 @@ function resolveTab(raw) {
 const activeTab = ref(resolveTab(route.query.tab))
 const issueRef = ref(null)
 const returnsRef = ref(null)
-const scrapRef = ref(null)
 
 const loading = ref(false)
 const syncing = ref(false)
@@ -281,27 +233,20 @@ const issueStats = reactive({
 
 const dispSummary = reactive({
   return_pending_events: 0,
+  return_good_events: 0,
+  return_scrap_events: 0,
   return_overdue_events: 0,
   return_unalloc_docs: 0,
   return_pending_receive: 0,
   return_pending_receive_history: 0,
-  scrap_unbatched_events: 0,
-  scrap_unbatched_boxes: 0,
-  scrap_open_batches: 0,
-  scrap_overdue_events: 0,
-  scrap_unalloc_docs: 0,
-  scrap_pending_receive: 0,
-  scrap_pending_receive_history: 0,
   pending_receive_managed: 0,
   pending_receive_history: 0,
   overdue_total: 0
 })
 
-const scrapActionTotal = computed(() => dispSummary.scrap_open_batches + dispSummary.scrap_unbatched_events)
-
 const fetchDlg = ref(false)
 const fetching = ref(false)
-const fetchForm = reactive({ doc_type: 'TL', no: '' })
+const fetchForm = reactive({ no: '' })
 
 function onIssueStats(st) {
   Object.assign(issueStats, st || {})
@@ -329,12 +274,6 @@ async function applyRouteIntent() {
       await returnsRef.value?.openReceiveQueue?.(qDoc || null)
     } else if (qDoc) {
       await returnsRef.value?.focusDoc?.(qDoc)
-    }
-  } else if (activeTab.value === 'scrap') {
-    if (qView === 'receive') {
-      await scrapRef.value?.openReceiveQueue?.(qDoc || null)
-    } else if (qDoc) {
-      await scrapRef.value?.focusDoc?.(qDoc)
     }
   }
 }
@@ -364,8 +303,7 @@ async function refreshAll() {
   await Promise.all([
     loadHeaderMeta(),
     issueRef.value?.load?.(),
-    returnsRef.value?.load?.(),
-    scrapRef.value?.load?.()
+    returnsRef.value?.load?.()
   ])
 }
 
@@ -373,16 +311,13 @@ async function jumpTab(tabName) {
   activeTab.value = tabName
   await nextTick()
   if (tabName === 'return') returnsRef.value?.openPendingQueue?.()
-  else if (tabName === 'scrap') scrapRef.value?.openPendingQueue?.()
 }
 
 async function jumpReceiveQueue() {
   if (!canDispose.value) return
-  const preferScrap = dispSummary.return_pending_receive === 0 && dispSummary.scrap_pending_receive > 0
-  activeTab.value = preferScrap ? 'scrap' : 'return'
+  activeTab.value = 'return'
   await nextTick()
-  if (activeTab.value === 'scrap') await scrapRef.value?.openReceiveQueue?.()
-  else await returnsRef.value?.openReceiveQueue?.()
+  await returnsRef.value?.openReceiveQueue?.()
 }
 
 async function doSyncK3() {
@@ -390,7 +325,7 @@ async function doSyncK3() {
   try {
     const r = await api.post('/api/erp/docs/sync')
     ElMessage[r.errors?.length ? 'warning' : 'success'](
-      `金蝶同步完成：取回 ${r.fetched}（领料 ${r.out_fetched ?? r.fetched}，退废 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}${r.auto_bound ? `，自动绑 ${r.auto_bound}` : ''}`
+      `金蝶同步完成：取回 ${r.fetched}（出库 ${r.out_fetched ?? r.fetched}，退库 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}${r.auto_bound ? `，自动绑 ${r.auto_bound}` : ''}`
     )
     await refreshAll()
   } finally {
@@ -398,10 +333,7 @@ async function doSyncK3() {
   }
 }
 
-function openFetchDlg(presetType) {
-  fetchForm.doc_type = presetType === 'BF' || presetType === 'TL'
-    ? presetType
-    : (activeTab.value === 'scrap' ? 'BF' : 'TL')
+function openFetchDlg() {
   fetchForm.no = ''
   fetchDlg.value = true
 }
@@ -411,20 +343,18 @@ async function doFetchOne() {
   try {
     const d = await api.post('/api/erp/docs/fetch', {
       no: fetchForm.no.trim(),
-      doc_type: fetchForm.doc_type
+      doc_type: 'TL'
     })
     if (!d.erp_approved) {
       ElMessage.warning(`已取回 ${d.no}，但该单在金蝶尚未审核或已作废，审核生效后才能核销与确认实物`)
     } else {
-      ElMessage.success(`已取回 ${d.no}`)
+      ElMessage.success(`已取回退库单 ${d.no}`)
     }
     fetchDlg.value = false
-    const targetTab = d.doc_type === 'BF' ? 'scrap' : 'return'
-    activeTab.value = targetTab
+    activeTab.value = 'return'
     await loadHeaderMeta()
     await nextTick()
-    if (targetTab === 'scrap') await scrapRef.value?.focusDoc?.(d.id)
-    else await returnsRef.value?.focusDoc?.(d.id)
+    await returnsRef.value?.focusDoc?.(d.id)
   } finally {
     fetching.value = false
   }
@@ -467,7 +397,6 @@ useRefresh(async () => {
 .wg-top { display: flex; align-items: baseline; gap: 8px; line-height: 1.5; }
 .wg-badge { flex-shrink: 0; font-size: 11.5px; font-weight: 700; padding: 1px 7px; border-radius: 5px; }
 .wg-badge.tone-primary { background: #e8f1ff; color: var(--brand); }
-.wg-badge.tone-warn { background: #fef3c7; color: var(--warn); }
 .wg-badge.tone-ok { background: #e7f6ee; color: var(--ok); }
 .wg-steps { font-size: 12.5px; color: var(--ink); font-weight: 500; }
 .wg-rule { font-size: 12px; color: var(--ink2); margin-top: 4px; line-height: 1.45; }

@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 
 from app.core import clock
 
-from .helpers import erp_doc, issue, make_req, post_doc
+from .helpers import close_all_recon_docs, erp_doc, issue, make_req
 
 
 def _events(org, line_id, etype, who="a1"):
@@ -36,7 +36,7 @@ def test_cannot_close_period_with_pending_reversal(org, ref):
     r = org.post("fin", "/api/recon/close/2026-11")
     assert r.status_code == 400 and "待复核的冲销" in r.json()["detail"]
     org.ok(org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True}))
-    post_doc(org, l1["_doc"]["id"])
+    close_all_recon_docs(org, period="2026-11")
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
 

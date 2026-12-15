@@ -36,18 +36,18 @@ async def _seed() -> None:
             await db.flush()
             return u
 
-        vp = await mk("demo_vp", "演示-管理员", "研发副总", "USER,MANAGER")
-        head = await mk("demo_head", "演示-经理", "工程高级经理", "USER,MANAGER", vp)
+        vp = await mk("demo_vp", "演示-审核负责人", "研发副总", "USER,APPROVER")
+        head = await mk("demo_head", "演示-经理", "工程高级经理", "USER,APPROVER", vp)
         lead = await mk("demo_lead", "演示-组长", "工艺开发工程师", "USER", head)
         lab = await mk("demo_lab", "演示-实验室组长", "可靠性工程师", "USER", head)
         eng1 = await mk("demo_eng1", "演示-工程师甲", "助理工艺工程师", "USER", lead)
         eng2 = await mk("demo_eng2", "演示-工程师乙", "助理工艺工程师", "USER", lead)
         tester = await mk("demo_lab1", "演示-测试员", "实验室测试员", "USER", lab)
-        keeper = await mk("demo_keeper", "演示-领料专员", "助理工艺工程师", "USER,KEEPER", head)
-        await mk("demo_recon", "演示-对账专员", "工艺计划员", "USER,RECON", head)
+        keeper = await mk("demo_keeper", "演示-领料对账员甲", "助理工艺工程师", "USER,KEEPER", head)
+        await mk("demo_keeper2", "演示-领料对账员乙", "工艺计划员", "USER,KEEPER", head)
         await mk("demo_fin", "演示-关账复核员", "成本会计", "USER,FINANCE")
         await mk("demo_it", "演示-IT", "系统管理员", "USER,ADMIN")
-        await mk("demo_approver", "演示-审核员", "项目管理工程师", "USER,APPROVER", head)
+        await mk("demo_approver", "演示-审核人", "项目管理工程师", "USER,APPROVER", head)
 
         db.add_all([
             Project(code="PDJ20251101", name="1195 客户 3456F 返修方案验证"),
@@ -81,7 +81,7 @@ async def _seed() -> None:
                 return req, None
             await requisition.decide(db, approver, req, True, None)
             await requisition.claim_issue(db, keeper, req)
-            doc = await erp.save_doc(db, keeper, {"no": f"QTCK-DEMO-{req.id:04d}", "doc_type": "LL", "posted": True,
+            doc = await erp.save_doc(db, keeper, {"no": f"QTCK-DEMO-{req.id:04d}", "doc_type": "LL",
                                                   "remark": req.no, "lines": [{"material_code": mcode, "qty": qty}]})
             line = await erp.bind(db, keeper, req.items[0].id, doc.lines[0].id)
             if sign:

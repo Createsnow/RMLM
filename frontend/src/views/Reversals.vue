@@ -3,13 +3,13 @@
     <div v-if="!embedded" class="page-head">
       <div class="head-title">
         <h2>冲销复核</h2>
-        <span class="sub">对账专员在物料详情的事件流水上发起，系统管理员（IT）复核后生效；发起人与复核人须为不同人员</span>
+        <span class="sub">领料对账员在物料详情的事件流水上发起，系统管理员（IT）复核后生效；发起人与复核人须为不同人员</span>
       </div>
     </div>
 
     <div class="rev-guide">
       <el-icon><InfoFilled /></el-icon>
-      <span>中台侧误登（耗用、退库、整件报废、未发生后续业务的拆分）请在对应「物料详情 → 事件流水」发起冲销，待复核冲销会阻断当月关账。</span>
+      <span>中台侧误登（耗用、良品退库、报废退库、未发生后续业务的拆分）请在对应「物料详情 → 事件流水」发起冲销，待复核冲销会阻断当月总关账。</span>
       <span class="grow" />
       <el-button size="small" link type="primary" @click="router.push('/ledger')">前往领用台账查找物料 ›</el-button>
     </div>
@@ -84,8 +84,8 @@ const router = useRouter()
 
 const ETYPE_NAMES = {
   CONSUME: '耗用 / 损耗',
-  RETURN: '退库',
-  SCRAP: '整件报废',
+  RETURN: '良品退库',
+  SCRAP: '报废退库',
   SPLIT_OUT: '拆分换码'
 }
 

@@ -97,7 +97,8 @@ def test_batch_sign_with_wms_assigns_codes_by_material(org, ref, fake):  # noqa:
     assert res["signed"] == 3  # 光缆一行出了 2 个码 → 分成 2 条行
     assert sorted(l["code"] for l in res["lines"]) == ["C-1", "C-2", "P-1"]
     org.ok(org.post("keeper", "/api/recon/run"))
-    assert all(d["diff"] == "0" for d in org.ok(org.get("keeper", "/api/recon/diffs")) if d["erp_doc_no"] == doc["no"])
+    rec = next(d for d in org.ok(org.get("keeper", "/api/recon/docs")) if d["erp_doc_no"] == doc["no"])
+    assert rec["issue_count"] == 0 and rec["qty_ok"] is True
 
 
 def test_batch_sign_with_wms_same_material_needs_line_no(org, ref, fake):  # noqa: F811

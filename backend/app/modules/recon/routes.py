@@ -1,19 +1,17 @@
-"""对账、差异池、月末关账与企微消息卡推送策略路由。"""
+"""单据对账、逐单关账、月末总关账与企微消息卡推送策略路由。"""
 from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
-from ...api.serial import s
 from ...core import clock
-from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, ReconDiff, User
+from ...db.models import DocRecon, Event, User
 from ...platform import wecom
 from ...platform.common import period_of
 from ...platform.policies import require_perm
-from ...platform.queries import doc_source_scopes, list_period_closes, resolve_erp_line_sources
+from ...platform.queries import list_period_closes
 from .services import recon
-from .services.recon import KIND_NAMES
 
 router = APIRouter(prefix="/api")
 
@@ -24,123 +22,149 @@ async def run_recon(user: User = Depends(current_user), db: AsyncSession = Depen
     return await recon.run(db)
 
 
-@router.get("/recon/diffs")
-async def diffs(period: str = "", state: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    require_perm(user, "recon:view")
-    stmt = select(ReconDiff).order_by(ReconDiff.id.desc())
-    if period:
-        stmt = stmt.where(ReconDiff.period == period)
-    if state:
-        stmt = stmt.where(ReconDiff.state == state)
-    names = {u.id: u.name for u in (await db.scalars(select(User))).all()}
-    mats = {m.id: m for m in (await db.scalars(select(Material))).all()}
-    diff_rows = list((await db.scalars(stmt)).all())
-    erp_line_ids = [
-        int(d.key.split(":", 1)[1])
-        for d in diff_rows
-        if d.key and d.key.startswith("ERP:") and d.key.split(":", 1)[1].isdigit()
-    ]
-    erp_lines = (
-        {ln.id: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.id.in_(erp_line_ids)))).all()}
-        if erp_line_ids else {}
+@router.get("/recon/summary")
+async def recon_summary(
+    period: str = "",
+    scope: str = "",
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await recon.summary(db, user, period=period, scope=scope)
+
+
+@router.get("/recon/docs")
+async def list_recon_docs(
+    scope: str = "",
+    period: str = "",
+    state: str = "",
+    check_status: str = "",
+    owner_id: int | None = None,
+    only_issues: bool = False,
+    q: str = "",
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await recon.list_doc_recons(
+        db,
+        user,
+        scope=scope,
+        period=period,
+        state=state,
+        check_status=check_status,
+        owner_id=owner_id,
+        only_issues=only_issues,
+        q=q,
     )
-    line_sources = await resolve_erp_line_sources(db, list(erp_lines.values())) if erp_lines else {}
-    ledger_ids = sorted({d.line_id for d in diff_rows if d.line_id})
-    ledgers = (
-        {ll.id: ll for ll in (await db.scalars(select(LedgerLine).where(LedgerLine.id.in_(ledger_ids)))).all()}
-        if ledger_ids else {}
-    )
-    out = []
-    for d in diff_rows:
-        eln_id = int(d.key.split(":", 1)[1]) if d.key and d.key.startswith("ERP:") and d.key.split(":", 1)[1].isdigit() else None
-        sinfo = line_sources.get(eln_id) if eln_id else None
-        ll = ledgers.get(d.line_id) if d.line_id else None
-        holder = names.get(ll.holder_id) if ll else (sinfo["ledger_lines"][0]["holder"] if sinfo and sinfo.get("ledger_lines") else None)
-        out.append({
-            "id": d.id, "key": d.key, "period": d.period, "kind": d.kind, "kind_name": KIND_NAMES.get(d.kind, d.kind),
-            "erp_doc_no": d.erp_doc_no, "erp_line_no": d.erp_line_no, "line_id": d.line_id, "event_id": d.event_id,
-            "src_bill_no": sinfo.get("src_bill_no") if sinfo else None,
-            "src_line_no": sinfo.get("src_line_no") if sinfo else None,
-            "holder": holder,
-            "material": (mats[d.material_id].name if d.material_id in mats else None),
-            "erp_qty": s(d.erp_qty), "detail_qty": s(d.detail_qty), "diff": s(d.diff), "owner": names.get(d.owner_id),
-            "owner_id": d.owner_id, "claimed_at": s(d.claimed_at), "reason_code": d.reason_code, "method": d.method,
-            "method_ref": d.method_ref, "note": d.note, "state": d.state, "escalation": d.escalation,
-            "created_at": s(d.created_at), "resolved_at": s(d.resolved_at),
-        })
-    return out
 
 
-@router.post("/recon/diffs/{did}/claim")
-async def claim(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    await recon.claim(db, user, await get_or_404(db, ReconDiff, did, "差异"))
-    return {"ok": True}
-
-
-class ResolveIn(BaseModel):
-    reason_code: str
-    method: str
-    ref: str | None = None
+class NoteIn(BaseModel):
     note: str | None = None
 
 
-@router.post("/recon/diffs/{did}/resolve")
-async def resolve(did: int, body: ResolveIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    d = await recon.resolve(db, user, await get_or_404(db, ReconDiff, did, "差异"), body.reason_code, body.method, body.ref, body.note)
-    return {"ok": True, "state": d.state}
+class BatchCloseIn(BaseModel):
+    ids: list[int]
+    note: str | None = None
 
 
-@router.get("/recon/summary")
-async def recon_summary(period: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    require_perm(user, "recon:view")
-    return await recon.summary(db, period)
+@router.post("/recon/docs/{rid}/claim")
+async def claim_recon_doc(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    rec = await recon.claim_doc(db, user, await get_or_404(db, DocRecon, rid, "对账单据"))
+    return {"ok": True, "id": rec.id, "owner_id": rec.owner_id}
+
+
+@router.post("/recon/docs/{rid}/confirm")
+async def confirm_recon_doc(
+    rid: int,
+    body: NoteIn | None = Body(default=None),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rec = await recon.confirm_doc(db, user, await get_or_404(db, DocRecon, rid, "对账单据"), body.note if body else None)
+    return {"ok": True, "id": rec.id, "state": rec.state}
+
+
+@router.post("/recon/docs/{rid}/unconfirm")
+async def unconfirm_recon_doc(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    rec = await recon.unconfirm_doc(db, user, await get_or_404(db, DocRecon, rid, "对账单据"))
+    return {"ok": True, "id": rec.id, "state": rec.state}
+
+
+@router.post("/recon/docs/{rid}/close")
+async def close_recon_doc(
+    rid: int,
+    body: NoteIn | None = Body(default=None),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rec = await recon.close_doc(db, user, await get_or_404(db, DocRecon, rid, "对账单据"), body.note if body else None)
+    return {"ok": True, "id": rec.id, "state": rec.state}
+
+
+@router.post("/recon/docs/close-batch")
+async def close_recon_docs_batch(
+    body: BatchCloseIn,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    closed = await recon.close_docs_batch(db, user, body.ids, body.note)
+    return {"ok": True, "count": len(closed)}
+
+
+@router.post("/recon/docs/{rid}/reopen")
+async def reopen_recon_doc(
+    rid: int,
+    body: NoteIn | None = Body(default=None),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rec = await recon.reopen_doc(db, user, await get_or_404(db, DocRecon, rid, "对账单据"), body.note if body else None)
+    return {"ok": True, "id": rec.id, "state": rec.state}
 
 
 @router.get("/recon/periods")
 async def periods(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    require_perm(user, "recon:view")
+    await recon.run(db)
     rows = await list_period_closes(db)
-    diff_periods = set((await db.scalars(select(ReconDiff.period).distinct())).all())
-    unposted_by_period: dict[str, int] = {}
-    posted_by_period: dict[str, int] = {}
-    approved_docs = [
-        doc for doc in (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type != "TZ"))).all()
-        if doc.erp_approved
-    ]
-    scopes = await doc_source_scopes(db, approved_docs) if approved_docs else {}
-    for doc in approved_docs:
-        if scopes[doc.id]["history_source_only"]:
-            continue
-        dp = period_of(doc.doc_date)
-        if doc.posted:
-            posted_by_period[dp] = posted_by_period.get(dp, 0) + 1
-        else:
-            unposted_by_period[dp] = unposted_by_period.get(dp, 0) + 1
+    all_recs = list((await db.scalars(select(DocRecon))).all())
+    by_period: dict[str, list[DocRecon]] = {}
+    for r in all_recs:
+        by_period.setdefault(r.period, []).append(r)
+
     pending_rev_by_period: dict[str, int] = {}
     for rv in (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all():
         target_ev = await db.get(Event, rv.reverses_id)
         if target_ev and target_ev.created_at:
             rp = period_of(target_ev.created_at)
             pending_rev_by_period[rp] = pending_rev_by_period.get(rp, 0) + 1
+
     cur = clock.today()
     cur_period = period_of(cur)
-    months = set(diff_periods) | set(rows) | set(unposted_by_period) | set(posted_by_period) | set(pending_rev_by_period)
+    months = set(by_period) | set(rows) | set(pending_rev_by_period)
     for i in range(1, 4):
         y, m = cur.year, cur.month - i
         while m <= 0:
             y, m = y - 1, m + 12
         months.add(f"{y}-{m:02d}")
+
     out = []
     for p in sorted(months, reverse=True):
-        open_cnt = len((await db.scalars(select(ReconDiff).where(ReconDiff.period == p, ReconDiff.diff != 0))).all())
+        precs = by_period.get(p, [])
         pc = rows.get(p)
-        rev_cnt = pending_rev_by_period.get(p, 0)
-        unpost_cnt = unposted_by_period.get(p, 0)
+        closed_cnt = sum(1 for r in precs if r.state == "CLOSED")
+        unclosed_cnt = len(precs) - closed_cnt
         out.append({
-            "period": p, "closed": bool(pc and pc.get("closed")),
-            "closed_at": pc.get("closed_at") if pc else None, "open_diffs": open_cnt,
-            "pending_reversals": rev_cnt,
-            "unposted_docs": unpost_cnt,
-            "posted_docs": posted_by_period.get(p, 0),
+            "period": p,
+            "closed": bool(pc and pc.get("closed")),
+            "closed_at": pc.get("closed_at") if pc else None,
+            "total_docs": len(precs),
+            "matched_docs": sum(1 for r in precs if r.check_status == "MATCHED"),
+            "issue_docs": sum(1 for r in precs if r.issue_count > 0),
+            "pending_confirm_docs": sum(1 for r in precs if r.state == "PENDING"),
+            "pending_close_docs": sum(1 for r in precs if r.state == "CONFIRMED"),
+            "closed_docs": closed_cnt,
+            "unclosed_docs": unclosed_cnt,
+            "pending_reversals": pending_rev_by_period.get(p, 0),
             "is_current_or_future": p >= cur_period,
         })
     return out

@@ -453,7 +453,7 @@ def test_wecom_directory_sync_and_provision(org, ref, wx):
     assert u2["manager_id"] is None
     u1 = org.ok(org.post("admin", "/api/users", {
         "username": "E001", "name": "余振龙", "emp_no": "E001", "title": "工程高级经理",
-        "wecom_userid": "WX001", "roles": ["USER", "MANAGER"],
+        "wecom_userid": "WX001", "roles": ["USER", "APPROVER"],
     }))
     async def _check_mgr() -> None:
         async with dbmod.SessionLocal() as db:
@@ -798,13 +798,16 @@ def test_wecom_push_outbox(org, ref, wx):
     # 发送失败重试 3 次后放弃，站内待办不受影响
     req2 = make_req(org, ref, who="a1", qty=3)
     wx.fail = True
+    lead_a_id = ref.user("lead_a")
 
     async def _push_fail() -> None:
         async with dbmod.SessionLocal() as db:
             for _ in range(3):
                 await wecom.push_pending(db)
             await db.commit()
-            t2 = (await db.scalars(select(Todo).where(Todo.kind == "APPROVE", Todo.ref_id == req2["id"]).order_by(Todo.id.desc()))).first()
+            t2 = (await db.scalars(select(Todo).where(
+                Todo.kind == "APPROVE", Todo.ref_id == req2["id"], Todo.user_id == lead_a_id,
+            ).order_by(Todo.id.desc()))).first()
             assert (t2.push_state, t2.push_tries, t2.state) == ("FAIL", 3, "OPEN")
 
     asyncio.run(_push_fail())
@@ -1205,9 +1208,9 @@ def test_wecom_native_todo_overflow_downgrades_to_card_push(org, ref, wx):
 
 
 def test_batch_update_user_roles_and_self_admin_guard(org, ref):
-    """批量修改岗位角色：可一次性收回误授的 KEEPER/RECON/FINANCE 角色，且保护当前管理员不被取消 ADMIN。"""
+    """批量修改岗位角色：可一次性收回误授的 KEEPER/FINANCE 角色，且保护当前管理员不被取消 ADMIN。"""
     u1 = org.ok(org.post("admin", "/api/users", {
-        "username": "mis_role_1", "name": "误授角色1", "roles": ["USER", "KEEPER", "RECON", "FINANCE"],
+        "username": "mis_role_1", "name": "误授角色1", "roles": ["USER", "KEEPER", "FINANCE"],
     }))
     u2 = org.ok(org.post("admin", "/api/users", {
         "username": "mis_role_2", "name": "误授角色2", "roles": ["USER", "KEEPER"],

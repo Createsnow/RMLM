@@ -153,7 +153,7 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
             doc = await db.get(ErpDoc, ln.doc_id) if ln else None
             if doc:
                 root_erp_line, root_erp_doc = ln, doc
-                d["erp_doc_no"], d["erp_line_no"], d["erp_posted"] = doc.no, ln.line_no, doc.posted
+                d["erp_doc_no"], d["erp_line_no"] = doc.no, ln.line_no
                 d["erp_approved"] = doc.erp_approved
                 d["erp_doc_status"] = doc.erp_doc_status
                 d["erp_cancel_status"] = doc.erp_cancel_status

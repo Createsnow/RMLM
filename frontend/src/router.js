@@ -37,14 +37,14 @@ const routes = [
           path: '/warehouse',
           query: {
             ...to.query,
-            tab: to.query.tab === 'scrap' ? 'scrap' : 'return',
+            tab: 'return',
             ...(to.query.tab === 'receive' ? { view: 'receive' } : {})
           }
         })
       },
       { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据', fixedLayout: true } },
       { path: 'returns', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'return' } }) },
-      { path: 'scrap', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'scrap' } }) },
+      { path: 'scrap', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'return' } }) },
       { path: 'recon', component: v('Recon'), meta: { title: '对账关账' } },
       { path: 'reversals', redirect: '/recon?tab=reversals' },
       { path: 'reports', component: v('Reports'), meta: { title: '统计报表' } },

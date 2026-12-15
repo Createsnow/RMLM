@@ -1,6 +1,6 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">提交后推送给直属上级 / 审核岗审核；审核通过后领料专员才能在金蝶开单</span></div>
+    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">提交后推送给直属上级 / 审核人审核；审核通过后领料对账员才能在金蝶开单</span></div>
     <el-alert v-if="targetFrozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
               :title="frozenTip" />
     <el-alert v-if="copiedFrom" type="info" :closable="false" show-icon style="margin-bottom: 12px"
@@ -22,7 +22,7 @@
                 <template v-if="hasPerm('master:edit')">
                   请先前往 <el-link type="primary" :underline="false" @click="router.push('/master')">主档资料 → 项目</el-link> 新增或导入。
                 </template>
-                <template v-else>请联系领料专员或管理员在「主档资料 → 项目」维护。</template>
+                <template v-else>请联系领料对账员或系统管理员在「主档资料 → 项目」维护。</template>
               </div>
             </el-form-item>
           </el-col>

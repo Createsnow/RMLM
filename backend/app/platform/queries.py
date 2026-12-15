@@ -264,7 +264,7 @@ async def doc_source_scopes(
       （保留镜像与双向追溯，不产生虚假新台账对账差异、不阻断月末关账）。"""
     if not docs:
         return {}
-    dispose_docs = [d for d in docs if d.doc_type in ("TL", "BF")]
+    dispose_docs = [d for d in docs if d.doc_type == "TL"]
     ref_ll_ids = [d.id for d in docs if d.doc_type in ("LL", "AB") and d.source == "API_REF"]
     bound_ref_ll_ids: set[int] = set()
     if ref_ll_ids:
@@ -296,7 +296,7 @@ async def doc_source_scopes(
 
     out: dict[int, dict] = {}
     for d in docs:
-        if d.doc_type not in ("TL", "BF"):
+        if d.doc_type != "TL":
             if d.doc_type in ("LL", "AB") and d.source == "API_REF":
                 is_bound = d.id in bound_ref_ll_ids
                 out[d.id] = {
@@ -378,7 +378,7 @@ async def downstream_docs_by_ll_lines(
         await db.execute(
             select(ErpLine, ErpDoc)
             .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
-            .where(ErpDoc.doc_type.in_(("TL", "BF")), ErpLine.qty > 0, or_(*conds))
+            .where(ErpDoc.doc_type == "TL", ErpLine.qty > 0, or_(*conds))
             .order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc(), ErpLine.line_no)
         )
     ).all()
@@ -451,7 +451,7 @@ async def downstream_docs_by_history_nos(
             select(ErpLine, ErpDoc, Material.code)
             .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
             .join(Material, Material.id == ErpLine.material_id)
-            .where(ErpDoc.doc_type.in_(("TL", "BF")), ErpLine.qty > 0, ErpLine.src_bill_no.in_(uniq))
+            .where(ErpDoc.doc_type == "TL", ErpLine.qty > 0, ErpLine.src_bill_no.in_(uniq))
             .order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc(), ErpLine.line_no)
         )
     ).all()
