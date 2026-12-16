@@ -74,12 +74,31 @@ async def sweep(db: AsyncSession) -> None:
         if e.id in reversed_ids or e.status != "EFFECTIVE" or D(e.qty) - await disposal_api._allocated(db, event_id=e.id) <= 0:
             await close_todos(db, "event", e.id, ("RETURN_DOC",))
     # 3. ERP 有单无明细：已补登、金蝶反审核 / 作废、或金蝶删了这一行（数量置 0）
-    erp_ids = {t.ref_id for t in open_todos if t.kind == "ERP_UNBOUND" and t.ref_type == "erpline"}
-    for ln, doc in ((await db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpLine.id.in_(erp_ids)))).all()
-                    if erp_ids else []):
-        bound = await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id).limit(1)) is not None
-        if bound or not doc.erp_approved or ln.qty <= 0:
-            await close_todos(db, "erpline", ln.id, ("ERP_UNBOUND",))
+    erp_ids = sorted({int(t.ref_id) for t in open_todos if t.kind == "ERP_UNBOUND" and t.ref_type == "erpline" and t.ref_id})
+    if erp_ids:
+        bound_erp_ids: set[int] = set()
+        for i in range(0, len(erp_ids), 500):
+            bound_erp_ids.update(
+                int(elid)
+                for elid in (
+                    await db.scalars(
+                        select(LedgerLine.erp_line_id)
+                        .where(LedgerLine.erp_line_id.in_(erp_ids[i:i + 500]))
+                        .distinct()
+                    )
+                ).all()
+                if elid is not None
+            )
+        for i in range(0, len(erp_ids), 500):
+            for ln, doc in (
+                await db.execute(
+                    select(ErpLine, ErpDoc)
+                    .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                    .where(ErpLine.id.in_(erp_ids[i:i + 500]))
+                )
+            ).all():
+                if ln.id in bound_erp_ids or not doc.erp_approved or ln.qty <= 0:
+                    await close_todos(db, "erpline", ln.id, ("ERP_UNBOUND",))
     # 4. 离职清零：名下已清零、没有待他确认的转交、没有未开完单的申请（下次通讯录同步时停用账号）
     for uid in {t.ref_id for t in open_todos if t.kind == "OFFBOARD" and t.ref_type == "user"}:
         if not any((await ledger.offboard_blockers(db, uid)).values()):

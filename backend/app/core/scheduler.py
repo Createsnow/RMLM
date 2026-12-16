@@ -1,6 +1,6 @@
 """进程内异步定时任务调度器（运行在 asyncio 事件循环上，不依赖 Redis）。
 
-每 15 分钟执行一次 tick（启动 15 分钟后第一次）；多 worker 进程下由 MySQL 命名锁防重。
+启动后短暂延迟（默认 30 秒）执行首次 tick，之后每 15 分钟执行一次；多 worker 进程下由 MySQL 命名锁防重。
 停机时取消后台任务，未提交事务由 MySQL 回滚，命名锁随连接断开释放。
 """
 import asyncio
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import db as dbmod
 
 log = logging.getLogger("rmlm.scheduler")
+INITIAL_DELAY_SECONDS = 30
 INTERVAL_SECONDS = 15 * 60
 _task: asyncio.Task | None = None
 _stop_event: asyncio.Event | None = None
@@ -38,12 +39,14 @@ async def _run() -> None:
 
 async def _loop() -> None:
     assert _stop_event is not None
+    wait_seconds = INITIAL_DELAY_SECONDS
     while True:
         try:
-            await asyncio.wait_for(_stop_event.wait(), timeout=INTERVAL_SECONDS)
+            await asyncio.wait_for(_stop_event.wait(), timeout=wait_seconds)
             return
         except TimeoutError:
             await _run()
+            wait_seconds = INTERVAL_SECONDS
 
 
 def start(tick_fn: Callable[[AsyncSession], Awaitable[dict | None]]) -> None:

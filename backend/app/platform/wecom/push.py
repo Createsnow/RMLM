@@ -18,6 +18,7 @@ import asyncio
 import contextvars
 import logging
 from collections.abc import Callable
+from types import SimpleNamespace
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,7 +27,13 @@ from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import Todo, User
-from ..hooks import register_todo_closed_hook, register_todo_deleted_hook, register_todo_hook
+from ..hooks import (
+    register_todo_batch_hook,
+    register_todo_bulk_preparer,
+    register_todo_closed_hook,
+    register_todo_deleted_hook,
+    register_todo_hook,
+)
 from .client import WeComClient, make_client
 from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
 from . import policy, recon_card
@@ -272,6 +279,56 @@ async def mark_pending(db: AsyncSession, t: Todo) -> None:
     if u is None or not u.wecom_userid or not u.active:
         return
     db.info.setdefault("wecom_todo_created", []).append(t.id)
+
+
+async def prepare_todos_bulk(db: AsyncSession, rows: list[dict]) -> bool:
+    """批量写入待办前一次性评估企微推送策略（避免 N+1 查 sys_setting）。
+    若整批均无需即时推送也无需弹窗建原生待办（仅 SKIP/WAIT），原地写好 push_state 并返回 False 允许纯批量 INSERT。"""
+    if not settings.wecom_enabled or not rows:
+        return False
+    pol = await policy.get_policy(db)
+    recon_cfg = await recon_card.get_config(db)
+    popup_on = is_wecom_request() and await policy.auto_native_todo_popup_enabled(db, policy=pol)
+    if popup_on and any(not r.get("is_notice") for r in rows):
+        return True
+    now = clock.now()
+    for r in rows:
+        stub = SimpleNamespace(**r)
+        act = await policy.todo_card_action(db, stub, policy=pol, recon_cfg=recon_cfg, now=now)
+        if act == "SEND":
+            return True
+        if act == "WAIT":
+            r["push_state"] = "WAIT"
+    return False
+
+
+async def mark_pending_batch(db: AsyncSession, todos: list[Todo]) -> None:
+    """批量待办创建钩子：仅加载一次全局策略与对账配置，按批次排入推送或原生待办队列。"""
+    if not settings.wecom_enabled or not todos:
+        return
+    pol = await policy.get_policy(db)
+    recon_cfg = await recon_card.get_config(db)
+    popup_on = is_wecom_request() and await policy.auto_native_todo_popup_enabled(db, policy=pol)
+    now = clock.now()
+    push_queue = db.info.setdefault("wecom_push", [])
+    users_by_id: dict[int, User] = {}
+    if popup_on:
+        uids = sorted({t.user_id for t in todos if not t.is_notice})
+        if uids:
+            users_by_id = {u.id: u for u in (await db.scalars(select(User).where(User.id.in_(uids)))).all()}
+    for t in todos:
+        if t.is_notice or not popup_on:
+            act = await policy.todo_card_action(db, t, policy=pol, recon_cfg=recon_cfg, now=now)
+            if act == "SEND":
+                t.push_state = "PENDING"
+                push_queue.append(t.id)
+            elif act == "WAIT":
+                t.push_state = "WAIT"
+            continue
+        u = users_by_id.get(t.user_id)
+        if u is None or not u.wecom_userid or not u.active:
+            continue
+        db.info.setdefault("wecom_todo_created", []).append(t.id)
 
 
 async def mark_todo_closing(db: AsyncSession, todo_ids: list[int]) -> None:
@@ -622,6 +679,8 @@ def install_request_todo_hook() -> None:
     """安装异步会话提交钩子：将本次请求已提交的非通知待办 ID 收集到请求上下文。"""
     global _req_hook_installed
     register_todo_hook(mark_pending)
+    register_todo_batch_hook(mark_pending_batch)
+    register_todo_bulk_preparer(prepare_todos_bulk)
     register_todo_closed_hook(mark_todo_closing)
     register_todo_deleted_hook(mark_todos_deleted)
     if _req_hook_installed:
@@ -676,5 +735,7 @@ async def retry_pending(
 
 # 模块加载时向基础待办钩子单向注册；未开启 wecom_enabled 时钩子直接短路返回
 register_todo_hook(mark_pending)
+register_todo_batch_hook(mark_pending_batch)
+register_todo_bulk_preparer(prepare_todos_bulk)
 register_todo_closed_hook(mark_todo_closing)
 register_todo_deleted_hook(mark_todos_deleted)

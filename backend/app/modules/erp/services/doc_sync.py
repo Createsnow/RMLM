@@ -23,17 +23,19 @@ import json
 import logging
 import re
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ....core import clock
 from ....core.config import settings
 from ....core.errors import BizError
-from ....db.models import ErpDoc, ErpLine, Material, SysSetting
-from ....platform.common import D, JobState, add_todo, close_todos, get_job, put_job, setting_set, users_with_role
+from ....db.models import ErpDoc, ErpLine, LedgerLine, Material, SysSetting
+from ....platform.common import D, JobState, add_todo, close_todos, get_job, period_of, put_job, setting_set, users_with_role
 from ....platform.k3cloud import MIS_IN, MIS_OUT, doc_filter
-from ....platform.queries import period_closed
+from ....platform.queries import list_period_closes, period_closed
 from ...master import api as master_sync
 from ...master.api import make_reader
 from . import erp
@@ -453,11 +455,18 @@ async def _update(
     *,
     ref_backfill: bool = False,
     promote_api: bool = False,
+    materials_by_code: dict[str, Material] | None = None,
+    closed_periods: set[str] | None = None,
+    existing_lines: dict[int, ErpLine] | None = None,
+    bound_line_ids: set[int] | None = None,
 ) -> bool:
     """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。
     绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注、明细行与源单绑定关系。"""
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
-    have = {ln.line_no: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all()}
+    if existing_lines is not None:
+        have = existing_lines
+    else:
+        have = {ln.line_no: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all()}
     was_approved = doc.erp_approved
     changes: list[tuple] = []
     # 纯源单/内码元数据从空值补齐不改变数量、金额与状态，已关账月份也允许无损回填以打通追溯
@@ -494,7 +503,12 @@ async def _update(
         only_meta_backfill = False
     for no, ln in want_lines.items():
         code = str(ln.get("material_code") or "").strip()
-        m = await db.scalar(select(Material).where(Material.code == code))
+        if materials_by_code is not None:
+            m = materials_by_code.get(code)
+            if m is None and code:
+                m = materials_by_code.get(code.casefold())
+        else:
+            m = await db.scalar(select(Material).where(Material.code == code))
         if not m:
             raise BizError(f"第 {no} 行物料编码不存在：{code}")
         qty, price, proj = D(ln.get("qty")), _dec(ln.get("unit_price")), ln.get("project_code")
@@ -504,7 +518,7 @@ async def _update(
         src_entry_id = _int_opt(ln.get("src_entry_id")) if "src_entry_id" in ln else None
         cur = have.get(no)
         if cur is None:
-            changes.append(("add", no, m, qty, price, proj,
+            changes.append(("add", no, m.id, qty, price, proj,
                             erp_entry_id, src_bill_type, src_bill_no, src_entry_id))
             only_meta_backfill = False
         else:
@@ -530,57 +544,75 @@ async def _update(
                     )
                 ):
                     only_meta_backfill = False
-                changes.append(("line", cur, m, qty, price, proj,
+                changes.append(("line", cur, m.id, qty, price, proj,
                                 next_entry, next_src_type, next_src_no, next_src_entry))
     for no, cur in have.items():
         if no not in want_lines and D(cur.qty) != 0:
-            changes.append(("line", cur, await db.get(Material, cur.material_id), D(0), _dec(cur.unit_price),
+            changes.append(("line", cur, cur.material_id, D(0), _dec(cur.unit_price),
                             cur.project_code, cur.erp_entry_id, cur.src_bill_type, cur.src_bill_no, cur.src_entry_id))
             only_meta_backfill = False
     if not changes:
         return False
-    is_unbound_ref = doc.source == "API_REF" and not any([await erp.line_bound(db, cur.id) for cur in have.values()])
-    if not only_meta_backfill and not is_unbound_ref and await period_closed(db, doc.doc_date):
+
+    async def _is_line_bound(lid: int) -> bool:
+        if bound_line_ids is not None:
+            return lid in bound_line_ids
+        return await erp.line_bound(db, lid)
+
+    is_unbound_ref = doc.source == "API_REF" and not any([await _is_line_bound(cur.id) for cur in have.values()])
+    is_closed = (
+        period_of(doc.doc_date) in closed_periods
+        if closed_periods is not None
+        else await period_closed(db, doc.doc_date)
+    )
+    if not only_meta_backfill and not is_unbound_ref and is_closed:
         raise BizError(f"{doc.doc_date:%Y-%m} 已关账，金蝶里修改了该月单据，无法自动同步")
     for c in changes:
-        if c[0] == "promote_source":
-            doc.source = c[1]
-        elif c[0] == "erp_doc_status":
-            doc.erp_doc_status = c[1]
-        elif c[0] == "erp_cancel_status":
-            doc.erp_cancel_status = c[1]
-        elif c[0] == "erp_bill_type":
-            doc.erp_bill_type = c[1]
-        elif c[0] == "erp_modified_at":
-            doc.erp_modified_at = c[1]
-        elif c[0] == "remark":
-            doc.remark = c[1]
-        elif c[0] == "add":
-            _, no, m, qty, price, proj, erp_entry_id, src_bill_type, src_bill_no, src_entry_id = c
-            doc.lines.append(ErpLine(
-                line_no=no, material_id=m.id, qty=qty, unit_price=price, project_code=proj,
-                erp_entry_id=erp_entry_id, src_bill_type=src_bill_type,
-                src_bill_no=src_bill_no, src_entry_id=src_entry_id,
-            ))
-        else:
-            _, cur, m, qty, price, proj, next_entry, next_src_type, next_src_no, next_src_entry = c
-            if m.id != cur.material_id and await erp.line_bound(db, cur.id):
+        if c[0] == "line":
+            cur, mid = c[1], c[2]
+            if mid != cur.material_id and await _is_line_bound(cur.id):
                 raise BizError(f"第 {cur.line_no} 行已生成领用行，金蝶里不能再换物料，请领料专员核对")
-            cur.material_id, cur.qty, cur.unit_price, cur.project_code = m.id, qty, price, proj
-            cur.erp_entry_id = next_entry
-            cur.src_bill_type = next_src_type
-            cur.src_bill_no = next_src_no
-            cur.src_entry_id = next_src_entry
-    now_approved = doc.erp_approved
-    if was_approved and not now_approved:
-        # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
-        for u in await users_with_role(db, "KEEPER"):
-            await add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
-                           "erpdoc", doc.id, due_hours=48, dedupe=True)
-    elif now_approved:
-        await close_todos(db, "erpdoc", doc.id, ("ERP_UNPOSTED",))
-    await db.flush()
-    await erp.after_doc_change(db, doc)
+    async with db.begin_nested():
+        for c in changes:
+            if c[0] == "promote_source":
+                doc.source = c[1]
+            elif c[0] == "erp_doc_status":
+                doc.erp_doc_status = c[1]
+            elif c[0] == "erp_cancel_status":
+                doc.erp_cancel_status = c[1]
+            elif c[0] == "erp_bill_type":
+                doc.erp_bill_type = c[1]
+            elif c[0] == "erp_modified_at":
+                doc.erp_modified_at = c[1]
+            elif c[0] == "remark":
+                doc.remark = c[1]
+            elif c[0] == "add":
+                _, no, mid, qty, price, proj, erp_entry_id, src_bill_type, src_bill_no, src_entry_id = c
+                new_ln = ErpLine(
+                    doc_id=doc.id,
+                    line_no=no, material_id=mid, qty=qty, unit_price=price, project_code=proj,
+                    erp_entry_id=erp_entry_id, src_bill_type=src_bill_type,
+                    src_bill_no=src_bill_no, src_entry_id=src_entry_id,
+                )
+                db.add(new_ln)
+                have[no] = new_ln
+            else:
+                _, cur, mid, qty, price, proj, next_entry, next_src_type, next_src_no, next_src_entry = c
+                cur.material_id, cur.qty, cur.unit_price, cur.project_code = mid, qty, price, proj
+                cur.erp_entry_id = next_entry
+                cur.src_bill_type = next_src_type
+                cur.src_bill_no = next_src_no
+                cur.src_entry_id = next_src_entry
+        now_approved = doc.erp_approved
+        if was_approved and not now_approved:
+            # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
+            for u in await users_with_role(db, "KEEPER"):
+                await add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
+                               "erpdoc", doc.id, due_hours=48, dedupe=True)
+        elif now_approved:
+            await close_todos(db, "erpdoc", doc.id, ("ERP_UNPOSTED",))
+        await db.flush()
+        await erp.after_doc_change(db, doc)
     return True
 
 
@@ -593,7 +625,8 @@ async def _ensure_materials(db: AsyncSession, rows: list[dict], reader) -> dict:
     existing: set[str] = set()
     for i in range(0, len(codes), 500):
         existing.update((await db.scalars(select(Material.code).where(Material.code.in_(codes[i:i + 500])))).all())
-    missing = [c for c in codes if c not in existing]
+    existing_cf = {c.casefold() for c in existing}
+    missing = [c for c in codes if c not in existing and c.casefold() not in existing_cf]
     if not missing:
         return {"missing": 0, "created": 0}
     fetch_by_codes = getattr(reader, "fetch_materials_by_codes", None)
@@ -620,6 +653,124 @@ async def _notify_sync_errors(db: AsyncSession, errors: list[str]) -> None:
         await add_todo(db, uid, "SYNC_FAIL", title, "erpsync", 0, dedupe=True)
 
 
+DOC_INSERT_BATCH = 500
+
+
+def _prepare_new_doc(
+    data: dict,
+    *,
+    source: str,
+    materials_by_code: dict[str, Material],
+    closed_periods: set[str],
+    now: datetime,
+) -> tuple[dict, list[dict], list[tuple[Material, object]]]:
+    """内存中完成新建单据的全部业务校验并组装批量 INSERT 字典（逻辑与 erp.save_doc 完全一致）。"""
+    no = (data.get("no") or "").strip()
+    if not no:
+        raise BizError("单据号必填")
+    dtype = data.get("doc_type")
+    if dtype not in erp.DOC_TYPES:
+        raise BizError("单据类型不正确")
+    ddate = date.fromisoformat(str(data.get("doc_date") or clock.today()))
+    if source != "API_REF" and period_of(ddate) in closed_periods:
+        raise BizError(f"{ddate:%Y-%m} 已关账，不能再录入该月单据")
+    doc_status = (str(data.get("erp_doc_status") or "").strip().upper()) or ("C" if source != "API" else None)
+    cancel_status = (str(data.get("erp_cancel_status") or "").strip().upper()) or ("A" if source != "API" else None)
+    bill_type = (str(data.get("erp_bill_type") or data.get("bill_type") or "").strip()) or None
+    raw_mod = data.get("erp_modified_at") if data.get("erp_modified_at") is not None else data.get("modified_at")
+    erp_mod = _norm_dt(raw_mod)
+    lines = data.get("lines") or []
+    if not lines:
+        raise BizError("单据至少一行")
+    seen_line_nos: set[int] = set()
+    line_dicts: list[dict] = []
+    price_updates: list[tuple[Material, object]] = []
+    for i, ln in enumerate(lines, start=1):
+        line_no = int(ln.get("line_no") or i)
+        if line_no in seen_line_nos:
+            raise BizError(f"行号 {line_no} 重复")
+        seen_line_nos.add(line_no)
+        raw_code = str(ln.get("material_code") or "").strip()
+        m = materials_by_code.get(raw_code)
+        if m is None and raw_code:
+            m = materials_by_code.get(raw_code.casefold())
+        if not m:
+            raise BizError(f"第 {line_no} 行物料编码不存在：{ln.get('material_code')}")
+        q = D(ln.get("qty"))
+        if q <= 0:
+            raise BizError(f"第 {line_no} 行数量不正确")
+        price = ln.get("unit_price")
+        line_dicts.append({
+            "line_no": line_no,
+            "material_id": m.id,
+            "qty": q,
+            "project_code": ln.get("project_code"),
+            "unit_price": D(price) if price not in (None, "") else None,
+            "erp_entry_id": _int_opt(ln.get("erp_entry_id")),
+            "src_bill_type": _str_opt(ln.get("src_bill_type")),
+            "src_bill_no": _str_opt(ln.get("src_bill_no")),
+            "src_entry_id": _int_opt(ln.get("src_entry_id")),
+        })
+        if price not in (None, "") and dtype in ("LL", "AB"):
+            price_updates.append((m, price))
+    doc_dict = {
+        "no": no,
+        "doc_type": dtype,
+        "doc_date": ddate,
+        "erp_doc_status": doc_status,
+        "erp_cancel_status": cancel_status,
+        "erp_bill_type": bill_type,
+        "erp_modified_at": erp_mod,
+        "remark": data.get("remark"),
+        "received": False,
+        "received_by": None,
+        "received_at": None,
+        "source": source,
+        "created_by": None,
+        "created_at": now,
+    }
+    return doc_dict, line_dicts, price_updates
+
+
+async def _flush_new_docs(
+    db: AsyncSession,
+    pending: list[tuple[str, dict, list[dict], list[tuple[Material, object]], datetime | None]],
+    stats: dict,
+    ok_marks: list[datetime],
+) -> None:
+    """批量 multi-row INSERT 新单据头与明细行，避免上万张单据逐张 savepoint + flush。"""
+    if not pending:
+        return
+    doc_dicts = [item[1] for item in pending]
+    await db.execute(insert(ErpDoc), doc_dicts)
+    batch_nos = [item[0] for item in pending]
+    id_by_no = {
+        str(no): int(did)
+        for no, did in (
+            await db.execute(select(ErpDoc.no, ErpDoc.id).where(ErpDoc.no.in_(batch_nos)))
+        ).all()
+    }
+    all_lines: list[dict] = []
+    price_dirty = False
+    for no, _doc_dict, line_dicts, price_updates, mod_at in pending:
+        did = id_by_no[no]
+        for ln in line_dicts:
+            ln["doc_id"] = did
+            all_lines.append(ln)
+        for m, price in price_updates:
+            if m.unit_price is None or Decimal(str(m.unit_price)) != Decimal(str(price)):
+                m.unit_price = price
+                price_dirty = True
+        stats["created"] += 1
+        if mod_at:
+            ok_marks.append(mod_at)
+    for i in range(0, len(all_lines), 1000):
+        await db.execute(insert(ErpLine), all_lines[i:i + 1000])
+    if price_dirty:
+        await db.flush()
+    pending.clear()
+
+
 async def _apply_docs(
     db: AsyncSession,
     rows: list[dict],
@@ -629,38 +780,138 @@ async def _apply_docs(
     promote_api: bool = False,
 ) -> tuple[dict, list[datetime], list[datetime]]:
     """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。
-    ref_backfill=True 用于按源单单号自动补拉缺失的领料单：超出同步起始日期的记为 API_REF（源单补拉），窗口内的记为 API。"""
+    预加载关账月份、物料字典与已有单据/明细，新单走批量 multi-row INSERT，旧单按需更新，大幅压缩大批量同步耗时。"""
     stats: dict = {"fetched": len(rows), "created": 0, "updated": 0, "unchanged": 0, "errors": []}
     ok_marks: list[datetime] = []
     fail_marks: list[datetime] = []
+    if not rows:
+        return stats, ok_marks, fail_marks
+
     win_start = _start_date_or_none() if ref_backfill else None
+    now = clock.now()
+    closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
+
+    # 1. 批量预加载全部涉及的物料
+    all_codes = sorted({
+        str(ln.get("material_code") or "").strip()
+        for row in rows
+        for ln in (row.get("lines") or [])
+    } - {""})
+    materials_by_code: dict[str, Material] = {}
+    for i in range(0, len(all_codes), 500):
+        for m in (await db.scalars(select(Material).where(Material.code.in_(all_codes[i:i + 500])))).all():
+            materials_by_code[m.code] = m
+            materials_by_code.setdefault(m.code.casefold(), m)
+
+    # 2. 批量预加载已存在的单据头、明细行与绑定标记
+    all_nos = sorted({(row.get("no") or "").strip() for row in rows} - {""})
+    existing_docs: dict[str, ErpDoc] = {}
+    for i in range(0, len(all_nos), 500):
+        for d in (
+            await db.scalars(
+                select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.no.in_(all_nos[i:i + 500]))
+            )
+        ).all():
+            existing_docs[d.no] = d
+
+    existing_lines_by_doc: dict[int, dict[int, ErpLine]] = {}
+    bound_line_ids: set[int] = set()
+    if existing_docs:
+        exist_doc_ids = [d.id for d in existing_docs.values()]
+        exist_line_ids: list[int] = []
+        for i in range(0, len(exist_doc_ids), 500):
+            for ln in (
+                await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(exist_doc_ids[i:i + 500])))
+            ).all():
+                existing_lines_by_doc.setdefault(ln.doc_id, {})[ln.line_no] = ln
+                exist_line_ids.append(ln.id)
+        for i in range(0, len(exist_line_ids), 500):
+            bound_line_ids.update(
+                int(elid)
+                for elid in (
+                    await db.scalars(
+                        select(LedgerLine.erp_line_id)
+                        .where(LedgerLine.erp_line_id.in_(exist_line_ids[i:i + 500]))
+                        .distinct()
+                    )
+                ).all()
+                if elid is not None
+            )
+
+    pending_new: list[tuple[str, dict, list[dict], list[tuple[Material, object]], datetime | None]] = []
+    pending_nos: set[str] = set()
+
     for row in rows:
         no = (row.get("no") or "").strip()
         data = {**row, "no": no}
         if isinstance(data.get("doc_date"), (date, datetime)):
             data["doc_date"] = (data["doc_date"].date() if isinstance(data["doc_date"], datetime)
                                 else data["doc_date"]).isoformat()
-        try:
-            async with db.begin_nested():
-                doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == no)) if no else None
-                if doc is None:
-                    doc_source = "API"
-                    if ref_backfill:
-                        ddate = _doc_date_of(data.get("doc_date"))
-                        if ddate and win_start and ddate < win_start:
-                            doc_source = "API_REF"
-                    await erp.save_doc(db, None, data, source=doc_source)
-                    stats["created"] += 1
-                elif await _update(db, doc, data, ref_backfill=ref_backfill, promote_api=promote_api):
+
+        # 若同一批输入里重复出现刚排队的单号，先落库该批再转为更新路径
+        if no and no in pending_nos:
+            await _flush_new_docs(db, pending_new, stats, ok_marks)
+            pending_nos.clear()
+            loaded = await db.scalar(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.no == no))
+            if loaded is not None:
+                existing_docs[no] = loaded
+                existing_lines_by_doc[loaded.id] = {
+                    ln.line_no: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id == loaded.id))).all()
+                }
+
+        doc = existing_docs.get(no) if no else None
+        if doc is None:
+            doc_source = "API"
+            if ref_backfill:
+                ddate = _doc_date_of(data.get("doc_date"))
+                if ddate and win_start and ddate < win_start:
+                    doc_source = "API_REF"
+            try:
+                doc_dict, line_dicts, price_updates = _prepare_new_doc(
+                    data,
+                    source=doc_source,
+                    materials_by_code=materials_by_code,
+                    closed_periods=closed_periods,
+                    now=now,
+                )
+            except BizError as e:
+                stats["errors"].append(f"{no or '（无单号）'}：{e}")
+                if row.get("modified_at"):
+                    fail_marks.append(row["modified_at"])
+                continue
+            pending_new.append((no, doc_dict, line_dicts, price_updates, row.get("modified_at")))
+            pending_nos.add(no)
+            if len(pending_new) >= DOC_INSERT_BATCH:
+                await _flush_new_docs(db, pending_new, stats, ok_marks)
+                pending_nos.clear()
+        else:
+            try:
+                changed = await _update(
+                    db,
+                    doc,
+                    data,
+                    ref_backfill=ref_backfill,
+                    promote_api=promote_api,
+                    materials_by_code=materials_by_code,
+                    closed_periods=closed_periods,
+                    existing_lines=existing_lines_by_doc.setdefault(doc.id, {}),
+                    bound_line_ids=bound_line_ids,
+                )
+                if changed:
                     stats["updated"] += 1
                 else:
                     stats["unchanged"] += 1
-            if row.get("modified_at"):
-                ok_marks.append(row["modified_at"])
-        except BizError as e:
-            stats["errors"].append(f"{no or '（无单号）'}：{e}")
-            if row.get("modified_at"):
-                fail_marks.append(row["modified_at"])
+                if row.get("modified_at"):
+                    ok_marks.append(row["modified_at"])
+            except BizError as e:
+                stats["errors"].append(f"{no or '（无单号）'}：{e}")
+                if row.get("modified_at"):
+                    fail_marks.append(row["modified_at"])
+
+    if pending_new:
+        await _flush_new_docs(db, pending_new, stats, ok_marks)
+        pending_nos.clear()
+
     if notify_errors:
         await _notify_sync_errors(db, stats["errors"])
     return stats, ok_marks, fail_marks
@@ -1085,12 +1336,16 @@ async def quarter_sync(db: AsyncSession) -> dict | None:
     if not await auto_due(db):
         return {"skipped": "未到自动同步时间或已关闭自动同步"}
     try:
-        async with db.begin_nested():
-            return await sync_docs(db)
+        if db.in_nested_transaction():
+            async with db.begin_nested():
+                return await sync_docs(db)
+        return await sync_docs(db)
     except NotImplementedError as e:
         return {"skipped": str(e)[:200]}
     except Exception as e:  # noqa: BLE001  接口失败只记录，不中断巡检
         log.exception("doc sync failed")
+        if not db.in_nested_transaction():
+            await db.rollback()
         for a in await users_with_role(db, "ADMIN"):
             await add_todo(db, a.id, "SYNC_FAIL", f"金蝶单据同步失败：{str(e)[:180]}", "job", 1, dedupe=True)
         return {"error": str(e)[:200]}

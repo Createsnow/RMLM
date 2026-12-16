@@ -4,12 +4,18 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import clock
 from ..db.models import DictItem, Sequence, SysSetting, Todo, User
-from .hooks import emit_todo_created, emit_todos_closed, emit_todos_deleted
+from .hooks import (
+    emit_todo_created,
+    emit_todos_closed,
+    emit_todos_created,
+    emit_todos_deleted,
+    prepare_todos_bulk,
+)
 
 
 _Q3 = Decimal("0.001")
@@ -224,6 +230,61 @@ async def add_todo(
     await db.flush()
     await emit_todo_created(db, t)
     return t
+
+
+async def add_todos_bulk(
+    db: AsyncSession,
+    items: list[dict],
+    *,
+    batch_size: int = 1000,
+) -> int:
+    """批量写入待办（调用方已做好去重）：
+    - 当推送策略判定无需即时取 Todo.id（如默认汇总/关闭模式下的对账待办或 ERP 异常待办）时，
+      直接按批 multi-row INSERT，避免数万次逐条 flush 与 N+1 策略查询；
+    - 需要即时推送或原生待办弹窗时自动回退为批量 ORM flush + 批量钩子，保持行为 100% 一致。"""
+    if not items:
+        return 0
+    now = clock.now()
+    rows: list[dict] = []
+    for item in items:
+        due_at = item.get("due_at")
+        due_hours = item.get("due_hours")
+        if due_at is None and due_hours is not None:
+            due_at = now + timedelta(hours=due_hours)
+        rows.append({
+            "user_id": int(item["user_id"]),
+            "kind": item["kind"],
+            "title": item["title"],
+            "ref_type": item.get("ref_type"),
+            "ref_id": item.get("ref_id"),
+            "level": int(item.get("level", 1)),
+            "is_notice": bool(item.get("notice", False)),
+            "due_at": due_at,
+            "state": "OPEN",
+            "parent_id": item.get("parent_id"),
+            "escalated": 0,
+            "push_state": None,
+            "push_tries": 0,
+            "wecom_todo_id": None,
+            "wecom_todo_state": None,
+            "wecom_todo_tries": 0,
+            "created_at": now,
+            "done_at": None,
+        })
+
+    step = max(1, int(batch_size or 1000))
+    needs_post = await prepare_todos_bulk(db, rows)
+    if not needs_post:
+        for i in range(0, len(rows), step):
+            await db.execute(insert(Todo), rows[i:i + step])
+        return len(rows)
+
+    for i in range(0, len(rows), step):
+        objs = [Todo(**r) for r in rows[i:i + step]]
+        db.add_all(objs)
+        await db.flush()
+        await emit_todos_created(db, objs)
+    return len(rows)
 
 
 async def notify(db: AsyncSession, user_id: int, title: str, ref_type: str | None = None, ref_id: int | None = None) -> None:

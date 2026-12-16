@@ -329,3 +329,64 @@ def test_partial_failure_watermark_does_not_skip_failed_doc(org, ref, reader):
     assert (st2["created"], st2["error_count"]) == (1, 0)
     assert reader.calls[1] == datetime(2026, 11, 2, 8, 50)
     assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["watermark"] == "2026-11-02T09:40:00"
+
+
+def test_tick_commits_material_sync_before_doc_sync_error(org, reader, k3_on, monkeypatch):
+    """tick() 按步骤独立提交：即使后续单据同步异常失败，已完成的物料同步依然已落库可见且 daily 标记正常记录。"""
+    from app.db.models import Material
+    from app.modules.master.services import master_sync
+    from app.modules.ops.services import jobs
+
+    class FakeMatReader:
+        async def iter_material_pages(self, since=None):
+            yield [{"code": "M-STEP-COMMIT", "name": "分步提交料", "spec": "", "unit": "个", "category": None,
+                    "erp_id": 9001, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)}]
+
+    monkeypatch.setattr(master_sync, "make_reader", lambda: FakeMatReader())
+    reader.error = RuntimeError("模拟金蝶单据接口抖动")
+
+    async def _run_tick():
+        async with dbmod.SessionLocal() as db:
+            res = await jobs.tick(db)
+            await db.commit()
+            return res
+
+    tk = asyncio.run(_run_tick())
+    assert tk["daily"]["material_sync"]["created"] == 1
+    assert "模拟金蝶单据接口抖动" in tk["quarter_hour"]["doc_sync"]["error"]
+
+    async def _check():
+        async with dbmod.SessionLocal() as db:
+            m = await db.scalar(select(Material).where(Material.code == "M-STEP-COMMIT"))
+            assert m is not None and m.name == "分步提交料"
+            # 第二次 tick 同一天不再重复触发 daily
+            res2 = await jobs.tick(db)
+            assert "daily" not in res2
+
+    asyncio.run(_check())
+
+
+def test_batch_apply_docs_handles_duplicate_no_errors_and_unchanged_resync(org, ref, reader):
+    """批量入库同时支持同批次重复单号更新、异常单跳过隔离、以及二次全量重同步走零修改快速通道。"""
+    reader.rows = [
+        _ll("QTCK-B-001", "初版", [{"material_code": "M-CABLE", "qty": 3, "unit_price": 4.2}],
+            modified=datetime(2026, 11, 2, 9, 10)),
+        _ll("QTCK-B-BAD", "缺料", [{"material_code": "NO-SUCH-MAT", "qty": 1}],
+            modified=datetime(2026, 11, 2, 9, 15)),
+        _ll("QTCK-B-001", "同批修订", [{"material_code": "M-CABLE", "qty": 5, "unit_price": 4.2}],
+            modified=datetime(2026, 11, 2, 9, 20)),
+        _ll("QTCK-B-002", "", [{"material_code": "M-MPO", "qty": 2}],
+            modified=datetime(2026, 11, 2, 9, 25)),
+    ]
+    st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
+    assert (st["created"], st["updated"], st["error_count"]) == (2, 1, 1)
+
+    # 去掉异常单再次全量重同步：已有两张单均应命中 unchanged 快速路径
+    reader.rows = [
+        _ll("QTCK-B-001", "同批修订", [{"material_code": "M-CABLE", "qty": 5, "unit_price": 4.2}],
+            modified=datetime(2026, 11, 2, 9, 20)),
+        _ll("QTCK-B-002", "", [{"material_code": "M-MPO", "qty": 2}],
+            modified=datetime(2026, 11, 2, 9, 25)),
+    ]
+    st2 = org.ok(org.post("keeper", "/api/erp/docs/sync?full=true"))
+    assert (st2["created"], st2["updated"], st2["unchanged"], st2["error_count"]) == (0, 0, 2, 0)

@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from ..db.models import Todo, User
 
 _todo_hooks: list[Callable[[AsyncSession, Todo], Awaitable[None] | None]] = []
+_todo_batch_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
+_todo_bulk_preparers: list[Callable[[AsyncSession, list[dict]], Awaitable[bool] | bool]] = []
 _todo_closed_hooks: list[Callable[[AsyncSession, list[int]], Awaitable[None] | None]] = []
 _todo_deleted_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
 _manager_changed_hooks: list[Callable[[AsyncSession, User], Awaitable[None] | None]] = []
@@ -40,6 +42,41 @@ def register_todo_hook(fn: Callable[[AsyncSession, Todo], Awaitable[None] | None
 async def emit_todo_created(db: AsyncSession, todo: Todo) -> None:
     for fn in _todo_hooks:
         await _maybe_await(fn(db, todo))
+
+
+def register_todo_batch_hook(fn: Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]) -> None:
+    """注册批量待办创建后的扩展钩子（批量预加载策略与用户，避免大批量创建时 N+1 查库）。"""
+    if fn not in _todo_batch_hooks:
+        _todo_batch_hooks.append(fn)
+
+
+async def emit_todos_created(db: AsyncSession, todos: list[Todo]) -> None:
+    if not todos:
+        return
+    if _todo_batch_hooks:
+        for fn in _todo_batch_hooks:
+            await _maybe_await(fn(db, todos))
+        return
+    for t in todos:
+        await emit_todo_created(db, t)
+
+
+def register_todo_bulk_preparer(fn: Callable[[AsyncSession, list[dict]], Awaitable[bool] | bool]) -> None:
+    """注册批量创建待办前的预判定钩子：返回 True 表示需要入库后获取 Todo.id 再触发 post-insert 钩子。"""
+    if fn not in _todo_bulk_preparers:
+        _todo_bulk_preparers.append(fn)
+
+
+async def prepare_todos_bulk(db: AsyncSession, rows: list[dict]) -> bool:
+    if not rows:
+        return False
+    if not _todo_bulk_preparers:
+        return bool(_todo_hooks or _todo_batch_hooks)
+    needs_post = False
+    for fn in _todo_bulk_preparers:
+        if await _maybe_await(fn(db, rows)):
+            needs_post = True
+    return needs_post
 
 
 def register_todo_closed_hook(fn: Callable[[AsyncSession, list[int]], Awaitable[None] | None]) -> None:

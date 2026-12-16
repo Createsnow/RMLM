@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete as sql_delete, func, select
+from sqlalchemy import delete as sql_delete, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
@@ -38,7 +38,7 @@ from ....db.models import (
     Todo,
     User,
 )
-from ....platform.common import D, add_todo, close_todos, notify, period_of, qs, users_with_role
+from ....platform.common import D, add_todo, add_todos_bulk, close_todos, notify, period_of, qs, users_with_role
 from ....platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
 from ....platform.policies import has_perm, is_admin, require_perm
 from ....platform.queries import doc_source_scopes, list_period_closes, live_alloc_by_erp_line, period_closed, set_period_close
@@ -778,6 +778,9 @@ async def _sync_records(db: AsyncSession) -> tuple[dict, dict[int, dict]]:
     open_todo_pairs: set[tuple[int, int]] = {(int(uid), int(rid)) for uid, rid in existing_open_todos}
     recs_with_open_confirm: set[int] = {int(rid) for _, rid in existing_open_todos}
 
+    now = clock.now()
+    new_rec_rows: list[dict] = []
+    rec_meta: list[tuple[int, dict, str, int | None]] = []  # (doc_id, info, state, owner_id)
     created = 0
     issues = 0
     dirty = False
@@ -793,21 +796,22 @@ async def _sync_records(db: AsyncSession) -> tuple[dict, dict[int, dict]]:
             auto_owner = info["handler_ids"][0]
 
         if rec is None:
-            rec = DocRecon(
-                erp_doc_id=doc_id,
-                erp_doc_no=info["erp_doc_no"],
-                doc_type=info["doc_type"],
-                period=info["period"],
-                owner_id=auto_owner,
-                check_status=info["check_status"],
-                src_ok=info["src_ok"],
-                mat_ok=info["mat_ok"],
-                qty_ok=info["qty_ok"],
-                issue_count=info["issue_count"],
-                state="PENDING",
-            )
-            db.add(rec)
-            await db.flush()
+            new_rec_rows.append({
+                "erp_doc_id": doc_id,
+                "erp_doc_no": info["erp_doc_no"],
+                "doc_type": info["doc_type"],
+                "period": info["period"],
+                "owner_id": auto_owner,
+                "check_status": info["check_status"],
+                "src_ok": info["src_ok"],
+                "mat_ok": info["mat_ok"],
+                "qty_ok": info["qty_ok"],
+                "issue_count": info["issue_count"],
+                "state": "PENDING",
+                "created_at": now,
+                "updated_at": now,
+            })
+            rec_meta.append((doc_id, info, "PENDING", auto_owner))
             created += 1
             dirty = True
         else:
@@ -838,36 +842,61 @@ async def _sync_records(db: AsyncSession) -> tuple[dict, dict[int, dict]]:
             if rec.issue_count != info["issue_count"]:
                 rec.issue_count = info["issue_count"]
                 dirty = True
+            rec_meta.append((doc_id, info, rec.state, rec.owner_id))
 
+    # 分批 multi-row INSERT 新增对账快照，一次查回主键 ID，避免数千次逐条 db.flush()
+    rec_id_by_doc: dict[int, int] = {doc_id: rec.id for doc_id, rec in existing.items()}
+    if new_rec_rows:
+        for i in range(0, len(new_rec_rows), 1000):
+            await db.execute(insert(DocRecon), new_rec_rows[i:i + 1000])
+        new_doc_ids = [r["erp_doc_id"] for r in new_rec_rows]
+        for i in range(0, len(new_doc_ids), 1000):
+            for edid, rid in (
+                await db.execute(
+                    select(DocRecon.erp_doc_id, DocRecon.id).where(DocRecon.erp_doc_id.in_(new_doc_ids[i:i + 1000]))
+                )
+            ).all():
+                rec_id_by_doc[int(edid)] = int(rid)
+
+    todos_to_add: list[dict] = []
+    for doc_id, info, rec_state, rec_owner_id in rec_meta:
+        rec_id = rec_id_by_doc.get(doc_id)
+        if rec_id is None:
+            continue
         if info["issue_count"] > 0:
             issues += 1
-            if rec.state == "PENDING":
+            if rec_state == "PENDING":
                 targets = set(info["handler_ids"])
-                if rec.owner_id:
-                    targets.add(rec.owner_id)
+                if rec_owner_id:
+                    targets.add(rec_owner_id)
                 if not targets:
                     targets = set(active_keeper_ids)
+                title = (
+                    f"单据对账异常待核对：{info['erp_doc_no']}"
+                    f"（{CHECK_STATUS_NAMES.get(info['check_status'], info['check_status'])}）"
+                )
                 for uid in sorted(targets):
-                    if (uid, rec.id) in open_todo_pairs:
+                    if (uid, rec_id) in open_todo_pairs:
                         continue
-                    await add_todo(
-                        db,
-                        uid,
-                        "RECON_CONFIRM",
-                        f"单据对账异常待核对：{rec.erp_doc_no}（{CHECK_STATUS_NAMES.get(rec.check_status, rec.check_status)}）",
-                        "docrecon",
-                        rec.id,
-                        due_hours=48,
-                        dedupe=True,
-                    )
-                    open_todo_pairs.add((uid, rec.id))
-                    recs_with_open_confirm.add(rec.id)
+                    todos_to_add.append({
+                        "user_id": uid,
+                        "kind": "RECON_CONFIRM",
+                        "title": title,
+                        "ref_type": "docrecon",
+                        "ref_id": rec_id,
+                        "due_hours": 48,
+                    })
+                    open_todo_pairs.add((uid, rec_id))
+                    recs_with_open_confirm.add(rec_id)
                     dirty = True
         else:
-            if rec.id in recs_with_open_confirm:
-                await close_todos(db, "docrecon", rec.id, ("RECON_CONFIRM",))
-                recs_with_open_confirm.discard(rec.id)
+            if rec_id in recs_with_open_confirm:
+                await close_todos(db, "docrecon", rec_id, ("RECON_CONFIRM",))
+                recs_with_open_confirm.discard(rec_id)
                 dirty = True
+
+    if todos_to_add:
+        await add_todos_bulk(db, todos_to_add)
 
     # 清理不再独立存在的记录（例如孤立退库单完成核销并入出库单组，或转为历史基线）
     stale_ids = [rec.id for doc_id, rec in existing.items() if doc_id not in computed]

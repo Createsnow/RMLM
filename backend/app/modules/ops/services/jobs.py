@@ -6,13 +6,25 @@ import inspect
 import logging
 from datetime import datetime, time, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
 from ....db.models import ErpDoc, ErpLine, LedgerLine, Project, Requisition, Todo, User
 from ....platform import wecom
-from ....platform.common import add_todo, close_todo, get_job, kv_get, kv_set, notify, period_of, quarter_of, save_job, users_with_role
+from ....platform.common import (
+    add_todo,
+    add_todos_bulk,
+    close_todo,
+    get_job,
+    kv_get,
+    kv_set,
+    notify,
+    period_of,
+    quarter_of,
+    save_job,
+    users_with_role,
+)
 from ....platform.locks import try_mysql_lock
 from ....platform.policies import active_delegates, default_approver
 from ...disposal import api as disposal
@@ -48,15 +60,26 @@ STEPS = {
 
 
 async def _step(db: AsyncSession, key: str, fn, *args):
+    """按步骤隔离并独立提交事务：每完成一步立刻 commit 可见，避免长事务快照阻塞与整轮回滚。"""
+    nested = db.in_nested_transaction()
     try:
-        async with db.begin_nested():
-            res = fn(db, *args)
-            return await res if inspect.isawaitable(res) else res
+        if nested:
+            async with db.begin_nested():
+                res = fn(db, *args)
+                return await res if inspect.isawaitable(res) else res
+        res = fn(db, *args)
+        out = await res if inspect.isawaitable(res) else res
+        await db.commit()
+        return out
     except Exception as e:  # noqa: BLE001  单步失败不影响其他步骤
         log.exception("job step %s failed", key)
+        if not nested:
+            await db.rollback()
         msg = f"定时任务「{STEPS.get(key, key)}」出错：{str(e)[:150]}"
         for a in await users_with_role(db, "ADMIN"):
             await add_todo(db, a.id, "JOB_FAIL", msg, "jobstep", list(STEPS).index(key) if key in STEPS else 0, dedupe=True)
+        if not nested:
+            await db.commit()
         return {"error": str(e)[:200]}
 
 
@@ -94,20 +117,56 @@ async def _approvals(db: AsyncSession) -> dict:
 
 async def _unbound(db: AsyncSession) -> int:
     """ERP 有单无明细：金蝶已审核且未作废的领料单超 24 小时未绑定则提醒补登。"""
-    now, n = clock.now(), 0
-    rows = (await db.execute(select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(
-        ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source != "API_REF", ErpLine.qty > 0
-    ))).all()
-    for ln, doc in rows:
-        if not doc.erp_approved:
-            continue
-        if doc.created_at < now - timedelta(hours=24) and not await db.scalar(
-            select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)
-        ):
-            for k in await users_with_role(db, "KEEPER"):
-                if await add_todo(db, k.id, "ERP_UNBOUND", f"ERP 有单无明细：{doc.no} 第 {ln.line_no} 行，请补登",
-                                  "erpline", ln.id, dedupe=True):
-                    n += 1
+    cutoff = clock.now() - timedelta(hours=24)
+    keepers = await users_with_role(db, "KEEPER")
+    if not keepers:
+        return 0
+    bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
+    rows = (
+        await db.execute(
+            select(ErpLine.id, ErpLine.line_no, ErpDoc.no)
+            .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+            .where(
+                ErpDoc.doc_type.in_(("LL", "AB")),
+                ErpDoc.source != "API_REF",
+                ErpDoc.erp_doc_status == "C",
+                or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
+                ErpDoc.created_at < cutoff,
+                ErpLine.qty > 0,
+                ErpLine.id.not_in(bound_erp),
+            )
+        )
+    ).all()
+    if not rows:
+        return 0
+    open_pairs = {
+        (int(uid), int(rid))
+        for uid, rid in (
+            await db.execute(
+                select(Todo.user_id, Todo.ref_id).where(
+                    Todo.kind == "ERP_UNBOUND",
+                    Todo.ref_type == "erpline",
+                    Todo.state == "OPEN",
+                    Todo.ref_id.is_not(None),
+                )
+            )
+        ).all()
+    }
+    todos_to_add: list[dict] = []
+    for ln_id, line_no, doc_no in rows:
+        title = f"ERP 有单无明细：{doc_no} 第 {line_no} 行，请补登"
+        for k in keepers:
+            if (k.id, int(ln_id)) in open_pairs:
+                continue
+            todos_to_add.append({
+                "user_id": k.id,
+                "kind": "ERP_UNBOUND",
+                "title": title,
+                "ref_type": "erpline",
+                "ref_id": int(ln_id),
+            })
+            open_pairs.add((k.id, int(ln_id)))
+    n = await add_todos_bulk(db, todos_to_add)
     await db.flush()
     return n
 
@@ -116,22 +175,61 @@ async def _escalate_todos(db: AsyncSession) -> dict:
     """通用升级：48 小时未处理 → 直属上级；连续 3 天未关闭 → 月度经营会挂账。"""
     now = clock.now()
     out = {"todo_l2": 0, "todo_l3": 0}
-    for t in (await db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.is_notice.is_(False), Todo.level == 1,
-                                                  Todo.kind != "APPROVE"))).all():
-        age = now - t.created_at
-        if age >= timedelta(hours=48) and t.escalated == 0:
+    cutoff_l2 = now - timedelta(hours=48)
+    cutoff_l3 = now - timedelta(days=3)
+    due_todos = list(
+        (
+            await db.scalars(
+                select(Todo).where(
+                    Todo.state == "OPEN",
+                    Todo.is_notice.is_(False),
+                    Todo.level == 1,
+                    Todo.kind != "APPROVE",
+                    Todo.escalated < 2,
+                    Todo.created_at <= cutoff_l2,
+                )
+            )
+        ).all()
+    )
+    if not due_todos:
+        return out
+    users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()}
+    approvers = await users_with_role(db, "APPROVER")
+    esc_targets = approvers or await users_with_role(db, "ADMIN")
+    default_head_id = approvers[0].id if approvers else None
+    bulk_todos: list[dict] = []
+    for t in due_todos:
+        if t.created_at <= cutoff_l2 and t.escalated == 0:
             t.escalated = 1
-            mgr = await _manager_or_head(db, t.user_id)
+            owner = users_by_id.get(t.user_id)
+            mgr = owner.manager_id if (owner and owner.manager_id) else (
+                default_head_id if (default_head_id and default_head_id != t.user_id) else None
+            )
             if mgr:
-                owner = await db.get(User, t.user_id)
-                await add_todo(db, mgr, t.kind, f"【二级】{owner.name}：{t.title}", t.ref_type, t.ref_id, level=2, parent_id=t.id)
+                bulk_todos.append({
+                    "user_id": mgr,
+                    "kind": t.kind,
+                    "title": f"【二级】{owner.name if owner else t.user_id}：{t.title}",
+                    "ref_type": t.ref_type,
+                    "ref_id": t.ref_id,
+                    "level": 2,
+                    "parent_id": t.id,
+                })
             out["todo_l2"] += 1
-        if age >= timedelta(days=3) and t.escalated < 2:
+        if t.created_at <= cutoff_l3 and t.escalated < 2:
             t.escalated = 2
-            esc_targets = await users_with_role(db, "APPROVER") or await users_with_role(db, "ADMIN")
             for mgr in esc_targets:
-                await notify(db, mgr.id, f"【三级挂账】{t.title}", t.ref_type, t.ref_id)
+                bulk_todos.append({
+                    "user_id": mgr.id,
+                    "kind": "NOTICE",
+                    "title": f"【三级挂账】{t.title}",
+                    "ref_type": t.ref_type,
+                    "ref_id": t.ref_id,
+                    "notice": True,
+                })
             out["todo_l3"] += 1
+    if bulk_todos:
+        await add_todos_bulk(db, bulk_todos)
     await db.flush()
     return out
 
@@ -313,18 +411,22 @@ async def monthly(db: AsyncSession) -> dict:
 
 
 # ------------------------------------------------------------------ 调度入口
-async def _due(db: AsyncSession, name: str, key: str) -> bool:
+async def _is_due(db: AsyncSession, name: str, key: str) -> bool:
     jr = await get_job(db, name)
-    if jr and jr.last_key == key:
-        return False
+    return not (jr and jr.last_key == key)
+
+
+async def _mark_done(db: AsyncSession, name: str, key: str) -> None:
     await save_job(db, name, last_key=key, last_run_at=clock.now())
-    return True
+    if not db.in_nested_transaction():
+        await db.commit()
 
 
 async def tick(db: AsyncSession) -> dict:
     today = clock.today()
-    run_daily = await _due(db, "daily", today.isoformat())
-    # 每天首次巡检先同步金蝶物料档案再拉单据，避免新库或当日新增物料在单据同步时全报“物料编码不存在”
+    day_key = today.isoformat()
+    run_daily = await _is_due(db, "daily", day_key)
+    # 每天首次巡检先同步金蝶物料档案（游标分页+分批提交）再拉单据，每一步独立提交立即可见
     mat_res = await _step(db, "material_sync", master_sync.daily_sync) if run_daily else _UNSET
     out = {"quarter_hour": await quarter_hour(db, run_recon_card=not run_daily)}
     if run_daily:
@@ -332,13 +434,20 @@ async def tick(db: AsyncSession) -> dict:
         # 每日对账/超期巡检跑完后再执行消息卡定时汇总，保证当天首次巡检若正好落在汇总时间点也能包含最新数据
         out["quarter_hour"]["recon_card"] = await _step(db, "recon_card", wecom.run_recon_card_jobs)
         out["quarter_hour"]["card_policy"] = await _step(db, "card_policy", wecom.run_card_policy_jobs)
+        await _mark_done(db, "daily", day_key)
     y, w, _ = today.isocalendar()
-    if await _due(db, "weekly", f"{y}-W{w:02d}"):
+    week_key = f"{y}-W{w:02d}"
+    if await _is_due(db, "weekly", week_key):
         out["weekly"] = await _step(db, "weekly", weekly)
-    if await _due(db, "quarterly", quarter_of(today)):
+        await _mark_done(db, "weekly", week_key)
+    q_key = quarter_of(today)
+    if await _is_due(db, "quarterly", q_key):
         out["quarterly"] = await _step(db, "quarterly", quarterly)
-    if await _due(db, "monthly", period_of(today)):
+        await _mark_done(db, "quarterly", q_key)
+    m_key = period_of(today)
+    if await _is_due(db, "monthly", m_key):
         out["monthly"] = await _step(db, "monthly", monthly)
+        await _mark_done(db, "monthly", m_key)
     return out
 
 

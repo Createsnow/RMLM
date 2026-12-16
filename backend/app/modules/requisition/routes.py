@@ -11,7 +11,7 @@ from ...core import clock
 from ...core.errors import BizError, forbid
 from ...db.models import Delegate, LedgerLine, Project, Requisition, Todo, User
 from ...platform.hooks import emit_recon_refresh
-from ...platform.policies import admin_bypasses_sod, has_perm, is_admin, require_perm, visible_user_ids
+from ...platform.policies import has_perm, is_admin, require_perm, visible_user_ids
 from ...schemas import BatchIdsIn, DecideIn
 from .serializers import req_out, reqs_out
 from .services import requisition as reqsvc
@@ -67,10 +67,8 @@ async def list_reqs(
     if scope == "mine":
         stmt = stmt.where(or_(Requisition.user_id == user.id, Requisition.created_by == user.id))
     elif scope == "approve":
-        if admin_bypasses_sod(user):
+        if has_perm(user, "req:approve"):
             stmt = stmt.where(Requisition.status == "PENDING")
-        elif has_perm(user, "req:approve"):
-            stmt = stmt.where(Requisition.status == "PENDING", Requisition.user_id != user.id)
         else:
             principals = [user.id] + await _delegating_principals(db, user)
             stmt = stmt.where(

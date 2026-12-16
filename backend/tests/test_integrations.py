@@ -184,6 +184,68 @@ def test_material_sync_requires_config(org):
     assert r.status_code == 400 and "未配置金蝶" in r.json()["detail"]
 
 
+def test_k3_reader_materials_use_keyset_pagination_and_streaming_upsert(org, monkeypatch):
+    """K3CloudReader.iter_material_pages 必须采用 FMaterialId>last_id 游标分页（StartRow 恒为 0），
+    且 sync_materials 流式分批 UPSERT 能正确处理跨页重复编码、保留已有单价并推进水位。"""
+    import re as _re
+
+    all_rows = [
+        _row("M-CABLE", "室内光缆 24 芯", mid=10, modified="2026-11-20T08:00:00"),
+        _row("MAT-KS-2", "游标料二-旧", mid=20, modified="2026-11-20T09:10:00"),
+        _row("MAT-KS-2", "游标料二-新", mid=30, modified="2026-11-20T10:30:00"),
+        _row("MAT-KS-1", "游标料一", mid=40, modified="2026-11-20T09:00:00"),
+        _row("MAT-KS-DIS", "未用禁用料", forbid="B", mid=50, modified="2026-11-20T10:40:00"),
+    ]
+    seen_queries: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "LoginByAppSecret" in request.url.path:
+            return httpx.Response(200, json={"LoginResultType": 1, "KDSVCSessionId": "sid-ks"})
+        q = json.loads(body["parameters"][0])
+        seen_queries.append(q)
+        assert q["StartRow"] == 0
+        assert q["OrderString"] == "FMaterialId ASC"
+        m = _re.search(r"FMaterialId>(\d+)", q["FilterString"] or "")
+        min_id = int(m.group(1)) if m else -1
+        matched = [r for r in all_rows if r[0] > min_id][: q["Limit"]]
+        return httpx.Response(200, json=matched)
+
+    async def _run() -> dict:
+        client = k3cloud.K3Client("http://k3.test/k3cloud/", "acct", "user", "app", "secret",
+                                  transport=httpx.MockTransport(handler))
+        reader = k3cloud.K3CloudReader(client, use_org="100")
+        orig_iter = reader.iter_material_pages
+        reader.iter_material_pages = lambda since=None: orig_iter(since, page_size=2)
+        try:
+            async with dbmod.SessionLocal() as db:
+                st = await master_sync.sync_materials(db, reader=reader, commit_batches=True)
+                await db.commit()
+                return st
+        finally:
+            await reader.close()
+
+    st = asyncio.run(_run())
+    assert len(seen_queries) == 3
+    assert all(q["StartRow"] == 0 for q in seen_queries)
+    assert "FMaterialId>" not in seen_queries[0]["FilterString"]
+    assert "FMaterialId>20" in seen_queries[1]["FilterString"]
+    assert "FMaterialId>40" in seen_queries[2]["FilterString"]
+    assert st["fetched"] == 5 and st["created"] == 2 and st["updated"] == 2
+
+    async def _verify() -> None:
+        async with dbmod.SessionLocal() as db:
+            cable = await db.scalar(select(Material).where(Material.code == "M-CABLE"))
+            assert cable.name == "室内光缆 24 芯" and str(cable.unit_price) == "2.5000"
+            m2 = await db.scalar(select(Material).where(Material.code == "MAT-KS-2"))
+            assert m2 is not None and m2.name == "游标料二-新" and m2.erp_id == 30
+            assert await db.scalar(select(Material).where(Material.code == "MAT-KS-DIS")) is None
+            status = await master_sync.status(db)
+            assert status["watermark"] == "2026-11-20T10:40:00"
+
+    asyncio.run(_verify())
+
+
 # ------------------------------------------------------------------ 企业微信
 class FakeWeCom:
     def __init__(self, directory=None, code_map=None):

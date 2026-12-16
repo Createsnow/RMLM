@@ -115,7 +115,6 @@ async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = 
             m.unit_price = price  # 同步 ERP 单价
     db.add(doc)
     await db.flush()
-    await after_doc_change(db, doc)
     return doc
 
 
@@ -145,12 +144,21 @@ async def set_erp_status(
 
 
 async def after_doc_change(db: AsyncSession, doc: ErpDoc) -> None:
-    if doc.doc_type in ("LL", "AB"):
-        doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all())
-        for ln in doc_lines:
-            for line in (await db.scalars(select(LedgerLine).where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1))).all():
-                if doc.erp_approved and not line.signed:
-                    await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
+    if doc.doc_type not in ("LL", "AB") or not doc.erp_approved:
+        return
+    line_ids = list((await db.scalars(select(ErpLine.id).where(ErpLine.doc_id == doc.id))).all())
+    if not line_ids:
+        return
+    for line in (
+        await db.scalars(
+            select(LedgerLine).where(
+                LedgerLine.erp_line_id.in_(line_ids),
+                LedgerLine.level == 1,
+                LedgerLine.signed.is_(False),
+            )
+        )
+    ).all():
+        await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
 
 
 async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
@@ -364,7 +372,7 @@ async def auto_bind(db: AsyncSession) -> int:
         await db.execute(
             select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
             .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source.in_(AUTO_SOURCES),
-                   ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
+                   ErpDoc.remark.like("%REQ-%"), ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
             .order_by(ErpDoc.id, ErpLine.line_no)
         )
     ).all()

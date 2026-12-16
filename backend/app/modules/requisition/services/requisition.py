@@ -21,7 +21,6 @@ from ....platform.common import (
 from ....platform.hooks import cleanup_req_lines, emit_recon_refresh
 from ....platform.policies import (
     active_delegates,
-    admin_bypasses_sod,
     default_approver,
     has_perm,
     is_admin,
@@ -188,16 +187,24 @@ async def _push_approval(db: AsyncSession, req: Requisition, approver_id: int) -
         if agent != req.user_id and agent not in pushed:
             await add_todo(db, agent, "APPROVE", title + "【代理】", "req", req.id, due_hours=24, dedupe=True)
             pushed.add(agent)
-    # 静态审核员岗（按岗派单，不写死具体人；任一人审完即自动关闭同岗所有待办）
+    # 静态审核人岗（按岗派单，含本人具备审核人权限时的自审待办；任一人审完即自动关闭同单所有待办）
     for ap in await users_with_role(db, "APPROVER"):
-        if ap.id != req.user_id and ap.id not in pushed:
+        if ap.id not in pushed:
             await add_todo(db, ap.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
             pushed.add(ap.id)
+    applicant = await db.get(User, req.user_id)
+    if applicant and applicant.active and has_perm(applicant, "req:approve") and applicant.id not in pushed:
+        await add_todo(db, applicant.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
+        pushed.add(applicant.id)
 
 
 async def approver_capacity(db: AsyncSession, op: User, req: Requisition) -> str | None:
     if op.id == req.user_id:
-        return "ADMIN" if admin_bypasses_sod(op) else None
+        if "APPROVER" in op.role_set:
+            return "ROLE"
+        if is_admin(op):
+            return "ADMIN"
+        return None
     if op.id == req.approver_id:
         return "SELF"
     if op.id in await active_delegates(db, req.approver_id):
@@ -214,7 +221,7 @@ async def approver_capacity(db: AsyncSession, op: User, req: Requisition) -> str
 async def decide(db: AsyncSession, op: User, req: Requisition, approve: bool, note: str | None) -> Requisition:
     if req.status != "PENDING":
         raise BizError("该申请已处理")
-    if op.id == req.user_id and not admin_bypasses_sod(op):
+    if op.id == req.user_id and not has_perm(op, "req:approve"):
         raise forbid("不能审核自己的申请")
     cap = await approver_capacity(db, op, req)
     if not cap:

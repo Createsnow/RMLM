@@ -13,7 +13,9 @@ import json
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
@@ -26,6 +28,7 @@ log = logging.getLogger("rmlm.sync")
 
 JOB = "k3_material"
 OVERLAP = timedelta(minutes=10)
+UPSERT_BATCH = 1000
 
 
 async def _maybe(val):
@@ -59,50 +62,157 @@ async def status(db: AsyncSession) -> dict:
     }
 
 
-async def apply_materials(db: AsyncSession, rows: list[dict], *, include_forbidden: bool = False) -> dict:
-    """把金蝶物料行写进中台物料表，返回统计。
+def _dialect_name(db: AsyncSession) -> str:
+    bind = db.bind
+    return bind.dialect.name if bind is not None else ""
 
-    include_forbidden=True 用于单据同步按编码自动补齐：历史单据引用到的已禁用物料也一并建入并置停用，
-    既不阻塞历史单据入库与对账，又阻止新建申请继续选用。"""
+
+def _upsert_insert_stmt(dialect: str, rows: list[dict]):
+    if dialect == "mysql":
+        stmt = mysql_insert(Material).values(rows)
+        return stmt.on_duplicate_key_update(
+            name=stmt.inserted.name,
+            spec=stmt.inserted.spec,
+            unit=stmt.inserted.unit,
+            category=stmt.inserted.category,
+            erp_id=func.coalesce(stmt.inserted.erp_id, Material.erp_id),
+            active=stmt.inserted.active,
+            synced_at=stmt.inserted.synced_at,
+            updated_at=stmt.inserted.updated_at,
+        )
+    if dialect == "sqlite":
+        stmt = sqlite_insert(Material).values(rows)
+        return stmt.on_conflict_do_update(
+            index_elements=[Material.code],
+            set_={
+                "name": stmt.excluded.name,
+                "spec": stmt.excluded.spec,
+                "unit": stmt.excluded.unit,
+                "category": stmt.excluded.category,
+                "erp_id": func.coalesce(stmt.excluded.erp_id, Material.erp_id),
+                "active": stmt.excluded.active,
+                "synced_at": stmt.excluded.synced_at,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+    return insert(Material).values(rows)
+
+
+async def apply_materials(
+    db: AsyncSession,
+    rows: list[dict],
+    *,
+    include_forbidden: bool = False,
+    batch_size: int = UPSERT_BATCH,
+) -> dict:
+    """把金蝶物料行分批写入中台物料表，返回统计。
+
+    - 分批查询（每批 1000 条）+ 批量 UPSERT / 批量按主键更新，避免 20 万+ 编码拼成超大 IN 语句和 ORM 逐行写入；
+    - 新建批次使用 ON DUPLICATE KEY UPDATE / ON CONFLICT DO UPDATE，避免与并发单据补料产生唯一键冲突回滚；
+    - include_forbidden=True 用于单据同步按编码自动补齐：历史单据引用到的已禁用物料也一并建入并置停用，
+      既不阻塞历史单据入库与对账，又阻止新建申请继续选用。"""
     stats = {"fetched": len(rows), "created": 0, "updated": 0, "disabled": 0, "enabled": 0}
+    if not rows:
+        return stats
     now = clock.now()
-    by_code: dict[str, dict] = {}
-    for r in rows:  # 同一编码多行时以最后修改的为准
+    dialect = _dialect_name(db)
+    case_insensitive = dialect == "mysql"
+
+    def _norm_key(c: str) -> str:
+        return c.casefold() if case_insensitive else c
+
+    by_key: dict[str, dict] = {}
+    for r in rows:  # 同一编码多行时以最后修改的为准（MySQL 大小写不敏感索引同步按 casefold 去重）
         code = (r.get("code") or "").strip()
-        if code:
-            prev = by_code.get(code)
-            if prev is None or (r.get("modified_at") or datetime.min) >= (prev.get("modified_at") or datetime.min):
-                by_code[code] = r
-    existing = {
-        m.code: m
-        for m in (await db.scalars(select(Material).where(Material.code.in_(list(by_code) or [""])))).all()
-    }
-    for code, r in by_code.items():
-        m = existing.get(code)
-        if m is None:
-            if r.get("forbidden") and not include_forbidden:
-                continue  # 常规同步时，中台从没用过的禁用物料不用建
-            m = Material(code=code)
-            db.add(m)
-            stats["created"] += 1
-        else:
-            stats["updated"] += 1
-        m.name = _cut(r.get("name") or m.name or code, 128)
-        m.spec = _cut(r.get("spec"), 255)
-        m.unit = _cut(r.get("unit") or m.unit or "个", 16)
-        m.category = _cut(r.get("category"), 64)
-        m.erp_id = r.get("erp_id") or m.erp_id
-        active = not r.get("forbidden")
-        if m.active is not None and m.id is not None and m.active != active:
-            stats["disabled" if not active else "enabled"] += 1
-        m.active = active
-        m.synced_at = now
+        if not code:
+            continue
+        k = _norm_key(code)
+        prev = by_key.get(k)
+        if prev is None or (r.get("modified_at") or datetime.min) >= (prev.get("modified_at") or datetime.min):
+            by_key[k] = {**r, "code": code}
+
+    items = list(by_key.values())
+    step = max(1, int(batch_size or UPSERT_BATCH))
+    had_updates = False
+    for i in range(0, len(items), step):
+        chunk = items[i:i + step]
+        chunk_codes = [r["code"] for r in chunk]
+        existing_rows = (
+            await db.execute(
+                select(
+                    Material.id,
+                    Material.code,
+                    Material.name,
+                    Material.unit,
+                    Material.erp_id,
+                    Material.active,
+                ).where(Material.code.in_(chunk_codes))
+            )
+        ).all()
+        existing = {_norm_key(code): (mid, name, unit, erp_id, active) for mid, code, name, unit, erp_id, active in existing_rows}
+
+        to_insert: list[dict] = []
+        to_update: list[dict] = []
+        for r in chunk:
+            code = r["code"]
+            active = not r.get("forbidden")
+            cur = existing.get(_norm_key(code))
+            if cur is None:
+                if not active and not include_forbidden:
+                    continue  # 常规同步时，中台从没用过的禁用物料不用建
+                to_insert.append({
+                    "code": code,
+                    "name": _cut(r.get("name") or code, 128),
+                    "spec": _cut(r.get("spec"), 255),
+                    "unit": _cut(r.get("unit") or "个", 16),
+                    "category": _cut(r.get("category"), 64),
+                    "erp_id": r.get("erp_id") or None,
+                    "active": active,
+                    "synced_at": now,
+                    "updated_at": now,
+                })
+                stats["created"] += 1
+            else:
+                mid, cur_name, cur_unit, cur_erp_id, cur_active = cur
+                stats["updated"] += 1
+                if cur_active is not None and bool(cur_active) != active:
+                    stats["disabled" if not active else "enabled"] += 1
+                to_update.append({
+                    "id": mid,
+                    "name": _cut(r.get("name") or cur_name or code, 128),
+                    "spec": _cut(r.get("spec"), 255),
+                    "unit": _cut(r.get("unit") or cur_unit or "个", 16),
+                    "category": _cut(r.get("category"), 64),
+                    "erp_id": r.get("erp_id") or cur_erp_id,
+                    "active": active,
+                    "synced_at": now,
+                    "updated_at": now,
+                })
+
+        if to_insert:
+            await db.execute(_upsert_insert_stmt(dialect, to_insert))
+        if to_update:
+            await db.execute(update(Material), to_update)
+            had_updates = True
+
+    if had_updates:
+        for obj in list(db.identity_map.values()):
+            if isinstance(obj, Material):
+                db.expire(obj)
     await db.flush()
     return stats
 
 
-async def sync_materials(db: AsyncSession, full: bool = False, reader=None) -> dict:
-    """拉取并写入。full=True 时忽略水位全量拉取。"""
+async def sync_materials(
+    db: AsyncSession,
+    full: bool = False,
+    reader=None,
+    *,
+    commit_batches: bool = False,
+) -> dict:
+    """拉取并写入。full=True 时忽略水位全量拉取。
+
+    reader 支持 iter_material_pages 时按页流式拉取与分批落库，降低内存占用并在 commit_batches=True 时逐批提交。"""
     jr = await _job(db)
     since = None
     if not full and jr.last_key:
@@ -112,15 +222,55 @@ async def sync_materials(db: AsyncSession, full: bool = False, reader=None) -> d
             since = None
     own = reader is None
     reader = reader or make_reader()
+    can_commit_batches = commit_batches and not db.in_nested_transaction()
+    stats = {"fetched": 0, "created": 0, "updated": 0, "disabled": 0, "enabled": 0}
+    max_mark: datetime | None = None
+
+    def _track_mark(dt: datetime | None) -> None:
+        nonlocal max_mark
+        if dt is not None and (max_mark is None or dt > max_mark):
+            max_mark = dt
+
+    iter_pages = getattr(reader, "iter_material_pages", None)
     try:
-        rows = await _maybe(reader.fetch_materials(since))
+        if callable(iter_pages):
+            case_insensitive = _dialect_name(db) == "mysql"
+            seen_mod: dict[str, datetime] = {}
+            async for page in iter_pages(since):
+                stats["fetched"] += len(page)
+                filtered: list[dict] = []
+                for r in page:
+                    _track_mark(r.get("modified_at"))
+                    code = (r.get("code") or "").strip()
+                    if not code:
+                        continue
+                    k = code.casefold() if case_insensitive else code
+                    mod = r.get("modified_at") or datetime.min
+                    prev_mod = seen_mod.get(k)
+                    if prev_mod is not None and mod < prev_mod:
+                        continue
+                    seen_mod[k] = mod
+                    filtered.append(r)
+                if not filtered:
+                    continue
+                st = await apply_materials(db, filtered)
+                for key in ("created", "updated", "disabled", "enabled"):
+                    stats[key] += st[key]
+                if can_commit_batches:
+                    await db.commit()
+        else:
+            rows = await _maybe(reader.fetch_materials(since))
+            for r in rows:
+                _track_mark(r.get("modified_at"))
+            stats = await apply_materials(db, rows)
+            if can_commit_batches:
+                await db.commit()
     finally:
         if own and hasattr(reader, "close"):
             await _maybe(reader.close())
-    stats = await apply_materials(db, rows)
-    marks = [r["modified_at"] for r in rows if r.get("modified_at")]
-    if marks:
-        jr.last_key = max(marks).isoformat(timespec="seconds")
+
+    if max_mark is not None:
+        jr.last_key = max_mark.isoformat(timespec="seconds")
     elif not jr.last_key:
         jr.last_key = clock.now().isoformat(timespec="seconds")
     stats["mode"] = "full" if since is None else "incremental"
@@ -128,6 +278,10 @@ async def sync_materials(db: AsyncSession, full: bool = False, reader=None) -> d
     jr.last_run_at = clock.now()
     jr.last_result = json.dumps(stats, ensure_ascii=False)
     await put_job(db, jr)
+    log.info(
+        "material sync finished: mode=%s fetched=%d created=%d updated=%d disabled=%d enabled=%d",
+        stats["mode"], stats["fetched"], stats["created"], stats["updated"], stats["disabled"], stats["enabled"],
+    )
     return stats
 
 
@@ -136,10 +290,14 @@ async def daily_sync(db: AsyncSession) -> dict | None:
     if not settings.k3_enabled:
         return None
     try:
-        async with db.begin_nested():
-            return await sync_materials(db)
+        if db.in_nested_transaction():
+            async with db.begin_nested():
+                return await sync_materials(db)
+        return await sync_materials(db, commit_batches=True)
     except Exception as e:  # noqa: BLE001  接口失败只记录，不中断每日任务
         log.exception("material sync failed")
+        if not db.in_nested_transaction():
+            await db.rollback()
         for a in await users_with_role(db, "ADMIN"):
             await add_todo(db, a.id, "SYNC_FAIL", f"金蝶物料同步失败：{str(e)[:180]}", "job", 0, dedupe=True)
         return {"error": str(e)[:200]}

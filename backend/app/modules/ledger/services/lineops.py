@@ -583,15 +583,14 @@ async def reassign_user_requests(db: AsyncSession, user: User) -> None:
 
 
 async def _reassign_line_requests(db: AsyncSession, line: LedgerLine, why: str = "（转交后改派）") -> None:
-    """转交生效后，该行待审的续期 / 改归还日改由新持有人的直属上级审核（业务确认 2026-11-25）：
-    原审核人的待办关闭，给新审核人派待办。"""
-    approver = await _line_approver(db, line)
+    """转交或直属上级变更后，该行待审的续期 / 改归还日改由新持有人的直属上级（及审核人岗）审核：
+    原审核待办关闭，重新派发待办。"""
     for r in (await db.scalars(select(Event).where(Event.line_id == line.id, Event.etype.in_(("RENEW", "DUE_CHANGE")),
                                                    Event.status == "PENDING"))).all():
         await close_todos(db, "event", r.id, ("LINE_APPROVE",))
         what = (f"续期审核：{line.code} 续 {r.extra['months']} 个月" if r.etype == "RENEW"
                 else f"改归还日审核：{line.code} → {r.extra['new_date']}")
-        await add_todo(db, approver.id, "LINE_APPROVE", what + why, "event", r.id, due_hours=24)
+        await _push_line_approval(db, line, r, what + why)
 
 
 # ------------------------------------------------------------------ 退库 / 报废退库（统一开具退库单 TL）
@@ -678,9 +677,15 @@ async def _push_line_approval(db: AsyncSession, line: LedgerLine, ev: Event, tit
             await add_todo(db, agent, "LINE_APPROVE", title + "【代理】", "event", ev.id, due_hours=24, dedupe=True)
             pushed.add(agent)
     for ap in await users_with_role(db, "APPROVER"):
-        if ap.id not in (ev.operator_id, line.holder_id) and ap.id not in pushed:
+        if ap.id not in pushed:
             await add_todo(db, ap.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
             pushed.add(ap.id)
+    for uid in {ev.operator_id, line.holder_id}:
+        if uid and uid not in pushed:
+            u = await db.get(User, uid)
+            if u and u.active and has_perm(u, "req:approve"):
+                await add_todo(db, u.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
+                pushed.add(u.id)
 
 
 async def renew_request(db: AsyncSession, line: LedgerLine, op: User, months: int, reason: str) -> Event:
@@ -718,14 +723,13 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
     if req.etype not in ("RENEW", "DUE_CHANGE") or req.status != "PENDING":
         raise BizError("该申请已处理")
     line = await db.get(LedgerLine, req.line_id)
-    if not admin_bypasses_sod(op):
+    if not has_perm(op, "req:approve"):
         if op.id == req.operator_id or op.id == line.holder_id:
             raise forbid("不能审核自己的申请")
         approver = await _line_approver(db, line)
         if not (
             op.id == approver.id
             or op.id in await active_delegates(db, approver.id)
-            or has_perm(op, "req:approve")
         ):
             raise forbid("只有持有人的直属上级（或其代理人）或审核人可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():

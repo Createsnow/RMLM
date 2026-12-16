@@ -177,7 +177,7 @@ async def master_sync_status(user: User = Depends(current_user), db: AsyncSessio
 async def master_sync_material(full: bool = False, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "master:edit")
     try:
-        return await master_sync.sync_materials(db, full=full)
+        return await master_sync.sync_materials(db, full=full, commit_batches=True)
     except K3Error as e:
         raise BizError(str(e), 502)
 

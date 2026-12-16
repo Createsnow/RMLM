@@ -12,7 +12,7 @@ from ...core.config import settings
 from ...db.models import Delegate, ErpDoc, ErpLine, Event, LedgerLine, Material, Project, Requisition, User
 from ...platform.common import D
 from ...platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
-from ...platform.policies import admin_bypasses_sod, has_perm, is_admin
+from ...platform.policies import has_perm, is_admin
 from .services import requisition as reqsvc
 
 
@@ -223,13 +223,12 @@ async def req_out(
         if r.status == "PENDING":
             if ctx is not None:
                 if viewer.id == r.user_id:
-                    can_app = admin_bypasses_sod(viewer)
+                    can_app = has_perm(viewer, "req:approve")
                 elif (
                     viewer.id == r.approver_id
                     or (r.approver_id in ctx["delegated_principals"])
                     or (r.escalated_to_id and viewer.id == r.escalated_to_id)
-                    or ("APPROVER" in viewer.role_set)
-                    or is_admin(viewer)
+                    or has_perm(viewer, "req:approve")
                 ):
                     can_app = True
                 else:

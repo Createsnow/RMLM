@@ -12,7 +12,7 @@ from ...core.errors import BizError, forbid
 from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, MaterialCode, Project, User
 from ...platform import wms
 from ...platform.hooks import emit_line_changed, emit_reversal_decided
-from ...platform.policies import active_delegates, admin_bypasses_sod, can_view_line, has_perm, is_admin, require_perm
+from ...platform.policies import active_delegates, can_view_line, has_perm, is_admin, require_perm
 from ...schemas import DecideIn
 from .serializers import line_out, lines_out
 from .services import ledger, lineops, scan as scansvc
@@ -454,13 +454,12 @@ async def line_requests(user: User = Depends(current_user), db: AsyncSession = D
         line = await db.get(LedgerLine, e.line_id)
         if not line:
             continue
-        if not admin_bypasses_sod(user):
+        if not has_perm(user, "req:approve"):
             if user.id in (e.operator_id, line.holder_id):
                 continue
-            if not has_perm(user, "req:approve"):
-                approver = await lineops._line_approver(db, line)
-                if user.id not in (approver.id, *await active_delegates(db, approver.id)):
-                    continue
+            approver = await lineops._line_approver(db, line)
+            if user.id not in (approver.id, *await active_delegates(db, approver.id)):
+                continue
         op_user = await db.get(User, e.operator_id)
         out.append({
             "id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,

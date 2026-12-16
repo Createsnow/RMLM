@@ -465,6 +465,7 @@ async def erp_doc_sync(
         raise BizError(str(e))
     except K3Error as e:
         raise BizError(str(e), 502)
+    await db.commit()
     await recon_api.run(db)
     return out
 

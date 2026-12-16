@@ -151,6 +151,72 @@ class K3Client:
                 return rows
             start += limit
 
+    async def query_keyset_pages(
+        self,
+        form_id: str,
+        fields: tuple[str, ...] | list[str],
+        key_field: str,
+        filter_string: str = "",
+        page_size: int = PAGE_MAX,
+    ):
+        """ExecuteBillQuery 游标分页（按严格递增整数主键 key_field > last_id，StartRow 始终为 0），
+        避免大表（如 20 万+ 物料）StartRow 深分页线性退化；按页异步产出 dict 列表。"""
+        await self._ensure_login()
+        keys = list(fields)
+        if key_field not in keys:
+            raise ValueError(f"key_field {key_field} must be included in fields")
+        limit = min(max(page_size, 1), PAGE_MAX)
+        last_id: int | None = None
+        while True:
+            if last_id is None:
+                flt = filter_string
+            elif filter_string:
+                flt = f"{filter_string} AND {key_field}>{last_id}"
+            else:
+                flt = f"{key_field}>{last_id}"
+            data = {
+                "FormId": form_id,
+                "FieldKeys": ",".join(keys),
+                "FilterString": flt,
+                "OrderString": f"{key_field} ASC",
+                "TopRowCount": 0,
+                "StartRow": 0,
+                "Limit": limit,
+            }
+            page = await self._query_page(json.dumps(data, ensure_ascii=False), form_id, last_id or 0)
+            err = _error_of(page)
+            if err:
+                raise K3Error(f"金蝶查询 {form_id} 失败：{err}")
+            if not isinstance(page, list):
+                raise K3Error(f"金蝶查询 {form_id} 返回格式不对：{type(page).__name__}")
+            mapped = [{k: (r[i] if i < len(r) else None) for i, k in enumerate(keys)} for r in page]
+            if mapped:
+                yield mapped
+            if len(page) < limit:
+                return
+            raw_last = mapped[-1].get(key_field)
+            try:
+                next_id = int(str(raw_last).strip())
+            except (TypeError, ValueError) as exc:
+                raise K3Error(f"金蝶游标分页 {form_id} 缺少有效整数主键 {key_field}：{raw_last!r}") from exc
+            if last_id is not None and next_id <= last_id:
+                raise K3Error(f"金蝶游标分页 {form_id} 主键未递增：{last_id} -> {next_id}")
+            last_id = next_id
+
+    async def query_keyset(
+        self,
+        form_id: str,
+        fields: tuple[str, ...] | list[str],
+        key_field: str,
+        filter_string: str = "",
+        page_size: int = PAGE_MAX,
+    ) -> list[dict]:
+        """ExecuteBillQuery 游标分页拉全量，按 key_field 递增逐页收集。"""
+        rows: list[dict] = []
+        async for page in self.query_keyset_pages(form_id, fields, key_field, filter_string, page_size):
+            rows.extend(page)
+        return rows
+
     async def _query_page(self, data: str, form_id: str, start: int) -> object:
         """查一页；网络类失败按 K3_PAGE_RETRIES / K3_PAGE_RETRY_SECONDS 重试，业务错误（权限等）不重试。"""
         for attempt in range(self.page_retries + 1):
@@ -392,10 +458,21 @@ class K3CloudReader:
     async def __aexit__(self, *exc) -> None:
         await self.close()
 
+    async def iter_material_pages(self, since: datetime | None = None, *, page_size: int = PAGE_MAX):
+        """按 FMaterialId 游标分页逐页拉取物料档案（每页最多 2000 条），彻底消除 20 万+ 物料的 StartRow 深分页瓶颈。"""
+        flt = material_filter(self.use_org, since)
+        async for page in self.client.query_keyset_pages(
+            "BD_MATERIAL", MATERIAL_FIELDS, "FMaterialId", flt, page_size=page_size
+        ):
+            items = [m for m in (material_row(r) for r in page) if m["code"]]
+            if items:
+                yield items
+
     async def fetch_materials(self, since: datetime | None = None) -> list[dict]:
-        rows = await self.client.query("BD_MATERIAL", MATERIAL_FIELDS, material_filter(self.use_org, since),
-                                       "FNumber ASC")
-        return [m for m in (material_row(r) for r in rows) if m["code"]]
+        rows: list[dict] = []
+        async for page in self.iter_material_pages(since):
+            rows.extend(page)
+        return rows
 
     async def fetch_materials_by_codes(self, codes: list[str]) -> list[dict]:
         """按编码批量补查物料（优先当前使用组织；未命中的再不限组织补查一次，兼顾跨组织 / 已禁用历史物料）。"""
