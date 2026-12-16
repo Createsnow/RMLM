@@ -14,7 +14,7 @@ const shared = [
   { path: 'reqs', component: v('ReqList'), meta: { title: '领料申请' } },
   { path: 'req/:id', component: v('ReqDetail'), meta: { title: '申请详情' } },
   { path: 'approve', component: v('Approvals'), meta: { title: '待我审核' } },
-  { path: 'ledger', component: v('Ledger'), meta: { title: '领用台账' } },
+  { path: 'ledger', component: v('Ledger'), meta: { title: '领用台账', fixedLayout: true } },
   { path: 'line/:id', component: v('LineDetail'), meta: { title: '物料详情' } },
   { path: 'scan', component: v('Scan'), meta: { title: '扫码' } }
 ]
