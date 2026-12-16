@@ -6,14 +6,17 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import delete as sql_delete, func, select
+from sqlalchemy import delete as sql_delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ....core import clock
+from ....core.errors import BizError, forbid
 from ....db.models import DocAlloc, Event, LedgerLine, Material, MaterialCode, ReqItem, Requisition, User
 from ....platform import wms
-from ....platform.common import D, new_code, new_line_no
-from ....platform.policies import visible_user_ids
+from ....platform.common import D, close_todos, new_code, new_line_no, purge_todos
+from ....platform.hooks import cleanup_event_allocs, emit_recon_refresh, emit_req_line_deleted
+from ....platform.policies import is_admin, visible_user_ids
 
 STOCK_TYPES = {"CONSUME", "SPLIT_OUT", "RETURN", "SCRAP"}
 ACTION_TYPES = STOCK_TYPES | {"SIGN", "HOLD", "MOVE", "TRANSFER_OK", "QCONFIRM", "CONCLUSION"}
@@ -143,7 +146,7 @@ async def load_one(db: AsyncSession, line: LedgerLine, lock: bool = False) -> Ca
 
 
 async def scoped_lines(db: AsyncSession, user: User, include_void: bool = False) -> list[LedgerLine]:
-    q = select(LedgerLine)
+    q = select(LedgerLine).options(noload(LedgerLine.events))
     if not include_void:
         q = q.where(LedgerLine.voided.is_(False))
     ids = await visible_user_ids(db, user)
@@ -187,4 +190,141 @@ async def delete_unsigned_line(db: AsyncSession, line: LedgerLine) -> None:
     """撤绑未签收领用行时清理该行及其关联物料码。"""
     await db.execute(sql_delete(MaterialCode).where(MaterialCode.line_id == line.id))
     await db.delete(line)
+    await db.flush()
+
+
+async def _collect_line_tree(db: AsyncSession, seed_ids: list[int]) -> list[LedgerLine]:
+    """收集给定领用行及其全部拆分子行（按层级向上锁定待删集合，保证不留孤儿自引子行）。"""
+    clean_ids = list(dict.fromkeys(int(i) for i in seed_ids if i is not None))
+    if not clean_ids:
+        return []
+    found: dict[int, LedgerLine] = {}
+    frontier = clean_ids
+    while frontier:
+        rows = list(
+            (
+                await db.scalars(
+                    select(LedgerLine)
+                    .options(noload(LedgerLine.events))
+                    .where(
+                        or_(
+                            LedgerLine.id.in_(frontier),
+                            LedgerLine.parent_id.in_(frontier),
+                            LedgerLine.root_id.in_(frontier),
+                        )
+                    )
+                )
+            ).all()
+        )
+        next_frontier: list[int] = []
+        for ln in rows:
+            if ln.id not in found:
+                found[ln.id] = ln
+                next_frontier.append(ln.id)
+        frontier = next_frontier
+    return sorted(found.values(), key=lambda x: x.id)
+
+
+async def delete_lines_cascade(db: AsyncSession, line_ids: list[int]) -> dict:
+    """级联物理删除指定领用行及其全部拆分子行、物料码、流转事件、退库分摊及关联待办。
+    保留金蝶只读单据镜像（erp_doc / erp_line），自动释放原绑定与退库分摊。"""
+    lines = await _collect_line_tree(db, line_ids)
+    if not lines:
+        return {
+            "deleted_lines": 0,
+            "deleted_events": 0,
+            "deleted_allocs": 0,
+            "codes": [],
+            "req_codes": {},
+        }
+    all_ids = [ln.id for ln in lines]
+    codes = [ln.code for ln in lines]
+    req_codes: dict[int, list[str]] = {}
+    for ln in lines:
+        if ln.requisition_id:
+            req_codes.setdefault(int(ln.requisition_id), []).append(ln.code)
+
+    event_ids = list((await db.scalars(select(Event.id).where(Event.line_id.in_(all_ids)))).all())
+    alloc_count = await cleanup_event_allocs(db, event_ids)
+
+    for eid in event_ids:
+        await close_todos(db, "event", eid)
+        await purge_todos(db, "event", eid)
+    for lid in all_ids:
+        await close_todos(db, "line", lid)
+        await purge_todos(db, "line", lid)
+
+    await db.execute(sql_delete(MaterialCode).where(MaterialCode.line_id.in_(all_ids)))
+    if event_ids:
+        await db.execute(sql_delete(Event).where(Event.id.in_(event_ids)))
+    await db.execute(sql_delete(LedgerLine).where(LedgerLine.id.in_(all_ids)))
+    await db.flush()
+    return {
+        "deleted_lines": len(all_ids),
+        "deleted_events": len(event_ids),
+        "deleted_allocs": alloc_count,
+        "codes": codes,
+        "req_codes": req_codes,
+    }
+
+
+async def delete_lines_for_requisition(db: AsyncSession, req_id: int) -> dict:
+    """按领料申请 ID 级联删除该申请名下全部领用行（含子行）及下游事件、分摊与待办。"""
+    line_ids = list((await db.scalars(select(LedgerLine.id).where(LedgerLine.requisition_id == req_id))).all())
+    if not line_ids:
+        return {"deleted_lines": 0, "deleted_events": 0, "deleted_allocs": 0}
+    res = await delete_lines_cascade(db, line_ids)
+    return {
+        "deleted_lines": res["deleted_lines"],
+        "deleted_events": res["deleted_events"],
+        "deleted_allocs": res["deleted_allocs"],
+    }
+
+
+async def admin_delete_lines(db: AsyncSession, op: User, line_ids: list[int], reason: str = "") -> dict:
+    """系统管理员强制删除单条或多条任意状态领用台账行（级联清理子行、事件、分摊与待办，并刷新对账）。"""
+    if not is_admin(op):
+        raise forbid("仅系统管理员可删除领用台账行")
+    clean_ids = list(dict.fromkeys(int(i) for i in line_ids if i is not None))
+    if not clean_ids:
+        raise BizError("请先选择要删除的领用行")
+    res = await delete_lines_cascade(db, clean_ids)
+    if res["deleted_lines"] > 0:
+        for rid, rcodes in res["req_codes"].items():
+            await emit_req_line_deleted(db, rid, op, rcodes, reason)
+        await emit_recon_refresh(db)
+    return {
+        "ok": True,
+        "deleted_lines": res["deleted_lines"],
+        "deleted_events": res["deleted_events"],
+        "deleted_allocs": res["deleted_allocs"],
+        "codes": res["codes"],
+    }
+
+
+async def admin_delete_line_request(db: AsyncSession, op: User, ev: Event) -> None:
+    """系统管理员删除待审核的续期 / 改归还日申请任务。"""
+    if not is_admin(op):
+        raise forbid("仅系统管理员可删除延期/续期申请")
+    if ev.etype not in ("RENEW", "DUE_CHANGE"):
+        raise BizError("该事件不是续期或改归还日申请")
+    if ev.status != "PENDING":
+        raise BizError("仅待审核状态的续期/改归还日申请可删除")
+    await close_todos(db, "event", ev.id)
+    await purge_todos(db, "event", ev.id)
+    await db.delete(ev)
+    await db.flush()
+
+
+async def admin_delete_reversal(db: AsyncSession, op: User, ev: Event) -> None:
+    """系统管理员删除待复核或已驳回的冲销任务。"""
+    if not is_admin(op):
+        raise forbid("仅系统管理员可删除冲销任务")
+    if ev.etype != "REVERSAL":
+        raise BizError("该事件不是冲销记录")
+    if ev.status == "EFFECTIVE":
+        raise BizError("已生效的冲销记录不可单独删除；如需彻底清理请直接删除对应领用台账行")
+    await close_todos(db, "event", ev.id)
+    await purge_todos(db, "event", ev.id)
+    await db.delete(ev)
     await db.flush()

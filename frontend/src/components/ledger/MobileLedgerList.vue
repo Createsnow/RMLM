@@ -78,6 +78,13 @@
           </div>
           <div class="mn-act" @click.stop>
             <el-button
+              v-if="l.actions?.delete"
+              size="small"
+              link
+              type="danger"
+              @click="deleteLine(l)"
+            >删除</el-button>
+            <el-button
               v-if="l._flow.primaryAction && canQuickOp(l._flow.primaryAction.key)"
               size="small"
               :type="l._flow.primaryAction.type || 'primary'"
@@ -99,8 +106,10 @@
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { hasPerm, store } from '../../store'
 import { api } from '../../api'
+import { deleteLedgerLine, formatCascadeHint } from '../../apis/requisitions'
 import { STATUS_TYPE } from '../../utils'
 import { STAGE_GUIDE_MAP, compareLedgerRows, describeLineFlow, fmtDueCountdown, stageKeyOf } from '../../ledgerFlow'
 import BalanceBar from '../BalanceBar.vue'
@@ -181,6 +190,20 @@ async function onQuickAction(row, act) {
   opTarget.value = row
   await nextTick()
   inlineOps.value?.open(act.key)
+}
+
+async function deleteLine(row) {
+  const docHint = row.erp_doc_no ? `（关联金蝶单据：${row.erp_doc_no}）` : ''
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员强制删除领用行「${row.code}」${docHint}？将级联清理拆分子行、流转事件、退库分摊与待办，保留金蝶镜像并刷新对账（含已关账风险）。删除后无法恢复！`,
+      '强制删除领用行',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  const res = await deleteLedgerLine(row.id)
+  ElMessage.success(`已删除领用行 ${row.code}${formatCascadeHint(res)}`)
+  await load()
 }
 
 async function load() {
@@ -292,5 +315,5 @@ onMounted(load)
 .nl-action { color: #1e40af; }
 .nl-waiting { color: #92400e; }
 .nl-done { color: var(--ink3); }
-.mn-act { flex: none; }
+.mn-act { flex: none; display: inline-flex; align-items: center; gap: 6px; }
 </style>

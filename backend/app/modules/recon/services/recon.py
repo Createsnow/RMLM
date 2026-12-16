@@ -20,6 +20,7 @@ from decimal import Decimal
 
 from sqlalchemy import delete as sql_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ....api.serial import s
 from ....core import clock
@@ -34,6 +35,7 @@ from ....db.models import (
     Material,
     Project,
     Requisition,
+    Todo,
     User,
 )
 from ....platform.common import D, add_todo, close_todos, notify, period_of, qs, users_with_role
@@ -114,7 +116,9 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
 
     返回 {erp_doc.id: detail_dict}。
     """
-    docs = list((await db.scalars(select(ErpDoc).order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc()))).all())
+    docs = list(
+        (await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc()))).all()
+    )
     if not docs:
         return {}
     doc_by_id = {d.id: d for d in docs}
@@ -148,8 +152,17 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
     tl_docs = [d for d in docs if d.doc_type == "TL" and not scopes[d.id]["history_source_only"]]
     out_doc_ids = {d.id for d in out_docs}
 
-    # 预加载台账、申请、事件、物料、项目、用户
-    all_ledgers = list((await db.scalars(select(LedgerLine).where(LedgerLine.voided.is_(False)).order_by(LedgerLine.id))).all())
+    # 预加载台账、申请、事件、物料、项目、用户（仅按实际引用 ID 加载，避免全表扫 20 万+ 物料）
+    all_ledgers = list(
+        (
+            await db.scalars(
+                select(LedgerLine)
+                .options(noload(LedgerLine.events))
+                .where(LedgerLine.voided.is_(False))
+                .order_by(LedgerLine.id)
+            )
+        ).all()
+    )
     roots_by_erp_line: dict[int, list[LedgerLine]] = defaultdict(list)
     ledgers_by_root: dict[int, list[LedgerLine]] = defaultdict(list)
     for ll in all_ledgers:
@@ -172,9 +185,28 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
         if ev.id not in reversed_ids:
             events_by_line[ev.line_id].append(ev)
 
-    reqs_by_id = {r.id: r for r in (await db.scalars(select(Requisition))).all()}
-    mats_by_id = {m.id: m for m in (await db.scalars(select(Material))).all()}
-    projs_by_id = {p.id: p for p in (await db.scalars(select(Project))).all()}
+    needed_req_ids = {ll.requisition_id for ll in all_ledgers if ll.requisition_id}
+    reqs_by_id = (
+        {
+            r.id: r
+            for r in (
+                await db.scalars(
+                    select(Requisition).options(noload(Requisition.items)).where(Requisition.id.in_(needed_req_ids))
+                )
+            ).all()
+        }
+        if needed_req_ids else {}
+    )
+    needed_mat_ids = {ln.material_id for ln in all_erp_lines} | {ll.material_id for ll in all_ledgers}
+    mats_by_id = (
+        {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(needed_mat_ids)))).all()}
+        if needed_mat_ids else {}
+    )
+    needed_proj_ids = {ll.project_id for ll in all_ledgers}
+    projs_by_id = (
+        {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(needed_proj_ids)))).all()}
+        if needed_proj_ids else {}
+    )
     users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()}
 
     def uname(uid: int | None) -> str | None:
@@ -725,15 +757,30 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
     return computed
 
 
-async def run(db: AsyncSession) -> dict:
-    """刷新全部在管单据的对账快照与异常提醒待办。"""
+async def _sync_records(db: AsyncSession) -> tuple[dict, dict[int, dict]]:
+    """刷新全部在管单据的对账快照与异常提醒待办，同时返回本次计算的详情供调用方复用。"""
     computed = await _compute_all(db)
     existing = {r.erp_doc_id: r for r in (await db.scalars(select(DocRecon))).all()}
     keepers = await users_with_role(db, "KEEPER")
     active_keeper_ids = {u.id for u in keepers}
 
+    # 一次性预载现存 OPEN 的 RECON_CONFIRM 待办，避免循环内对数千条记录逐条查询 todo 表
+    existing_open_todos = (
+        await db.execute(
+            select(Todo.user_id, Todo.ref_id).where(
+                Todo.ref_type == "docrecon",
+                Todo.kind == "RECON_CONFIRM",
+                Todo.state == "OPEN",
+                Todo.ref_id.is_not(None),
+            )
+        )
+    ).all()
+    open_todo_pairs: set[tuple[int, int]] = {(int(uid), int(rid)) for uid, rid in existing_open_todos}
+    recs_with_open_confirm: set[int] = {int(rid) for _, rid in existing_open_todos}
+
     created = 0
     issues = 0
+    dirty = False
     for doc_id, info in computed.items():
         rec = existing.get(doc_id)
         # 若尚无人工认领，自动带入唯一或首位经手人作为默认归属；保持手工认领人不被覆盖
@@ -762,17 +809,35 @@ async def run(db: AsyncSession) -> dict:
             db.add(rec)
             await db.flush()
             created += 1
+            dirty = True
         else:
-            rec.erp_doc_no = info["erp_doc_no"]
-            rec.doc_type = info["doc_type"]
-            rec.period = info["period"]
+            if rec.erp_doc_no != info["erp_doc_no"]:
+                rec.erp_doc_no = info["erp_doc_no"]
+                dirty = True
+            if rec.doc_type != info["doc_type"]:
+                rec.doc_type = info["doc_type"]
+                dirty = True
+            if rec.period != info["period"]:
+                rec.period = info["period"]
+                dirty = True
             if rec.owner_id is None and auto_owner is not None:
                 rec.owner_id = auto_owner
-            rec.check_status = info["check_status"]
-            rec.src_ok = info["src_ok"]
-            rec.mat_ok = info["mat_ok"]
-            rec.qty_ok = info["qty_ok"]
-            rec.issue_count = info["issue_count"]
+                dirty = True
+            if rec.check_status != info["check_status"]:
+                rec.check_status = info["check_status"]
+                dirty = True
+            if bool(rec.src_ok) != bool(info["src_ok"]):
+                rec.src_ok = info["src_ok"]
+                dirty = True
+            if bool(rec.mat_ok) != bool(info["mat_ok"]):
+                rec.mat_ok = info["mat_ok"]
+                dirty = True
+            if bool(rec.qty_ok) != bool(info["qty_ok"]):
+                rec.qty_ok = info["qty_ok"]
+                dirty = True
+            if rec.issue_count != info["issue_count"]:
+                rec.issue_count = info["issue_count"]
+                dirty = True
 
         if info["issue_count"] > 0:
             issues += 1
@@ -783,6 +848,8 @@ async def run(db: AsyncSession) -> dict:
                 if not targets:
                     targets = set(active_keeper_ids)
                 for uid in sorted(targets):
+                    if (uid, rec.id) in open_todo_pairs:
+                        continue
                     await add_todo(
                         db,
                         uid,
@@ -793,8 +860,14 @@ async def run(db: AsyncSession) -> dict:
                         due_hours=48,
                         dedupe=True,
                     )
+                    open_todo_pairs.add((uid, rec.id))
+                    recs_with_open_confirm.add(rec.id)
+                    dirty = True
         else:
-            await close_todos(db, "docrecon", rec.id, ("RECON_CONFIRM",))
+            if rec.id in recs_with_open_confirm:
+                await close_todos(db, "docrecon", rec.id, ("RECON_CONFIRM",))
+                recs_with_open_confirm.discard(rec.id)
+                dirty = True
 
     # 清理不再独立存在的记录（例如孤立退库单完成核销并入出库单组，或转为历史基线）
     stale_ids = [rec.id for doc_id, rec in existing.items() if doc_id not in computed]
@@ -802,9 +875,17 @@ async def run(db: AsyncSession) -> dict:
         await close_todos(db, "docrecon", sid)
     if stale_ids:
         await db.execute(sql_delete(DocRecon).where(DocRecon.id.in_(stale_ids)))
+        dirty = True
 
-    await db.flush()
-    return {"checked": len(computed), "created": created, "issues": issues}
+    if dirty:
+        await db.flush()
+    return {"checked": len(computed), "created": created, "issues": issues}, computed
+
+
+async def run(db: AsyncSession) -> dict:
+    """刷新全部在管单据的对账快照与异常提醒待办。"""
+    stats, _ = await _sync_records(db)
+    return stats
 
 
 def _effective_handlers(rec: DocRecon, info: dict) -> set[int]:
@@ -827,6 +908,83 @@ def _can_access_doc(user: User, rec: DocRecon, handlers: set[int]) -> bool:
     return False
 
 
+async def _build_summary(
+    db: AsyncSession,
+    user: User,
+    recs: list[DocRecon],
+    computed: dict[int, dict],
+    period: str = "",
+    scope: str = "",
+) -> dict:
+    can_all = has_perm(user, "recon:view_all")
+    eff_scope = (scope or "").strip().lower()
+    if can_all:
+        eff_scope = eff_scope or "all"
+    else:
+        eff_scope = "unclaimed" if eff_scope == "unclaimed" else "mine"
+
+    unclaimed_docs = 0
+    in_scope: list[DocRecon] = []
+    for rec in recs:
+        info = computed.get(rec.erp_doc_id)
+        if not info:
+            continue
+        if period and rec.period != period:
+            continue
+        handlers = _effective_handlers(rec, info)
+        if not handlers:
+            unclaimed_docs += 1
+        if eff_scope == "all":
+            in_scope.append(rec)
+        elif eff_scope == "unclaimed":
+            if not handlers:
+                in_scope.append(rec)
+        elif user.id in handlers:
+            in_scope.append(rec)
+
+    total = len(in_scope)
+    matched = sum(1 for r in in_scope if r.check_status == "MATCHED")
+    in_use = sum(1 for r in in_scope if r.check_status == "IN_USE")
+    issue_docs = sum(1 for r in in_scope if r.issue_count > 0)
+    pending_confirm = sum(1 for r in in_scope if r.state == "PENDING")
+    pending_close = sum(1 for r in in_scope if r.state == "CONFIRMED")
+    closed_docs = sum(1 for r in in_scope if r.state == "CLOSED")
+
+    pending_revs = list(
+        (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
+    )
+    if period:
+        pending_reversals = 0
+        target_ids = sorted({r.reverses_id for r in pending_revs if r.reverses_id})
+        targets = (
+            {ev.id: ev for ev in (await db.scalars(select(Event).where(Event.id.in_(target_ids)))).all()}
+            if target_ids else {}
+        )
+        for r in pending_revs:
+            target_ev = targets.get(r.reverses_id)
+            if target_ev and period_of(target_ev.created_at) == period:
+                pending_reversals += 1
+    else:
+        pending_reversals = len(pending_revs)
+
+    return {
+        "period": period or None,
+        "scope": eff_scope,
+        "can_view_all": can_all,
+        "docs": total,
+        "matched_docs": matched,
+        "in_use_docs": in_use,
+        "issue_docs": issue_docs,
+        "pending_confirm": pending_confirm,
+        "pending_close": pending_close,
+        "closed_docs": closed_docs,
+        "unclaimed_docs": unclaimed_docs,
+        "pending_reversals": pending_reversals,
+        "diff_rate": round(issue_docs / total * 100, 1) if total else None,
+        "target": 2,
+    }
+
+
 async def list_doc_recons(
     db: AsyncSession,
     user: User,
@@ -838,11 +996,17 @@ async def list_doc_recons(
     owner_id: int | None = None,
     only_issues: bool = False,
     q: str = "",
-) -> list[dict]:
+    skip_sync: bool = False,
+    page: int | None = None,
+    page_size: int = 50,
+    include_summary: bool = False,
+) -> list[dict] | dict:
     """查询单据对账列表（含完整时间链、单对单关联、单下物料编码与数量对照）。"""
     require_perm(user, "recon:view")
-    await run(db)
-    computed = await _compute_all(db)
+    if skip_sync:
+        computed = await _compute_all(db)
+    else:
+        _, computed = await _sync_records(db)
     recs = list((await db.scalars(select(DocRecon).order_by(DocRecon.period.desc(), DocRecon.id.desc()))).all())
 
     can_all = has_perm(user, "recon:view_all")
@@ -860,7 +1024,7 @@ async def list_doc_recons(
             closed_periods_set.add(p)
 
     kw = (q or "").strip().lower()
-    out: list[dict] = []
+    matched_rows: list[tuple[DocRecon, dict, set[int], bool]] = []
     for rec in recs:
         info = computed.get(rec.erp_doc_id)
         if not info:
@@ -911,7 +1075,22 @@ async def list_doc_recons(
             ).lower()
             if kw not in hay:
                 continue
+        matched_rows.append((rec, info, handlers, is_unclaimed))
 
+    paginated = page is not None
+    total = len(matched_rows)
+    if paginated:
+        page_num = max(1, page or 1)
+        size = min(max(page_size, 1), 500)
+        start = (page_num - 1) * size
+        page_slice = matched_rows[start:start + size]
+    else:
+        page_num = 1
+        size = total
+        page_slice = matched_rows
+
+    out: list[dict] = []
+    for rec, info, handlers, is_unclaimed in page_slice:
         is_p_closed = rec.period in closed_periods_set
         handler_names = [users[uid] for uid in sorted(handlers) if uid in users]
         times = {
@@ -956,78 +1135,30 @@ async def list_doc_recons(
             "can_close": bool(rec.state != "CLOSED" and not is_p_closed and has_perm(user, "recon:close")),
             "can_reopen": bool(rec.state in ("CONFIRMED", "CLOSED") and not is_p_closed and has_perm(user, "recon:close")),
         })
+    if paginated:
+        res: dict = {"items": out, "total": total, "page": page_num, "page_size": size}
+        if include_summary:
+            res["summary"] = await _build_summary(db, user, recs, computed, period=period, scope=scope)
+        return res
     return out
 
 
-async def summary(db: AsyncSession, user: User, period: str = "", scope: str = "") -> dict:
+async def summary(
+    db: AsyncSession,
+    user: User,
+    period: str = "",
+    scope: str = "",
+    *,
+    skip_sync: bool = False,
+) -> dict:
     """对账与关账汇总态势（按岗位数据范围统计）。"""
     require_perm(user, "recon:view")
-    await run(db)
-    computed = await _compute_all(db)
+    if skip_sync:
+        computed = await _compute_all(db)
+    else:
+        _, computed = await _sync_records(db)
     recs = list((await db.scalars(select(DocRecon))).all())
-
-    can_all = has_perm(user, "recon:view_all")
-    eff_scope = (scope or "").strip().lower()
-    if can_all:
-        eff_scope = eff_scope or "all"
-    else:
-        eff_scope = "unclaimed" if eff_scope == "unclaimed" else "mine"
-
-    unclaimed_docs = 0
-    in_scope: list[DocRecon] = []
-    for rec in recs:
-        info = computed.get(rec.erp_doc_id)
-        if not info:
-            continue
-        if period and rec.period != period:
-            continue
-        handlers = _effective_handlers(rec, info)
-        if not handlers:
-            unclaimed_docs += 1
-        if eff_scope == "all":
-            in_scope.append(rec)
-        elif eff_scope == "unclaimed":
-            if not handlers:
-                in_scope.append(rec)
-        elif user.id in handlers:
-            in_scope.append(rec)
-
-    total = len(in_scope)
-    matched = sum(1 for r in in_scope if r.check_status == "MATCHED")
-    in_use = sum(1 for r in in_scope if r.check_status == "IN_USE")
-    issue_docs = sum(1 for r in in_scope if r.issue_count > 0)
-    pending_confirm = sum(1 for r in in_scope if r.state == "PENDING")
-    pending_close = sum(1 for r in in_scope if r.state == "CONFIRMED")
-    closed_docs = sum(1 for r in in_scope if r.state == "CLOSED")
-
-    pending_revs = list(
-        (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
-    )
-    if period:
-        pending_reversals = 0
-        for r in pending_revs:
-            target_ev = await db.get(Event, r.reverses_id)
-            if target_ev and period_of(target_ev.created_at) == period:
-                pending_reversals += 1
-    else:
-        pending_reversals = len(pending_revs)
-
-    return {
-        "period": period or None,
-        "scope": eff_scope,
-        "can_view_all": can_all,
-        "docs": total,
-        "matched_docs": matched,
-        "in_use_docs": in_use,
-        "issue_docs": issue_docs,
-        "pending_confirm": pending_confirm,
-        "pending_close": pending_close,
-        "closed_docs": closed_docs,
-        "unclaimed_docs": unclaimed_docs,
-        "pending_reversals": pending_reversals,
-        "diff_rate": round(issue_docs / total * 100, 1) if total else None,
-        "target": 2,
-    }
+    return await _build_summary(db, user, recs, computed, period=period, scope=scope)
 
 
 async def claim_doc(db: AsyncSession, op: User, rec: DocRecon) -> DocRecon:

@@ -30,6 +30,9 @@
           </div>
         </div>
         <div class="ld-head-ops">
+          <el-button v-if="detail.actions?.delete" size="small" type="danger" plain @click="deleteLine">
+            删除
+          </el-button>
           <el-button size="small" type="primary" plain @click="openFull">
             完整详情<el-icon style="margin-left: 3px"><TopRight /></el-icon>
           </el-button>
@@ -231,7 +234,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../../api'
-import { unbindErpLine } from '../../apis/requisitions'
+import { deleteLedgerLine, formatCascadeHint, unbindErpLine } from '../../apis/requisitions'
 import { hasPerm, store } from '../../store'
 import { STATUS_TYPE, copyText, dictName, fmtMoney } from '../../utils'
 import { describeLineFlow, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
@@ -423,6 +426,24 @@ async function unlockLine() {
   detail.value = await api.post(`/api/lines/${detail.value.id}/unlock`, { reason })
   ElMessage.success(`已解锁 ${detail.value.code}`)
   emit('updated', detail.value)
+}
+
+async function deleteLine() {
+  const cur = detail.value
+  if (!cur) return
+  const docHint = cur.erp_doc_no ? `（关联金蝶单据：${cur.erp_doc_no} #${cur.erp_line_no || ''}）` : ''
+  const childHint = cur.children?.length ? `及其 ${cur.children.length} 条拆分子行、` : '（含拆分子行）、'
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员强制删除领用行「${cur.code}」（${cur.material}，状态：${cur.status_name}）${docHint}？删除后将级联清理该行${childHint}全部流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`,
+      '强制删除领用台账行',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  const res = await deleteLedgerLine(cur.id)
+  ElMessage.success(`已删除领用行 ${cur.code}${formatCascadeHint(res)}`)
+  open.value = false
+  emit('updated', null)
 }
 </script>
 

@@ -2,7 +2,7 @@
 from collections import defaultdict
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import delete as sql_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core.errors import BizError
@@ -10,6 +10,16 @@ from ....db.models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, User
 from ....platform.common import D, close_todos
 from ....platform.policies import require_perm
 from ...recon import api as recon_api
+
+
+async def delete_allocs_by_events(db: AsyncSession, event_ids: list[int]) -> int:
+    """删除指定退库/报废事件关联的全部退库分摊记录（供管理员级联删行/删申请时释放退库单余量）。"""
+    ids = list(dict.fromkeys(int(i) for i in event_ids if i is not None))
+    if not ids:
+        return 0
+    res = await db.execute(sql_delete(DocAlloc).where(DocAlloc.event_id.in_(ids)))
+    await db.flush()
+    return int(res.rowcount or 0)
 
 
 async def _reversed_ids(db: AsyncSession) -> set[int]:

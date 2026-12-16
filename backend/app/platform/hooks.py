@@ -12,9 +12,14 @@ if TYPE_CHECKING:
 
 _todo_hooks: list[Callable[[AsyncSession, Todo], Awaitable[None] | None]] = []
 _todo_closed_hooks: list[Callable[[AsyncSession, list[int]], Awaitable[None] | None]] = []
+_todo_deleted_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
 _manager_changed_hooks: list[Callable[[AsyncSession, User], Awaitable[None] | None]] = []
 _line_changed_hooks: list[Callable[[AsyncSession, object], Awaitable[None] | None]] = []
 _reversal_decided_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
+_recon_refresh_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
+_event_alloc_cleaner: Callable[[AsyncSession, list[int]], Awaitable[int] | int] | None = None
+_req_lines_cleaner: Callable[[AsyncSession, int], Awaitable[dict] | dict] | None = None
+_req_line_deleted_hooks: list[Callable[[AsyncSession, int | None, User, list[str], str], Awaitable[None] | None]] = []
 _offboard_checker: Callable[[AsyncSession, int], Awaitable[dict[str, list]] | dict[str, list]] | None = None
 _offboard_formatter: Callable[[dict], str] | None = None
 _clearance_reporter: Callable[[AsyncSession, int], Awaitable[dict] | dict] | None = None
@@ -112,3 +117,72 @@ def register_reversal_decided_hook(fn: Callable[[AsyncSession], Awaitable[None] 
 async def emit_reversal_decided(db: AsyncSession) -> None:
     for fn in _reversal_decided_hooks:
         await _maybe_await(fn(db))
+
+
+def register_todo_deleted_hook(fn: Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]) -> None:
+    """注册待办物理删除前的扩展钩子（例如异步销项已绑定的企微原生待办）。"""
+    if fn not in _todo_deleted_hooks:
+        _todo_deleted_hooks.append(fn)
+
+
+async def emit_todos_deleted(db: AsyncSession, todos: list[Todo]) -> None:
+    if not todos:
+        return
+    for fn in _todo_deleted_hooks:
+        await _maybe_await(fn(db, todos))
+
+
+def register_recon_refresh_hook(fn: Callable[[AsyncSession], Awaitable[None] | None]) -> None:
+    """注册单据对账刷新钩子（管理员删单/删行释放绑定与分摊后重算对账）。"""
+    if fn not in _recon_refresh_hooks:
+        _recon_refresh_hooks.append(fn)
+
+
+async def emit_recon_refresh(db: AsyncSession) -> None:
+    for fn in _recon_refresh_hooks:
+        await _maybe_await(fn(db))
+
+
+def register_event_alloc_cleaner(fn: Callable[[AsyncSession, list[int]], Awaitable[int] | int]) -> None:
+    """由 disposal 模块注册退库分摊清理器，供 ledger 删除领用行/事件时在不违反表归属的前提下级联清理 doc_alloc。"""
+    global _event_alloc_cleaner
+    _event_alloc_cleaner = fn
+
+
+async def cleanup_event_allocs(db: AsyncSession, event_ids: list[int]) -> int:
+    if not event_ids or _event_alloc_cleaner is None:
+        return 0
+    return int(await _maybe_await(_event_alloc_cleaner(db, event_ids)) or 0)
+
+
+def register_req_lines_cleaner(fn: Callable[[AsyncSession, int], Awaitable[dict] | dict]) -> None:
+    """由 ledger 模块注册领料申请级联删行器，供 requisition 删除已开单申请时级联清理领用行、物料码、事件与分摊。"""
+    global _req_lines_cleaner
+    _req_lines_cleaner = fn
+
+
+async def cleanup_req_lines(db: AsyncSession, req_id: int) -> dict:
+    if _req_lines_cleaner is None:
+        return {"deleted_lines": 0, "deleted_events": 0, "deleted_allocs": 0}
+    return await _maybe_await(_req_lines_cleaner(db, req_id))
+
+
+def register_req_line_deleted_hook(
+    fn: Callable[[AsyncSession, int | None, User, list[str], str], Awaitable[None] | None],
+) -> None:
+    """由 requisition 模块注册领用行删除留痕钩子（管理员直接删行时向所属申请追加流转记录）。"""
+    if fn not in _req_line_deleted_hooks:
+        _req_line_deleted_hooks.append(fn)
+
+
+async def emit_req_line_deleted(
+    db: AsyncSession,
+    req_id: int | None,
+    op: User,
+    line_codes: list[str],
+    reason: str = "",
+) -> None:
+    if not req_id or not line_codes:
+        return
+    for fn in _req_line_deleted_hooks:
+        await _maybe_await(fn(db, req_id, op, line_codes, reason))

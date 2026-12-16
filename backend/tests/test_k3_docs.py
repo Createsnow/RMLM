@@ -1120,6 +1120,9 @@ def test_flexible_sync_by_date_range_and_bill_nos_and_existing_ll_refetch(org, r
     sm = org.ok(org.get("keeper", "/api/erp/docs/summary"))
     assert sm["total"] == 3
     assert set(sm["bill_types"]) == {"标准其他出库单", "研发测试其他出库单", "标准其他入库单"}
+    assert set(sm["bill_types_by_type"]["LL"]) == {"标准其他出库单", "研发测试其他出库单"}
+    assert set(sm["bill_types_by_type"]["TL"]) == {"标准其他入库单"}
+    assert sm["bill_types_by_type"]["AB"] == []
     std_out = org.ok(org.get("keeper", "/api/erp/docs?erp_bill_type=标准其他出库单"))
     assert [d["no"] for d in std_out] == ["QTCK-ADT-26110540"]
     cancelled = org.ok(org.get("keeper", "/api/erp/docs?erp_doc_status=CANCELLED"))

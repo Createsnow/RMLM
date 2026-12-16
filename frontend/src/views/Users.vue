@@ -538,9 +538,12 @@ async function syncContacts(opts = {}) {
 }
 
 useRefresh(load, async () => {
-  roles.value = await listRoles()
-  await refreshWxStatus()
-  await load()
+  const [roleList] = await Promise.all([
+    listRoles(),
+    refreshWxStatus(),
+    load()
+  ])
+  roles.value = roleList
 })
 </script>
 

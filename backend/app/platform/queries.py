@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ..db.models import DocAlloc, ErpDoc, ErpLine, Event, HistoryLine, LedgerLine, Material, ReqItem, Requisition, User
 from .common import D, kv_get, kv_list, kv_set, period_of, qs
@@ -119,7 +120,7 @@ async def resolve_erp_line_sources(db: AsyncSession, lines: list[ErpLine]) -> di
     src_docs_by_no: dict[str, ErpDoc] = {}
     src_docs_by_id: dict[int, ErpDoc] = {}
     if src_nos:
-        for d in (await db.scalars(select(ErpDoc).where(ErpDoc.no.in_(src_nos)))).all():
+        for d in (await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.no.in_(src_nos)))).all():
             src_docs_by_no[d.no] = d
             src_docs_by_id[d.id] = d
 
@@ -139,7 +140,7 @@ async def resolve_erp_line_sources(db: AsyncSession, lines: list[ErpLine]) -> di
             if sl.doc_id not in src_docs_by_id:
                 extra_doc_ids.add(sl.doc_id)
         if extra_doc_ids:
-            for d in (await db.scalars(select(ErpDoc).where(ErpDoc.id.in_(list(extra_doc_ids))))).all():
+            for d in (await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.id.in_(list(extra_doc_ids))))).all():
                 src_docs_by_id[d.id] = d
                 src_docs_by_no.setdefault(d.no, d)
         for sl in fetched_src_lines:
@@ -168,6 +169,7 @@ async def resolve_erp_line_sources(db: AsyncSession, lines: list[ErpLine]) -> di
             (
                 await db.scalars(
                     select(LedgerLine)
+                    .options(noload(LedgerLine.events))
                     .where(
                         LedgerLine.erp_line_id.in_(list(candidate_src_line_ids)),
                         LedgerLine.level == 1,
@@ -377,6 +379,7 @@ async def downstream_docs_by_ll_lines(
     rows = (
         await db.execute(
             select(ErpLine, ErpDoc)
+            .options(noload(ErpDoc.lines))
             .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
             .where(ErpDoc.doc_type == "TL", ErpLine.qty > 0, or_(*conds))
             .order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc(), ErpLine.line_no)
@@ -449,6 +452,7 @@ async def downstream_docs_by_history_nos(
     rows = (
         await db.execute(
             select(ErpLine, ErpDoc, Material.code)
+            .options(noload(ErpDoc.lines))
             .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
             .join(Material, Material.id == ErpLine.material_id)
             .where(ErpDoc.doc_type == "TL", ErpLine.qty > 0, ErpLine.src_bill_no.in_(uniq))

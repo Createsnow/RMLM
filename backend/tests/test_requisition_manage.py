@@ -132,7 +132,8 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
     for who in ("a1", "admin"):
         d_app = org.ok(org.get(who, f"/api/requisitions/{r_app['id']}"))
         assert d_app["passed_first_node"] is True
-        assert d_app["can_edit"] is False and d_app["can_delete"] is False and d_app["can_cancel"] is False
+        assert d_app["can_edit"] is False and d_app["can_cancel"] is False
+        assert d_app["can_delete"] is (who == "admin")
         r_put = org.put(who, f"/api/requisitions/{r_app['id']}", _edit_body(
             ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 20}]
         ))
@@ -235,9 +236,11 @@ def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypat
     assert org.c.delete(f"/api/requisitions/{r_unbind_ret['id']}", headers=org._h("a1")).status_code == 400
     org.ok(org.post("keeper", f"/api/requisitions/{r_unbind_ret['id']}/return", {"reason": "撤绑后退单"}))
 
-    for who in ("a1", "admin"):
-        r_del_app = org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h(who))
-        assert r_del_app.status_code == 400 and "退单打回" in r_del_app.json()["detail"]
+    # 普通申请人不可直接删除已审核通过（未退单）的申请；系统管理员可直接删除
+    r_del_app_a1 = org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h("a1"))
+    assert r_del_app_a1.status_code == 400 and "退单打回" in r_del_app_a1.json()["detail"]
+    assert org.ok(org.c.delete(f"/api/requisitions/{r_app['id']}", headers=org._h("admin"))) == {"ok": True}
+    assert org.get("a1", f"/api/requisitions/{r_app['id']}").status_code == 404
 
     for req in (r_pen, r_rej, r_can, r_ret, r_ret_can, r_ret_rej, r_ret_pen, r_unbind_ret):
         assert org.ok(org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1"))) == {"ok": True}
@@ -300,18 +303,25 @@ def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
     for who in ("a1", "admin"):
         detail = org.ok(org.get(who, f"/api/requisitions/{req['id']}"))
         assert detail["has_lines"] is True and detail["passed_first_node"] is True
-        assert detail["can_edit"] is False and detail["can_delete"] is False and detail["can_cancel"] is False
+        assert detail["can_edit"] is False and detail["can_cancel"] is False
+        assert detail["can_delete"] is (who == "admin")
         r_put = org.put(who, f"/api/requisitions/{req['id']}", _edit_body(ref))
         assert r_put.status_code == 400 and "已开单" in r_put.json()["detail"]
-        r_del = org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h(who))
-        assert r_del.status_code == 400 and "已开单" in r_del.json()["detail"]
         r_can = org.post(who, f"/api/requisitions/{req['id']}/cancel")
         assert r_can.status_code == 400 and "已通过审核" in r_can.json()["detail"]
+    # 普通申请人仍不可删除已开单申请
+    r_del_a1 = org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a1"))
+    assert r_del_a1.status_code == 400 and "已开单" in r_del_a1.json()["detail"]
 
     # 无权人员仍返回 403
     assert org.put("a2", f"/api/requisitions/{req['id']}", _edit_body(ref)).status_code == 403
     assert org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("a2")).status_code == 403
     assert org.post("a2", f"/api/requisitions/{req['id']}/cancel").status_code == 403
+
+    # 系统管理员可直接强制删除已开单申请并级联清理领用行
+    r_del_adm = org.ok(org.c.delete(f"/api/requisitions/{req['id']}", headers=org._h("admin")))
+    assert r_del_adm["ok"] is True and r_del_adm["deleted_lines"] == 1
+    assert org.get("admin", f"/api/requisitions/{req['id']}").status_code == 404
 
 
 def test_batch_delete_and_list_search(org, ref):
@@ -342,8 +352,8 @@ def test_batch_delete_and_list_search(org, ref):
     assert "无权" in skip_map[r3["id"]]
     assert org.get("a1", f"/api/requisitions/{r1['id']}").status_code == 404
 
-    # 管理员批量删除：可删他人的待审核与已退单申请，跳过已开单与已审核通过（未退单）的申请
-    r4_app = make_req(org, ref, who="a1", remark="已过审未开单不可批删")
+    # 管理员批量删除：可删除流程中任意状态的申请（含他人的待审核、已退单、已通过与已开单申请）
+    r4_app = make_req(org, ref, who="a1", remark="已过审未开单管理员可批删")
     org.ok(org.post("lead_a", f"/api/requisitions/{r4_app['id']}/decide", {"approve": True}))
     r5_ret = make_req(org, ref, who="a1", remark="退单后可批量删除")
     org.ok(org.post("lead_a", f"/api/requisitions/{r5_ret['id']}/decide", {"approve": True}))
@@ -351,14 +361,11 @@ def test_batch_delete_and_list_search(org, ref):
     res_admin = org.ok(org.post("admin", "/api/requisitions/batch-delete", {
         "ids": [r2["id"], r3["id"], r4_app["id"], r5_ret["id"]],
     }))
-    assert res_admin["deleted"] == 2
-    adm_skips = {s["id"]: s["reason"] for s in res_admin["skipped"]}
-    assert set(adm_skips) == {r2["id"], r4_app["id"]}
-    assert "退单打回" in adm_skips[r4_app["id"]]
-    assert org.get("admin", f"/api/requisitions/{r3['id']}").status_code == 404
-    assert org.get("admin", f"/api/requisitions/{r5_ret['id']}").status_code == 404
-    assert org.get("admin", f"/api/requisitions/{r2['id']}").status_code == 200
-    assert org.get("admin", f"/api/requisitions/{r4_app['id']}").status_code == 200
+    assert res_admin["deleted"] == 4
+    assert res_admin["skipped"] == []
+    assert res_admin["deleted_lines"] == 1
+    for rid in (r2["id"], r3["id"], r4_app["id"], r5_ret["id"]):
+        assert org.get("admin", f"/api/requisitions/{rid}").status_code == 404
 
 
 def test_customer_code_filled_by_applicant_not_project(org, ref):

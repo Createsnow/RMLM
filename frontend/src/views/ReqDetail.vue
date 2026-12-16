@@ -107,9 +107,9 @@
       style="margin-bottom: 12px"
       :title="r.issue_claimed_by
         ? (r.issue_claimed_by_id === store.user?.id
-          ? `该申请已通过审核，当前由您（${r.issue_claimed_by}）接单处理中；审核通过后不可直接修改、撤回或删除，请点击「前往出库配单」绑定金蝶出库单，或点「退单打回」。`
-          : `该申请已通过审核，当前由领料对账员 ${r.issue_claimed_by} 接单处理中；审核通过后不可直接修改、撤回或删除，如需调整或删除请联系经办人释放接单并「退单打回」。`)
-        : '该申请已通过审核，不可直接修改、撤回或删除；如需修改或删除请联系领料对账员「退单打回」回到提交申请节点后再处理。'"
+          ? `该申请已通过审核，当前由您（${r.issue_claimed_by}）接单处理中；审核通过后不可直接修改或撤回，请点击「前往出库配单」绑定金蝶出库单，或点「退单打回」${isAdmin() ? '（系统管理员也可直接「删除申请」）' : ''}。`
+          : `该申请已通过审核，当前由领料对账员 ${r.issue_claimed_by} 接单处理中；普通用户不可直接修改、撤回或删除，如需调整请联系经办人释放接单并「退单打回」${isAdmin() ? '（系统管理员可直接「删除申请」）' : ''}。`)
+        : `该申请已通过审核，普通用户不可直接修改、撤回或删除；如需修改或删除请联系领料对账员「退单打回」回到提交申请节点后再处理${isAdmin() ? '（系统管理员可直接「删除申请」）' : ''}。`"
     />
     <el-alert
       v-else-if="r.has_lines"
@@ -117,7 +117,9 @@
       show-icon
       :closable="false"
       style="margin-bottom: 12px"
-      title="该申请已生成领用行（已开单），不可修改、撤回或删除；未签收的错绑行可由领料对账员撤销绑定。"
+      :title="isAdmin()
+        ? '该申请已生成领用行（已开单），不可修改或撤回；未签收的错绑行可撤销绑定，系统管理员也可点击右上角「删除申请」级联清理全部领用行、事件与分摊。'
+        : '该申请已生成领用行（已开单），不可修改、撤回或删除；未签收的错绑行可由领料对账员撤销绑定。'"
     />
 
     <!-- 审核操作卡片（待审核且有审核权限时置顶） -->
@@ -344,13 +346,14 @@ import {
   claimIssueRequisition,
   decideRequisition,
   deleteRequisition,
+  formatCascadeHint,
   getRequisition,
   releaseIssueRequisition,
   returnRequisition,
   unbindErpLine
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
-import { hasPerm, store } from '../store'
+import { hasPerm, isAdmin, store } from '../store'
 import { closeTab } from '../tabs'
 import { REQ_STATUS, copyText, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
@@ -510,11 +513,23 @@ async function cancel() {
 }
 
 async function remove() {
+  const row = r.value
+  let msg = `确认删除申请「${row.no}」？删除后无法恢复。`
+  let title = '删除申请'
+  if (row.has_lines) {
+    const docNos = (row.bound_docs || []).map(d => d.no).filter(Boolean)
+    const docHint = docNos.length ? `（关联金蝶单据：${docNos.join('、')}）` : ''
+    title = '强制删除已开单申请'
+    msg = `申请「${row.no}」已开单生成领用行${docHint}。作为系统管理员强制删除将级联清理其全部领用台账行（含拆分子行）、流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`
+  } else if (row.status === 'APPROVED') {
+    title = '删除已审核申请'
+    msg = `申请「${row.no}」已通过审核${row.issue_claimed_by ? `（当前由 ${row.issue_claimed_by} 开单处理中）` : ''}。确认作为系统管理员直接删除并清理关联待开单待办？删除后无法恢复。`
+  }
   try {
-    await ElMessageBox.confirm(`确认删除申请「${r.value.no}」？删除后无法恢复。`, '删除申请', { type: 'warning', confirmButtonText: '确认删除' })
+    await ElMessageBox.confirm(msg, title, { type: 'warning', confirmButtonText: '确认删除' })
   } catch { return }
-  await deleteRequisition(r.value.id)
-  ElMessage.success('已删除')
+  const res = await deleteRequisition(row.id)
+  ElMessage.success(`已删除${formatCascadeHint(res)}`)
   if (!mobile.value) {
     closeTab('/req/:id', '')
     router.replace('/reqs')

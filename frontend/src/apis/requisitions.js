@@ -18,6 +18,29 @@ export const deleteRequisition = id => api.del(`/api/requisitions/${id}`)
 
 export const batchDeleteRequisitions = ids => api.post('/api/requisitions/batch-delete', { ids })
 
+export const deleteLedgerLine = (id, reason = '') =>
+  api.del(`/api/lines/${id}${reason ? `?reason=${encodeURIComponent(reason)}` : ''}`)
+
+export const batchDeleteLedgerLines = (ids, reason = '') =>
+  api.post('/api/lines/batch-delete', { ids, reason })
+
+export const deleteLineRequest = id => api.del(`/api/line-requests/${id}`)
+
+export const deleteReversal = id => api.del(`/api/reversals/${id}`)
+
+export const deleteTodo = id => api.del(`/api/todos/${id}`)
+
+export const batchDeleteTodos = ids => api.post('/api/todos/batch-delete', { ids })
+
+export function formatCascadeHint(res) {
+  if (!res) return ''
+  const parts = []
+  if (res.deleted_lines) parts.push(`${res.deleted_lines} 条领用行`)
+  if (res.deleted_events) parts.push(`${res.deleted_events} 条事件`)
+  if (res.deleted_allocs) parts.push(`${res.deleted_allocs} 条退库分摊`)
+  return parts.length ? `（级联清理 ${parts.join('、')}，已刷新对账）` : ''
+}
+
 export const decideRequisition = (id, body) => api.post(`/api/requisitions/${id}/decide`, body)
 
 export const cancelRequisition = id => api.post(`/api/requisitions/${id}/cancel`)

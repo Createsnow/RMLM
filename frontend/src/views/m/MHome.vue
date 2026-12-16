@@ -99,10 +99,12 @@ function go(t) {
   if (link) router.push(link)
 }
 function toPc() { sessionStorage.removeItem('rmlm_mobile'); sessionStorage.setItem('rmlm_pc', '1'); router.push('/') }
-onMounted(async () => {
-  todos.value = (await api.get('/api/todos')).sort((a, b) => Number(a.is_notice) - Number(b.is_notice))
-  loaded.value = true
-  d.value = await api.get('/api/reports/dashboard', { silent: true }).catch(() => null)
+onMounted(() => {
+  api.get('/api/todos').then(list => {
+    todos.value = list.sort((a, b) => Number(a.is_notice) - Number(b.is_notice))
+    loaded.value = true
+  }).catch(() => { loaded.value = true })
+  api.get('/api/reports/dashboard', { silent: true }).then(res => { d.value = res }).catch(() => { d.value = null })
 })
 </script>
 

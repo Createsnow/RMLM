@@ -56,10 +56,17 @@
         <el-table-column label="发起时间" width="150">
           <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
         </el-table-column>
-        <el-table-column v-if="status === 'PENDING' && hasPerm('reversal:review')" label="复核操作" width="145" fixed="right" align="center">
+        <el-table-column
+          v-if="(status === 'PENDING' && hasPerm('reversal:review')) || (status !== 'EFFECTIVE' && isAdmin())"
+          label="操作"
+          :width="status === 'PENDING' && isAdmin() ? 190 : 145"
+          fixed="right"
+          align="center"
+        >
           <template #default="{ row }">
-            <el-button size="small" type="primary" :loading="busyId === row.id" @click="decide(row, true)">通过</el-button>
-            <el-button size="small" plain :loading="busyId === row.id" @click="decide(row, false)">驳回</el-button>
+            <el-button v-if="status === 'PENDING' && hasPerm('reversal:review')" size="small" type="primary" :loading="busyId === row.id" @click="decide(row, true)">通过</el-button>
+            <el-button v-if="status === 'PENDING' && hasPerm('reversal:review')" size="small" plain :loading="busyId === row.id" @click="decide(row, false)">驳回</el-button>
+            <el-button v-if="status !== 'EFFECTIVE' && isAdmin()" size="small" link type="danger" :loading="busyId === row.id" @click="removeReversal(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -70,9 +77,10 @@
 <script setup>
 import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { hasPerm } from '../store'
+import { deleteReversal } from '../apis/requisitions'
+import { hasPerm, isAdmin } from '../store'
 import { useRefresh } from '../useRefresh'
 
 const props = defineProps({
@@ -108,6 +116,23 @@ async function decide(row, approve) {
   try {
     await api.post(`/api/reversals/${row.id}/decide`, { approve })
     ElMessage.success(approve ? '冲销已复核生效并重新对账' : '已驳回冲销')
+    await load()
+    emit('changed')
+  } finally { busyId.value = null }
+}
+
+async function removeReversal(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员删除冲销记录 #${row.id}（物料 ${row.code}）并清理关联待办？删除后无法恢复。`,
+      '删除冲销任务',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  busyId.value = row.id
+  try {
+    await deleteReversal(row.id)
+    ElMessage.success('已删除冲销任务')
     await load()
     emit('changed')
   } finally { busyId.value = null }

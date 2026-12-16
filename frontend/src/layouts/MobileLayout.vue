@@ -36,8 +36,12 @@ const isOn = p => p === '/m' ? route.path === '/m' : route.path.startsWith(p)
 onMounted(async () => {
   loadDicts()
   try {
-    setUser(await api.get('/api/auth/me', { silent: true }))
-    store.counts = await api.get('/api/todos/count', { silent: true })
+    const [me, counts] = await Promise.all([
+      api.get('/api/auth/me', { silent: true }),
+      api.get('/api/todos/count', { silent: true })
+    ])
+    setUser(me)
+    store.counts = counts
   } catch { /* ignore */ }
 })
 </script>

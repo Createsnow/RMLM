@@ -26,10 +26,11 @@ async def run_recon(user: User = Depends(current_user), db: AsyncSession = Depen
 async def recon_summary(
     period: str = "",
     scope: str = "",
+    skip_sync: bool = False,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    return await recon.summary(db, user, period=period, scope=scope)
+    return await recon.summary(db, user, period=period, scope=scope, skip_sync=skip_sync)
 
 
 @router.get("/recon/docs")
@@ -41,6 +42,10 @@ async def list_recon_docs(
     owner_id: int | None = None,
     only_issues: bool = False,
     q: str = "",
+    skip_sync: bool = False,
+    page: int | None = None,
+    page_size: int = 50,
+    include_summary: bool = False,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -54,6 +59,10 @@ async def list_recon_docs(
         owner_id=owner_id,
         only_issues=only_issues,
         q=q,
+        skip_sync=skip_sync,
+        page=page,
+        page_size=page_size,
+        include_summary=include_summary,
     )
 
 
@@ -122,9 +131,10 @@ async def reopen_recon_doc(
 
 
 @router.get("/recon/periods")
-async def periods(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+async def periods(skip_sync: bool = False, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "recon:view")
-    await recon.run(db)
+    if not skip_sync:
+        await recon.run(db)
     rows = await list_period_closes(db)
     all_recs = list((await db.scalars(select(DocRecon))).all())
     by_period: dict[str, list[DocRecon]] = {}

@@ -33,7 +33,7 @@
   "menu.audit.name": "审计日志",
   "menu.dicts.desc": "原因、去向等可选项",
   "menu.dicts.name": "业务字典",
-  "menu.erp.desc": "全量金蝶同步只读单据底账（单页签总表）",
+  "menu.erp.desc": "金蝶其他出库与入库单据只读底账及同步维护",
   "menu.erp.name": "金蝶单据",
   "menu.history.desc": "旧台账导入与总量核对",
   "menu.history.name": "历史台账",

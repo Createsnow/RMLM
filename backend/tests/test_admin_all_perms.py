@@ -321,17 +321,20 @@ def test_admin_modify_disable_delete_other_accounts(org, ref):
 
 
 def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, ref):
-    """审核通过状态下，全员（含系统管理员）禁止直接修改、撤回或删除；管理员可代释放接单并退单打回后再修改重提、撤回或删除。"""
+    """审核通过状态下：普通用户禁止直接修改、撤回或删除；系统管理员不可直接修改或撤回（需先释放接单并退单打回），
+    但可直接删除与批量删除流程中任意状态的申请（含已审核通过、已接单与已开单）。"""
     req = make_req(org, ref, who="a1")
     rid = req["id"]
     org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
 
-    # 已审核通过状态：普通申请人与系统管理员均不可直接编辑/删除/撤回
-    for who in ("a1", "admin"):
-        v = org.ok(org.get(who, f"/api/requisitions/{rid}"))
-        assert v["passed_first_node"] is True
-        assert v["can_edit"] is False and v["can_delete"] is False and v["can_cancel"] is False
+    # 已审核通过状态：普通申请人不可编辑/删除/撤回；系统管理员不可直接编辑/撤回，但可直接删除
+    v_a1 = org.ok(org.get("a1", f"/api/requisitions/{rid}"))
+    assert v_a1["passed_first_node"] is True
+    assert v_a1["can_edit"] is False and v_a1["can_delete"] is False and v_a1["can_cancel"] is False
+    v_adm = org.ok(org.get("admin", f"/api/requisitions/{rid}"))
+    assert v_adm["passed_first_node"] is True
+    assert v_adm["can_edit"] is False and v_adm["can_cancel"] is False and v_adm["can_delete"] is True
 
     edit_body = {
         "project_id": ref.project("PDJ001"),
@@ -342,7 +345,7 @@ def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, re
     }
     assert org.put("a1", f"/api/requisitions/{rid}", edit_body).status_code == 400
     assert org.put("admin", f"/api/requisitions/{rid}", edit_body).status_code == 400
-    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin")).status_code == 400
+    assert org.c.delete(f"/api/requisitions/{rid}", headers=org._h("a1")).status_code == 400
     assert org.post("admin", f"/api/requisitions/{rid}/cancel").status_code == 400
 
     # 系统管理员可释放他人接单锁并执行退单打回，打回后回到提交申请节点，可修改重提、撤回或删除
@@ -356,7 +359,7 @@ def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, re
     assert org.ok(org.post("admin", f"/api/requisitions/{rid}/cancel")) == {"ok": True}
     assert org.ok(org.c.delete(f"/api/requisitions/{rid}", headers=org._h("admin"))) == {"ok": True}
 
-    # 批量删除：已审核通过（未退单）的申请对普通用户与管理员均自动跳过；待审核与已退单申请可批量删除
+    # 批量删除：普通用户自动跳过已审核通过（未退单）的申请；系统管理员可直接删除全部勾选申请（含已审核通过）
     req2 = make_req(org, ref, who="a1")
     org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": True}))
     req_pen = make_req(org, ref, who="a1")
@@ -369,7 +372,8 @@ def test_admin_override_claimed_requisition_edit_delete_and_batch_delete(org, re
     r_adm_batch = org.ok(org.post("admin", "/api/requisitions/batch-delete", {
         "ids": [req2["id"], req_pen["id"], req_ret["id"]],
     }))
-    assert r_adm_batch["deleted"] == 2 and [s["id"] for s in r_adm_batch["skipped"]] == [req2["id"]]
+    assert r_adm_batch["deleted"] == 3 and r_adm_batch["skipped"] == []
+    assert org.get("admin", f"/api/requisitions/{req2['id']}").status_code == 404
 
 
 def test_admin_proxy_requisition_and_delegate_for_others(org, ref):

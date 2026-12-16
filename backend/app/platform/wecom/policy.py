@@ -18,8 +18,9 @@ import json
 import logging
 from collections.abc import Callable
 from datetime import datetime
+from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
@@ -1374,7 +1375,32 @@ async def full_status(db: AsyncSession) -> dict:
     wait_by_sub: dict[tuple[str, str], int] = {}
     suppressed = 0
 
-    for t in (await db.scalars(select(Todo).where((Todo.state == "OPEN") | Todo.push_state.in_(("PENDING", "WAIT"))))).all():
+    # 非通知且非待发队列的 OPEN 待办仅依赖 (kind, ref_type, level)，直接在 SQL 分组聚合，避免实例化数万条 ORM 对象
+    grouped_rows = (
+        await db.execute(
+            select(Todo.kind, Todo.ref_type, Todo.level, func.count())
+            .where(
+                Todo.state == "OPEN",
+                Todo.is_notice.is_(False),
+                or_(Todo.push_state.is_(None), Todo.push_state.notin_(("PENDING", "WAIT"))),
+            )
+            .group_by(Todo.kind, Todo.ref_type, Todo.level)
+        )
+    ).all()
+    for kind, ref_type, level, cnt in grouped_rows:
+        stub = SimpleNamespace(kind=kind, ref_type=ref_type, level=level, is_notice=False, title="")
+        ch, subkey, _ = classify_todo(stub)
+        open_counts[(ch, subkey)] = open_counts.get((ch, subkey), 0) + int(cnt or 0)
+
+    detail_todos = (
+        await db.scalars(
+            select(Todo).where(
+                ((Todo.state == "OPEN") & Todo.is_notice.is_(True))
+                | Todo.push_state.in_(("PENDING", "WAIT"))
+            )
+        )
+    ).all()
+    for t in detail_todos:
         ch, subkey, _ = classify_todo(t)
         if t.state == "OPEN":
             open_counts[(ch, subkey)] = open_counts.get((ch, subkey), 0) + 1

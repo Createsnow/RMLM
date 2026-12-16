@@ -106,12 +106,32 @@ async def materials(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(Material).order_by(Material.code)
-    if q:
-        stmt = stmt.where(or_(Material.code.like(f"%{q}%"), Material.name.like(f"%{q}%"), Material.spec.like(f"%{q}%")))
-    if not include_inactive:
-        stmt = stmt.where(Material.active.is_(True))
-    rows = (await db.scalars(stmt.limit(200))).all()
+    kw = (q or "").strip()
+    if not kw:
+        stmt = select(Material).order_by(Material.code)
+        if not include_inactive:
+            stmt = stmt.where(Material.active.is_(True))
+        rows = list((await db.scalars(stmt.limit(200))).all())
+    else:
+        # 优先走编码前缀索引（ux_material_code，约 2ms），未满 200 条再补模糊匹配（跳过 ORDER BY 避免 20 万次随机回表）
+        prefix_stmt = select(Material).where(Material.code.like(f"{kw}%")).order_by(Material.code).limit(200)
+        if not include_inactive:
+            prefix_stmt = prefix_stmt.where(Material.active.is_(True))
+        prefix_rows = list((await db.scalars(prefix_stmt)).all())
+        if len(prefix_rows) >= 200:
+            rows = prefix_rows
+        else:
+            seen = {m.id for m in prefix_rows}
+            like = f"%{kw}%"
+            sub_stmt = select(Material).where(
+                or_(Material.code.like(like), Material.name.like(like), Material.spec.like(like))
+            )
+            if not include_inactive:
+                sub_stmt = sub_stmt.where(Material.active.is_(True))
+            if seen:
+                sub_stmt = sub_stmt.where(Material.id.not_in(seen))
+            extra = list((await db.scalars(sub_stmt.limit(200 - len(prefix_rows)))).all())
+            rows = sorted([*prefix_rows, *extra], key=lambda m: m.code)
     return [
         {
             "id": m.id, "code": m.code, "name": m.name, "spec": m.spec, "unit": m.unit,

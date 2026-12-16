@@ -118,8 +118,23 @@ async def directory(
     dept_by_id = {d.id: d for d in depts}
     sub_depts = _dept_descendants(depts)
 
-    all_cached = list((await db.scalars(select(WeComMember).order_by(WeComMember.name.asc(), WeComMember.userid.asc()))).all())
-    member_by_uid = {m.userid: m for m in all_cached}
+    all_cached = (
+        await db.execute(
+            select(
+                WeComMember.userid,
+                WeComMember.name,
+                WeComMember.emp_no,
+                WeComMember.position,
+                WeComMember.email,
+                WeComMember.main_dept_id,
+                WeComMember.dept_ids,
+                WeComMember.direct_leader,
+                WeComMember.status,
+                WeComMember.in_scope,
+            ).order_by(WeComMember.name.asc(), WeComMember.userid.asc())
+        )
+    ).all()
+    member_name_by_uid = {m.userid: m.name for m in all_cached}
     in_scope_members = [m for m in all_cached if m.in_scope]
 
     users = list((await db.scalars(select(User))).all())
@@ -128,11 +143,13 @@ async def directory(
 
     active_scope = [m for m in in_scope_members if m.status in ACTIVE_STATUSES]
 
-    def _m_depts(m: WeComMember) -> list[int]:
-        ds = [int(x) for x in (m.dept_ids or []) if str(x).isdigit()]
-        if not ds and m.main_dept_id:
-            ds = [m.main_dept_id]
-        return ds
+    def _m_depts(m) -> list[int]:
+        raw = m.dept_ids
+        if raw:
+            ds = [int(x) for x in raw if isinstance(x, int) or str(x).isdigit()]
+            if ds:
+                return ds
+        return [m.main_dept_id] if m.main_dept_id else []
 
     scope_cfg = await sync_scope(db)
     configured_dept_ids: set[int] = set()
@@ -200,10 +217,9 @@ async def directory(
 
         leader_uid = m.direct_leader
         leader_user = user_by_wx.get(leader_uid) if leader_uid else None
-        leader_cached = member_by_uid.get(leader_uid) if leader_uid else None
         leader_name = (
             (leader_user.name if leader_user else None)
-            or (leader_cached.name if leader_cached else None)
+            or (member_name_by_uid.get(leader_uid) if leader_uid else None)
             or leader_uid
         )
 

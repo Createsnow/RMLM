@@ -33,7 +33,7 @@
   "menu.audit.name": "Audit Log",
   "menu.dicts.desc": "Reason and destination code tables",
   "menu.dicts.name": "Dictionaries",
-  "menu.erp.desc": "Unified single-tab read-only Kingdee synced document mirror",
+  "menu.erp.desc": "Read-only Kingdee outbound/inbound document mirror and sync",
   "menu.erp.name": "Kingdee Docs",
   "menu.history.desc": "Legacy ledger import and totals check",
   "menu.history.name": "History Baseline",

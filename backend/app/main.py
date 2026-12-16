@@ -7,6 +7,7 @@ import time
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -72,6 +73,7 @@ async def lifespan(_app):
 app = FastAPI(title="研发物料管家 RMLM", version="1.0.0", lifespan=lifespan)
 app.middleware("http")(audit_middleware)
 app.middleware("http")(request_id_middleware)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.include_router(health_router)
 LOADED_MODULES = register_modules(app, ALL_MODULES)
 run_module_startup_hooks(ALL_MODULES)
@@ -127,12 +129,20 @@ async def unhandled(request: Request, exc: Exception):
 
 
 # 前端（构建产物）
+class _ImmutableStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            resp.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        return resp
+
+
 if settings.static_dir.exists():
-    app.mount("/assets", StaticFiles(directory=settings.static_dir / "assets"), name="assets")
+    app.mount("/assets", _ImmutableStaticFiles(directory=settings.static_dir / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str):
         f = settings.static_dir / path
         if path and f.is_file() and settings.static_dir in f.resolve().parents:
             return FileResponse(f)
-        return FileResponse(settings.static_dir / "index.html")
+        return FileResponse(settings.static_dir / "index.html", headers={"Cache-Control": "no-cache"})

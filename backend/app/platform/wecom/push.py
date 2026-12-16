@@ -26,7 +26,7 @@ from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import Todo, User
-from ..hooks import register_todo_closed_hook, register_todo_hook
+from ..hooks import register_todo_closed_hook, register_todo_deleted_hook, register_todo_hook
 from .client import WeComClient, make_client
 from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
 from . import policy, recon_card
@@ -503,10 +503,83 @@ def _drop_request_todos(session: AsyncSession) -> None:
 _bg_tasks: set[asyncio.Task] = set()
 
 
+async def mark_todos_deleted(db: AsyncSession, todos: list[Todo]) -> None:
+    """待办物理删除钩子：清理内存队列中已删待办，并将仍处于 OPEN/CLOSING 的企微原生待办排入脱钩销项队列。"""
+    if not todos:
+        return
+    del_ids = {t.id for t in todos}
+    for key in ("wecom_push", "wecom_todo_close", "wecom_todo_created"):
+        cur = db.info.get(key)
+        if cur:
+            db.info[key] = [i for i in cur if i not in del_ids]
+    if not settings.wecom_enabled:
+        return
+    by_wid: dict[str, list[Todo]] = {}
+    for t in todos:
+        if t.wecom_todo_id and t.wecom_todo_state in ("OPEN", "CLOSING"):
+            by_wid.setdefault(t.wecom_todo_id, []).append(t)
+    if not by_wid:
+        return
+    detached = db.info.setdefault("wecom_todo_close_detached", [])
+    for wid, group in by_wid.items():
+        still_open = await db.scalar(
+            select(Todo.id)
+            .where(Todo.wecom_todo_id == wid, Todo.state == "OPEN", Todo.id.not_in(del_ids))
+            .limit(1)
+        )
+        if still_open is None:
+            detached.append({"wecom_todo_id": wid, "close_all": True, "attendees": []})
+        else:
+            attendees = []
+            seen_uids: set[str] = set()
+            for t in group:
+                u = await db.get(User, t.user_id)
+                if u and u.wecom_userid and u.wecom_userid not in seen_uids:
+                    seen_uids.add(u.wecom_userid)
+                    attendees.append({"userid": u.wecom_userid, "status": 0})
+            if attendees:
+                detached.append({"wecom_todo_id": wid, "close_all": False, "attendees": attendees})
+
+
+async def close_detached_todos(
+    items: list[dict],
+    client: WeComClient | None = None,
+    *,
+    client_factory: Callable[[], WeComClient] = make_client,
+) -> dict:
+    """对已物理删除但原绑定过企微原生待办的条目执行一次性异步销项。"""
+    stats = {"closed": 0, "failed": 0}
+    if not items:
+        return stats
+    own = client is None
+    client = client or client_factory()
+    try:
+        for item in items:
+            wid = item.get("wecom_todo_id")
+            if not wid:
+                continue
+            try:
+                if item.get("close_all"):
+                    await client.update_todo(wid, status=0)
+                elif item.get("attendees"):
+                    await client.update_todo(wid, attendees=item["attendees"])
+                else:
+                    continue
+                stats["closed"] += 1
+            except WeComError as e:
+                stats["failed"] += 1
+                log.warning("close detached wecom todo %s failed: %s", wid, e)
+    finally:
+        if own:
+            await client.close()
+    return stats
+
+
 def _push_after_commit(session: AsyncSession) -> None:
     push_ids = session.info.pop("wecom_push", None)
     close_ids = session.info.pop("wecom_todo_close", None)
-    if (not push_ids and not close_ids) or not settings.wecom_enabled:
+    detached_closes = session.info.pop("wecom_todo_close_detached", None)
+    if (not push_ids and not close_ids and not detached_closes) or not settings.wecom_enabled:
         return
 
     async def run() -> None:
@@ -518,6 +591,8 @@ def _push_after_commit(session: AsyncSession) -> None:
                     await push_pending(db, push_ids)
                 if close_ids:
                     await close_pending_todos(db, close_ids)
+                if detached_closes:
+                    await close_detached_todos(detached_closes)
                 await db.commit()
             except Exception:  # noqa: BLE001  推送/销项失败留给定时任务补发
                 await db.rollback()
@@ -535,6 +610,7 @@ def _push_after_commit(session: AsyncSession) -> None:
 def _drop_on_rollback(session: AsyncSession) -> None:
     session.info.pop("wecom_push", None)
     session.info.pop("wecom_todo_close", None)
+    session.info.pop("wecom_todo_close_detached", None)
     session.info.pop("wecom_todo_created", None)
 
 
@@ -547,6 +623,7 @@ def install_request_todo_hook() -> None:
     global _req_hook_installed
     register_todo_hook(mark_pending)
     register_todo_closed_hook(mark_todo_closing)
+    register_todo_deleted_hook(mark_todos_deleted)
     if _req_hook_installed:
         return
     from ...db import register_session_hooks
@@ -600,3 +677,4 @@ async def retry_pending(
 # 模块加载时向基础待办钩子单向注册；未开启 wecom_enabled 时钩子直接短路返回
 register_todo_hook(mark_pending)
 register_todo_closed_hook(mark_todo_closing)
+register_todo_deleted_hook(mark_todos_deleted)

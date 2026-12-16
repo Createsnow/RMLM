@@ -10,7 +10,7 @@ from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
-from ...api.serial import s, user_out
+from ...api.serial import s, user_out, users_out
 from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError, forbid
@@ -159,8 +159,8 @@ async def list_users(
         stmt = stmt.where(User.active.is_(True))
     if q:
         stmt = stmt.where(or_(User.name.like(f"%{q}%"), User.username.like(f"%{q}%"), User.emp_no.like(f"%{q}%")))
-    rows = (await db.scalars(stmt)).all()
-    return [await user_out(u, db) for u in rows]
+    rows = list((await db.scalars(stmt)).all())
+    return await users_out(rows, db)
 
 
 class UserIn(BaseModel):

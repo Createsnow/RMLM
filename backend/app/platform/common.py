@@ -9,17 +9,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import clock
 from ..db.models import DictItem, Sequence, SysSetting, Todo, User
-from .hooks import emit_todo_created, emit_todos_closed
+from .hooks import emit_todo_created, emit_todos_closed, emit_todos_deleted
+
+
+_Q3 = Decimal("0.001")
+_ZERO = Decimal("0.000")
 
 
 def D(v) -> Decimal:
     """统一数量精度（3 位小数）。"""
-    return Decimal(str(v or 0)).quantize(Decimal("0.001"))
+    if not v:
+        return _ZERO
+    if type(v) is Decimal:
+        return v.quantize(_Q3)
+    return Decimal(str(v)).quantize(_Q3)
 
 
 def qs(v) -> str:
     """数量转文本：去掉多余的 0（20.000 → 20，13.500 → 13.5）。"""
-    t = format(D(v).normalize(), "f")
+    d = D(v)
+    if not d:
+        return "0"
+    t = format(d.normalize(), "f")
     return "0" if t in ("-0", "") else t
 
 
@@ -255,6 +266,23 @@ async def purge_todos(db: AsyncSession, ref_type: str, ref_id: int) -> None:
             t.ref_id = None
         else:
             await db.delete(t)
+
+
+async def delete_todos(db: AsyncSession, todos: list[Todo]) -> int:
+    """系统管理员物理删除待办记录；删除前触发钩子处理企微原生待办销项并解除子待办 parent_id 引用。"""
+    rows = [t for t in todos if t is not None]
+    if not rows:
+        return 0
+    await emit_todos_deleted(db, rows)
+    ids = [t.id for t in rows]
+    await db.execute(update(Todo).where(Todo.parent_id.in_(ids)).values(parent_id=None))
+    await db.execute(delete(Todo).where(Todo.id.in_(ids)))
+    await db.flush()
+    return len(ids)
+
+
+async def delete_todo(db: AsyncSession, t: Todo) -> None:
+    await delete_todos(db, [t])
 
 
 async def delete_user_todos(db: AsyncSession, uid: int) -> None:

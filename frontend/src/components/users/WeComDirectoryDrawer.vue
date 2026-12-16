@@ -108,15 +108,15 @@
             </el-empty>
             <div class="muted" style="margin-top: 6px">增量同步该部门节点，不会清空已同步的其他部门成员。</div>
           </div>
-          <el-table
-            v-else
-            ref="dirTableRef"
-            :data="filteredDirMembers"
-            row-key="userid"
-            height="100%"
-            size="small"
-            @selection-change="onDirSelection"
-          >
+          <div v-else class="wx-table-wrap">
+            <el-table
+              ref="dirTableRef"
+              :data="pagedDirMembers"
+              row-key="userid"
+              height="100%"
+              size="small"
+              @selection-change="onDirSelection"
+            >
             <el-table-column type="selection" width="40" :selectable="canSelectMember" />
             <el-table-column label="姓名" min-width="135">
               <template #default="{ row }">
@@ -166,7 +166,18 @@
               </div>
               <span v-else>暂无数据</span>
             </template>
-          </el-table>
+            </el-table>
+          </div>
+          <div v-if="filteredDirMembers.length > dirPageSize" class="wx-pager">
+            <el-pagination
+              v-model:current-page="dirPage"
+              v-model:page-size="dirPageSize"
+              :total="filteredDirMembers.length"
+              :page-sizes="[30, 50, 100, 200]"
+              layout="total, sizes, prev, pager, next"
+              size="small"
+            />
+          </div>
         </div>
       </div>
 
@@ -225,6 +236,8 @@ const dirQ = ref('')
 const dirStatus = ref('unbound')
 const dirInactive = ref(false)
 const dirSelected = ref([])
+const dirPage = ref(1)
+const dirPageSize = ref(50)
 const dirTableRef = ref(null)
 const treeRef = ref(null)
 const batchDlg = ref(false)
@@ -270,6 +283,15 @@ const filteredDirMembers = computed(() => {
     }
     return true
   })
+})
+
+const pagedDirMembers = computed(() => {
+  const start = (dirPage.value - 1) * dirPageSize.value
+  return filteredDirMembers.value.slice(start, start + dirPageSize.value)
+})
+
+watch([dirQ, dirStatus, dirDeptId, dirInactive, dirPageSize], () => {
+  dirPage.value = 1
 })
 
 function canSelectMember(row) {
@@ -438,6 +460,21 @@ function onBatchDone() {
   flex: 1;
   min-width: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.wx-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.wx-pager {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: #fafbfd;
 }
 .wx-batch-bar {
   display: flex;

@@ -14,6 +14,7 @@ from decimal import Decimal
 from openpyxl import load_workbook
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ....core import clock
 from ....core.errors import BizError
@@ -95,7 +96,7 @@ def _date(v) -> date | None:
 async def _backfill_project(db: AsyncSession, doc_no: str | None, material_code: str | None) -> str | None:
     if not doc_no:
         return None
-    doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == doc_no))
+    doc = await db.scalar(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.no == doc_no))
     if doc is None:
         return None
     mat = await db.scalar(select(Material.id).where(Material.code == material_code)) if material_code else None
@@ -211,15 +212,34 @@ async def check(db: AsyncSession, batch: str = "") -> dict:
     base: dict[tuple[str, str | None], Decimal] = defaultdict(Decimal)
     for h in (await db.scalars(stmt)).all():
         base[(h.doc_no, h.material_code)] += D(h.qty)
-    mats = {m.id: m.code for m in (await db.scalars(select(Material))).all()}
+    if not base:
+        return {"rows": [], "summary": {"OK": 0, "DIFF": 0, "NO_DOC": 0}}
+    doc_nos = sorted({dn for dn, _ in base if dn})
+    docs_by_no = {
+        d.no: d
+        for d in (
+            await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.no.in_(doc_nos)))
+        ).all()
+    }
+    doc_ids = [d.id for d in docs_by_no.values()]
+    lines_by_doc: dict[int, list[ErpLine]] = defaultdict(list)
+    mat_ids: set[int] = set()
+    if doc_ids:
+        for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(doc_ids)))).all():
+            lines_by_doc[ln.doc_id].append(ln)
+            mat_ids.add(ln.material_id)
+    mats = (
+        dict((await db.execute(select(Material.id, Material.code).where(Material.id.in_(mat_ids)))).all())
+        if mat_ids else {}
+    )
     rows = []
     for (doc_no, mcode), qty in sorted(base.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
-        doc = await db.scalar(select(ErpDoc).where(ErpDoc.no == doc_no))
+        doc = docs_by_no.get(doc_no)
         if doc is None:
             rows.append({"doc_no": doc_no, "material_code": mcode, "history_qty": qs(qty), "erp_qty": None,
                          "diff": None, "state": "NO_DOC"})
             continue
-        doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id))).all())
+        doc_lines = lines_by_doc.get(doc.id, [])
         erp_qty = sum((D(ln.qty) for ln in doc_lines if mcode is None or mats.get(ln.material_id) == mcode), D(0))
         diff = qty - erp_qty
         rows.append({"doc_no": doc_no, "material_code": mcode, "history_qty": qs(qty), "erp_qty": qs(erp_qty),

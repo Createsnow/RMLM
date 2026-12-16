@@ -496,6 +496,9 @@
                     <el-dropdown-item v-if="selectedReq.can_return_req" command="return" divided class="danger-item">
                       退单打回
                     </el-dropdown-item>
+                    <el-dropdown-item v-if="selectedReq.can_delete" command="delete" :divided="!selectedReq.can_return_req" class="danger-item">
+                      删除申请
+                    </el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -895,6 +898,8 @@ import {
   bindErpBatch,
   bindErpLine,
   claimIssueRequisition,
+  deleteRequisition,
+  formatCascadeHint,
   getErpDocSyncStatus,
   listErpDocs,
   listErpSuggestions,
@@ -1299,6 +1304,7 @@ function onMoreAction(cmd) {
   else if (cmd === 'claim') doClaim(selectedReq.value)
   else if (cmd === 'release') doRelease(selectedReq.value)
   else if (cmd === 'return') doReturn(selectedReq.value)
+  else if (cmd === 'delete') doDeleteReq(selectedReq.value)
 }
 
 function emitStats() {
@@ -1463,6 +1469,25 @@ async function doReturn(req) {
   }
   await returnRequisition(req.id, reason)
   ElMessage.success(`已退单 ${req.no}`)
+  await afterWrite()
+}
+
+async function doDeleteReq(req) {
+  const docNos = (req.bound_docs || []).map(d => d.no).filter(Boolean)
+  const docHint = docNos.length ? `（关联金蝶单据：${docNos.join('、')}）` : ''
+  const msg = req.has_lines
+    ? `申请「${req.no}」已开单生成领用行${docHint}。作为系统管理员强制删除将级联清理其全部领用台账行（含拆分子行）、流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`
+    : `申请「${req.no}」已通过审核${req.issue_claimed_by ? `（当前由 ${req.issue_claimed_by} 处理中）` : ''}。确认作为系统管理员直接删除并清理关联待开单待办？删除后无法恢复。`
+  try {
+    await ElMessageBox.confirm(msg, req.has_lines ? '强制删除已开单申请' : '删除已审核申请', {
+      type: 'warning',
+      confirmButtonText: '确认删除'
+    })
+  } catch {
+    return
+  }
+  const res = await deleteRequisition(req.id)
+  ElMessage.success(`已删除申请 ${req.no}${formatCascadeHint(res)}`)
   await afterWrite()
 }
 

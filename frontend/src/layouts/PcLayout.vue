@@ -168,7 +168,7 @@
       <main class="main" :class="{ 'main-fixed': route.meta.fixedLayout }">
         <!-- 页签缓存：切换页签不重新加载，页面内容保留；关闭或刷新页签时释放（见 pageOf） -->
         <router-view v-slot="{ Component, route: r }">
-          <transition name="page" mode="out-in">
+          <transition name="page">
             <keep-alive :include="cached">
               <component :is="pageOf(Component, tabKeyOf(r))" :key="pageName(tabKeyOf(r))" />
             </keep-alive>
@@ -290,8 +290,10 @@ watch(() => route.fullPath, () => {
   // 离开电脑版框架（打印标签、手机版、登录页）时不记页签
   if (route.matched[0]?.path === '/') visitTab({ key: tabKeyOf(route), fullPath: route.fullPath })
 }, { immediate: true })
-// 切换页面时顺带更新待办数（侧栏、铃铛上的数字）
-watch(() => route.path, () => refreshCounts())
+// 切换页面时顺带更新待办数（侧栏、铃铛上的数字；首页与待办页自身会刷新，跳过重复请求）
+watch(() => route.path, p => {
+  if (p !== '/' && p !== '/todos') refreshCounts()
+})
 
 /** 菜单：已打开的功能切回上次的地址（保留页面内的参数和内容），未打开的新开页签 */
 function onMenu(path) {
@@ -336,14 +338,22 @@ function onCommand(cmd) {
 }
 
 let timer
+let countsPending = null
 async function refreshCounts() {
-  try { store.counts = await api.get('/api/todos/count', { silent: true }) } catch { /* 401 已跳登录 */ }
+  if (countsPending) return countsPending
+  countsPending = api.get('/api/todos/count', { silent: true })
+    .then(c => { store.counts = c })
+    .catch(() => { /* 401 已跳登录 */ })
+    .finally(() => { countsPending = null })
+  return countsPending
 }
 async function refresh() {
   try {
-    const me = await api.get('/api/auth/me', { silent: true })
+    const [me] = await Promise.all([
+      api.get('/api/auth/me', { silent: true }),
+      refreshCounts()
+    ])
     setUser(me)
-    store.counts = await api.get('/api/todos/count', { silent: true })
   } catch { /* 401 已跳登录 */ }
 }
 // 窗口变窄时自动收起侧栏（不改本机偏好）
@@ -477,10 +487,10 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
 </style>
 
 <style>
-/* 页面切换过渡 */
-.page-enter-active, .page-leave-active { transition: opacity .15s ease, transform .15s ease; }
-.page-enter-from { opacity: 0; transform: translateY(6px); }
-.page-leave-to { opacity: 0; transform: translateY(-4px); }
+/* 页面切换过渡（无退场阻塞，点击菜单即刻挂载并拉数） */
+.page-enter-active { transition: opacity .1s ease; }
+.page-enter-from { opacity: 0; }
+.page-leave-active { display: none; }
 
 /* 收起态侧栏弹出菜单 */
 .side-flyout.el-popover.el-popper { padding: 6px !important; border-radius: 10px; background: #0f2138;

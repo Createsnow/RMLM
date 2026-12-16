@@ -14,7 +14,7 @@ from ...platform import wms
 from ...platform.hooks import emit_line_changed, emit_reversal_decided
 from ...platform.policies import active_delegates, admin_bypasses_sod, can_view_line, has_perm, is_admin, require_perm
 from ...schemas import DecideIn
-from .serializers import line_out
+from .serializers import line_out, lines_out
 from .services import ledger, lineops, scan as scansvc
 
 router = APIRouter(prefix="/api")
@@ -83,7 +83,7 @@ async def list_lines(
     if project_id:
         lines = [l for l in lines if l.project_id == project_id]
     calcs = await ledger.load(db, lines)
-    out = [await line_out(db, l, user, calcs[l.id]) for l in lines]
+    out = await lines_out(db, lines, user, calcs)
     if q:
         kw = q.strip().lower()
         if kw:
@@ -126,6 +126,33 @@ async def line_by_code(code: str, user: User = Depends(current_user), db: AsyncS
 @router.get("/lines/{lid}")
 async def get_line(lid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     return await line_out(db, await _line(db, user, lid), user, full=True)
+
+
+class BatchDeleteLinesIn(BaseModel):
+    ids: list[int]
+    reason: str = ""
+
+
+@router.post("/lines/batch-delete")
+async def batch_delete_lines(
+    body: BatchDeleteLinesIn,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ledger.admin_delete_lines(db, user, body.ids, body.reason)
+
+
+@router.delete("/lines/{lid}")
+async def delete_line(
+    lid: int,
+    reason: str = "",
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not is_admin(user):
+        raise forbid("仅系统管理员可删除领用台账行")
+    line = await get_or_404(db, LedgerLine, lid, "领用行")
+    return await ledger.admin_delete_lines(db, user, [line.id], reason)
 
 
 class PhotoIn(BaseModel):
@@ -307,6 +334,8 @@ async def external_transfers(user: User = Depends(current_user), db: AsyncSessio
         )
     ).all():
         line = await db.get(LedgerLine, e.line_id)
+        if not line:
+            continue
         d = await line_out(db, line, user)
         out.append({"event_id": e.id, "external": (e.extra or {}).get("external"), "reason": e.reason,
                     "created_at": s(e.created_at), "line": d})
@@ -423,6 +452,8 @@ async def line_requests(user: User = Depends(current_user), db: AsyncSession = D
     out = []
     for e in (await db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING"))).all():
         line = await db.get(LedgerLine, e.line_id)
+        if not line:
+            continue
         if not admin_bypasses_sod(user):
             if user.id in (e.operator_id, line.holder_id):
                 continue
@@ -447,6 +478,14 @@ async def line_request_decide(eid: int, body: DecideIn, user: User = Depends(cur
     return {"ok": True, "status": ev.status}
 
 
+@router.delete("/line-requests/{eid}")
+async def delete_line_request(eid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    if not is_admin(user):
+        raise forbid("仅系统管理员可删除延期/续期申请")
+    await ledger.admin_delete_line_request(db, user, await get_or_404(db, Event, eid, "延期/续期申请"))
+    return {"ok": True}
+
+
 @router.post("/reversals")
 async def reversal_request(body: ReversalIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     ev = await lineops.reversal_request(db, await get_or_404(db, Event, body.event_id, "事件"), user, body.reason)
@@ -461,11 +500,13 @@ async def reversals(status: str = "PENDING", user: User = Depends(current_user),
     for e in rows:
         t = await db.get(Event, e.reverses_id)
         ln = await db.get(LedgerLine, e.line_id)
+        if not t or not ln:
+            continue
         op_user = await db.get(User, e.operator_id)
         out.append({
             "id": e.id, "line_id": e.line_id, "code": ln.code, "reason": e.reason,
             "target": {"id": t.id, "etype": lineops.etype_name(t.etype), "qty": s(t.qty), "at": s(t.created_at)},
-            "operator": op_user.name, "status": e.status, "created_at": s(e.created_at),
+            "operator": op_user.name if op_user else "—", "status": e.status, "created_at": s(e.created_at),
         })
     return out
 
@@ -477,3 +518,11 @@ async def reversal_decide(eid: int, body: DecideIn, user: User = Depends(current
     await db.flush()
     await emit_line_changed(db, await db.get(LedgerLine, ev.line_id))
     return {"ok": True, "status": ev.status}
+
+
+@router.delete("/reversals/{eid}")
+async def delete_reversal(eid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    if not is_admin(user):
+        raise forbid("仅系统管理员可删除冲销任务")
+    await ledger.admin_delete_reversal(db, user, await get_or_404(db, Event, eid, "冲销记录"))
+    return {"ok": True}

@@ -3,7 +3,11 @@
     <div v-if="!mobile" class="page-head">
       <div class="head-title">
         <h2>待我审核</h2>
-        <span class="sub">4 小时未审自动提醒，24 小时未审自动升级给您的直属上级；审核通过后申请即锁定不可直接删改</span>
+        <span class="sub">
+          {{ isAdmin()
+            ? '4 小时未审自动提醒，24 小时未审自动升级；系统管理员可直接删除流程中任意申请或延期任务'
+            : '4 小时未审自动提醒，24 小时未审自动升级给您的直属上级；审核通过后申请即锁定不可直接删改' }}
+        </span>
       </div>
       <div class="head-actions">
         <el-button size="small" :loading="loading" @click="load">
@@ -83,12 +87,13 @@
             <el-table-column label="提交时间" width="148">
               <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
             </el-table-column>
-            <el-table-column label="审核操作" width="205" fixed="right" align="center">
+            <el-table-column label="审核操作" :width="isAdmin() ? 245 : 205" fixed="right" align="center">
               <template #default="{ row }">
                 <div class="tag-group" @click.stop>
                   <el-button type="primary" size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="decide(row, true)">同意</el-button>
                   <el-button type="danger" plain size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="rejectReq(row)">驳回</el-button>
                   <el-button size="small" link @click="$router.push(`${p}/req/${row.id}`)">详情</el-button>
+                  <el-button v-if="row.can_delete && isAdmin()" size="small" link type="danger" @click="doDeleteReq(row)">删除</el-button>
                 </div>
               </template>
             </el-table-column>
@@ -122,6 +127,7 @@
                 <el-button type="primary" size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="decide(r, true)">同意</el-button>
                 <el-button type="danger" plain size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="rejectReq(r)">驳回</el-button>
                 <el-button size="small" @click="$router.push(`${p}/req/${r.id}`)">详情</el-button>
+                <el-button v-if="r.can_delete && isAdmin()" size="small" link type="danger" @click="doDeleteReq(r)">删除</el-button>
               </div>
             </div>
           </div>
@@ -160,10 +166,11 @@
               </template>
             </el-table-column>
             <el-table-column prop="reason" label="申请原因" min-width="200" show-overflow-tooltip />
-            <el-table-column label="审核操作" width="155" fixed="right" align="center">
+            <el-table-column label="审核操作" :width="isAdmin() ? 200 : 155" fixed="right" align="center">
               <template #default="{ row }">
                 <el-button type="primary" size="small" :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, true)">同意</el-button>
                 <el-button size="small" type="danger" plain :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, false)">驳回</el-button>
+                <el-button v-if="isAdmin()" size="small" link type="danger" :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="doDeleteLineReq(row)">删除</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -187,6 +194,7 @@
               <div class="tag-group">
                 <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
                 <el-button size="small" type="danger" plain :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, false)">驳回</el-button>
+                <el-button v-if="isAdmin()" size="small" link type="danger" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="doDeleteLineReq(e)">删除</el-button>
               </div>
             </div>
           </div>
@@ -236,9 +244,10 @@
             <el-table-column label="审批时间" width="150">
               <template #default="{ row }"><span class="muted num">{{ row.decided_at || '—' }}</span></template>
             </el-table-column>
-            <el-table-column label="操作" width="80" fixed="right" align="center">
+            <el-table-column label="操作" :width="isAdmin() ? 130 : 80" fixed="right" align="center">
               <template #default="{ row }">
                 <el-button size="small" link type="primary" @click.stop="$router.push(`${p}/req/${row.id}`)">详情</el-button>
+                <el-button v-if="row.can_delete && isAdmin()" size="small" link type="danger" @click.stop="doDeleteReq(row)">删除</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -257,7 +266,10 @@
             </div>
             <div class="m-card-foot">
               <span class="muted num">{{ r.decided_at || r.created_at }}</span>
-              <el-button size="small" link type="primary">详情 ›</el-button>
+              <div class="tag-group" @click.stop>
+                <el-button v-if="r.can_delete && isAdmin()" size="small" link type="danger" @click="doDeleteReq(r)">删除</el-button>
+                <el-button size="small" link type="primary" @click="$router.push(`${p}/req/${r.id}`)">详情 ›</el-button>
+              </div>
             </div>
           </div>
           <el-empty v-if="!reviewedReqs.length" description="暂无已审核记录" :image-size="60" />
@@ -272,6 +284,8 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { deleteLineRequest, deleteRequisition, formatCascadeHint } from '../apis/requisitions'
+import { isAdmin } from '../store'
 import { REQ_STATUS, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
 
@@ -346,6 +360,38 @@ async function decideLine(e, approve) {
   try {
     await api.post(`/api/line-requests/${e.id}/decide`, { approve, note })
     ElMessage.success('已处理')
+    await load()
+  } finally { busyLineId.value = null }
+}
+
+async function doDeleteReq(r) {
+  const msg = r.has_lines
+    ? `申请「${r.no}」已开单生成领用行。作为系统管理员强制删除将级联清理其全部领用行（含子行）、流转事件、物料码、退库分摊与待办，并释放原金蝶单据绑定与分摊、自动刷新对账（若关联单据已关账请谨慎确认）。删除后无法恢复！`
+    : `确认作为系统管理员删除申请「${r.no}」并清理关联待办？删除后无法恢复。`
+  try {
+    await ElMessageBox.confirm(msg, r.has_lines ? '强制删除已开单申请' : '删除申请', {
+      type: 'warning',
+      confirmButtonText: '确认删除'
+    })
+  } catch { return }
+  const res = await deleteRequisition(r.id)
+  ElMessage.success(`已删除${formatCascadeHint(res)}`)
+  await load()
+}
+
+async function doDeleteLineReq(e) {
+  const label = e.etype === 'RENEW' ? '长周期续期' : '改归还日'
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员删除物料 ${e.code} 的待审核「${label}」申请并清理关联待办？删除后无法恢复。`,
+      '删除延期申请',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  busyLineId.value = e.id
+  try {
+    await deleteLineRequest(e.id)
+    ElMessage.success('已删除延期申请')
     await load()
   } finally { busyLineId.value = null }
 }

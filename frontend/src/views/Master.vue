@@ -236,8 +236,12 @@ async function load() {
     if (tab.value === 'project') {
       rows.value = await listProjects({ q: q.value, includeClosed: true })
     } else if (tab.value === 'material') {
-      rows.value = await listMaterials({ q: q.value, includeInactive: inactive.value })
-      sync.value = await getMasterSyncStatus()
+      const [matRows, syncRes] = await Promise.all([
+        listMaterials({ q: q.value, includeInactive: inactive.value }),
+        getMasterSyncStatus()
+      ])
+      rows.value = matRows
+      sync.value = syncRes
     } else {
       const list = await listLocations()
       const kw = q.value.trim().toLowerCase()

@@ -7,7 +7,7 @@
     default-first-option
     clearable
     :value-on-clear="clearValue"
-    :remote-method="search"
+    :remote-method="onRemoteSearch"
     :loading="loading"
     :placeholder="placeholderText"
     :no-data-text="emptyText"
@@ -32,7 +32,7 @@
 </template>
 
 <script setup>
-import { computed, onActivated, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api'
 
 // kind: project | material | user
@@ -48,6 +48,7 @@ const options = ref([])
 const loading = ref(false)
 const lastQuery = ref('')
 let seq = 0
+let debounceTimer = null
 
 const fallbackOption = computed(() => {
   const init = props.initialOption
@@ -75,7 +76,18 @@ const label = o => props.kind === 'user' ? o.name : `${o.code} ${o.name}`
 const hint = o => props.kind === 'project' ? ''
   : props.kind === 'material' ? `${o.spec || ''} / ${o.unit}` : (o.title || o.username)
 
+function onRemoteSearch(q = '') {
+  clearTimeout(debounceTimer)
+  const kw = String(q ?? '')
+  if (!kw.trim()) {
+    search('')
+    return
+  }
+  loading.value = true
+  debounceTimer = setTimeout(() => search(kw), 250)
+}
 async function search(q = '') {
+  clearTimeout(debounceTimer)
   const id = ++seq
   lastQuery.value = q
   loading.value = true
@@ -96,5 +108,6 @@ function onChange(v) {
 }
 onMounted(() => search(''))
 onActivated(() => { if (!model.value) search('') })
+onUnmounted(() => clearTimeout(debounceTimer))
 defineExpose({ options, search })
 </script>

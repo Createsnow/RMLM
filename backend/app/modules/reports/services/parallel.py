@@ -99,6 +99,8 @@ async def rows_out(db: AsyncSession, rows: list[dict]) -> list[dict]:
     out = []
     for r in rows:
         l = await db.get(LedgerLine, r["line_id"])
+        if not l:
+            continue
         m, p = await db.get(Material, l.material_id), await db.get(Project, l.project_id)
         out.append({"id": r["id"], "week": r["week"], "line_id": l.id, "code": l.code, "material": m.name,
                     "material_code": m.code, "qty": qs(l.qty), "unit": m.unit, "project": p.code,

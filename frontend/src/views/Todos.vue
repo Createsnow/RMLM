@@ -3,7 +3,11 @@
     <div class="page-head">
       <div v-if="!mobile" class="head-title">
         <h2>{{ scope === 'all' ? '全员待办' : '我的待办' }}</h2>
-        <span class="sub">业务待办完成对应操作后自动关闭；纯通知类事项点击或标为已读即可</span>
+        <span class="sub">
+          {{ isAdmin()
+            ? '业务待办完成对应操作后自动关闭；系统管理员可查看全员待办，并强制关闭或直接删除任意待办与通知'
+            : '业务待办完成对应操作后自动关闭；纯通知类事项点击或标为已读即可' }}
+        </span>
       </div>
       <div class="head-actions">
         <el-button size="small" :loading="loading" @click="load">
@@ -41,6 +45,13 @@
       </button>
     </div>
 
+    <div v-if="!mobile && isAdmin() && selectedTodos.length" class="batch-bar">
+      <span>已选择 <b>{{ selectedTodos.length }}</b> 条待办/通知</span>
+      <span class="grow" />
+      <el-button size="small" @click="clearSelection">取消选择</el-button>
+      <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemoveTodos">批量删除所选待办</el-button>
+    </div>
+
     <div v-if="transferId" class="card transfer-card" v-loading="transferLoading">
       <div class="section-head">
         <h3>确认接收转交</h3>
@@ -74,7 +85,16 @@
 
     <!-- PC 表格视图 -->
     <div v-if="!mobile" class="table-card" v-loading="loading">
-      <el-table :data="rows" empty-text="当前没有待办事项" style="cursor: pointer" @row-click="go">
+      <el-table
+        ref="tableRef"
+        :data="rows"
+        row-key="id"
+        empty-text="当前没有待办事项"
+        style="cursor: pointer"
+        @row-click="onRowClick"
+        @selection-change="onSelectionChange"
+      >
+        <el-table-column v-if="isAdmin()" type="selection" width="42" />
         <el-table-column label="事项类型" width="140">
           <template #default="{ row }">
             <div class="tag-group">
@@ -100,7 +120,7 @@
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="190" fixed="right" align="right">
+        <el-table-column label="操作" :width="isAdmin() ? 240 : 190" fixed="right" align="right">
           <template #default="{ row }">
             <div class="tag-group" @click.stop>
               <el-button v-if="row.is_notice && row.state === 'OPEN'" size="small" link type="primary" @click="read(row)">标为已读</el-button>
@@ -121,9 +141,10 @@
                   :loading="pushingId === row.id"
                   @click="pushToWeCom(row)"
                 >推企微</el-button>
-                <el-button v-if="row.state === 'OPEN' && isAdmin()" size="small" link type="danger" @click="forceClose(row)">关闭</el-button>
+                <el-button v-if="row.state === 'OPEN' && isAdmin()" size="small" link type="warning" @click="forceClose(row)">关闭</el-button>
               </template>
               <el-button v-if="todoLink(row, false)" size="small" link type="primary" @click="go(row)">处理 ›</el-button>
+              <el-button v-if="isAdmin()" size="small" link type="danger" @click="removeTodo(row)">删除</el-button>
             </div>
           </template>
         </el-table-column>
@@ -148,7 +169,8 @@
           <div class="tag-group" @click.stop>
             <el-button v-if="t.is_notice && t.state === 'OPEN'" size="small" link type="primary" @click="read(t)">已读</el-button>
             <el-button v-else-if="!t.is_notice && !t.wecom_todo_id && t.state === 'OPEN' && wxTodoReady" size="small" type="primary" plain :loading="pushingId === t.id" @click="pushToWeCom(t)">推企微</el-button>
-            <el-button v-if="!t.is_notice && t.state === 'OPEN' && isAdmin()" size="small" link type="danger" @click="forceClose(t)">关闭</el-button>
+            <el-button v-if="!t.is_notice && t.state === 'OPEN' && isAdmin()" size="small" link type="warning" @click="forceClose(t)">关闭</el-button>
+            <el-button v-if="isAdmin()" size="small" link type="danger" @click="removeTodo(t)">删除</el-button>
           </div>
         </div>
       </div>
@@ -162,6 +184,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { batchDeleteTodos, deleteTodo } from '../apis/requisitions'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { isAdmin, store } from '../store'
 import { TODO_KINDS, todoLink } from '../utils'
@@ -180,6 +203,9 @@ const kind = ref(typeof route.query.kind === 'string' ? route.query.kind : '')
 const inWx = inWeCom()
 const wxTodoReady = ref(false)
 const pushingId = ref(null)
+const tableRef = ref(null)
+const selectedTodos = ref([])
+const batchDeleting = ref(false)
 
 const kinds = computed(() => {
   const m = new Map()
@@ -205,8 +231,18 @@ async function loadTransfer() {
 }
 watch(transferId, loadTransfer, { immediate: true })
 
+function clearSelection() {
+  tableRef.value?.clearSelection()
+  selectedTodos.value = []
+}
+function onSelectionChange(list) { selectedTodos.value = list || [] }
+function onRowClick(row, column) {
+  if (column?.type === 'selection') return
+  go(row)
+}
 function onScopeChange() {
   if (scope.value !== 'all') filterUserId.value = null
+  clearSelection()
   load()
 }
 async function load() {
@@ -214,8 +250,13 @@ async function load() {
   try {
     const params = new URLSearchParams({ state: state.value, scope: scope.value })
     if (scope.value === 'all' && filterUserId.value) params.set('user_id', String(filterUserId.value))
-    all.value = await api.get(`/api/todos?${params.toString()}`)
-    store.counts = await api.get('/api/todos/count')
+    const [list, counts] = await Promise.all([
+      api.get(`/api/todos?${params.toString()}`),
+      api.get('/api/todos/count')
+    ])
+    all.value = list
+    store.counts = counts
+    clearSelection()
   } finally { loading.value = false }
 }
 async function read(t) { await api.post(`/api/todos/${t.id}/read`); load() }
@@ -231,6 +272,37 @@ async function forceClose(t) {
   await api.post(`/api/todos/${t.id}/close`)
   ElMessage.success('已关闭')
   load()
+}
+async function removeTodo(t) {
+  const who = t.user_name ? `（归属：${t.user_name}）` : ''
+  const wxHint = t.wecom_todo_id ? '如已绑定企微原生待办也将尝试同步销项。' : ''
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员永久删除待办「${t.title}」${who}？${wxHint}删除后无法恢复。`,
+      '删除待办任务',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  await deleteTodo(t.id)
+  ElMessage.success('已删除')
+  load()
+}
+async function batchRemoveTodos() {
+  if (!selectedTodos.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员永久删除已勾选的 ${selectedTodos.value.length} 条待办/通知？删除后无法恢复。`,
+      '批量删除待办',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  batchDeleting.value = true
+  try {
+    const r = await batchDeleteTodos(selectedTodos.value.map(x => x.id))
+    ElMessage.success(`已删除 ${r.deleted} 条待办`)
+    clearSelection()
+    load()
+  } finally { batchDeleting.value = false }
 }
 async function pushToWeCom(t) {
   pushingId.value = t.id

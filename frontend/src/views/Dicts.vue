@@ -196,12 +196,16 @@ const activeItems = computed(() => store.dicts?.[activeDict.value] || [])
 const pendingChanges = computed(() => changes.value.filter(c => c.status === 'PENDING').length)
 
 async function load() {
-  await loadDicts(true)
+  const [, chgList, rulesRes] = await Promise.all([
+    loadDicts(true),
+    api.get('/api/dict-changes'),
+    api.get('/api/history/rules')
+  ])
   if (categories.value.length && !store.dicts?.[activeDict.value]) {
     activeDict.value = categories.value[0].key
   }
-  changes.value = await api.get('/api/dict-changes')
-  rules.value = (await api.get('/api/history/rules')).rules
+  changes.value = chgList
+  rules.value = rulesRes.rules
 }
 async function submit() { await api.post('/api/dict-changes', f); ElMessage.success('已提交'); dlg.value = false; load() }
 async function decide(row, approve) { await api.post(`/api/dict-changes/${row.id}/decide?approve=${approve}`); ElMessage.success('已处理'); load() }

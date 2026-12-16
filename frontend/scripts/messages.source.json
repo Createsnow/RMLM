@@ -250,9 +250,9 @@
     "vi-VN": "Chứng từ Kingdee"
   },
   "menu.erp.desc": {
-    "zh-CN": "全量金蝶同步只读单据底账（单页签总表）",
-    "en-US": "Unified single-tab read-only Kingdee synced document mirror",
-    "vi-VN": "Bảng tổng hợp một tab chứng từ đồng bộ chỉ đọc từ Kingdee"
+    "zh-CN": "金蝶其他出库与入库单据只读底账及同步维护",
+    "en-US": "Read-only Kingdee outbound/inbound document mirror and sync",
+    "vi-VN": "Sổ chứng từ xuất nhập chỉ đọc và đồng bộ từ Kingdee"
   },
   "menu.recon.name": {
     "zh-CN": "对账关账",

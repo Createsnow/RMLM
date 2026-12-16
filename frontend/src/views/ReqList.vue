@@ -3,7 +3,11 @@
     <div class="page-head">
       <div v-if="!mobile" class="head-title">
         <h2>领料申请</h2>
-        <span class="sub">查看审核与开单进度；待审核及撤回、驳回、退单回到提交申请节点的未开单申请均可修改或删除，审核通过后须由领料对账员退单打回再处理</span>
+        <span class="sub">
+          {{ isAdmin()
+            ? '查看审核与开单进度；系统管理员可删除流程中任意状态的申请（已开单申请将级联清理领用行、事件与分摊并刷新对账）'
+            : '查看审核与开单进度；待审核及撤回、驳回、退单回到提交申请节点的未开单申请均可修改或删除，审核通过后须由领料对账员退单打回再处理' }}
+        </span>
       </div>
       <div class="head-actions">
         <el-button type="primary" @click="router.push(`${prefix}/apply`)">
@@ -235,9 +239,11 @@ import {
   batchDeleteRequisitions,
   cancelRequisition,
   deleteRequisition,
+  formatCascadeHint,
   listRequisitions
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
+import { isAdmin } from '../store'
 import { closeTab, findTab } from '../tabs'
 import { useRefresh } from '../useRefresh'
 import { REQ_STATUS, dictName } from '../utils'
@@ -318,24 +324,43 @@ async function doCancel(row) {
 }
 
 async function doDelete(row) {
+  let msg = `确认删除申请「${row.no}」？删除后无法恢复。`
+  let title = '删除申请'
+  if (row.has_lines) {
+    const docNos = (row.bound_docs || []).map(d => d.no).filter(Boolean)
+    const docHint = docNos.length ? `（关联金蝶单据：${docNos.join('、')}）` : ''
+    title = '强制删除已开单申请'
+    msg = `申请「${row.no}」已开单生成领用行${docHint}。作为系统管理员强制删除将级联清理其全部领用台账行（含拆分子行）、流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`
+  } else if (row.status === 'APPROVED') {
+    title = '删除已审核申请'
+    msg = `申请「${row.no}」已通过审核${row.issue_claimed_by ? `（当前由 ${row.issue_claimed_by} 开单处理中）` : ''}。确认作为系统管理员直接删除并清理关联待开单待办？删除后无法恢复。`
+  }
   try {
-    await ElMessageBox.confirm(`确认删除申请「${row.no}」？删除后无法恢复。`, '删除申请', { type: 'warning', confirmButtonText: '确认删除' })
+    await ElMessageBox.confirm(msg, title, { type: 'warning', confirmButtonText: '确认删除' })
   } catch { return }
-  await deleteRequisition(row.id)
+  const res = await deleteRequisition(row.id)
   closeDeletedDetailTabs([row.id])
-  ElMessage.success('已删除')
+  ElMessage.success(`已删除${formatCascadeHint(res)}`)
   load()
 }
 
 async function batchRemove() {
   const targets = selectedReqs.value.filter(r => r.can_delete)
   if (!targets.length) return
+  const issuedCount = targets.filter(r => r.has_lines).length
+  const approvedCount = targets.filter(r => r.status === 'APPROVED' && !r.has_lines).length
+  let msg = `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复；已通过审核、已开单或无权操作的申请会自动跳过。`
+  if (isAdmin()) {
+    if (issuedCount > 0) {
+      msg = `确认作为系统管理员批量删除已勾选的 ${targets.length} 条申请（其中 ${issuedCount} 条已开单${approvedCount ? `、${approvedCount} 条已通过待开单` : ''}）？已开单申请将级联删除关联领用台账行（含拆分子行）、流转事件、物料码、退库分摊与待办，保留金蝶单据镜像并释放原绑定与分摊、自动刷新对账（若含已逐单关账或已月末关账单据请谨慎确认）。删除后无法恢复！`
+    } else if (approvedCount > 0) {
+      msg = `确认作为系统管理员批量删除已勾选的 ${targets.length} 条申请（含 ${approvedCount} 条已通过审核申请）？删除后将清理关联待办且无法恢复。`
+    } else {
+      msg = `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复。`
+    }
+  }
   try {
-    await ElMessageBox.confirm(
-      `确认批量删除已勾选的 ${targets.length} 条领料申请？删除后无法恢复；已通过审核、已开单或无权操作的申请会自动跳过。`,
-      '批量删除申请',
-      { type: 'warning', confirmButtonText: '确认删除' }
-    )
+    await ElMessageBox.confirm(msg, '批量删除申请', { type: 'warning', confirmButtonText: '确认删除' })
   } catch { return }
   batchDeleting.value = true
   try {
@@ -346,7 +371,10 @@ async function batchRemove() {
     const skipHint = r.skipped?.length
       ? `，跳过 ${r.skipped.length} 条（${r.skipped.slice(0, 3).map(s => `${s.no}：${s.reason}`).join('；')}${r.skipped.length > 3 ? '…' : ''}）`
       : ''
-    ElMessage({ type: r.skipped?.length ? 'warning' : 'success', message: `已删除 ${r.deleted} 条申请${skipHint}` })
+    ElMessage({
+      type: r.skipped?.length ? 'warning' : 'success',
+      message: `已删除 ${r.deleted} 条申请${formatCascadeHint(r)}${skipHint}`
+    })
     clearSelection()
     load()
   } finally { batchDeleting.value = false }

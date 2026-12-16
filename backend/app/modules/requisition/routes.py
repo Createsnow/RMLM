@@ -10,9 +10,10 @@ from ...api.deps import current_user, get_db, get_or_404
 from ...core import clock
 from ...core.errors import BizError, forbid
 from ...db.models import Delegate, LedgerLine, Project, Requisition, Todo, User
-from ...platform.policies import admin_bypasses_sod, has_perm, require_perm, visible_user_ids
+from ...platform.hooks import emit_recon_refresh
+from ...platform.policies import admin_bypasses_sod, has_perm, is_admin, require_perm, visible_user_ids
 from ...schemas import BatchIdsIn, DecideIn
-from .serializers import req_out
+from .serializers import req_out, reqs_out
 from .services import requisition as reqsvc
 
 router = APIRouter(prefix="/api")
@@ -127,7 +128,7 @@ async def list_reqs(
         rows = list((await db.scalars(stmt.order_by(Requisition.decided_at.desc(), Requisition.id.desc()).limit(200))).all())
     else:
         rows = list((await db.scalars(stmt.order_by(Requisition.id.desc()).limit(300))).all())
-    return [await req_out(db, r, viewer=user) for r in rows]
+    return await reqs_out(db, rows, viewer=user)
 
 
 @router.post("/requisitions/batch-delete")
@@ -136,7 +137,11 @@ async def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user)
     if not rids:
         raise BizError("请先选择要删除的申请")
     deleted = 0
+    deleted_lines = 0
+    deleted_events = 0
+    deleted_allocs = 0
     skipped: list[dict] = []
+    admin = is_admin(user)
     for rid in rids:
         r = await db.get(Requisition, rid)
         if not r:
@@ -144,15 +149,28 @@ async def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user)
         if not reqsvc.can_manage(user, r):
             skipped.append({"id": r.id, "no": r.no, "reason": "无权删除该申请"})
             continue
-        if await reqsvc.has_lines(db, r):
-            skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
-            continue
-        if r.status == "APPROVED":
-            skipped.append({"id": r.id, "no": r.no, "reason": "已通过审核，请先退单打回后再删除"})
-            continue
-        await reqsvc.delete(db, user, r)
+        if not admin:
+            if await reqsvc.has_lines(db, r):
+                skipped.append({"id": r.id, "no": r.no, "reason": "已生成领用行（已开单）"})
+                continue
+            if r.status == "APPROVED":
+                skipped.append({"id": r.id, "no": r.no, "reason": "已通过审核，请先退单打回后再删除"})
+                continue
+        stats = await reqsvc.delete(db, user, r, refresh_recon=False)
         deleted += 1
-    return {"deleted": deleted, "skipped": skipped}
+        deleted_lines += int(stats.get("deleted_lines") or 0)
+        deleted_events += int(stats.get("deleted_events") or 0)
+        deleted_allocs += int(stats.get("deleted_allocs") or 0)
+    if deleted_lines > 0:
+        await emit_recon_refresh(db)
+    out = {"deleted": deleted, "skipped": skipped}
+    if deleted_lines > 0:
+        out.update({
+            "deleted_lines": deleted_lines,
+            "deleted_events": deleted_events,
+            "deleted_allocs": deleted_allocs,
+        })
+    return out
 
 
 @router.get("/requisitions/{rid}")
@@ -172,7 +190,9 @@ async def update_req(rid: int, body: ReqIn, user: User = Depends(current_user), 
 
 @router.delete("/requisitions/{rid}")
 async def delete_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    await reqsvc.delete(db, user, await get_or_404(db, Requisition, rid, "申请"))
+    stats = await reqsvc.delete(db, user, await get_or_404(db, Requisition, rid, "申请"))
+    if stats.get("deleted_lines", 0) > 0:
+        return {"ok": True, **stats}
     return {"ok": True}
 
 

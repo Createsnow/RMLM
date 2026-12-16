@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ...api.serial import s
 from ...core import clock
@@ -24,15 +25,36 @@ def _can_operate_holder(db: AsyncSession, viewer: User, holder: User) -> bool:
         return False
 
 
-async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, full: bool = False) -> dict:
+async def line_out(
+    db: AsyncSession,
+    line: LedgerLine,
+    viewer: User,
+    c=None,
+    full: bool = False,
+    *,
+    ctx: dict | None = None,
+) -> dict:
     c = c or await ledger.load_one(db, line)
     st = ledger.status_of(line, c)
-    m = await db.get(Material, line.material_id)
-    p = await db.get(Project, line.project_id)
-    req = await db.get(Requisition, line.requisition_id)
-    holder = await db.get(User, line.holder_id)
+    if ctx is not None:
+        m = ctx["mats"][line.material_id]
+        p = ctx["projs"][line.project_id]
+        req = ctx["reqs"].get(line.requisition_id)
+        holder = ctx["users"][line.holder_id]
+        loc = ctx["locs"].get(line.location_id) if line.location_id else None
+        user_obj = ctx["users"][line.user_id]
+        wms_bound = line.code in ctx["wms_codes"]
+    else:
+        m = await db.get(Material, line.material_id)
+        p = await db.get(Project, line.project_id)
+        req = await db.get(Requisition, line.requisition_id)
+        holder = await db.get(User, line.holder_id)
+        loc = await db.get(Location, line.location_id) if line.location_id else None
+        user_obj = await db.get(User, line.user_id)
+        wms_bound = await db.scalar(
+            select(MaterialCode.id).where(MaterialCode.code == line.code, MaterialCode.source == "WMS")
+        ) is not None
     price = D(line.unit_price or 0)
-    loc = await db.get(Location, line.location_id) if line.location_id else None
     flags = []
     if line.long_cycle:
         flags.append("长周期" + ("（已按标准类）" if line.long_cycle_lapsed else ""))
@@ -53,16 +75,12 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
         out = await lineops.out_dest(db, line)
         if out:
             flags.append("外出·" + {"D08": "委外加工", "D09": "展会 / 出差"}.get(out, out))
-    wms_bound = await db.scalar(
-        select(MaterialCode.id).where(MaterialCode.code == line.code, MaterialCode.source == "WMS")
-    ) is not None
-    user_obj = await db.get(User, line.user_id)
     pending_transfer = next((e for e in c.events if e.etype == "TRANSFER_REQ" and e.status == "PENDING"), None)
-    pt_to_user = (
-        (await db.get(User, pending_transfer.to_user_id)).name
-        if pending_transfer and pending_transfer.to_user_id
-        else None
-    )
+    if pending_transfer and pending_transfer.to_user_id:
+        pt_u = ctx["users"].get(pending_transfer.to_user_id) if ctx is not None else await db.get(User, pending_transfer.to_user_id)
+        pt_to_user = pt_u.name if pt_u else None
+    else:
+        pt_to_user = None
     pending_transfer_out = (
         {
             "id": pending_transfer.id,
@@ -115,6 +133,7 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
         "reversal": has_perm(viewer, "reversal:request"),
         "unbind": bool(line.level == 1 and not line.signed and not line.voided and not c.events and has_perm(viewer, "issue:unbind")),
         "unlock": bool(line.locked and not line.voided and is_admin(viewer)),
+        "delete": is_admin(viewer),
     }
     today = clock.today()
     d = {
@@ -147,10 +166,11 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
     root_erp_line: ErpLine | None = None
     root_erp_doc: ErpDoc | None = None
     if line.erp_line_id or line.root_id:
-        root = await db.get(LedgerLine, line.root_id or line.id)
+        root_id = line.root_id or line.id
+        root = ctx["roots"].get(root_id) if ctx is not None else await db.get(LedgerLine, root_id)
         if root and root.erp_line_id:
-            ln = await db.get(ErpLine, root.erp_line_id)
-            doc = await db.get(ErpDoc, ln.doc_id) if ln else None
+            ln = ctx["erp_lines"].get(root.erp_line_id) if ctx is not None else await db.get(ErpLine, root.erp_line_id)
+            doc = (ctx["erp_docs"].get(ln.doc_id) if ctx is not None else await db.get(ErpDoc, ln.doc_id)) if ln else None
             if doc:
                 root_erp_line, root_erp_doc = ln, doc
                 d["erp_doc_no"], d["erp_line_no"] = doc.no, ln.line_no
@@ -171,9 +191,10 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
     d["erp_downstream_docs"] = down_items
     unalloc_sum = sum((D(it["unallocated_qty"]) for it in down_items if it.get("erp_approved")), D(0))
     d["erp_downstream_unallocated"] = s(unalloc_sum)
-    d["requisition"] = {
-        "id": req.id, "no": req.no, "reason_code": req.reason_code, "remark": req.remark, "status": req.status,
-    }
+    d["requisition"] = (
+        {"id": req.id, "no": req.no, "reason_code": req.reason_code, "remark": req.remark, "status": req.status}
+        if req else None
+    )
     users: dict[int, str] = {}
 
     async def uname(i):
@@ -208,3 +229,68 @@ async def line_out(db: AsyncSession, line: LedgerLine, viewer: User, c=None, ful
         for k in (await db.scalars(select(LedgerLine).where(LedgerLine.parent_id == line.id))).all()
     ]
     return d
+
+
+async def lines_out(db: AsyncSession, lines: list[LedgerLine], viewer: User, calcs: dict) -> list[dict]:
+    """批量预加载关联实体的台账列表序列化，将 N×11 次查询降至常数级查询。"""
+    if not lines:
+        return []
+    mat_ids = {l.material_id for l in lines}
+    proj_ids = {l.project_id for l in lines}
+    req_ids = {l.requisition_id for l in lines if l.requisition_id}
+    loc_ids = {l.location_id for l in lines if l.location_id}
+    uid_set = {uid for l in lines for uid in (l.holder_id, l.user_id) if uid}
+    for l in lines:
+        c = calcs[l.id]
+        for e in c.events:
+            if e.etype == "TRANSFER_REQ" and e.status == "PENDING" and e.to_user_id:
+                uid_set.add(e.to_user_id)
+    codes = [l.code for l in lines]
+    roots: dict[int, LedgerLine] = {l.id: l for l in lines}
+    missing_roots = {(l.root_id or l.id) for l in lines if (l.erp_line_id or l.root_id)} - set(roots)
+    if missing_roots:
+        for r in (
+            await db.scalars(select(LedgerLine).options(noload(LedgerLine.events)).where(LedgerLine.id.in_(missing_roots)))
+        ).all():
+            roots[r.id] = r
+    erp_line_ids = {
+        roots[l.root_id or l.id].erp_line_id
+        for l in lines
+        if (l.erp_line_id or l.root_id) and (l.root_id or l.id) in roots and roots[l.root_id or l.id].erp_line_id
+    }
+    erp_lines = (
+        {ln.id: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.id.in_(erp_line_ids)))).all()}
+        if erp_line_ids else {}
+    )
+    erp_doc_ids = {ln.doc_id for ln in erp_lines.values()}
+    erp_docs = (
+        {
+            d.id: d
+            for d in (
+                await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.id.in_(erp_doc_ids)))
+            ).all()
+        }
+        if erp_doc_ids else {}
+    )
+    ctx = {
+        "mats": {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()} if mat_ids else {},
+        "projs": {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(proj_ids)))).all()} if proj_ids else {},
+        "reqs": (
+            {
+                r.id: r
+                for r in (
+                    await db.scalars(select(Requisition).options(noload(Requisition.items)).where(Requisition.id.in_(req_ids)))
+                ).all()
+            }
+            if req_ids else {}
+        ),
+        "users": {u.id: u for u in (await db.scalars(select(User).where(User.id.in_(uid_set)))).all()} if uid_set else {},
+        "locs": {x.id: x for x in (await db.scalars(select(Location).where(Location.id.in_(loc_ids)))).all()} if loc_ids else {},
+        "wms_codes": set(
+            (await db.scalars(select(MaterialCode.code).where(MaterialCode.code.in_(codes), MaterialCode.source == "WMS"))).all()
+        ) if codes else set(),
+        "roots": roots,
+        "erp_lines": erp_lines,
+        "erp_docs": erp_docs,
+    }
+    return [await line_out(db, l, viewer, calcs[l.id], ctx=ctx) for l in lines]

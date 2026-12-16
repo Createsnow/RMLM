@@ -13,6 +13,7 @@ from typing import Protocol
 from openpyxl import load_workbook
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ....api.serial import s
 from ....core import clock
@@ -189,35 +190,105 @@ REQ_NO = re.compile(r"REQ-\d{8}-\d{4}")
 
 async def suggestions(db: AsyncSession) -> list[dict]:
     """自动匹配：领料专员开金蝶单时在备注里写中台申请号，系统按申请号 + 物料给出绑定建议。"""
-    out = []
-    docs = (await db.scalars(select(ErpDoc).where(ErpDoc.doc_type.in_(("LL", "AB"))).order_by(ErpDoc.id.desc()))).all()
-    user_cache: dict[int, str | None] = {}
-    proj_cache: dict[int, Project | None] = {}
-    mat_cache: dict[int, Material | None] = {}
-
-    async def uname(uid: int | None) -> str | None:
-        if not uid:
-            return None
-        if uid not in user_cache:
-            u = await db.get(User, uid)
-            user_cache[uid] = u.name if u else None
-        return user_cache[uid]
-
-    async def proj(pid: int) -> Project | None:
-        if pid not in proj_cache:
-            proj_cache[pid] = await db.get(Project, pid)
-        return proj_cache[pid]
-
-    async def mat(mid: int) -> Material | None:
-        if mid not in mat_cache:
-            mat_cache[mid] = await db.get(Material, mid)
-        return mat_cache[mid]
-
+    docs = list(
+        (
+            await db.scalars(
+                select(ErpDoc)
+                .options(noload(ErpDoc.lines))
+                .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.remark.like("%REQ-%"))
+                .order_by(ErpDoc.id.desc())
+            )
+        ).all()
+    )
+    doc_nos_map: list[tuple[ErpDoc, list[str]]] = []
+    all_req_nos: set[str] = set()
     for doc in docs:
         nos = REQ_NO.findall(doc.remark or "")
-        if not nos:
+        if nos:
+            doc_nos_map.append((doc, nos))
+            all_req_nos.update(nos)
+    if not doc_nos_map:
+        return []
+
+    reqs_by_no = {
+        r.no: r
+        for r in (
+            await db.scalars(
+                select(Requisition).where(Requisition.no.in_(list(all_req_nos)), Requisition.status == "APPROVED")
+            )
+        ).all()
+    }
+    if not reqs_by_no:
+        return []
+
+    cand_doc_ids = [doc.id for doc, nos in doc_nos_map if any(n in reqs_by_no for n in nos)]
+    if not cand_doc_ids:
+        return []
+
+    lines_by_doc: dict[int, list[ErpLine]] = {}
+    all_doc_lines: list[ErpLine] = []
+    for ln in (
+        await db.scalars(
+            select(ErpLine).where(ErpLine.doc_id.in_(cand_doc_ids), ErpLine.qty > 0).order_by(ErpLine.line_no)
+        )
+    ).all():
+        lines_by_doc.setdefault(ln.doc_id, []).append(ln)
+        all_doc_lines.append(ln)
+    if not all_doc_lines:
+        return []
+
+    bound_erp_ids = set(
+        (
+            await db.scalars(
+                select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.in_([ln.id for ln in all_doc_lines]))
+            )
+        ).all()
+    )
+    mat_ids = {ln.material_id for ln in all_doc_lines}
+    mat_cache = (
+        {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()}
+        if mat_ids else {}
+    )
+    proj_ids = {r.project_id for r in reqs_by_no.values()}
+    proj_cache = (
+        {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(proj_ids)))).all()}
+        if proj_ids else {}
+    )
+    uid_set = {uid for r in reqs_by_no.values() for uid in (r.user_id, r.issue_claimed_by) if uid}
+    user_cache = (
+        dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
+        if uid_set else {}
+    )
+
+    # 批量计算相关申请明细已开单数量
+    req_item_ids = [it.id for r in reqs_by_no.values() for it in r.items]
+    issued_by_item: dict[int, Decimal] = {}
+    if req_item_ids:
+        item_erp_pairs = (
+            await db.execute(
+                select(LedgerLine.req_item_id, LedgerLine.erp_line_id)
+                .where(
+                    LedgerLine.req_item_id.in_(req_item_ids),
+                    LedgerLine.level == 1,
+                    LedgerLine.erp_line_id.is_not(None),
+                )
+                .distinct()
+            )
+        ).all()
+        used_erp_ids = {int(elid) for _, elid in item_erp_pairs if elid}
+        erp_qty_by_id = (
+            dict((await db.execute(select(ErpLine.id, ErpLine.qty).where(ErpLine.id.in_(used_erp_ids)))).all())
+            if used_erp_ids else {}
+        )
+        for riid, elid in item_erp_pairs:
+            if riid is not None and elid is not None:
+                issued_by_item[int(riid)] = issued_by_item.get(int(riid), D(0)) + D(erp_qty_by_id.get(int(elid), 0))
+
+    out = []
+    for doc, nos in doc_nos_map:
+        reqs = [reqs_by_no[n] for n in dict.fromkeys(nos) if n in reqs_by_no]
+        if not reqs:
             continue
-        reqs = list((await db.scalars(select(Requisition).where(Requisition.no.in_(nos)))).all())
         status_name = (
             DOC_STATUS_NAMES.get(doc.erp_doc_status, doc.erp_doc_status)
             if doc.erp_doc_status else None
@@ -226,21 +297,16 @@ async def suggestions(db: AsyncSession) -> list[dict]:
             CANCEL_STATUS_NAMES.get(doc.erp_cancel_status, doc.erp_cancel_status)
             if doc.erp_cancel_status else None
         )
-        doc_lines = list((await db.scalars(select(ErpLine).where(ErpLine.doc_id == doc.id).order_by(ErpLine.line_no))).all())
-        for ln in doc_lines:
-            if D(ln.qty) <= 0:
+        for ln in lines_by_doc.get(doc.id, []):
+            if ln.id in bound_erp_ids:
                 continue
-            if await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == ln.id)):
-                continue
-            m = await mat(ln.material_id)
+            m = mat_cache.get(ln.material_id)
             for r in reqs:
-                if r.status != "APPROVED":
-                    continue  # 待审核、已驳回、已退单、已撤回的申请不能开单，不作为建议
-                p = await proj(r.project_id)
+                p = proj_cache.get(r.project_id)
                 for it in r.items:
                     if it.material_id != ln.material_id:
                         continue
-                    issued = await issued_qty(db, it)
+                    issued = issued_by_item.get(it.id, D(0))
                     if issued >= D(it.qty) or issued + D(ln.qty) > issue_limit(it):
                         continue  # 已开够或这张单会超出申请数量：不作为建议
                     rem = max(D(0), D(it.qty) - issued)
@@ -260,10 +326,10 @@ async def suggestions(db: AsyncSession) -> list[dict]:
                         "req_id": r.id,
                         "req_item_id": it.id,
                         "req_no": r.no,
-                        "req_user": await uname(r.user_id),
+                        "req_user": user_cache.get(r.user_id),
                         "req_project": p.code if p else None,
                         "issue_claimed_by_id": r.issue_claimed_by,
-                        "issue_claimed_by": await uname(r.issue_claimed_by),
+                        "issue_claimed_by": user_cache.get(r.issue_claimed_by) if r.issue_claimed_by else None,
                         "material_code": m.code if m else None,
                         "material": m.name if m else None,
                         "spec": m.spec if m else None,

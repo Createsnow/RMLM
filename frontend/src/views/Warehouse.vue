@@ -370,8 +370,10 @@ async function doFetchOne() {
 }
 
 useRefresh(async () => {
-  await loadHeaderMeta()
-  await applyRouteIntent()
+  await Promise.all([
+    loadHeaderMeta(),
+    applyRouteIntent()
+  ])
 })
 </script>
 

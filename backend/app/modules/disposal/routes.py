@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
@@ -24,30 +25,69 @@ def _is_overdue_diff(created_at, now) -> bool:
 
 
 async def _pending_out(db: AsyncSession, items: list[dict]) -> list[dict]:
+    if not items:
+        return []
     now = clock.now()
+    line_ids = {it["event"].line_id for it in items}
+    lines_by_id = {
+        l.id: l
+        for l in (
+            await db.scalars(select(LedgerLine).options(noload(LedgerLine.events)).where(LedgerLine.id.in_(line_ids)))
+        ).all()
+    }
+    extra_root_ids = {(l.root_id or l.id) for l in lines_by_id.values()} - set(lines_by_id)
+    if extra_root_ids:
+        for l in (
+            await db.scalars(select(LedgerLine).options(noload(LedgerLine.events)).where(LedgerLine.id.in_(extra_root_ids)))
+        ).all():
+            lines_by_id[l.id] = l
+    mat_ids = {l.material_id for l in lines_by_id.values()}
+    mats_by_id = {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()} if mat_ids else {}
+    proj_ids = {l.project_id for l in lines_by_id.values()}
+    proj_by_id = {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(proj_ids)))).all()} if proj_ids else {}
+    erp_line_ids = {
+        lines_by_id[l.root_id or l.id].erp_line_id
+        for l in lines_by_id.values()
+        if (l.root_id or l.id) in lines_by_id and lines_by_id[l.root_id or l.id].erp_line_id
+    }
+    erp_lines_by_id = (
+        {ln.id: ln for ln in (await db.scalars(select(ErpLine).where(ErpLine.id.in_(erp_line_ids)))).all()}
+        if erp_line_ids else {}
+    )
+    erp_doc_ids = {ln.doc_id for ln in erp_lines_by_id.values()}
+    erp_docs_by_id = (
+        {
+            d.id: d
+            for d in (
+                await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.id.in_(erp_doc_ids)))
+            ).all()
+        }
+        if erp_doc_ids else {}
+    )
+    holder_ids = {it["event"].holder_id for it in items if it["event"].holder_id}
+    holder_names = (
+        dict((await db.execute(select(User.id, User.name).where(User.id.in_(holder_ids)))).all())
+        if holder_ids else {}
+    )
     out = []
-    proj_cache: dict[int, Project | None] = {}
     for it in items:
         e = it["event"]
-        line = await db.get(LedgerLine, e.line_id)
-        m = await db.get(Material, line.material_id)
-        if line.project_id not in proj_cache:
-            proj_cache[line.project_id] = await db.get(Project, line.project_id)
-        proj = proj_cache[line.project_id]
-        root = await db.get(LedgerLine, line.root_id or line.id)
+        line = lines_by_id[e.line_id]
+        m = mats_by_id[line.material_id]
+        proj = proj_by_id.get(line.project_id)
+        root = lines_by_id.get(line.root_id or line.id)
         src = None
         src_line_no = None
         src_erp_line_id = None
         src_erp_entry_id = None
         if root and root.erp_line_id:
-            eln = await db.get(ErpLine, root.erp_line_id)
-            doc = await db.get(ErpDoc, eln.doc_id) if eln else None
+            eln = erp_lines_by_id.get(root.erp_line_id)
+            doc = erp_docs_by_id.get(eln.doc_id) if eln else None
             if eln:
                 src_line_no = eln.line_no
                 src_erp_line_id = eln.id
                 src_erp_entry_id = eln.erp_entry_id
             src = doc.no if doc else None
-        holder = await db.get(User, e.holder_id)
         rest_qty = D(it["rest"])
         alloc_qty = max(D(0), D(e.qty) - rest_qty)
         age_days = max(0, (now.date() - e.created_at.date()).days) if e.created_at else 0
@@ -71,7 +111,7 @@ async def _pending_out(db: AsyncSession, items: list[dict]) -> list[dict]:
             "scrap_reason": e.scrap_reason if is_scrap else None,
             "note": e.note,
             "reason": e.scrap_reason if is_scrap else e.note,
-            "holder": holder.name if holder else None,
+            "holder": holder_names.get(e.holder_id),
             "source_doc": src,
             "source_line_no": src_line_no,
             "source_erp_line_id": src_erp_line_id,
@@ -94,7 +134,7 @@ async def disposal_summary(user: User = Depends(current_user), db: AsyncSession 
     scrap_pending = [it for it in all_pending if it["event"].etype == "SCRAP"]
     ret_overdue = sum(1 for it in all_pending if it["event"].created_at and _is_overdue_diff(it["event"].created_at, now))
 
-    tl_docs = list((await db.scalars(select(ErpDoc).where(ErpDoc.doc_type == "TL"))).all())
+    tl_docs = list((await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.doc_type == "TL"))).all())
     lines_map: dict[int, list[ErpLine]] = defaultdict(list)
     all_lines: list[ErpLine] = []
     if tl_docs:

@@ -184,7 +184,7 @@ async def _lab(db: AsyncSession) -> int:
     for e in await lab_pending(db):
         if e.created_at < now - timedelta(days=LAB_CONCLUSION_DAYS):
             line = await db.get(LedgerLine, e.line_id)
-            if line.voided:
+            if not line or line.voided:
                 continue
             if await add_todo(db, line.holder_id, "LAB_CONCLUSION",
                               f"{line.code} 送可靠性实验已超 {LAB_CONCLUSION_DAYS} 天未回填结论，请补填", "line", line.id,

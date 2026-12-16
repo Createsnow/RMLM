@@ -232,10 +232,12 @@ async function upload({ file }) {
   load()
 }
 useRefresh(load, async () => {
-  const r = await api.get('/api/history/rules')
+  const [r] = await Promise.all([
+    api.get('/api/history/rules'),
+    load()
+  ])
   rules.value = r.rules
   columns.value = r.columns
   virtualProject.value = r.virtual_project
-  load()
 })
 </script>

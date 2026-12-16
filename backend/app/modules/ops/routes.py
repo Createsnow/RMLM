@@ -12,10 +12,11 @@ from ...core.config import settings
 from ...core.errors import BizError, forbid, not_found
 from ...db.models import AuditLog, Event, LedgerLine, Photo, Requisition, Todo, User
 from ...platform import wecom
-from ...platform.common import close_todo
+from ...platform.common import close_todo, delete_todo, delete_todos
 from ...platform.photos import save_photo
 from ...platform.policies import can_view_line, has_perm, is_admin, require_perm, visible_user_ids
 from ...platform.queries import dict_changes_store
+from ...schemas import BatchIdsIn
 from .services import jobs
 
 router = APIRouter(prefix="/api")
@@ -94,6 +95,27 @@ async def close_any_todo(tid: int, user: User = Depends(current_user), db: Async
         raise forbid("仅系统管理员可强制关闭待办事项")
     t = await get_or_404(db, Todo, tid, "待办")
     await close_todo(db, t)
+    return {"ok": True}
+
+
+@router.post("/todos/batch-delete")
+async def batch_delete_todos(body: BatchIdsIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    if not is_admin(user):
+        raise forbid("仅系统管理员可批量删除待办任务")
+    tids = list(dict.fromkeys(int(i) for i in body.ids))
+    if not tids:
+        raise BizError("请先选择要删除的待办")
+    rows = list((await db.scalars(select(Todo).where(Todo.id.in_(tids)))).all())
+    deleted = await delete_todos(db, rows)
+    return {"deleted": deleted}
+
+
+@router.delete("/todos/{tid}")
+async def remove_todo(tid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    if not is_admin(user):
+        raise forbid("仅系统管理员可删除待办任务")
+    t = await get_or_404(db, Todo, tid, "待办")
+    await delete_todo(db, t)
     return {"ok": True}
 
 

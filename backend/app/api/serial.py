@@ -1,6 +1,7 @@
 """公共接口输出序列化原语（零业务模块依赖）。"""
 from decimal import Decimal
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
@@ -32,6 +33,34 @@ async def user_out(u: User | None, db: AsyncSession | None = None) -> dict | Non
         d["is_manager"] = await is_manager(db, u)
         d["role_names"] = [ROLES.get(r, r) for r in sorted(u.role_set)]
     return d
+
+
+async def users_out(users: list[User], db: AsyncSession) -> list[dict]:
+    """批量序列化用户列表，避免 N×2 次直属上级与主管判定查询。"""
+    if not users:
+        return []
+    uids = [u.id for u in users]
+    mgr_ids = {u.manager_id for u in users if u.manager_id}
+    mgr_names = (
+        dict((await db.execute(select(User.id, User.name).where(User.id.in_(mgr_ids)))).all())
+        if mgr_ids else {}
+    )
+    manager_id_set = set(
+        (await db.scalars(select(User.manager_id).where(User.manager_id.in_(uids)).distinct())).all()
+    )
+    out = []
+    for u in users:
+        roles_sorted = sorted(u.role_set)
+        out.append({
+            "id": u.id, "username": u.username, "name": u.name, "title": u.title, "emp_no": u.emp_no,
+            "manager_id": u.manager_id, "roles": roles_sorted, "perms": sorted(user_perms(u)),
+            "strict_sod": settings.strict_sod, "active": u.active, "frozen": u.frozen,
+            "wecom_userid": u.wecom_userid,
+            "manager_name": mgr_names.get(u.manager_id) if u.manager_id else None,
+            "is_manager": u.id in manager_id_set,
+            "role_names": [ROLES.get(r, r) for r in roles_sorted],
+        })
+    return out
 
 
 async def check_photos(db: AsyncSession, ids, user: User) -> list[int]:

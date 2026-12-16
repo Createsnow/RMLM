@@ -252,14 +252,24 @@
     </div>
 
     <!-- 4. 任务导向型领用台账表（显示责任方 + 下一步指引 + 行内直办按钮） -->
+    <div v-if="isAdmin() && selectedLines.length" class="batch-bar">
+      <span>已选择 <b>{{ selectedLines.length }}</b> 条领用台账行</span>
+      <span class="grow" />
+      <el-button size="small" @click="clearSelection">取消选择</el-button>
+      <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemoveLines">批量删除所选领用行</el-button>
+    </div>
+
     <div class="table-card" v-loading="loading">
       <el-table
+        ref="tableRef"
         :data="filteredRows"
         row-key="id"
         :row-class-name="rowClassName"
         style="width: 100%; cursor: pointer"
-        @row-click="openDrawer"
+        @row-click="onTableRowClick"
+        @selection-change="onSelectionChange"
       >
+        <el-table-column v-if="isAdmin()" type="selection" width="42" />
         <template #empty>
           <div class="empty-box">
             <div class="empty-title">{{ emptyHint.title }}</div>
@@ -437,6 +447,12 @@
                         :class="{ 'danger-item': it.btnType === 'danger' }"
                       >{{ it.label }}</el-dropdown-item>
                     </template>
+                    <el-dropdown-item
+                      v-if="row.actions?.delete"
+                      command="delete"
+                      divided
+                      class="danger-item"
+                    >删除领用行</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -464,8 +480,9 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { unbindErpLine } from '../apis/requisitions'
-import { hasPerm, store } from '../store'
+import { batchDeleteLedgerLines, deleteLedgerLine, formatCascadeHint, unbindErpLine } from '../apis/requisitions'
+import { hasPerm, isAdmin, store } from '../store'
+import { closeTab, findTab } from '../tabs'
 import { STATUS_TYPE, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 import {
@@ -508,6 +525,9 @@ const drawerInitialLine = ref(null)
 // Inline LineOps state
 const opTarget = ref(null)
 const inlineOps = ref(null)
+const tableRef = ref(null)
+const selectedLines = ref([])
+const batchDeleting = ref(false)
 
 const canDispose = computed(() => hasPerm('disposal:allocate') || hasPerm('disposal:view'))
 
@@ -732,6 +752,27 @@ watch(
   v => { if (v === '1') extExpanded.value = true }
 )
 
+function clearSelection() {
+  tableRef.value?.clearSelection()
+  selectedLines.value = []
+}
+
+function onSelectionChange(list) {
+  selectedLines.value = list || []
+}
+
+function onTableRowClick(row, column) {
+  if (column?.type === 'selection') return
+  openDrawer(row)
+}
+
+function closeDeletedLineTabs(ids) {
+  const detailTab = findTab('/line/:id')
+  if (detailTab && ids.some(id => detailTab.fullPath === `/line/${id}`)) {
+    closeTab('/line/:id', '')
+  }
+}
+
 async function load() {
   loading.value = true
   try {
@@ -739,6 +780,7 @@ async function load() {
     const [lines, extRows] = await Promise.all([api.get(`/api/lines?scope=${scope.value}`), extPromise])
     rawRows.value = lines || []
     extTransfers.value = extRows || []
+    clearSelection()
     if (route.query.ext === '1' && extTransfers.value.length) extExpanded.value = true
   } finally {
     loading.value = false
@@ -809,6 +851,9 @@ async function runRowAction(row, key, act) {
     ElMessage.success(`已撤销 ${row.code} 的开单绑定`)
     return load()
   }
+  if (key === 'delete') {
+    return deleteSingleLine(row)
+  }
   // 其余流转登记动作直接使用 LineOps 弹窗就地办理
   opTarget.value = row
   await nextTick()
@@ -823,6 +868,46 @@ function onInlineOpDone(res, kind) {
   if (kind === 'split' && res.result) {
     ElMessageBox.confirm(`已生成新码：${res.result.children.join('、')}${res.result.remainder_code ? '，余量新码 ' + res.result.remainder_code : ''}。请打印新标签贴在对应实物上，原标签撕下作废。`, '拆分完成', { confirmButtonText: '打印标签' })
       .then(() => router.push(`/labels?codes=${[...res.result.children, res.result.remainder_code].filter(Boolean).join(',')}`)).catch(() => {})
+  }
+}
+
+async function deleteSingleLine(row) {
+  const docHint = row.erp_doc_no ? `（关联金蝶单据：${row.erp_doc_no} #${row.erp_line_no || ''}）` : ''
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员强制删除领用行「${row.code}」（${row.material}，状态：${row.status_name}）${docHint}？删除后将级联清理其拆分子行、全部流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`,
+      '强制删除领用台账行',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  const res = await deleteLedgerLine(row.id)
+  if (drawerOpen.value && drawerLineId.value === row.id) drawerOpen.value = false
+  closeDeletedLineTabs([row.id])
+  ElMessage.success(`已删除领用行 ${row.code}${formatCascadeHint(res)}`)
+  await load()
+}
+
+async function batchRemoveLines() {
+  const targets = selectedLines.value.filter(r => r.actions?.delete)
+  if (!targets.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员强制批量删除已勾选的 ${targets.length} 条领用台账行？删除后将级联清理其拆分子行、全部流转事件、物料码、退库分摊与关联待办，保留金蝶只读单据镜像并释放原绑定与分摊、自动刷新对账（若含已逐单关账或已月末关账单据请谨慎确认）。删除后无法恢复！`,
+      '批量删除领用行',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  batchDeleting.value = true
+  try {
+    const ids = targets.map(r => r.id)
+    const res = await batchDeleteLedgerLines(ids)
+    if (drawerOpen.value && ids.includes(drawerLineId.value)) drawerOpen.value = false
+    closeDeletedLineTabs(ids)
+    ElMessage.success(`已删除 ${res.deleted_lines} 条领用行${formatCascadeHint(res)}`)
+    clearSelection()
+    await load()
+  } finally {
+    batchDeleting.value = false
   }
 }
 

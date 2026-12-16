@@ -155,7 +155,7 @@
             </el-radio-button>
           </el-radio-group>
 
-          <el-radio-group v-model="stateFilter" size="small" @change="loadDocs">
+          <el-radio-group v-model="stateFilter" size="small" @change="onFilterChange">
             <el-radio-button value="">全部流转</el-radio-button>
             <el-radio-button value="PENDING">待对账</el-radio-button>
             <el-radio-button value="CONFIRMED">待财务关账</el-radio-button>
@@ -179,7 +179,7 @@
             size="small"
             placeholder="核对结论"
             style="width: 146px"
-            @change="loadDocs"
+            @change="onFilterChange"
           >
             <el-option v-for="(lbl, code) in CHECK_STATUS_LABELS" :key="code" :value="code" :label="lbl" />
           </el-select>
@@ -190,10 +190,10 @@
             kind="user"
             placeholder="按经手人筛选"
             style="width: 148px"
-            @update:model-value="loadDocs"
+            @update:model-value="onFilterChange"
           />
 
-          <el-checkbox v-model="onlyIssues" size="small" @change="loadDocs">仅看异常</el-checkbox>
+          <el-checkbox v-model="onlyIssues" size="small" @change="onFilterChange">仅看异常</el-checkbox>
 
           <el-input
             v-model="searchQ"
@@ -201,8 +201,8 @@
             clearable
             placeholder="搜单号 / 源单 / 物料编码 / 名称 / 项目 / 领用人"
             style="width: 245px"
-            @keyup.enter="loadDocs"
-            @clear="loadDocs"
+            @keyup.enter="onFilterChange"
+            @clear="onFilterChange"
           >
             <template #prefix><el-icon><Search /></el-icon></template>
           </el-input>
@@ -212,7 +212,7 @@
           <el-button v-if="docs.length" size="small" link @click="toggleExpandAll">
             {{ allExpanded ? '收起全部明细' : '展开全部明细' }}
           </el-button>
-          <span class="count-hint">共 <b>{{ docs.length }}</b> 张单据</span>
+          <span class="count-hint">共 <b>{{ pager.total }}</b> 张单据</span>
         </div>
 
         <!-- 财务批量关账操作条 -->
@@ -646,6 +646,18 @@
               </template>
             </el-table-column>
           </el-table>
+          <div v-if="pager.total > pager.pageSize" class="pager-bar">
+            <el-pagination
+              v-model:current-page="pager.page"
+              v-model:page-size="pager.pageSize"
+              :total="pager.total"
+              :page-sizes="[30, 50, 100, 200]"
+              layout="total, sizes, prev, pager, next"
+              size="small"
+              @current-change="onPageChange"
+              @size-change="onPageSizeChange"
+            />
+          </div>
         </div>
       </el-tab-pane>
 
@@ -744,6 +756,18 @@
               </template>
             </el-table-column>
           </el-table>
+          <div v-if="pager.total > pager.pageSize" class="pager-bar">
+            <el-pagination
+              v-model:current-page="pager.page"
+              v-model:page-size="pager.pageSize"
+              :total="pager.total"
+              :page-sizes="[30, 50, 100, 200]"
+              layout="total, sizes, prev, pager, next"
+              size="small"
+              @current-change="onPageChange"
+              @size-change="onPageSizeChange"
+            />
+          </div>
         </div>
       </el-tab-pane>
     </el-tabs>
@@ -938,6 +962,8 @@ const sum = ref(null)
 const docs = ref([])
 const periods = ref([])
 const refreshKey = ref(0)
+const pager = reactive({ page: 1, pageSize: 50, total: 0 })
+let docsSeq = 0
 
 const tableRef = ref(null)
 const expandedKeys = ref([])
@@ -1063,7 +1089,8 @@ function focusDocs({ state, onlyIssues: oi }) {
   tab.value = 'docs'
   stateFilter.value = state
   onlyIssues.value = oi
-  loadDocs()
+  pager.page = 1
+  loadDocs({ skipSync: true })
 }
 
 function jumpDocsByPeriod(period) {
@@ -1072,16 +1099,33 @@ function jumpDocsByPeriod(period) {
   periodFilter.value = period
   stateFilter.value = ''
   onlyIssues.value = false
+  pager.page = 1
   loadSummaryAndDocs()
 }
 
 function onScopeChange() {
   if (scope.value !== 'all') ownerIdFilter.value = null
+  pager.page = 1
   loadSummaryAndDocs()
 }
 
 function onPeriodChange() {
+  pager.page = 1
   loadSummaryAndDocs()
+}
+
+function onFilterChange() {
+  pager.page = 1
+  loadDocs({ skipSync: true })
+}
+
+function onPageChange() {
+  loadDocs({ skipSync: true })
+}
+
+function onPageSizeChange() {
+  pager.page = 1
+  loadDocs({ skipSync: true })
 }
 
 function resetFilters() {
@@ -1091,17 +1135,12 @@ function resetFilters() {
   ownerIdFilter.value = null
   onlyIssues.value = false
   searchQ.value = ''
+  pager.page = 1
   loadSummaryAndDocs()
 }
 
-async function loadSummary() {
-  const params = new URLSearchParams()
-  if (scope.value) params.set('scope', scope.value)
-  if (periodFilter.value) params.set('period', periodFilter.value)
-  sum.value = await api.get(`/api/recon/summary?${params.toString()}`)
-}
-
-async function loadDocs() {
+async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
+  const seq = ++docsSeq
   loading.value = true
   try {
     const params = new URLSearchParams()
@@ -1112,25 +1151,38 @@ async function loadDocs() {
     if (canViewAll.value && scope.value === 'all' && ownerIdFilter.value) params.set('owner_id', String(ownerIdFilter.value))
     if (onlyIssues.value) params.set('only_issues', 'true')
     if (searchQ.value.trim()) params.set('q', searchQ.value.trim())
-    docs.value = await api.get(`/api/recon/docs?${params.toString()}`)
+    if (skipSync) params.set('skip_sync', 'true')
+    if (includeSummary) params.set('include_summary', 'true')
+    params.set('page', String(pager.page))
+    params.set('page_size', String(pager.pageSize))
+
+    const res = await api.get(`/api/recon/docs?${params.toString()}`)
+    if (seq !== docsSeq) return
+    const items = Array.isArray(res) ? res : (res.items || [])
+    const total = Array.isArray(res) ? items.length : Number(res.total || 0)
+    if (res && !Array.isArray(res) && res.summary) sum.value = res.summary
+    pager.total = total
+    if (!items.length && total > 0 && pager.page > 1) {
+      pager.page = Math.max(1, Math.ceil(total / pager.pageSize))
+      return await loadDocs({ skipSync: true, includeSummary })
+    }
+    docs.value = items
     const validIds = new Set(docs.value.map(r => r.id))
     expandedKeys.value = expandedKeys.value.filter(id => validIds.has(id))
     selectedDocs.value = []
   } finally {
-    loading.value = false
+    if (seq === docsSeq) loading.value = false
   }
 }
 
-async function loadSummaryAndDocs() {
-  await Promise.all([loadSummary(), loadDocs()])
+async function loadSummaryAndDocs({ skipSync = true } = {}) {
+  await loadDocs({ skipSync, includeSummary: true })
 }
 
 async function load() {
-  const [pList] = await Promise.all([
-    api.get('/api/recon/periods'),
-    loadSummaryAndDocs()
-  ])
-  periods.value = pList
+  // 先由 docs 触发一次同步并同时带回 summary，随后 skip_sync 读取月度关账状态，避免 3 次并发全量对账
+  await loadDocs({ skipSync: false, includeSummary: true })
+  periods.value = await api.get('/api/recon/periods?skip_sync=true')
   refreshKey.value += 1
 }
 
@@ -1454,6 +1506,7 @@ useRefresh(load)
 .exp-notes b { color: var(--ink); }
 
 .dlg-doc-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pager-bar { display: flex; justify-content: flex-end; padding: 10px 14px; border-top: 1px solid var(--line-soft); background: #fff; }
 
 @media (max-width: 1100px) {
   .time-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

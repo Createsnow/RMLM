@@ -12,27 +12,36 @@
           <el-tag :type="STATUS_TYPE[l.status]" size="small">{{ l.status_name }}</el-tag>
           <el-tag v-if="l.long_cycle" size="small" effect="plain">长周期</el-tag>
         </div>
-        <el-popover v-if="!mobile" placement="bottom-end" :width="600" trigger="click">
-          <template #reference>
-            <button type="button" class="guide-mini-btn">
-              <el-icon :size="13"><QuestionFilled /></el-icon>
-              <span>什么时候做什么？</span>
-            </button>
-          </template>
-          <div class="fg-wrap">
-            <div class="fg-head">
-              <b>领用物料场景速查</b>
-              <span class="muted">按当前实物状态选择对应操作</span>
-            </div>
-            <div class="fg-list">
-              <div v-for="item in SCENARIO_CHEATSHEET" :key="item.when" class="fg-row">
-                <div class="fg-when">{{ item.when }}</div>
-                <div class="fg-act"><el-tag size="small" effect="plain">{{ item.action }}</el-tag></div>
-                <div class="fg-detail">{{ item.detail }}</div>
+        <div class="sc-right">
+          <el-button
+            v-if="l.actions?.delete"
+            size="small"
+            type="danger"
+            plain
+            @click="deleteLine"
+          >删除领用行</el-button>
+          <el-popover v-if="!mobile" placement="bottom-end" :width="600" trigger="click">
+            <template #reference>
+              <button type="button" class="guide-mini-btn">
+                <el-icon :size="13"><QuestionFilled /></el-icon>
+                <span>什么时候做什么？</span>
+              </button>
+            </template>
+            <div class="fg-wrap">
+              <div class="fg-head">
+                <b>领用物料场景速查</b>
+                <span class="muted">按当前实物状态选择对应操作</span>
+              </div>
+              <div class="fg-list">
+                <div v-for="item in SCENARIO_CHEATSHEET" :key="item.when" class="fg-row">
+                  <div class="fg-when">{{ item.when }}</div>
+                  <div class="fg-act"><el-tag size="small" effect="plain">{{ item.action }}</el-tag></div>
+                  <div class="fg-detail">{{ item.detail }}</div>
+                </div>
               </div>
             </div>
-          </div>
-        </el-popover>
+          </el-popover>
+        </div>
       </div>
       <LineLifecycleSteps :steps="flow.steps" :mobile="mobile" />
     </div>
@@ -126,7 +135,11 @@
         :closable="false"
         style="margin-top: 12px"
         :title="`已提交「${pendingRequestSummary(l.pending_request)}」申请（${l.pending_request.created_at}），等待直属上级审核`"
-      />
+      >
+        <div v-if="isAdmin()" style="margin-top: 6px">
+          <el-button size="small" type="danger" plain @click="removePendingRequest">删除该延期申请</el-button>
+        </div>
+      </el-alert>
 
       <el-alert
         v-if="l.lab_pending?.length"
@@ -197,10 +210,11 @@
           <h3>单据溯源与期限</h3>
           <el-descriptions :column="1" border size="small">
             <el-descriptions-item label="领料申请">
-              <router-link :to="`${p}/req/${l.requisition.id}`" class="mono">{{ l.requisition.no }}</router-link>
+              <router-link v-if="l.requisition?.id" :to="`${p}/req/${l.requisition.id}`" class="mono">{{ l.requisition.no }}</router-link>
+              <span v-else class="muted">—</span>
             </el-descriptions-item>
             <el-descriptions-item label="领料原因">
-              {{ dictName('REASON', l.requisition.reason_code) }}
+              {{ l.requisition ? dictName('REASON', l.requisition.reason_code) : '—' }}
             </el-descriptions-item>
             <el-descriptions-item label="关联 ERP 单">
               <template v-if="l.erp_doc_no">
@@ -371,8 +385,9 @@ import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { unbindErpLine } from '../apis/requisitions'
-import { hasPerm, store } from '../store'
+import { deleteLedgerLine, deleteLineRequest, formatCascadeHint, unbindErpLine } from '../apis/requisitions'
+import { hasPerm, isAdmin, store } from '../store'
+import { closeTab } from '../tabs'
 import { DOC_TYPES, STATUS_TYPE, copyText, dictName, fmtMoney } from '../utils'
 import { SCENARIO_CHEATSHEET, describeLineFlow, fmtDueCountdown, pendingRequestSummary } from '../ledgerFlow'
 import LineOps from '../components/LineOps.vue'
@@ -507,6 +522,40 @@ async function unlockLine() {
   l.value = await api.post(`/api/lines/${l.value.id}/unlock`, { reason })
   ElMessage.success(`已解锁 ${l.value.code}`)
 }
+async function removePendingRequest() {
+  const reqEv = l.value?.pending_request
+  if (!reqEv) return
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员删除「${pendingRequestSummary(reqEv)}」待审申请并清理关联待办？删除后无法恢复。`,
+      '删除延期申请',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  await deleteLineRequest(reqEv.id)
+  ElMessage.success('已删除延期申请')
+  await load()
+}
+async function deleteLine() {
+  const cur = l.value
+  const docHint = cur.erp_doc_no ? `（关联金蝶单据：${cur.erp_doc_no} #${cur.erp_line_no || ''}）` : ''
+  const childHint = cur.children?.length ? `及其 ${cur.children.length} 条拆分子行、` : '（含拆分子行）、'
+  try {
+    await ElMessageBox.confirm(
+      `确认作为系统管理员强制删除领用行「${cur.code}」（${cur.material}，状态：${cur.status_name}）${docHint}？删除后将级联清理该行${childHint}全部流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`,
+      '强制删除领用台账行',
+      { type: 'warning', confirmButtonText: '确认删除' }
+    )
+  } catch { return }
+  const res = await deleteLedgerLine(cur.id)
+  ElMessage.success(`已删除领用行 ${cur.code}${formatCascadeHint(res)}`)
+  if (!mobile.value) {
+    closeTab('/line/:id', '')
+    router.replace('/ledger')
+  } else {
+    router.replace('/m/ledger')
+  }
+}
 useRefresh(load, firstLoad)
 </script>
 
@@ -523,6 +572,7 @@ useRefresh(load, firstLoad)
   border-bottom: 1px solid var(--line-soft);
 }
 .sc-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.sc-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .back-link {
   display: inline-flex; align-items: center; gap: 3px;
   font-size: 13px; font-weight: 500; color: var(--brand);

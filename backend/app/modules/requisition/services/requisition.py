@@ -18,6 +18,7 @@ from ....platform.common import (
     purge_todos,
     users_with_role,
 )
+from ....platform.hooks import cleanup_req_lines, emit_recon_refresh
 from ....platform.policies import (
     active_delegates,
     admin_bypasses_sod,
@@ -41,6 +42,7 @@ REQ_LOG_ACTIONS: dict[str, str] = {
     "ISSUE_RELEASE": "释放接单",
     "BIND": "开单绑定",
     "UNBIND": "撤销绑定",
+    "ADMIN_DELETE_LINE": "管理员删除领用行",
 }
 
 _STATUS_LABELS: dict[str, str] = {
@@ -278,8 +280,30 @@ async def can_edit(db: AsyncSession, op: User, req: Requisition) -> bool:
     return can_manage(op, req) and req.status != "APPROVED" and not await has_lines(db, req)
 
 
+async def on_line_deleted(
+    db: AsyncSession,
+    req_id: int | None,
+    op: User,
+    line_codes: list[str],
+    reason: str = "",
+) -> None:
+    """管理员直接删除领用台账行后，若所属领料申请仍在，向其流转记录留痕。"""
+    if not req_id or not line_codes:
+        return
+    req = await db.get(Requisition, req_id)
+    if not req:
+        return
+    codes_txt = "、".join(line_codes[:5]) + (f" 等共 {len(line_codes)} 行" if len(line_codes) > 5 else "")
+    note_txt = (reason or "").strip()
+    note = f"管理员强制删除领用行 {codes_txt}" + (f"（原因：{note_txt}）" if note_txt else "")
+    await add_log(db, req, "ADMIN_DELETE_LINE", op, note=note, snapshot={"line_codes": line_codes})
+
+
 async def can_delete(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """待审核及撤回、驳回、退单回到提交申请节点（且未开单）的申请均可删除；已审核通过或已开单禁止删除。"""
+    """系统管理员可删除流程中任意状态的领料申请（含已审核、已接单、已开单、已签收与已结案）；
+    普通申请人/代申请人仅可删除本人待审核及撤回、驳回、退单回到提交申请节点且未开单的申请。"""
+    if is_admin(op):
+        return True
     return can_manage(op, req) and req.status != "APPROVED" and not await has_lines(db, req)
 
 
@@ -467,19 +491,30 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
     return req
 
 
-async def delete(db: AsyncSession, op: User, req: Requisition) -> None:
-    """删除未开单且非已通过状态的领料申请（待审核、已撤回、已驳回、已退单），并清理关联待办与流转记录。
-    已审核通过的申请禁止直接删除，须由领料对账员退单打回（RETURNED）回到提交申请节点后方可删除。"""
+async def delete(db: AsyncSession, op: User, req: Requisition, *, refresh_recon: bool = True) -> dict:
+    """删除领料申请并清理关联待办与流转记录：
+    - 系统管理员：可删除流程中任意状态的申请（含已审核、已接单、已开单、已签收/结案），
+      自动级联清理其领用台账行（含拆分子行）、物料码、流转事件、退库分摊及关联待办，
+      保留金蝶只读单据镜像并释放原绑定与分摊，自动刷新对账状态；
+    - 普通申请人/代申请人：仅可删除未开单且非已通过状态的申请（待审核、已撤回、已驳回、已退单），
+      已审核通过的申请须先由领料对账员退单打回（RETURNED）后方可删除。"""
     if not can_manage(op, req):
         raise forbid("无权删除该申请")
-    if await has_lines(db, req):
-        raise BizError("该申请已生成领用行（已开单），不能删除")
-    if req.status == "APPROVED":
-        raise BizError("该申请已通过审核，不能直接删除；如需删除请联系领料对账员退单打回后再操作")
+    line_stats = {"deleted_lines": 0, "deleted_events": 0, "deleted_allocs": 0}
+    if not is_admin(op):
+        if await has_lines(db, req):
+            raise BizError("该申请已生成领用行（已开单），不能删除")
+        if req.status == "APPROVED":
+            raise BizError("该申请已通过审核，不能直接删除；如需删除请联系领料对账员退单打回后再操作")
+    else:
+        line_stats = await cleanup_req_lines(db, req.id)
     await close_todos(db, "req", req.id)
     await purge_todos(db, "req", req.id)
     await db.delete(req)
     await db.flush()
+    if refresh_recon and line_stats.get("deleted_lines", 0) > 0:
+        await emit_recon_refresh(db)
+    return line_stats
 
 
 async def can_cancel(db: AsyncSession, op: User, req: Requisition) -> bool:

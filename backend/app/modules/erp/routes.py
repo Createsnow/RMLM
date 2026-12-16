@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, Depends, File, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
@@ -66,22 +67,53 @@ async def docs_summary(
 ):
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
-    docs = list((await db.scalars(select(ErpDoc))).all())
+    rows = (
+        await db.execute(
+            select(
+                ErpDoc.doc_type,
+                ErpDoc.erp_doc_status,
+                ErpDoc.erp_cancel_status,
+                ErpDoc.received,
+                ErpDoc.erp_bill_type,
+                func.count(),
+            ).group_by(
+                ErpDoc.doc_type,
+                ErpDoc.erp_doc_status,
+                ErpDoc.erp_cancel_status,
+                ErpDoc.received,
+                ErpDoc.erp_bill_type,
+            )
+        )
+    ).all()
     by_type = {t: 0 for t in ("LL", "AB", "TL")}
-    for d in docs:
-        if d.doc_type in by_type:
-            by_type[d.doc_type] += 1
-    issue = by_type["LL"] + by_type["AB"]
-    ret = by_type["TL"]
-    pending_receive = sum(1 for d in docs if d.doc_type == "TL" and d.erp_approved and not d.received)
-    received_docs = sum(1 for d in docs if d.doc_type == "TL" and d.received)
-    bill_types = sorted({d.erp_bill_type.strip() for d in docs if d.erp_bill_type and d.erp_bill_type.strip()})
+    total = 0
+    pending_receive = 0
+    received_docs = 0
+    bill_types_set: set[str] = set()
+    bill_types_by_type_set: dict[str, set[str]] = {t: set() for t in ("LL", "AB", "TL")}
+    for doc_type, doc_status, cancel_status, received, bill_type, cnt in rows:
+        n = int(cnt or 0)
+        total += n
+        if doc_type in by_type:
+            by_type[doc_type] += n
+        approved = doc_status == "C" and cancel_status != "B"
+        if doc_type == "TL":
+            if approved and not received:
+                pending_receive += n
+            if received:
+                received_docs += n
+        bt = (bill_type or "").strip()
+        if bt:
+            bill_types_set.add(bt)
+            if doc_type in bill_types_by_type_set:
+                bill_types_by_type_set[doc_type].add(bt)
     return {
-        "issue": issue,
-        "return": ret,
-        "total": len(docs),
+        "issue": by_type["LL"] + by_type["AB"],
+        "return": by_type["TL"],
+        "total": total,
         "by_type": by_type,
-        "bill_types": bill_types,
+        "bill_types": sorted(bill_types_set),
+        "bill_types_by_type": {t: sorted(s_set) for t, s_set in bill_types_by_type_set.items()},
         "pending_receive": pending_receive,
         "received_docs": received_docs,
     }
@@ -111,7 +143,7 @@ async def list_docs(
 ):
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
-    stmt = select(ErpDoc)
+    stmt = select(ErpDoc).options(noload(ErpDoc.lines))
     approved_expr = and_(
         ErpDoc.erp_doc_status == "C",
         or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
