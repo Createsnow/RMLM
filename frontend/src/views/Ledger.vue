@@ -29,12 +29,12 @@
           <div class="fg-wrap">
             <div class="fg-head">
               <b>领用台账全生命周期与场景速查</b>
-              <span class="muted">① 待签收 → ② 在制流转（超期标红） → ③ 待单据核销（退 / 废时）→ ④ 已结案</span>
+              <span class="muted">① 待签收 → ② 在制流转（超期标红） → ③ 退库核销（出入库作业）→ ④ 已结案</span>
             </div>
             <div class="fg-steps">
               <div class="fg-step"><b>1. 待签收</b><span>本人拍照签收</span></div>
               <div class="fg-step"><b>2. 在制流转</b><span>使用 · 暂存 · 转交</span></div>
-              <div class="fg-step"><b>3. 待核销</b><span>专员配退库单</span></div>
+              <div class="fg-step"><b>3. 退库核销</b><span>出入库作业匹配单据</span></div>
               <div class="fg-step"><b>4. 已结案</b><span>归零单齐闭环</span></div>
             </div>
             <div class="fg-list">
@@ -50,7 +50,7 @@
 
       <div class="ls-head-right">
         <el-button
-          v-if="stage === 'S6' && canDispose"
+          v-if="subStatus === 'S6' && canDispose"
           size="small"
           link
           type="warning"
@@ -85,27 +85,24 @@
       </div>
     </header>
 
-    <!-- 2. 极薄视图与工具行：清爽视图胶囊 | 快速搜索 + 折叠筛选面板 -->
+    <!-- 2. 纯粹 5 态下划线视图栏 + 搜索 + 折叠筛选面板 -->
     <div class="ls-bar">
-      <div class="view-pills" role="tablist" aria-label="台账视图">
+      <nav class="view-tabs" role="tablist" aria-label="台账状态视图">
         <button
           v-for="v in viewTabs"
           :key="v.key"
           type="button"
-          class="view-pill"
-          :class="{ on: stage === v.key }"
+          class="view-tab"
+          :class="{ on: stage === v.key && subStatus !== 'S6' }"
           @click="selectStage(v.key)"
         >
           <span>{{ v.label }}</span>
           <span
-            class="vp-cnt num"
-            :class="{
-              danger: v.danger && counts[v.key] > 0,
-              accent: v.accent && counts[v.key] > 0
-            }"
+            class="vt-cnt num"
+            :class="{ danger: v.danger && counts[v.key] > 0 }"
           >{{ counts[v.key] }}</span>
         </button>
-      </div>
+      </nav>
 
       <div class="bar-tools">
         <el-input
@@ -173,7 +170,7 @@
             </div>
 
             <div class="fp-field">
-              <label>在制细项</label>
+              <label>状态细项</label>
               <el-select
                 v-model="subStatus"
                 size="small"
@@ -189,7 +186,12 @@
                   :value="sf.key"
                   :label="sf.label"
                 />
+                <el-option value="S6" :label="`退库待核销 (${counts.S6})`" />
               </el-select>
+            </div>
+
+            <div class="fp-check">
+              <el-checkbox v-model="onlyMineAction" size="small">仅看需我操作的台账行</el-checkbox>
             </div>
 
             <div class="fp-field">
@@ -214,7 +216,7 @@
       </div>
     </div>
 
-    <!-- 条件激活标签带（仅存在项目/持有人/细项/非默认排序时展示） -->
+    <!-- 条件激活标签带（仅存在附加筛选条件时展示） -->
     <div v-if="activeFacetCount > 0" class="active-chips-bar">
       <span class="ac-label">筛选条件</span>
       <span v-if="projectFilter" class="ac-chip">
@@ -228,6 +230,10 @@
       <span v-if="subStatus" class="ac-chip">
         {{ subStatusLabel(subStatus) }}
         <button type="button" @click="subStatus = ''">×</button>
+      </span>
+      <span v-if="onlyMineAction" class="ac-chip primary">
+        仅看需我操作
+        <button type="button" @click="onlyMineAction = false">×</button>
       </span>
       <span v-if="sortBy !== 'priority'" class="ac-chip">
         {{ sortBy === 'due' ? '归还日优先' : '结存金额降序' }}
@@ -315,13 +321,6 @@
                 plain
                 @click="switchScope('visible')"
               >切换查看「可见范围」</el-button>
-              <el-button
-                v-else-if="stage !== 'active' && counts.active > 0"
-                size="small"
-                type="primary"
-                plain
-                @click="selectStage('active')"
-              >查看在制台账 ({{ counts.active }})</el-button>
               <el-button
                 v-else-if="stage !== 'all' && counts.all > 0"
                 size="small"
@@ -563,8 +562,9 @@ const extAssign = reactive({})
 const extExpanded = ref(route.query.ext === '1')
 
 const scope = ref(route.query.scope === 'mine' ? 'mine' : 'visible')
-const stage = ref('active') // active | todo | S0 | S5 | S6 | S7 | all
-const subStatus = ref('') // '' | in_use | S1 | S2 | S3 | S4 | due_soon
+const stage = ref('all') // all | active | S0 | S5 | S7
+const subStatus = ref('') // '' | in_use | S1 | S2 | S3 | S4 | S6 | due_soon
+const onlyMineAction = ref(false)
 const projectFilter = ref('')
 const holderFilter = ref('')
 const q = ref('')
@@ -590,13 +590,11 @@ const canDispose = computed(() => hasPerm('disposal:allocate') || hasPerm('dispo
 const subStatusOptions = IN_USE_SUBFILTERS.filter(sf => sf.key)
 
 const viewTabs = [
+  { key: 'all', label: '全部' },
   { key: 'active', label: '在制' },
-  { key: 'todo', label: '待我处理', accent: true },
   { key: 'S0', label: '待签收' },
   { key: 'S5', label: '超期', danger: true },
-  { key: 'S6', label: '待核销' },
-  { key: 'S7', label: '已结案' },
-  { key: 'all', label: '全部' }
+  { key: 'S7', label: '已结案' }
 ]
 
 function applyRouteQuery(query) {
@@ -612,14 +610,19 @@ function applyRouteQuery(query) {
   const st = typeof query.status === 'string' ? query.status : undefined
   if (st === undefined) return
   subStatus.value = ''
+  onlyMineAction.value = false
   if (st === '' || st === 'all') {
     stage.value = 'all'
   } else if (st === 'active') {
     stage.value = 'active'
   } else if (st === 'todo' || st === 'action') {
-    stage.value = 'todo'
-  } else if (['S0', 'S5', 'S6', 'S7'].includes(st)) {
+    stage.value = 'all'
+    onlyMineAction.value = true
+  } else if (['S0', 'S5', 'S7'].includes(st)) {
     stage.value = st
+  } else if (st === 'S6') {
+    stage.value = 'all'
+    subStatus.value = 'S6'
   } else if (st === 'in_use') {
     stage.value = 'active'
     subStatus.value = 'in_use'
@@ -680,7 +683,7 @@ function buildDotStatus(row) {
     }
   }
   if ((row.lab_pending_count || 0) > 0) return { label: '待填实验', tone: 'warning' }
-  if (row.status === 'S6') return { label: '待核销', tone: 'orange' }
+  if (row.status === 'S6') return { label: '退库待核销', tone: 'orange' }
   if (row.status === 'S7') return { label: '已结案', tone: 'success' }
   if (row.status === 'S3') return { label: row.out_dest ? '外出中' : 'WIP 暂存', tone: 'indigo' }
   if (row.status === 'S1') return { label: '未使用', tone: 'primary' }
@@ -700,9 +703,8 @@ const enrichedRows = computed(() => {
 })
 
 const counts = computed(() => {
-  const c = { todo: 0, S0: 0, in_use: 0, S5: 0, S6: 0, S7: 0, active: 0, all: enrichedRows.value.length }
+  const c = { S0: 0, in_use: 0, S5: 0, S6: 0, S7: 0, active: 0, all: enrichedRows.value.length }
   for (const r of enrichedRows.value) {
-    if (r._flow.needsMyAction) c.todo += 1
     if (r._stage === 'S0') { c.S0 += 1; c.active += 1 }
     else if (r._stage === 'in_use') { c.in_use += 1; c.active += 1 }
     else if (r._stage === 'S5') { c.S5 += 1; c.active += 1 }
@@ -735,6 +737,7 @@ const activeFacetCount = computed(() => {
   if (projectFilter.value) n += 1
   if (scope.value === 'visible' && holderFilter.value) n += 1
   if (subStatus.value) n += 1
+  if (onlyMineAction.value) n += 1
   if (sortBy.value !== 'priority') n += 1
   return n
 })
@@ -743,24 +746,29 @@ const hasActiveLocalFilter = computed(() => Boolean(activeFacetCount.value > 0 |
 
 function subStatusLabel(key) {
   if (key === 'in_use') return '在制流转'
+  if (key === 'S6') return '退库待核销'
   return subStatusOptions.find(x => x.key === key)?.label || key
 }
 
 const filteredRows = computed(() => {
   let list = enrichedRows.value
-  if (stage.value === 'todo') {
-    list = list.filter(r => r._flow.needsMyAction)
+  if (subStatus.value === 'S6') {
+    list = list.filter(r => r._stage === 'S6')
   } else if (stage.value === 'active') {
     list = list.filter(r => !['S6', 'S7', 'VOID'].includes(r.status))
   } else if (stage.value !== 'all') {
     list = list.filter(r => r._stage === stage.value)
   }
 
+  if (onlyMineAction.value) {
+    list = list.filter(r => r._flow.needsMyAction)
+  }
+
   if (subStatus.value === 'in_use') {
     list = list.filter(r => r._stage === 'in_use')
   } else if (subStatus.value === 'due_soon') {
     list = list.filter(r => !['S5', 'S6', 'S7', 'VOID'].includes(r.status) && typeof r.days_to_due === 'number' && r.days_to_due >= 0 && r.days_to_due <= 7)
-  } else if (subStatus.value) {
+  } else if (subStatus.value && subStatus.value !== 'S6') {
     list = list.filter(r => r.status === subStatus.value)
   }
 
@@ -803,7 +811,7 @@ const filteredBalanceAmount = computed(() =>
   filteredRows.value.reduce((sum, r) => sum + (Number(r.balance_amount) || 0), 0)
 )
 
-watch([stage, scope, subStatus, projectFilter, holderFilter, q, sortBy, pageSize], () => {
+watch([stage, scope, subStatus, onlyMineAction, projectFilter, holderFilter, q, sortBy, pageSize], () => {
   page.value = 1
 })
 
@@ -815,10 +823,8 @@ const emptyHint = computed(() => {
     return { title: '您名下暂无领用台账', sub: '可切换查看「可见范围」中的团队台账，或发起新的领料申请' }
   }
   const map = {
-    todo: { title: '当前没有需您立即处理的物料', sub: '所有待签收、待确认转交、超期或待核销事项已清零' },
     S0: { title: '当前没有待签收的领用行', sub: '领料对账员在「出入库作业 → 出库配单」绑定金蝶领料单后将出现在此处' },
     S5: { title: '当前没有超期未结案的物料', sub: '继续保持按期登记使用或退库结案' },
-    S6: { title: '当前没有等待金蝶单据核销的物料', sub: '登记退库或整件报废且结存归零后会进入此阶段' },
     S7: { title: '暂无已结案的历史台账', sub: '结存归零且单据齐全的物料会自动归档至此' }
   }
   return map[stage.value] || { title: '暂无符合条件的领用台账', sub: '提交领料申请并经审核配单后将生成领用台账' }
@@ -832,7 +838,9 @@ function rowClassName({ row }) {
 
 function selectStage(key) {
   stage.value = key
-  if (key !== 'active' && subStatus.value) subStatus.value = ''
+  if (subStatus.value === 'S6' || (key !== 'active' && key !== 'all' && subStatus.value)) {
+    subStatus.value = ''
+  }
 }
 
 function switchScope(val) {
@@ -846,6 +854,7 @@ function resetFacetFilters() {
   projectFilter.value = ''
   holderFilter.value = ''
   subStatus.value = ''
+  onlyMineAction.value = false
   sortBy.value = 'priority'
 }
 
@@ -1149,64 +1158,75 @@ useRefresh(load)
   color: #111827;
 }
 
-/* 2. 极薄视图胶囊 + 搜索 + 筛选按钮行（44px） */
+/* 2. 轻量下划线视图栏 + 搜索 + 筛选按钮行（44px） */
 .ls-bar {
   flex: none;
-  padding: 8px 18px;
+  padding: 0 18px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
   border-bottom: 1px solid #eef1f5;
   background: #fcfcfd;
 }
-.view-pills {
+.view-tabs {
   display: flex;
   align-items: center;
   gap: 4px;
+  height: 44px;
+  margin-bottom: -1px;
   overflow-x: auto;
   scrollbar-width: none;
 }
-.view-pills::-webkit-scrollbar { display: none; }
+.view-tabs::-webkit-scrollbar { display: none; }
 
-.view-pill {
+.view-tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 10px;
+  height: 100%;
+  padding: 0 11px;
   border: 0;
-  border-radius: 6px;
   background: transparent;
-  color: #4b5563;
+  color: #6b7280;
   font: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background .14s, color .14s;
+  transition: color .14s;
 }
-.view-pill:hover {
-  background: #f3f4f6;
-  color: #111827;
+.view-tab:hover { color: #111827; }
+.view-tab.on {
+  color: var(--brand);
+  font-weight: 600;
 }
-.view-pill.on {
-  background: #111827;
-  color: #ffffff;
+.view-tab.on::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--brand);
 }
-.vp-cnt {
+.vt-cnt {
   font-size: 12px;
   color: #9ca3af;
+  font-weight: 500;
 }
-.vp-cnt.accent { color: var(--brand); font-weight: 600; }
-.vp-cnt.danger { color: #dc2626; font-weight: 600; }
-.view-pill.on .vp-cnt { color: rgba(255, 255, 255, .75); font-weight: 500; }
+.vt-cnt.danger { color: #dc2626; font-weight: 600; }
+.view-tab.on .vt-cnt { color: var(--brand); }
 
 .bar-tools {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 6px 0;
   flex-shrink: 0;
 }
 .search-inp {
@@ -1262,16 +1282,21 @@ useRefresh(load)
   background: #eef2f7;
   color: #374151;
 }
+.ac-chip.primary {
+  background: #eef5ff;
+  color: var(--brand);
+}
 .ac-chip button {
   border: 0;
   background: none;
   padding: 0;
-  color: #6b7280;
+  color: inherit;
+  opacity: .7;
   font: inherit;
   cursor: pointer;
   line-height: 1;
 }
-.ac-chip button:hover { color: #111827; }
+.ac-chip button:hover { opacity: 1; }
 .ac-clear {
   border: 0;
   background: none;
@@ -1621,7 +1646,7 @@ useRefresh(load)
 .fp-body {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 10px;
 }
 .fp-head {
   display: flex;
@@ -1638,6 +1663,9 @@ useRefresh(load)
 .fp-field label {
   font-size: 12px;
   color: #6b7280;
+}
+.fp-check {
+  padding-top: 2px;
 }
 .fp-foot {
   display: flex;
