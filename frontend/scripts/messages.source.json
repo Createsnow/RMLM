@@ -125,34 +125,34 @@
     "vi-VN": "Yêu cầu, phê duyệt và sổ theo dõi"
   },
   "mod.wh.title": {
-    "zh-CN": "仓库作业",
-    "en-US": "Warehouse Ops",
-    "vi-VN": "Nghiệp vụ Kho"
+    "zh-CN": "仓储与单据",
+    "en-US": "Warehouse & Docs",
+    "vi-VN": "Kho & Chứng từ"
   },
   "mod.wh.desc": {
-    "zh-CN": "出库配单与统一退库核销作业",
-    "en-US": "Unified issue matching and return write-off",
-    "vi-VN": "Tác nghiệp hợp nhất xuất kho và đối trừ trả kho"
+    "zh-CN": "出入库作业与金蝶单据",
+    "en-US": "Warehouse operations and Kingdee documents",
+    "vi-VN": "Tác nghiệp xuất nhập kho và chứng từ Kingdee"
   },
   "mod.fin.title": {
-    "zh-CN": "对账报表",
-    "en-US": "Recon & Reports",
-    "vi-VN": "Đối soát & Báo cáo"
+    "zh-CN": "核算与报表",
+    "en-US": "Accounting & Reports",
+    "vi-VN": "Hạch toán & Báo cáo"
   },
   "mod.fin.desc": {
-    "zh-CN": "对账关账与统计报表",
-    "en-US": "Reconciliation, closing, and reports",
-    "vi-VN": "Đối soát, khóa sổ và báo cáo"
+    "zh-CN": "对账关账、统计报表与历史台账",
+    "en-US": "Reconciliation & closing, reports, and history baseline",
+    "vi-VN": "Đối soát khóa sổ, báo cáo và dữ liệu lịch sử"
   },
   "mod.base.title": {
-    "zh-CN": "基础数据",
+    "zh-CN": "基础资料",
     "en-US": "Master Data",
     "vi-VN": "Dữ liệu Cơ sở"
   },
   "mod.base.desc": {
-    "zh-CN": "金蝶单据、主档资料、业务字典与历史台账",
-    "en-US": "Kingdee docs, master records, dictionaries, and baseline",
-    "vi-VN": "Chứng từ Kingdee, danh mục gốc, từ điển và dữ liệu lịch sử"
+    "zh-CN": "主档资料与业务字典",
+    "en-US": "Master records and dictionaries",
+    "vi-VN": "Danh mục gốc và từ điển nghiệp vụ"
   },
   "mod.sys.title": {
     "zh-CN": "系统管理",
@@ -160,9 +160,9 @@
     "vi-VN": "Quản trị Hệ thống"
   },
   "mod.sys.desc": {
-    "zh-CN": "消息推送、账号权限与审计日志",
-    "en-US": "Notifications, accounts, and audit log",
-    "vi-VN": "Thông báo, tài khoản và nhật ký kiểm toán"
+    "zh-CN": "账号权限、企微推送与审计日志",
+    "en-US": "Accounts, WeCom push, and audit log",
+    "vi-VN": "Tài khoản, đẩy WeCom và nhật ký kiểm toán"
   },
   "menu.home.name": {
     "zh-CN": "首页",
@@ -185,14 +185,14 @@
     "vi-VN": "Hạng mục chờ xử lý và thông báo"
   },
   "menu.scan.name": {
-    "zh-CN": "扫码",
-    "en-US": "Scan",
-    "vi-VN": "Quét mã"
+    "zh-CN": "扫码签收",
+    "en-US": "Scan & Sign",
+    "vi-VN": "Quét mã & Ký nhận"
   },
   "menu.scan.desc": {
-    "zh-CN": "签收、使用、暂存、转交",
-    "en-US": "Sign, consume, hold, and transfer",
-    "vi-VN": "Ký nhận, sử dụng, lưu tạm và bàn giao"
+    "zh-CN": "签收领料单，扫码登记使用、暂存、转交",
+    "en-US": "Sign for issued materials; scan to log use, hold, and transfer",
+    "vi-VN": "Ký nhận vật tư; quét mã ghi nhận sử dụng, lưu tạm và bàn giao"
   },
   "menu.reqs.name": {
     "zh-CN": "领料申请",
@@ -205,9 +205,9 @@
     "vi-VN": "Tạo yêu cầu, chỉnh sửa gửi lại và theo dõi"
   },
   "menu.approve.name": {
-    "zh-CN": "待我审核",
+    "zh-CN": "领用审核",
     "en-US": "Approvals",
-    "vi-VN": "Chờ tôi duyệt"
+    "vi-VN": "Duyệt Yêu cầu"
   },
   "menu.approve.desc": {
     "zh-CN": "审核申请与延期",
@@ -225,14 +225,14 @@
     "vi-VN": "Tồn kho và lịch sử biến động từng lô"
   },
   "menu.team.name": {
-    "zh-CN": "我的团队",
-    "en-US": "My Team",
-    "vi-VN": "Nhóm của tôi"
+    "zh-CN": "团队管控",
+    "en-US": "Team Control",
+    "vi-VN": "Quản lý Nhóm"
   },
   "menu.team.desc": {
-    "zh-CN": "团队结存、冻结与解冻",
-    "en-US": "Team balances, freeze, and unfreeze",
-    "vi-VN": "Tồn vật tư nhóm, khóa và mở khóa"
+    "zh-CN": "下属超期监控、冻结解冻与清零检查",
+    "en-US": "Subordinate overdue monitoring, unfreeze, and clearance check",
+    "vi-VN": "Giám sát quá hạn, mở khóa và kiểm tra tất toán của cấp dưới"
   },
   "menu.warehouse.name": {
     "zh-CN": "出入库作业",
@@ -315,9 +315,9 @@
     "vi-VN": "Tài khoản, vai trò và cấp trên trực tiếp"
   },
   "menu.reconPush.name": {
-    "zh-CN": "消息推送",
-    "en-US": "Notifications",
-    "vi-VN": "Đẩy Thông báo"
+    "zh-CN": "企微推送",
+    "en-US": "WeCom Push",
+    "vi-VN": "Đẩy WeCom"
   },
   "menu.reconPush.desc": {
     "zh-CN": "企微消息与待办推送策略",

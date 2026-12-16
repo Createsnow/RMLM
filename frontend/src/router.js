@@ -13,10 +13,10 @@ const shared = [
   { path: 'apply', component: v('ReqForm'), meta: { title: '新建申请' } },
   { path: 'reqs', component: v('ReqList'), meta: { title: '领料申请' } },
   { path: 'req/:id', component: v('ReqDetail'), meta: { title: '申请详情' } },
-  { path: 'approve', component: v('Approvals'), meta: { title: '待我审核' } },
+  { path: 'approve', component: v('Approvals'), meta: { title: '领用审核' } },
   { path: 'ledger', component: v('Ledger'), meta: { title: '领用台账', fixedLayout: true } },
   { path: 'line/:id', component: v('LineDetail'), meta: { title: '物料详情' } },
-  { path: 'scan', component: v('Scan'), meta: { title: '扫码' } }
+  { path: 'scan', component: v('Scan'), meta: { title: '扫码签收' } }
 ]
 
 const routes = [
@@ -28,7 +28,7 @@ const routes = [
     children: [
       { path: '', component: v('Dashboard'), meta: { title: '首页' } },
       ...shared,
-      { path: 'team', component: v('Team'), meta: { title: '我的团队' } },
+      { path: 'team', component: v('Team'), meta: { title: '团队管控' } },
       { path: 'warehouse', component: v('Warehouse'), meta: { title: '出入库作业' } },
       { path: 'issue', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'issue' } }) },
       {
@@ -51,7 +51,7 @@ const routes = [
       { path: 'master', component: v('Master'), meta: { title: '主档资料' } },
       { path: 'dicts', component: v('Dicts'), meta: { title: '业务字典' } },
       { path: 'history', component: v('History'), meta: { title: '历史台账' } },
-      { path: 'recon-push', component: v('ReconPush'), meta: { title: '消息推送' } },
+      { path: 'recon-push', component: v('ReconPush'), meta: { title: '企微推送' } },
       { path: 'users', component: v('Users'), meta: { title: '账号权限' } },
       { path: 'delegates', component: v('Delegates'), meta: { title: '代理审核' } },
       { path: 'audit', component: v('Audit'), meta: { title: '审计日志' } },

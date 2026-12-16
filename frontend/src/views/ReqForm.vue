@@ -115,7 +115,7 @@ const targetFrozen = computed(() => {
 })
 const frozenTip = computed(() => (
   f.user_id && f.user_id !== store.user?.id
-    ? `所选使用人（${applicant.value?.name || ''}）因超期未处理已被冻结新领用，请先在「我的团队」解冻后再提交。`
+    ? `所选使用人（${applicant.value?.name || ''}）因超期未处理已被冻结新领用，请先在「团队管控」解冻后再提交。`
     : '您因超期未处理已被冻结新领用，请先处理超期物料并联系直属上级解冻。'
 ))
 

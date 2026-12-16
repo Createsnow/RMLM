@@ -2,7 +2,7 @@
   <div>
     <div v-if="!mobile" class="page-head">
       <div class="head-title">
-        <h2>待我审核</h2>
+        <h2>领用审核</h2>
         <span class="sub">
           {{ isAdmin()
             ? '4 小时未审自动提醒，24 小时未审自动升级；系统管理员可直接删除流程中任意申请或延期任务'

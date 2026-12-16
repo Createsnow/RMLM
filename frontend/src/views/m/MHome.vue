@@ -90,7 +90,7 @@ const cells = computed(() => [
   { to: '/m/apply', name: '新建申请', icon: 'EditPen' },
   { to: '/m/mine', name: '我的领用', icon: 'Tickets' },
   { to: '/m/reqs', name: '我的申请', icon: 'Document' },
-  ...(approver.value ? [{ to: '/m/approve', name: '待我审核', icon: 'Stamp', badge: byKind('APPROVE') + byKind('LINE_APPROVE') }] : []),
+  ...(approver.value ? [{ to: '/m/approve', name: '领用审核', icon: 'Stamp', badge: byKind('APPROVE') + byKind('LINE_APPROVE') }] : []),
   { to: '/m/todos', name: '我的待办', icon: 'Bell', badge: (store.counts.tasks || 0) + (store.counts.notices || 0) }
 ])
 function go(t) {

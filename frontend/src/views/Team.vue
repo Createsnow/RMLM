@@ -2,7 +2,7 @@
   <div>
     <div class="page-head">
       <div class="head-title">
-        <h2>我的团队</h2>
+        <h2>团队管控</h2>
         <span class="sub">逐级下属清单；超期被冻结人员须先处理超期物料，再由直属上级确认解冻</span>
       </div>
     </div>

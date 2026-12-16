@@ -15,7 +15,7 @@
             <div class="wg-wrap">
               <div class="wg-head">
                 <b>出入库作业统一指引（左看中台待办 → 右配金蝶单据）</b>
-                <span class="muted">全量金蝶同步单据与定时设置请前往「基础数据 → 金蝶单据」</span>
+                <span class="muted">全量金蝶同步单据与定时设置请前往「仓储与单据 → 金蝶单据」</span>
               </div>
               <div class="wg-list">
                 <div v-for="g in GUIDE_ITEMS" :key="g.title" class="wg-item">

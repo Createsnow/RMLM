@@ -5,7 +5,7 @@
     右侧：单行白色顶栏（折叠按钮 + 多页签 + 紧凑搜索/扫码 + 待办铃铛 + 语言切换）+ 主内容区
   -->
   <div class="pc" :class="{ folded: collapsed }">
-    <aside class="side" :style="{ width: collapsed ? '64px' : '216px' }">
+    <aside class="side" :style="{ width: collapsed ? '64px' : '220px' }">
       <a class="brand" href="/" :title="t('app.backHome')" @click.prevent="onMenu('/')">
         <span class="logo" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
@@ -30,46 +30,67 @@
             </a>
           </el-tooltip>
 
-          <!-- 展开态：二级折叠树形菜单 -->
+          <div class="nav-sep" aria-hidden="true" />
+
+          <!-- 展开态：二级折叠树形菜单（只有 1 个可见功能的模块直接平铺该功能） -->
           <template v-if="!collapsed">
-            <div v-for="m in navGroups" :key="m.key" class="grp">
-              <button type="button" class="grp-hd" :class="{ open: isGroupOpen(m.key), 'has-on': isGroupActive(m) }"
-                :aria-expanded="isGroupOpen(m.key)" @click="toggleGroup(m.key)">
-                <el-icon :size="16" class="nav-ic"><component :is="m.icon" /></el-icon>
-                <span class="grp-title">{{ m.title }}</span>
-                <span v-if="m.badge && !isGroupOpen(m.key)" class="nav-badge">{{ m.badge > 99 ? '99+' : m.badge }}</span>
-                <el-icon :size="13" class="grp-arrow"><ArrowDown /></el-icon>
-              </button>
-              <div v-show="isGroupOpen(m.key)" class="grp-items">
-                <a v-for="it in m.items" :key="it.path" class="sub-item" :class="{ on: it.path === activeMenu }"
-                  :href="it.path" :title="it.desc || it.name" :aria-current="it.path === activeMenu ? 'page' : undefined"
-                  @click.prevent="onMenu(it.path)">
-                  <span class="sub-name">{{ it.name }}</span>
-                  <span v-if="it.badge" class="nav-badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
-                </a>
+            <template v-for="m in navGroups" :key="m.key">
+              <a v-if="m.single" class="nav-home nav-direct" :class="{ on: m.items[0].path === activeMenu }" :href="m.items[0].path"
+                :title="m.items[0].desc || m.items[0].name" :aria-current="m.items[0].path === activeMenu ? 'page' : undefined"
+                @click.prevent="onMenu(m.items[0].path)">
+                <el-icon :size="16" class="nav-ic"><component :is="m.items[0].icon" /></el-icon>
+                <span class="nav-txt">{{ m.items[0].name }}</span>
+                <span v-if="m.items[0].badge" class="nav-badge">{{ m.items[0].badge > 99 ? '99+' : m.items[0].badge }}</span>
+              </a>
+              <div v-else class="grp">
+                <button type="button" class="grp-hd" :class="{ open: isGroupOpen(m.key), 'has-on': isGroupActive(m) }"
+                  :aria-expanded="isGroupOpen(m.key)" @click="toggleGroup(m.key)">
+                  <el-icon :size="16" class="nav-ic"><component :is="m.icon" /></el-icon>
+                  <span class="grp-title">{{ m.title }}</span>
+                  <span v-if="m.badge && !isGroupOpen(m.key)" class="nav-badge">{{ m.badge > 99 ? '99+' : m.badge }}</span>
+                  <el-icon :size="13" class="grp-arrow"><ArrowDown /></el-icon>
+                </button>
+                <div v-show="isGroupOpen(m.key)" class="grp-items">
+                  <a v-for="it in m.items" :key="it.path" class="sub-item" :class="{ on: it.path === activeMenu }"
+                    :href="it.path" :title="it.desc || it.name" :aria-current="it.path === activeMenu ? 'page' : undefined"
+                    @click.prevent="onMenu(it.path)">
+                    <el-icon :size="14" class="sub-ic"><component :is="it.icon" /></el-icon>
+                    <span class="sub-name">{{ it.name }}</span>
+                    <span v-if="it.badge" class="nav-badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
+                  </a>
+                </div>
               </div>
-            </div>
+            </template>
           </template>
 
-          <!-- 收起态：图标 + 悬停弹出子菜单 -->
+          <!-- 收起态：图标 + 悬停弹出子菜单（单功能模块点击直达） -->
           <template v-else>
-            <el-popover v-for="m in navGroups" :key="m.key" placement="right-start" trigger="hover"
-              :show-after="60" :hide-after="120" :offset="8" :width="208" popper-class="side-flyout">
-              <template #reference>
-                <button type="button" class="mini-grp" :class="{ 'has-on': isGroupActive(m) }"
-                  :aria-label="m.title" @click="onMenu(m.items[0].path)">
-                  <el-icon :size="18"><component :is="m.icon" /></el-icon>
-                  <i v-if="m.badge" class="mini-dot" />
+            <template v-for="m in navGroups" :key="m.key">
+              <el-tooltip v-if="m.single" :content="m.items[0].name" placement="right">
+                <button type="button" class="mini-grp" :class="{ 'has-on': m.items[0].path === activeMenu }"
+                  :aria-label="m.items[0].name" @click="onMenu(m.items[0].path)">
+                  <el-icon :size="18"><component :is="m.items[0].icon" /></el-icon>
+                  <i v-if="m.items[0].badge" class="mini-dot" />
                 </button>
-              </template>
-              <div class="fly-hd">{{ m.title }}</div>
-              <a v-for="it in m.items" :key="it.path" class="fly-item" :class="{ on: it.path === activeMenu }"
-                :href="it.path" @click.prevent="onMenu(it.path)">
-                <el-icon :size="15"><component :is="it.icon" /></el-icon>
-                <span class="fly-name">{{ it.name }}</span>
-                <span v-if="it.badge" class="fly-badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
-              </a>
-            </el-popover>
+              </el-tooltip>
+              <el-popover v-else placement="right-start" trigger="hover"
+                :show-after="60" :hide-after="120" :offset="8" :width="208" popper-class="side-flyout">
+                <template #reference>
+                  <button type="button" class="mini-grp" :class="{ 'has-on': isGroupActive(m) }"
+                    :aria-label="m.title" @click="onMenu(m.items[0].path)">
+                    <el-icon :size="18"><component :is="m.icon" /></el-icon>
+                    <i v-if="m.badge" class="mini-dot" />
+                  </button>
+                </template>
+                <div class="fly-hd">{{ m.title }}</div>
+                <a v-for="it in m.items" :key="it.path" class="fly-item" :class="{ on: it.path === activeMenu }"
+                  :href="it.path" @click.prevent="onMenu(it.path)">
+                  <el-icon :size="15"><component :is="it.icon" /></el-icon>
+                  <span class="fly-name">{{ it.name }}</span>
+                  <span v-if="it.badge" class="fly-badge">{{ it.badge > 99 ? '99+' : it.badge }}</span>
+                </a>
+              </el-popover>
+            </template>
           </template>
         </nav>
       </el-scrollbar>
@@ -98,7 +119,7 @@
           </div>
           <el-dropdown-menu>
             <el-dropdown-item command="password" divided :icon="Lock">{{ t('personal.password') }}</el-dropdown-item>
-            <el-dropdown-item command="delegates" :icon="Switch">{{ t('personal.delegates') }}</el-dropdown-item>
+            <el-dropdown-item v-if="canDelegate" command="delegates" :icon="Switch">{{ t('personal.delegates') }}</el-dropdown-item>
             <el-dropdown-item command="mobile" :icon="Iphone">切换到手机版</el-dropdown-item>
             <!-- 同一浏览器可同时登录多个账号：每个浏览器页签各用一个账号 -->
             <el-dropdown-item command="switch" divided :icon="Avatar">切换账号</el-dropdown-item>
@@ -187,7 +208,8 @@ import { api } from '../api'
 import { SUPPORTED_LOCALES, locale, setLocale, t } from '../i18n'
 import { store, setUser, logout } from '../store'
 import { loadDicts } from '../utils'
-import { PERSONAL, menuOf, moduleOf, visibleModules } from '../nav'
+import { PERSONAL, menuOf, moduleBadge, moduleOf, visibleModules } from '../nav'
+import { isApprover } from '../modules'
 import { tabs, findTab, visitTab, restoreTabs, resetTabs, tabKeyOf } from '../tabs'
 import TabBar from './TabBar.vue'
 
@@ -215,15 +237,16 @@ const currentKey = computed(() => tabKeyOf(route))
 const activeMenu = computed(() => menuOf(currentKey.value))
 const homeLabel = computed(() => t('menu.home.name'))
 
-/** 左侧分组菜单：首页单独置顶，其余子项按模块分组折叠展示 */
+/** 左侧分组菜单：首页单独置顶，其余子项按模块分组折叠展示；只剩 1 个可见功能的模块标记为 single，直接平铺 */
 const navGroups = computed(() => modules.value
   .map(m => {
     const items = m.items.filter(it => it.path !== '/')
-    const badge = items.reduce((n, it) => n + (it.kinds === 'ALL' ? 0 : (it.badge || 0)), 0)
-      || (m.key === 'work' ? items.reduce((n, it) => n + (it.badge || 0), 0) : 0)
-    return { ...m, items, badge }
+    return { ...m, items, badge: moduleBadge(items), single: items.length === 1 }
   })
   .filter(m => m.items.length))
+
+/** 代理审核只对有审核职责的账号有意义（审核人、直属上级、被委托代理人、系统管理员） */
+const canDelegate = computed(() => isApprover())
 
 const initialOpen = Array.isArray(pref.openGroups) ? pref.openGroups : ['work', 'use']
 const openGroups = reactive(Object.fromEntries(initialOpen.map(k => [k, true])))
@@ -235,10 +258,10 @@ function toggleGroup(key) {
   writePref({ openGroups: Object.keys(openGroups).filter(k => openGroups[k]) })
 }
 
-/** 切换路由时自动展开所属分组（首页不强制展开其他分组） */
+/** 切换路由时自动展开所属分组（首页不强制展开其他分组；平铺的单功能模块无须展开） */
 watch([activeMenu, navGroups], () => {
   if (activeMenu.value === '/') return
-  const g = navGroups.value.find(m => m.items.some(it => it.path === activeMenu.value))
+  const g = navGroups.value.find(m => !m.single && m.items.some(it => it.path === activeMenu.value))
   if (g && !openGroups[g.key]) {
     openGroups[g.key] = true
     writePref({ openGroups: Object.keys(openGroups).filter(k => openGroups[k]) })
@@ -388,20 +411,26 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
 
 .side-scroll { flex: 1; min-height: 0; }
 .nav { padding: 10px 0; display: flex; flex-direction: column; gap: 2px; }
+.nav-sep { height: 1px; margin: 6px 14px; background: rgba(255, 255, 255, .07); }
+.folded .nav-sep { margin: 6px 12px; }
 
-.nav-home { display: flex; align-items: center; gap: 10px; height: 42px; padding: 0 18px;
-  color: #b8c9de; font-size: 13.5px; font-weight: 500; transition: background .14s, color .14s; }
-.folded .nav-home { justify-content: center; padding: 0; }
-.nav-home:hover { color: #fff; background: rgba(255, 255, 255, .06); }
-.nav-home.on { background: #1a4f8b; color: #fff; font-weight: 600; }
+.nav-home { display: flex; align-items: center; gap: 10px; height: 39px; margin: 1px 8px; padding: 0 11px; border-radius: 8px;
+  color: #c0d2e8; font-size: 13.5px; font-weight: 500; text-decoration: none; transition: background .14s, color .14s, box-shadow .14s; }
+.folded .nav-home { justify-content: center; height: 40px; padding: 0; }
+.nav-home:hover { color: #fff; background: rgba(255, 255, 255, .06); text-decoration: none; }
+.nav-home.on { background: linear-gradient(90deg, #1b65d4 0%, #174e9e 100%); color: #fff; font-weight: 600;
+  box-shadow: 0 2px 8px rgba(27, 101, 212, .32); }
+/* 平铺的单功能模块：与分组标题同高同缩进，右侧可带待办数 */
+.nav-direct { height: 38px; color: #a7bdd6; }
+.nav-direct .nav-txt { flex: 1; }
 
-.nav-ic { flex: none; opacity: .9; }
+.nav-ic { flex: none; opacity: .92; }
 .nav-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 折叠分组 */
 .grp { display: flex; flex-direction: column; }
-.grp-hd { display: flex; align-items: center; gap: 10px; width: 100%; height: 40px; padding: 0 16px 0 18px;
-  border: 0; background: none; color: #a7bdd6; font: inherit; font-size: 13.5px; font-weight: 500;
+.grp-hd { display: flex; align-items: center; gap: 10px; width: calc(100% - 16px); height: 38px; margin: 2px 8px 0; padding: 0 10px 0 11px;
+  border: 0; border-radius: 8px; background: none; color: #9cb3ce; font: inherit; font-size: 13px; font-weight: 600;
   cursor: pointer; text-align: left; transition: background .14s, color .14s; }
 .grp-hd:hover { color: #fff; background: rgba(255, 255, 255, .05); }
 .grp-hd.has-on { color: #eef5ff; }
@@ -409,22 +438,24 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
 .grp-arrow { flex: none; color: #6e86a3; transition: transform .18s ease; }
 .grp-hd.open .grp-arrow { transform: rotate(180deg); color: #9cb3ce; }
 
-.grp-items { display: flex; flex-direction: column; padding: 2px 0 4px; }
-.sub-item { display: flex; align-items: center; gap: 8px; height: 37px; padding: 0 14px 0 44px;
-  color: #8ca3be; font-size: 13px; transition: background .14s, color .14s; }
-.sub-item:hover { color: #fff; background: rgba(255, 255, 255, .05); }
-.sub-item.on { background: #1a4f8b; color: #fff; font-weight: 600; }
+.grp-items { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 4px 26px; padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, .1); }
+.sub-item { display: flex; align-items: center; gap: 8px; height: 35px; margin-right: 8px; padding: 0 10px; border-radius: 7px;
+  color: #8ea5c0; font-size: 12.5px; text-decoration: none; transition: background .14s, color .14s, box-shadow .14s; }
+.sub-item:hover { color: #fff; background: rgba(255, 255, 255, .06); text-decoration: none; }
+.sub-item.on { background: rgba(27, 101, 212, .26); box-shadow: inset 2px 0 0 #3b8bff; color: #fff; font-weight: 600; }
+.sub-ic { flex: none; opacity: .85; }
 .sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .nav-badge { flex: none; background: #ef4444; color: #fff; font-size: 10.5px; font-weight: 600; line-height: 17px;
   min-width: 17px; text-align: center; padding: 0 5px; border-radius: 9px; }
 
 /* 收起态图标按钮 */
-.mini-grp { position: relative; width: 100%; height: 42px; border: 0; background: none; color: #9ab0c9;
-  cursor: pointer; display: grid; place-items: center; transition: background .14s, color .14s; }
+.mini-grp { position: relative; width: calc(100% - 16px); height: 40px; margin: 1px 8px; border: 0; border-radius: 8px;
+  background: none; color: #9ab0c9; cursor: pointer; display: grid; place-items: center; transition: background .14s, color .14s; }
 .mini-grp:hover { background: rgba(255, 255, 255, .07); color: #fff; }
 .mini-grp.has-on { background: #1a4f8b; color: #fff; }
-.mini-dot { position: absolute; top: 9px; right: 16px; width: 7px; height: 7px; border-radius: 50%; background: #ef4444; }
+.mini-dot { position: absolute; top: 8px; right: 10px; width: 7px; height: 7px; border-radius: 50%; background: #ef4444; }
 
 /* 左下角：当前账号（深色栏适配） */
 .me-wrap { display: block; flex: none; border-top: 1px solid rgba(255, 255, 255, .08); }

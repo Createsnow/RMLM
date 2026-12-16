@@ -4,7 +4,7 @@
     <header class="page-head">
       <div class="head-title">
         <div class="head-row">
-          <h2>消息推送</h2>
+          <h2>企微推送</h2>
           <el-popover placement="bottom-start" :width="520" trigger="click" popper-class="push-guide-pop">
             <template #reference>
               <button type="button" class="guide-trigger">

@@ -3,7 +3,7 @@
     <div v-if="!mobile" class="page-head">
       <div class="head-title">
         <div class="head-row">
-          <h2>扫码</h2>
+          <h2>扫码签收</h2>
           <el-popover placement="bottom-start" :width="480" trigger="click">
             <template #reference>
               <button type="button" class="guide-trigger">

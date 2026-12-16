@@ -39,12 +39,20 @@ export function badgeOf(it) {
   return (it.kinds || []).reduce((n, k) => n + ((c.by_kind || {})[k] || 0), 0)
 }
 
+/**
+ * 模块角标：含「我的待办」（全部待办）的模块直接显示全部待办数，避免与其中的分项（如待签收）重复相加；
+ * 其他模块为各功能待办数之和。
+ */
+export function moduleBadge(items) {
+  const all = items.find(it => it.kinds === 'ALL')
+  return all ? (all.badge || 0) : items.reduce((n, it) => n + (it.badge || 0), 0)
+}
+
 /** 当前用户可见的模块（只含可见功能，带数字与当前语言词条）。在 computed 里调用以随登录用户、语言、待办数更新。 */
 export function visibleModules() {
   return localizedModules().map(m => {
     const items = m.items.filter(visible).map(it => ({ ...it, badge: badgeOf(it) }))
-    const badge = items.reduce((n, it) => n + (it.kinds === 'ALL' ? 0 : it.badge), 0)
-    return { ...m, items, badge }
+    return { ...m, items, badge: moduleBadge(items) }
   }).filter(m => m.items.length)
 }
 

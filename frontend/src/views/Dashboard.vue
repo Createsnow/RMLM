@@ -475,7 +475,7 @@ async function switchPeriod(p) {
 const quickList = computed(() => {
   const base = [
     { path: '/apply', name: '新建申请', icon: 'Plus', badge: 0 },
-    { path: '/scan', name: '扫码登记', icon: 'Camera', badge: 0 },
+    { path: '/scan', name: '扫码签收', icon: 'Camera', badge: badgeOf({ kinds: ['SIGN'] }) },
     { path: '/ledger?scope=mine', name: '我持有的物料', icon: 'Tickets', badge: 0 },
     { path: '/reqs', name: '领料申请', icon: 'EditPen', badge: 0 }
   ]
