@@ -16,18 +16,20 @@
           type="primary"
           :disabled="syncing"
           @click="syncK3(false)"
-          @command="syncK3(true)"
+          @command="onSyncCommand"
         >
           {{ syncing ? '同步中…' : '同步金蝶单据' }}
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item command="full">全量同步（忽略增量水位，较慢）</el-dropdown-item>
+              <el-dropdown-item command="range">按时间范围同步（自定义单据/修改日期）</el-dropdown-item>
+              <el-dropdown-item command="bill_nos">按单据号批量同步（支持多单号）</el-dropdown-item>
+              <el-dropdown-item command="full" divided>全量重同步（忽略增量水位，默认最近 3 个月）</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
 
-        <el-button v-if="sync.configured" size="small" @click="openFetchDlg">
-          <el-icon><Download /></el-icon>按单号取单
+        <el-button v-if="sync.configured" size="small" :disabled="syncing" @click="openSyncDlg('range')">
+          <el-icon><Download /></el-icon>按时间 / 单号同步
         </el-button>
 
         <el-dropdown trigger="click" placement="bottom-end" @command="onMoreCommand">
@@ -53,17 +55,56 @@
       </div>
     </header>
 
-    <!-- 金蝶自动同步状态栏 -->
+    <!-- 金蝶自动同步状态栏 + 页面内快捷按时间/单号重新同步 -->
     <div v-if="sync.configured && hasPerm('erp:manage')" class="sync-bar">
-      <span class="sync-label">金蝶自动同步</span>
-      <el-tag v-if="!sync.scheduler" type="danger" size="small">定时任务未启动（RMLM_SCHEDULER=0）</el-tag>
-      <el-tag v-else-if="sync.auto?.enabled" type="success" size="small">每 {{ intervalText(sync.auto.interval) }}</el-tag>
-      <el-tag v-else type="info" size="small">已关闭</el-tag>
-      <span class="muted">最近同步：{{ sync.last_run_at || '尚未同步' }}</span>
-      <span v-if="sync.scheduler && sync.auto?.next_run_at" class="muted">下次约：{{ sync.auto.next_run_at }}</span>
-      <span v-if="!sync.last_run_at && sync.start_date" class="muted">起始日期：{{ sync.start_date }}</span>
-      <span class="grow" />
-      <el-button v-if="hasPerm('sys:sync_settings')" size="small" @click="openAuto">自动同步设置</el-button>
+      <div class="sync-bar-row">
+        <span class="sync-label">金蝶自动同步</span>
+        <el-tag v-if="!sync.scheduler" type="danger" size="small">定时任务未启动（RMLM_SCHEDULER=0）</el-tag>
+        <el-tag v-else-if="sync.auto?.enabled" type="success" size="small">每 {{ intervalText(sync.auto.interval) }}</el-tag>
+        <el-tag v-else type="info" size="small">已关闭</el-tag>
+        <span class="muted">最近同步：{{ sync.last_run_at || '尚未同步' }}</span>
+        <span v-if="sync.scheduler && sync.auto?.next_run_at" class="muted">下次约：{{ sync.auto.next_run_at }}</span>
+        <span v-if="sync.start_date" class="muted">默认起点：{{ sync.start_date }}</span>
+        <span class="grow" />
+        <el-button v-if="hasPerm('sys:sync_settings')" size="small" @click="openAuto">自动同步设置</el-button>
+      </div>
+      <div class="sync-bar-row sync-quick-row">
+        <span class="sync-sub-label">重新同步</span>
+        <el-date-picker
+          v-model="quickSyncRange"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          :shortcuts="SYNC_RANGE_SHORTCUTS"
+          range-separator="至"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          size="small"
+          style="width: 245px"
+        />
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :loading="syncing"
+          :disabled="!(quickSyncRange?.length === 2)"
+          @click="doQuickRangeSync"
+        >按时间同步</el-button>
+        <span class="sync-sep" />
+        <el-input
+          v-model="quickBillNo"
+          size="small"
+          clearable
+          placeholder="输入单据号同步（如 QTCK…，支持逗号分隔）"
+          style="width: 265px"
+          @keyup.enter="doQuickBillNoSync"
+        />
+        <el-button
+          size="small"
+          :loading="syncing"
+          :disabled="!quickBillNo.trim()"
+          @click="doQuickBillNoSync"
+        >按单号同步</el-button>
+      </div>
     </div>
 
     <!-- 单页签统一筛选区：顶部类型胶囊 + 精细条件筛选 -->
@@ -84,15 +125,29 @@
 
       <div class="filter-row">
         <el-select
+          v-model="filter.erpBillType"
+          clearable
+          filterable
+          value-on-clear=""
+          placeholder="金蝶单据类型"
+          size="small"
+          style="width: 170px"
+          @change="onFilterChange"
+        >
+          <el-option v-for="bt in summary.bill_types || []" :key="bt" :value="bt" :label="bt" />
+        </el-select>
+
+        <el-select
           v-model="filter.erpStatus"
           clearable
           value-on-clear=""
           placeholder="金蝶状态"
           size="small"
-          style="width: 115px"
+          style="width: 118px"
           @change="onFilterChange"
         >
           <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
+          <el-option value="CANCELLED" label="已作废" />
         </el-select>
 
         <el-select
@@ -138,10 +193,10 @@
 
         <el-input
           v-model="filter.q"
-          placeholder="搜单据号 / 源单号 / 物料 / 备注"
+          placeholder="搜单据号 / 金蝶类型 / 源单号 / 物料 / 备注"
           clearable
           size="small"
-          style="width: 245px"
+          style="width: 260px"
           @change="onFilterChange"
           @clear="onFilterChange"
         >
@@ -366,9 +421,8 @@
               <div class="biz-tags">
                 <!-- 领料单绑定进度 -->
                 <template v-if="row.doc_type === 'LL' || row.doc_type === 'AB'">
-                  <el-tag v-if="row.source === 'API_REF'" size="small" type="info" effect="plain">历史源单</el-tag>
                   <el-tag
-                    v-else-if="isFullyBound(row)"
+                    v-if="isFullyBound(row)"
                     size="small"
                     type="success"
                     effect="plain"
@@ -430,7 +484,7 @@
             <template #default="{ row }">
               <div class="op-row">
                 <el-button
-                  v-if="(row.doc_type === 'LL' || row.doc_type === 'AB') && row.source !== 'API_REF' && !isFullyBound(row) && hasPerm('issue:view')"
+                  v-if="(row.doc_type === 'LL' || row.doc_type === 'AB') && !isFullyBound(row) && hasPerm('issue:view')"
                   size="small"
                   link
                   type="primary"
@@ -478,7 +532,7 @@
 
                 <span
                   v-if="!(
-                    ((row.doc_type === 'LL' || row.doc_type === 'AB') && row.source !== 'API_REF' && !isFullyBound(row) && hasPerm('issue:view'))
+                    ((row.doc_type === 'LL' || row.doc_type === 'AB') && !isFullyBound(row) && hasPerm('issue:view'))
                     || (row.doc_type === 'TL' && (!row.history_source_only && Number(row.unallocated_qty || 0) > 0 || (row.erp_approved && !row.received)) && hasPerm('disposal:view'))
                     || (row.open_diff_count > 0 && hasPerm('recon:view'))
                     || (row.recon_state && row.recon_state !== 'CLOSED' && hasPerm('recon:view'))
@@ -581,20 +635,82 @@
       </template>
     </el-dialog>
 
-    <!-- 弹窗 2：按单号从金蝶即时取回退库单 -->
-    <el-dialog v-model="fetchDlg" title="按单号从金蝶取退库单" width="460px" destroy-on-close>
-      <el-form label-width="88px">
-        <el-form-item label="单据类型">
-          <el-tag type="success" effect="plain">TL 退库单（其他入库单，退库与报废通用）</el-tag>
-        </el-form-item>
-        <el-form-item label="金蝶单号" required>
-          <el-input v-model="fetchForm.no" placeholder="如 QTRK…（其他入库单）" @keyup.enter="doFetchOne" />
-        </el-form-item>
-      </el-form>
-      <div class="muted">将按输入单号从金蝶拉取并写入单据镜像；已有同号单据时同步更新最新状态与明细。</div>
+    <!-- 弹窗 2：灵活同步金蝶单据（按时间范围 / 按单据号） -->
+    <el-dialog v-model="syncDlg" title="灵活同步金蝶单据" width="540px" destroy-on-close>
+      <el-tabs v-model="syncForm.mode" class="sync-tabs">
+        <el-tab-pane label="按时间范围同步" name="range">
+          <el-form label-width="88px" style="margin-top: 8px">
+            <el-form-item label="快捷范围">
+              <div class="preset-btns">
+                <el-button size="small" @click="applyDatePreset('default_3m')">近 3 个月（默认）</el-button>
+                <el-button size="small" @click="applyDatePreset('prev_month_to_now')">上个月至今</el-button>
+                <el-button size="small" @click="applyDatePreset('prev_month')">上个月整月</el-button>
+                <el-button size="small" @click="applyDatePreset('this_month')">本月</el-button>
+                <el-button size="small" @click="applyDatePreset('last_6m')">近半年</el-button>
+              </div>
+            </el-form-item>
+            <el-form-item label="日期区间" required>
+              <el-date-picker
+                v-model="syncForm.dateRange"
+                type="daterange"
+                value-format="YYYY-MM-DD"
+                range-separator="至"
+                start-placeholder="起始日期"
+                end-placeholder="结束日期"
+                style="width: 100%"
+              />
+            </el-form-item>
+            <el-form-item label="时间依据">
+              <el-radio-group v-model="syncForm.dateField" size="small">
+                <el-radio-button value="FDate">单据日期（推荐）</el-radio-button>
+                <el-radio-button value="FModifyDate">金蝶修改时间</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+            <el-form-item label="单据范围">
+              <el-radio-group v-model="syncForm.docScope" size="small">
+                <el-radio-button value="ALL">全部（出库 + 入库）</el-radio-button>
+                <el-radio-button value="OUT">仅其他出库单</el-radio-button>
+                <el-radio-button value="IN">仅其他入库单</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+          </el-form>
+          <div class="muted sync-tip">
+            同步所选时间范围内金蝶的全部单据（不限金蝶单据类型、审核状态与源单关系）；已有单据将自动更新为最新状态与明细，且不影响日常增量水位。
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane label="按单据号同步" name="bill_nos">
+          <el-form label-width="88px" style="margin-top: 8px">
+            <el-form-item label="金蝶单号" required>
+              <el-input
+                v-model="syncForm.billNosText"
+                type="textarea"
+                :rows="4"
+                placeholder="输入金蝶单号，如 QTCK-ADT-26110540、QTRK…&#10;支持一次输入多个单号，使用换行、空格或逗号分隔"
+              />
+            </el-form-item>
+            <el-form-item label="单据范围">
+              <el-radio-group v-model="syncForm.docScope" size="small">
+                <el-radio-button value="ALL">自动识别（出库 / 入库）</el-radio-button>
+                <el-radio-button value="OUT">仅查其他出库单</el-radio-button>
+                <el-radio-button value="IN">仅查其他入库单</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+          </el-form>
+          <div class="muted sync-tip">
+            自动识别其他出库单（LL）与其他入库单（TL），不限日期、金蝶单据类型与审核状态；中台已有同号单据时直接更新至最新，不报错。
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+
       <template #footer>
-        <el-button @click="fetchDlg = false">取消</el-button>
-        <el-button type="primary" :loading="fetching" :disabled="!fetchForm.no.trim()" @click="doFetchOne">取回单据</el-button>
+        <el-button @click="syncDlg = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="syncing"
+          :disabled="syncForm.mode === 'bill_nos' ? !syncForm.billNosText.trim() : !(syncForm.dateRange?.length === 2)"
+          @click="doFlexibleSync"
+        >开始同步</el-button>
       </template>
     </el-dialog>
 
@@ -609,7 +725,7 @@
         </el-form-item>
       </el-form>
       <div class="muted">
-        按上次同步（含手动同步）时间加间隔，在之后的第一次定时巡检（每 15 分钟一次）时拉取；关闭后只能手动同步。首次同步只拉 .env 里 K3_SYNC_START_DATE（默认今天往前 3 个月）之后的单据。
+        按上次同步（含手动同步）时间加间隔，在之后的第一次定时巡检（每 15 分钟一次）时增量拉取全部其他出库单与其他入库单；关闭后只能手动同步。首次同步默认拉 .env 里 K3_SYNC_START_DATE（不填则默认今天往前 3 个月）之后的单据，也可随时在页面顶部选时间重新同步。
       </div>
       <template #footer>
         <el-button @click="autoDlg = false">取消</el-button>
@@ -670,11 +786,13 @@ const summary = reactive({
   total: 0,
   issue: 0,
   return: 0,
-  by_type: { LL: 0, AB: 0, TL: 0 }
+  by_type: { LL: 0, AB: 0, TL: 0 },
+  bill_types: []
 })
 
 const filter = reactive({
   docType: VALID_TYPES.has(String(route.query.doc_type || '').toUpperCase()) ? String(route.query.doc_type || '').toUpperCase() : '',
+  erpBillType: typeof route.query.erp_bill_type === 'string' ? route.query.erp_bill_type : '',
   erpStatus: '',
   bizState: typeof route.query.biz_state === 'string' ? route.query.biz_state.toUpperCase() : '',
   srcScope: '',
@@ -719,16 +837,63 @@ watch(
 const rangeStart = computed(() => (rows.value.length ? (pager.page - 1) * pager.pageSize + 1 : 0))
 const rangeEnd = computed(() => (rows.value.length ? rangeStart.value + rows.value.length - 1 : 0))
 const hasActiveFilter = computed(() =>
-  Boolean(filter.docType || filter.erpStatus || filter.bizState || filter.srcScope || filter.period || filter.q.trim())
+  Boolean(filter.docType || filter.erpBillType || filter.erpStatus || filter.bizState || filter.srcScope || filter.period || filter.q.trim())
 )
 
 const dlg = ref(false)
 const saving = ref(false)
 const f = reactive({})
 
-const fetchDlg = ref(false)
-const fetching = ref(false)
-const fetchForm = reactive({ doc_type: 'TL', no: '' })
+const syncDlg = ref(false)
+const syncForm = reactive({
+  mode: 'range',
+  dateRange: [],
+  dateField: 'FDate',
+  docScope: 'ALL',
+  billNosText: ''
+})
+const quickSyncRange = ref([])
+const quickBillNo = ref('')
+
+const SYNC_RANGE_SHORTCUTS = [
+  {
+    text: '近 3 个月（默认）',
+    value: () => {
+      const end = new Date()
+      const start = new Date(end.getFullYear(), end.getMonth() - 3, end.getDate())
+      return [start, end]
+    }
+  },
+  {
+    text: '上个月至今',
+    value: () => {
+      const end = new Date()
+      const start = new Date(end.getFullYear(), end.getMonth() - 1, 1)
+      return [start, end]
+    }
+  },
+  {
+    text: '上个月整月',
+    value: () => {
+      const now = new Date()
+      return [new Date(now.getFullYear(), now.getMonth() - 1, 1), new Date(now.getFullYear(), now.getMonth(), 0)]
+    }
+  },
+  {
+    text: '本月',
+    value: () => {
+      const end = new Date()
+      return [new Date(end.getFullYear(), end.getMonth(), 1), end]
+    }
+  },
+  {
+    text: '近半年',
+    value: () => {
+      const end = new Date()
+      return [new Date(end.getFullYear(), end.getMonth() - 6, end.getDate()), end]
+    }
+  }
+]
 
 const tplDlg = ref(false)
 const syncing = ref(false)
@@ -761,8 +926,18 @@ async function loadSummary() {
   const s = await api.get('/api/erp/docs/summary')
   Object.assign(summary, s)
   if (s.by_type) summary.by_type = { LL: 0, AB: 0, TL: 0, ...s.by_type }
+  summary.bill_types = Array.isArray(s.bill_types) ? s.bill_types : []
 }
-async function loadSync() { sync.value = await api.get('/api/erp/docs/sync/status') }
+async function loadSync() {
+  const st = await api.get('/api/erp/docs/sync/status')
+  sync.value = st
+  if (!quickSyncRange.value?.length) {
+    const now = new Date()
+    const from = st?.default_date_from || fmtIsoDate(new Date(now.getFullYear(), now.getMonth() - 3, now.getDate()))
+    const to = st?.default_date_to || fmtIsoDate(now)
+    quickSyncRange.value = [from, to]
+  }
+}
 
 async function load() {
   const seq = ++loadSeq
@@ -770,6 +945,7 @@ async function load() {
   try {
     const params = new URLSearchParams()
     if (filter.docType) params.set('doc_type', filter.docType)
+    if (filter.erpBillType) params.set('erp_bill_type', filter.erpBillType)
     if (filter.erpStatus) params.set('erp_doc_status', filter.erpStatus)
     if (filter.bizState) params.set('biz_state', filter.bizState)
     if (filter.srcScope) params.set('src_scope', filter.srcScope)
@@ -813,6 +989,7 @@ function onFilterChange() {
 
 function resetFilters() {
   filter.docType = ''
+  filter.erpBillType = ''
   filter.erpStatus = ''
   filter.bizState = ''
   filter.srcScope = ''
@@ -823,6 +1000,7 @@ function resetFilters() {
 
 function locateDoc(keyword) {
   filter.docType = ''
+  filter.erpBillType = ''
   filter.erpStatus = ''
   filter.bizState = ''
   filter.srcScope = ''
@@ -872,12 +1050,54 @@ async function saveAuto() {
   autoDlg.value = false
 }
 
+function fmtIsoDate(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function applyDatePreset(preset) {
+  const now = new Date()
+  const end = fmtIsoDate(now)
+  if (preset === 'default_3m') {
+    const from = sync.value?.default_date_from || fmtIsoDate(new Date(now.getFullYear(), now.getMonth() - 3, now.getDate()))
+    syncForm.dateRange = [from, sync.value?.default_date_to || end]
+  } else if (preset === 'prev_month_to_now') {
+    syncForm.dateRange = [fmtIsoDate(new Date(now.getFullYear(), now.getMonth() - 1, 1)), end]
+  } else if (preset === 'prev_month') {
+    const start = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+    const lastDay = new Date(now.getFullYear(), now.getMonth(), 0)
+    syncForm.dateRange = [fmtIsoDate(start), fmtIsoDate(lastDay)]
+  } else if (preset === 'this_month') {
+    syncForm.dateRange = [fmtIsoDate(new Date(now.getFullYear(), now.getMonth(), 1)), end]
+  } else if (preset === 'last_6m') {
+    syncForm.dateRange = [fmtIsoDate(new Date(now.getFullYear(), now.getMonth() - 6, now.getDate())), end]
+  }
+}
+
+function onSyncCommand(cmd) {
+  if (cmd === 'full') syncK3(true)
+  else if (cmd === 'range') openSyncDlg('range')
+  else if (cmd === 'bill_nos') openSyncDlg('bill_nos')
+}
+
+function openSyncDlg(mode = 'range') {
+  syncForm.mode = mode
+  syncForm.dateField = 'FDate'
+  syncForm.docScope = 'ALL'
+  syncForm.billNosText = ''
+  if (quickSyncRange.value?.length === 2) {
+    syncForm.dateRange = [...quickSyncRange.value]
+  } else {
+    applyDatePreset('default_3m')
+  }
+  syncDlg.value = true
+}
+
 async function syncK3(full) {
   if (full) {
     try {
       await ElMessageBox.confirm(
-        '全量同步会忽略增量水位，从金蝶重新拉取起始日期（.env 的 K3_SYNC_START_DATE，默认今天往前 3 个月）之后的领料出库单（研发测试、客供领料其他出库单）与退库其他入库单，耗时较长。继续？',
-        '全量同步',
+        `全量重同步会忽略增量水位，从金蝶重新拉取默认起始日期（${sync.value?.default_date_from || '近 3 个月'}）起至今的全部其他出库单与其他入库单，耗时较长。继续？`,
+        '全量重同步',
         { type: 'warning' }
       )
     } catch { return }
@@ -886,26 +1106,73 @@ async function syncK3(full) {
   try {
     const r = await api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)
     ElMessage[r.errors?.length ? 'warning' : 'success'](
-      `金蝶单据：取回 ${r.fetched}（出库 ${r.out_fetched ?? r.fetched}${r.ref_out_fetched ? `，补拉源单 ${r.ref_out_fetched}` : ''}，退库 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
+      `金蝶单据：取回 ${r.fetched}（出库 ${r.out_fetched ?? r.fetched}${r.ref_out_fetched ? `，补拉源单 ${r.ref_out_fetched}` : ''}，入库 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}，自动生成领用行 ${r.auto_bound}${r.materials_created ? `，自动补齐物料 ${r.materials_created}` : ''}${r.errors?.length ? `，跳过 ${r.errors.length} 张（已派待办）` : ''}`
     )
     loadAll()
   } finally { syncing.value = false }
 }
 
-function openFetchDlg() {
-  fetchForm.doc_type = 'TL'
-  fetchForm.no = ''
-  fetchDlg.value = true
-}
-async function doFetchOne() {
-  fetching.value = true
+async function runFlexiblePayload(payload, locateOnSingleBill = false) {
+  syncing.value = true
   try {
-    const d = await api.post('/api/erp/docs/fetch', { no: fetchForm.no.trim(), doc_type: fetchForm.doc_type })
-    ElMessage.success(`已取回 ${DOC_TYPES[d.doc_type] || d.doc_type} ${d.no}`)
-    fetchDlg.value = false
-    locateDoc(d.no)
-    await loadSummary()
-  } finally { fetching.value = false }
+    const r = await api.post('/api/erp/docs/sync', payload)
+    const nf = r.not_found?.length ? `，未查到 ${r.not_found.length} 张（${r.not_found.slice(0, 3).join('、')}${r.not_found.length > 3 ? '…' : ''}）` : ''
+    const errPart = r.errors?.length && !nf ? `，异常 ${r.errors.length} 张` : ''
+    ElMessage[r.errors?.length ? 'warning' : 'success'](
+      `同步完成：取回 ${r.fetched}（出库 ${r.out_fetched ?? 0}，入库 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}${r.auto_bound ? `，自动绑定 ${r.auto_bound}` : ''}${r.materials_created ? `，补齐物料 ${r.materials_created}` : ''}${nf}${errPart}`
+    )
+    if (locateOnSingleBill && r.synced_nos?.length === 1) {
+      locateDoc(r.synced_nos[0])
+      await Promise.all([loadSummary(), loadSync()])
+    } else {
+      await loadAll()
+    }
+    return r
+  } finally { syncing.value = false }
+}
+
+async function doQuickRangeSync() {
+  if (!(quickSyncRange.value?.length === 2)) return
+  await runFlexiblePayload({
+    mode: 'range',
+    date_from: quickSyncRange.value[0],
+    date_to: quickSyncRange.value[1],
+    date_field: 'FDate',
+    doc_scope: 'ALL',
+    all_types: true
+  })
+}
+
+async function doQuickBillNoSync() {
+  const txt = quickBillNo.value.trim()
+  if (!txt) return
+  await runFlexiblePayload({
+    mode: 'bill_nos',
+    bill_nos_text: txt,
+    doc_scope: 'ALL',
+    all_types: true
+  }, true)
+  quickBillNo.value = ''
+}
+
+async function doFlexibleSync() {
+  const payload = syncForm.mode === 'bill_nos'
+    ? {
+        mode: 'bill_nos',
+        bill_nos_text: syncForm.billNosText,
+        doc_scope: syncForm.docScope,
+        all_types: true
+      }
+    : {
+        mode: 'range',
+        date_from: syncForm.dateRange?.[0] || null,
+        date_to: syncForm.dateRange?.[1] || null,
+        date_field: syncForm.dateField,
+        doc_scope: syncForm.docScope,
+        all_types: true
+      }
+  await runFlexiblePayload(payload, syncForm.mode === 'bill_nos')
+  syncDlg.value = false
 }
 
 function onMoreCommand(cmd) {
@@ -991,13 +1258,30 @@ useRefresh(loadAll)
 
 .sync-bar {
   flex: none;
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 7px 14px; margin-bottom: 10px;
-  background: #f5f9ff; border: 1px solid #dce8fa; border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  margin-bottom: 10px;
+  background: #f5f9ff;
+  border: 1px solid #dce8fa;
+  border-radius: var(--radius);
   font-size: 12.5px;
 }
+.sync-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+}
+.sync-quick-row {
+  padding-top: 6px;
+  border-top: 1px dashed #d5e4fa;
+}
 .sync-label { font-weight: 600; color: var(--ink); }
-.sync-bar .grow { flex: 1; }
+.sync-sub-label { font-weight: 600; color: var(--ink2); font-size: 12px; }
+.sync-sep { width: 1px; height: 16px; background: #d5e4fa; margin: 0 2px; }
+.sync-bar-row .grow { flex: 1; }
 
 .filter-panel {
   flex: none;
@@ -1137,5 +1421,18 @@ useRefresh(loadAll)
   font-size: 12px;
   color: var(--ink);
   line-height: 1.6;
+}
+.sync-tabs :deep(.el-tabs__header) {
+  margin-bottom: 10px;
+}
+.preset-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sync-tip {
+  font-size: 12px;
+  line-height: 1.6;
+  padding-left: 88px;
 }
 </style>

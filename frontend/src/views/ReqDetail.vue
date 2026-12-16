@@ -32,13 +32,29 @@
         </el-button>
         <el-button size="small" @click="copyReq">复制再来一单</el-button>
         <el-button
-          v-if="!mobile && hasPerm('issue:view') && r.status === 'APPROVED' && !r.issue_done"
+          v-if="hasPerm('issue:view') && r.status === 'APPROVED' && !r.issue_done"
           type="primary"
           size="small"
-          @click="router.push(`/warehouse?tab=issue&req=${r.id}`)"
+          @click="goIssueWorkbench"
         >前往出库配单</el-button>
-        <el-button v-if="r.can_claim_issue" type="primary" plain size="small" @click="doClaimIssue">接单开单</el-button>
-        <el-button v-if="r.can_release_issue" type="warning" plain size="small" @click="doReleaseIssue">释放接单</el-button>
+        <el-button
+          v-if="r.can_claim_issue"
+          type="primary"
+          plain
+          size="small"
+          :loading="claimBusy"
+          :disabled="claimBusy"
+          @click="doClaimIssue"
+        >{{ r.issue_claimed_by ? '接管此单' : '接单开单' }}</el-button>
+        <el-button
+          v-if="r.can_release_issue"
+          type="warning"
+          plain
+          size="small"
+          :loading="claimBusy"
+          :disabled="claimBusy"
+          @click="doReleaseIssue"
+        >释放接单</el-button>
         <el-button v-if="r.can_return_req" type="danger" plain size="small" @click="doReturnReq">退单打回</el-button>
         <el-button v-if="r.can_cancel" type="warning" plain size="small" @click="cancel">撤回申请</el-button>
         <el-button v-if="r.can_delete" type="danger" plain size="small" @click="remove">删除申请</el-button>
@@ -74,13 +90,25 @@
       :title="`该申请已被领料对账员（${r.returned_by || '经办人'}）退单${r.returned_at ? ' · ' + r.returned_at : ''}：${r.return_note || '请核对申请内容'}。可点击右上角「修改并重提」重新提交审核，或直接「删除申请」。`"
     />
     <el-alert
+      v-else-if="hasPerm('issue:claim') && r.status === 'APPROVED' && !r.issue_done && r.issue_claimed_by && r.issue_claimed_by_id !== store.user?.id"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 12px"
+      :title="r.can_claim_issue
+        ? `该申请已由领料对账员 ${r.issue_claimed_by} 接单锁定；您作为系统管理员可点击右上角「接管此单」或「释放接单」后再处理。`
+        : `该申请已由领料对账员 ${r.issue_claimed_by} 接单锁定，当前仅 ${r.issue_claimed_by}（或系统管理员）可绑单、释放接单或退单；如需由您处理，请联系 ${r.issue_claimed_by} 点击「释放接单」。`"
+    />
+    <el-alert
       v-else-if="r.status === 'APPROVED' && !r.has_lines"
       type="info"
       show-icon
       :closable="false"
       style="margin-bottom: 12px"
       :title="r.issue_claimed_by
-        ? `该申请已通过审核，当前由领料对账员 ${r.issue_claimed_by} 接单处理中；审核通过后不可直接修改、撤回或删除，如需调整或删除请联系经办人释放接单并「退单打回」。`
+        ? (r.issue_claimed_by_id === store.user?.id
+          ? `该申请已通过审核，当前由您（${r.issue_claimed_by}）接单处理中；审核通过后不可直接修改、撤回或删除，请点击「前往出库配单」绑定金蝶出库单，或点「退单打回」。`
+          : `该申请已通过审核，当前由领料对账员 ${r.issue_claimed_by} 接单处理中；审核通过后不可直接修改、撤回或删除，如需调整或删除请联系经办人释放接单并「退单打回」。`)
         : '该申请已通过审核，不可直接修改、撤回或删除；如需修改或删除请联系领料对账员「退单打回」回到提交申请节点后再处理。'"
     />
     <el-alert
@@ -322,7 +350,7 @@ import {
   unbindErpLine
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
-import { hasPerm } from '../store'
+import { hasPerm, store } from '../store'
 import { closeTab } from '../tabs'
 import { REQ_STATUS, copyText, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
@@ -336,6 +364,7 @@ const note = ref('')
 const wxDrafts = ref([])
 const pushingTodo = ref(false)
 const deciding = ref(false)
+const claimBusy = ref(false)
 const editOpen = ref(false)
 
 const decisionResult = computed(() => {
@@ -416,8 +445,30 @@ async function decide(approve) {
 }
 
 function copyReq() { router.push(`${mobile.value ? '/m' : ''}/apply?copy=${r.value.id}`) }
-async function doClaimIssue() { await claimIssueRequisition(r.value.id); ElMessage.success('已接单锁定，可前往金蝶开单并绑定'); load() }
-async function doReleaseIssue() { await releaseIssueRequisition(r.value.id); ElMessage.success('已释放接单'); load() }
+function goIssueWorkbench() {
+  sessionStorage.removeItem('rmlm_mobile')
+  sessionStorage.setItem('rmlm_pc', '1')
+  router.push(`/warehouse?tab=issue&req=${r.value.id}`)
+}
+async function doClaimIssue() {
+  if (claimBusy.value) return
+  claimBusy.value = true
+  try {
+    const takingOver = !!r.value?.issue_claimed_by
+    await claimIssueRequisition(r.value.id)
+    ElMessage.success(takingOver ? '已接管此单，可前往出库配单绑定金蝶领料单' : '已接单锁定，可前往出库配单绑定金蝶领料单')
+    await load()
+  } finally { claimBusy.value = false }
+}
+async function doReleaseIssue() {
+  if (claimBusy.value) return
+  claimBusy.value = true
+  try {
+    await releaseIssueRequisition(r.value.id)
+    ElMessage.success('已释放接单，已重新推送给全体领料对账员')
+    await load()
+  } finally { claimBusy.value = false }
+}
 
 async function doReturnReq() {
   let reason = ''

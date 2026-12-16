@@ -325,7 +325,7 @@ watch([() => tabs.list.map(x => pageName(x.key)).join('|'), () => route.path], (
 
 // ================================================================ 个人菜单
 
-function toMobile() { sessionStorage.removeItem('rmlm_pc'); router.push('/m') }
+function toMobile() { sessionStorage.removeItem('rmlm_pc'); sessionStorage.setItem('rmlm_mobile', '1'); router.push('/m') }
 function onCommand(cmd) {
   if (cmd === 'password') onMenu('/password')
   else if (cmd === 'delegates') onMenu('/delegates')
@@ -349,6 +349,7 @@ async function refresh() {
 // 窗口变窄时自动收起侧栏（不改本机偏好）
 function onResize() { if (window.innerWidth < 1100) collapsed.value = true }
 onMounted(() => {
+  sessionStorage.removeItem('rmlm_mobile')
   sessionStorage.setItem('rmlm_pc', '1')
   loadDicts(); refresh(); timer = setInterval(refresh, 60000)
   onResize(); window.addEventListener('resize', onResize)

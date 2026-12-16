@@ -21,6 +21,7 @@ import calendar
 import inspect
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
@@ -59,8 +60,15 @@ def _months_ago(d: date, months: int) -> date:
     return date(y, m0 + 1, min(d.day, calendar.monthrange(y, m0 + 1)[1]))
 
 
+def _prev_month_first(d: date) -> date:
+    """返回 d 上个月的 1 日（如 2026-12-16 → 2026-11-01），覆盖整个上月与本月至今。"""
+    y, m0 = divmod(d.year * 12 + d.month - 2, 12)
+    return date(y, m0 + 1, 1)
+
+
 def start_since() -> datetime:
-    """首次 / 全量同步的起始时间（当天 0 点）：K3_SYNC_START_DATE 优先，否则今天往前 K3_SYNC_START_MONTHS 个月。"""
+    """首次 / 默认全量同步的起始时间（当天 0 点）：
+    K3_SYNC_START_DATE 固定日期优先，否则今天往前 K3_SYNC_START_MONTHS 个月（默认 3 个月）。"""
     raw = settings.k3_sync_start_date
     if raw:
         try:
@@ -70,8 +78,41 @@ def start_since() -> datetime:
     return datetime.combine(_months_ago(clock.today(), max(settings.k3_sync_start_months, 0)), datetime.min.time())
 
 
+def default_sync_range() -> tuple[date, date]:
+    """默认同步时间范围：(起始日期, 今天)，默认今天往前 K3_SYNC_START_MONTHS 个月（3 个月）。"""
+    try:
+        s_date = start_since().date()
+    except BizError:
+        s_date = _months_ago(clock.today(), 3)
+    return s_date, clock.today()
+
+
+def _parse_bill_nos(raw: list[str] | str | None) -> list[str]:
+    """解析单个或多个单据号（支持换行、空格、中英文逗号、分号、顿号分隔），去重保序。"""
+    if not raw:
+        return []
+    parts = [raw] if isinstance(raw, str) else list(raw)
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        for tok in re.split(r"[\s,，;；、]+", str(p or "").strip()):
+            no = tok.strip()
+            if no and no not in seen:
+                seen.add(no)
+                out.append(no)
+    return out
+
+
 async def _maybe(val):
     return await val if inspect.isawaitable(val) else val
+
+
+async def _call_reader(fn, *args, **kwargs):
+    """兼容真实 K3CloudReader 与测试假读取器：仅传入目标方法声明接收的关键字参数。"""
+    sig = inspect.signature(fn)
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    filtered = kwargs if has_varkw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return await _maybe(fn(*args, **filtered))
 
 
 async def _job(db: AsyncSession, name: str = JOB) -> JobState:
@@ -190,7 +231,7 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                     "field": "FBillTypeID.FName / FBillTypeID.FNumber",
                     "label": "单据类型",
                     "value": bill_types,
-                    "display": "、".join(bill_types) if bill_types else "未配置（K3_LL_BILL_TYPES 为空，无法自动拉取）",
+                    "display": "、".join(bill_types) if bill_types else "不筛选（同步全部其他出库单）",
                 },
                 {
                     "field": "FModifyDate",
@@ -259,14 +300,14 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
             ),
         },
         "k3_fetch_one": {
-            "forms": [MIS_IN, MIS_OUT],
-            "doc_types": ["TL"],
+            "forms": [MIS_OUT, MIS_IN],
+            "doc_types": ["LL", "AB", "TL"],
             "fields": [
                 {
                     "field": "FormId",
                     "label": "金蝶表单",
-                    "value": [MIS_IN, MIS_OUT],
-                    "display": f"QTRK 开头查 {MIS_IN}（其他入库单）；QTCK 开头查 {MIS_OUT}（其他出库单）；其余依次查两表",
+                    "value": [MIS_OUT, MIS_IN],
+                    "display": f"自动识别：QTCK 开头查 {MIS_OUT}（其他出库单 → LL），QTRK 开头查 {MIS_IN}（其他入库单 → TL），其余依次查两表",
                 },
                 {
                     "field": "FStockOrgId.FNumber",
@@ -278,7 +319,7 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                     "field": "FBillNo",
                     "label": "单据编号",
                     "value": "精确匹配输入单号",
-                    "display": "按单号精确匹配（不限单据状态、单据类型与修改日期）",
+                    "display": "支持单个或多个单号精确同步（不限单据状态、单据类型与修改日期）",
                 },
             ],
         },
@@ -293,16 +334,21 @@ def _filter_summary(jr: JobState | None, jr_in: JobState | None = None) -> dict:
                     "display": "全部 / LL 领料出库单 / AB A 转 B 单 / TL 退库单（其他入库单）",
                 },
                 {
+                    "field": "erp_bill_type",
+                    "label": "金蝶单据类型",
+                    "display": "按金蝶原始单据类型名称筛选（如研发测试其他出库单、客供领料其他出库单、标准其他出库单等）",
+                },
+                {
                     "field": "erp_doc_status",
                     "label": "金蝶状态",
                     "options": ["Z", "A", "B", "C", "D"],
-                    "display": "全部 / Z 暂存 / A 创建 / B 审核中 / C 已审核 / D 重新审核",
+                    "display": "全部 / Z 暂存 / A 创建 / B 审核中 / C 已审核 / D 重新审核 / CANCELLED 已作废",
                 },
                 {
                     "field": "q",
                     "label": "关键字",
-                    "targets": ["no", "remark", "src_bill_no"],
-                    "display": "模糊匹配单据号（no）、源单编号（src_bill_no）或备注（remark）",
+                    "targets": ["no", "erp_bill_type", "remark", "src_bill_no"],
+                    "display": "模糊匹配单据号（no）、金蝶类型（erp_bill_type）、源单编号（src_bill_no）、物料或备注（remark）",
                 },
             ],
         },
@@ -314,6 +360,7 @@ async def status(db: AsyncSession) -> dict:
     jr_in = await get_job(db, JOB_IN)
     auto = await auto_settings(db)
     nxt = _next_run(jr, auto)
+    def_from, def_to = default_sync_range()
     return {
         "configured": settings.k3_enabled,
         "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
@@ -325,6 +372,8 @@ async def status(db: AsyncSession) -> dict:
         "auto": {**auto, "options": list(INTERVALS),
                  "next_run_at": nxt.isoformat(sep=" ", timespec="minutes") if nxt else None},
         "start_date": _start_date_text(),
+        "default_date_from": def_from.isoformat(),
+        "default_date_to": def_to.isoformat(),
         "filters": _filter_summary(jr, jr_in),
     }
 
@@ -397,7 +446,14 @@ def _start_date_or_none() -> date | None:
         return None
 
 
-async def _update(db: AsyncSession, doc: ErpDoc, row: dict, *, ref_backfill: bool = False) -> bool:
+async def _update(
+    db: AsyncSession,
+    doc: ErpDoc,
+    row: dict,
+    *,
+    ref_backfill: bool = False,
+    promote_api: bool = False,
+) -> bool:
     """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。
     绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注、明细行与源单绑定关系。"""
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
@@ -406,9 +462,9 @@ async def _update(db: AsyncSession, doc: ErpDoc, row: dict, *, ref_backfill: boo
     changes: list[tuple] = []
     # 纯源单/内码元数据从空值补齐不改变数量、金额与状态，已关账月份也允许无损回填以打通追溯
     only_meta_backfill = True
-    # 之前按源单补拉的 API_REF 单据若已进入正常同步窗口（如调早 K3_SYNC_START_DATE 后重同步），动态晋升为 API
+    # 之前按源单补拉的 API_REF 单据若已进入正常同步窗口或由用户显式同步，动态晋升为 API
     win_start = _start_date_or_none()
-    if not ref_backfill and doc.source == "API_REF" and (win_start is None or doc.doc_date >= win_start):
+    if not ref_backfill and doc.source == "API_REF" and (promote_api or win_start is None or doc.doc_date >= win_start):
         changes.append(("promote_source", "API"))
         only_meta_backfill = False
     if "erp_doc_status" in row:
@@ -570,6 +626,7 @@ async def _apply_docs(
     *,
     notify_errors: bool = True,
     ref_backfill: bool = False,
+    promote_api: bool = False,
 ) -> tuple[dict, list[datetime], list[datetime]]:
     """把金蝶单据写进单据镜像，返回 (统计, 成功单据的修改时间列表, 失败单据的修改时间列表)；单张失败不影响其他单据。
     ref_backfill=True 用于按源单单号自动补拉缺失的领料单：超出同步起始日期的记为 API_REF（源单补拉），窗口内的记为 API。"""
@@ -594,7 +651,7 @@ async def _apply_docs(
                             doc_source = "API_REF"
                     await erp.save_doc(db, None, data, source=doc_source)
                     stats["created"] += 1
-                elif await _update(db, doc, data, ref_backfill=ref_backfill):
+                elif await _update(db, doc, data, ref_backfill=ref_backfill, promote_api=promote_api):
                     stats["updated"] += 1
                 else:
                     stats["unchanged"] += 1
@@ -637,9 +694,212 @@ def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[
         jr.last_key = candidate.isoformat(timespec="seconds")
 
 
-async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
-    """拉取金蝶单据（领料其他出库单 + 退废其他入库单 + 超出时间范围的历史源领料单按单补拉）、
-    自动补齐缺失物料、写入镜像、自动生成领用行。full=True 时忽略水位全量拉取。"""
+async def sync_docs(
+    db: AsyncSession,
+    full: bool = False,
+    reader=None,
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    date_field: str = "FModifyDate",
+    doc_scope: str = "ALL",
+    bill_nos: list[str] | str | None = None,
+    all_types: bool = False,
+) -> dict:
+    """灵活同步金蝶单据（其他出库单 LL + 其他入库单 TL + 历史源单按单补拉）、自动补齐缺失物料、写入镜像、自动生成领用行：
+    1. bill_nos 非空：按指定单个或多个单据号同步（自动识别出库/入库，不限单据类型、审核状态与时间范围）；
+    2. date_from / date_to 非空：按指定时间范围同步（支持 FDate 单据日期或 FModifyDate 修改日期，默认拉全部单据类型）；
+    3. 默认模式：增量同步（按各自水位回退 10 分钟），首次同步或 full=True 时默认从最近上个月（上个月 1 日）起同步。"""
+    scope = (doc_scope or "ALL").strip().upper()
+    if scope not in ("ALL", "OUT", "IN"):
+        raise BizError(f"同步范围不正确：{doc_scope}，可选 ALL / OUT / IN")
+    clean_nos = _parse_bill_nos(bill_nos)
+    if date_from and date_to and date_from > date_to:
+        raise BizError("同步起始日期不能晚于结束日期")
+    field = "FDate" if (date_field or "").strip() == "FDate" else "FModifyDate"
+
+    # ---- 模式 A：按单据号批量同步 ----
+    if clean_nos:
+        own = reader is None
+        reader = reader or make_reader()
+        rows_out: list[dict] = []
+        rows_in: list[dict] = []
+        rows_ref_out: list[dict] = []
+        try:
+            fetch_batch = getattr(reader, "fetch_docs_by_bill_nos", None)
+            if callable(fetch_batch):
+                rows_out, rows_in = await _call_reader(fetch_batch, clean_nos, doc_scope=scope)
+            else:
+                fetch_doc_fn = getattr(reader, "fetch_doc", None)
+                if not callable(fetch_doc_fn):
+                    raise BizError("当前金蝶读取器不支持按单据号同步")
+                for no in clean_nos:
+                    have = await db.scalar(select(ErpDoc).where(ErpDoc.no == no))
+                    hint = have.doc_type if have else ""
+                    row = await _maybe(fetch_doc_fn(no, hint))
+                    if row is None:
+                        continue
+                    rtype = (row.get("doc_type") or hint or ("LL" if no.upper().startswith("QTCK") else "TL")).upper()
+                    row_norm = {**row, "no": no, "doc_type": rtype}
+                    if rtype == "TL":
+                        if scope in ("ALL", "IN"):
+                            rows_in.append(row_norm)
+                    elif scope in ("ALL", "OUT"):
+                        rows_out.append(row_norm)
+
+            fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
+            if callable(fetch_by_nos) and rows_in:
+                known_ll_nos = set(
+                    (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
+                )
+                known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
+                missing_src = sorted({
+                    str(ln.get("src_bill_no") or "").strip()
+                    for r in rows_in
+                    for ln in (r.get("lines") or [])
+                    if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
+                } - known_ll_nos)
+                if missing_src:
+                    rows_ref_out = await _maybe(fetch_by_nos(missing_src, rd_only=False))
+            mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
+        finally:
+            if own and hasattr(reader, "close"):
+                await _maybe(reader.close())
+
+        stats_out, _, _ = await _apply_docs(db, rows_out, notify_errors=False, promote_api=True)
+        if rows_ref_out:
+            stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
+        else:
+            stats_ref = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}
+        stats_in, _, _ = await _apply_docs(db, rows_in, notify_errors=False, promote_api=True)
+        found_nos = {str(r.get("no") or "").strip() for r in [*rows_out, *rows_in] if r.get("no")}
+        not_found = [n for n in clean_nos if n not in found_nos]
+        errors = [*stats_out["errors"], *stats_ref["errors"], *stats_in["errors"]]
+        for nf in not_found:
+            errors.append(f"{nf}：金蝶里查不到该单据（库存组织 {settings.k3_use_org or '不限'}）")
+        auto_bound = await erp.auto_bind(db)
+        return {
+            "fetched": stats_out["fetched"] + stats_ref["fetched"] + stats_in["fetched"],
+            "created": stats_out["created"] + stats_ref["created"] + stats_in["created"],
+            "updated": stats_out["updated"] + stats_ref["updated"] + stats_in["updated"],
+            "unchanged": stats_out["unchanged"] + stats_ref["unchanged"] + stats_in["unchanged"],
+            "errors": errors,
+            "error_count": len(errors),
+            "auto_bound": auto_bound,
+            "materials_created": mat_backfill["created"],
+            "mode": "bill_nos",
+            "doc_scope": scope,
+            "requested_nos": clean_nos,
+            "synced_nos": [n for n in clean_nos if n in found_nos],
+            "not_found": not_found,
+            "out_fetched": stats_out["fetched"],
+            "out_created": stats_out["created"],
+            "out_updated": stats_out["updated"],
+            "ref_out_fetched": stats_ref["fetched"],
+            "ref_out_created": stats_ref["created"],
+            "ref_out_updated": stats_ref["updated"],
+            "in_fetched": stats_in["fetched"],
+            "in_created": stats_in["created"],
+            "in_updated": stats_in["updated"],
+        }
+
+    # ---- 模式 B：按自定义时间范围同步 ----
+    is_range = date_from is not None or date_to is not None
+    if is_range:
+        since = datetime.combine(date_from, datetime.min.time()) if date_from else start_since()
+        until = datetime.combine(date_to, datetime.max.time().replace(microsecond=0)) if date_to else None
+        own = reader is None
+        reader = reader or make_reader()
+        fetch_in_with_src = getattr(reader, "fetch_in_docs_with_sources", None)
+        fetch_in = getattr(reader, "fetch_in_docs", None)
+        fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
+        has_in = callable(fetch_in_with_src) or callable(fetch_in)
+        rows_out = []
+        rows_in = []
+        rows_ref_out = []
+        try:
+            if scope in ("ALL", "OUT"):
+                rows_out = await _call_reader(
+                    reader.fetch_docs,
+                    since,
+                    until=until,
+                    date_field=field,
+                    all_types=all_types,
+                )
+            if scope in ("ALL", "IN") and has_in:
+                known_ll_nos = set(
+                    (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
+                )
+                known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
+                if callable(fetch_in_with_src):
+                    rows_in, rows_ref_out = await _call_reader(
+                        fetch_in_with_src,
+                        since,
+                        until=until,
+                        date_field=field,
+                        known_ll_nos=known_ll_nos,
+                        all_types=all_types,
+                    )
+                else:
+                    rows_in = await _call_reader(
+                        fetch_in,
+                        since,
+                        until=until,
+                        date_field=field,
+                        known_ll_nos=known_ll_nos,
+                        all_types=all_types,
+                    )
+                    if callable(fetch_by_nos) and rows_in:
+                        missing_src = sorted({
+                            str(ln.get("src_bill_no") or "").strip()
+                            for r in rows_in
+                            for ln in (r.get("lines") or [])
+                            if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
+                        } - known_ll_nos)
+                        if missing_src:
+                            rows_ref_out = await _maybe(fetch_by_nos(missing_src, rd_only=False if all_types else settings.k3_in_only_linked_ll))
+            mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
+        finally:
+            if own and hasattr(reader, "close"):
+                await _maybe(reader.close())
+
+        stats_out, _, _ = await _apply_docs(db, rows_out, notify_errors=False, promote_api=True)
+        if rows_ref_out:
+            stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
+        else:
+            stats_ref = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}
+        stats_in, _, _ = await _apply_docs(db, rows_in, notify_errors=False, promote_api=True)
+        errors = [*stats_out["errors"], *stats_ref["errors"], *stats_in["errors"]]
+        await _notify_sync_errors(db, errors)
+        auto_bound = await erp.auto_bind(db)
+        return {
+            "fetched": stats_out["fetched"] + stats_ref["fetched"] + stats_in["fetched"],
+            "created": stats_out["created"] + stats_ref["created"] + stats_in["created"],
+            "updated": stats_out["updated"] + stats_ref["updated"] + stats_in["updated"],
+            "unchanged": stats_out["unchanged"] + stats_ref["unchanged"] + stats_in["unchanged"],
+            "errors": errors,
+            "error_count": len(errors),
+            "auto_bound": auto_bound,
+            "materials_created": mat_backfill["created"],
+            "mode": "range",
+            "doc_scope": scope,
+            "date_field": field,
+            "date_from": since.date().isoformat(),
+            "date_to": until.date().isoformat() if until else None,
+            "since": since.isoformat(sep=" ", timespec="seconds"),
+            "until": until.isoformat(sep=" ", timespec="seconds") if until else None,
+            "out_fetched": stats_out["fetched"],
+            "out_created": stats_out["created"],
+            "out_updated": stats_out["updated"],
+            "ref_out_fetched": stats_ref["fetched"],
+            "ref_out_created": stats_ref["created"],
+            "ref_out_updated": stats_ref["updated"],
+            "in_fetched": stats_in["fetched"],
+            "in_created": stats_in["created"],
+            "in_updated": stats_in["updated"],
+        }
+
+    # ---- 模式 C：默认增量 / 全量同步 ----
     jr = await _job(db, JOB)
     incremental, since = _resolve_since(jr, full)
     own = reader is None
@@ -647,27 +907,30 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
     fetch_in_with_src = getattr(reader, "fetch_in_docs_with_sources", None)
     fetch_in = getattr(reader, "fetch_in_docs", None)
     fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
-    has_in = callable(fetch_in_with_src) or callable(fetch_in)
+    has_in = (callable(fetch_in_with_src) or callable(fetch_in)) and scope in ("ALL", "IN")
     jr_in = await _job(db, JOB_IN) if has_in else None
     inc_in, since_in = False, None
-    rows_ref_out: list[dict] = []
+    rows_out = []
+    rows_in = []
+    rows_ref_out = []
     try:
         if jr_in is not None:
             inc_in, since_in = _resolve_since(jr_in, full)
-        rows_out = await _maybe(reader.fetch_docs(since))
+        if scope in ("ALL", "OUT"):
+            rows_out = await _call_reader(reader.fetch_docs, since, all_types=all_types)
         if has_in:
             known_ll_nos = set(
                 (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
             )
             known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
             if callable(fetch_in_with_src):
-                rows_in, rows_ref_out = await _maybe(fetch_in_with_src(since_in, known_ll_nos=known_ll_nos))
+                rows_in, rows_ref_out = await _call_reader(
+                    fetch_in_with_src, since_in, known_ll_nos=known_ll_nos, all_types=all_types
+                )
             else:
-                sig = inspect.signature(fetch_in)
-                if "known_ll_nos" in sig.parameters:
-                    rows_in = await _maybe(fetch_in(since_in, known_ll_nos=known_ll_nos))
-                else:
-                    rows_in = await _maybe(fetch_in(since_in))
+                rows_in = await _call_reader(
+                    fetch_in, since_in, known_ll_nos=known_ll_nos, all_types=all_types
+                )
                 if callable(fetch_by_nos) and rows_in:
                     missing_src = sorted({
                         str(ln.get("src_bill_no") or "").strip()
@@ -676,9 +939,9 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
                         if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
                     } - known_ll_nos)
                     if missing_src:
-                        rows_ref_out = await _maybe(fetch_by_nos(missing_src, rd_only=settings.k3_in_only_linked_ll))
-        else:
-            rows_in = []
+                        rows_ref_out = await _maybe(
+                            fetch_by_nos(missing_src, rd_only=False if all_types else settings.k3_in_only_linked_ll)
+                        )
         mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
     finally:
         if own and hasattr(reader, "close"):
@@ -697,7 +960,8 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
 
     auto_bound = await erp.auto_bind(db)
     now = clock.now()
-    _advance_watermark(jr, ok_out, fail_out, bool(stats_out["errors"]))
+    if scope in ("ALL", "OUT"):
+        _advance_watermark(jr, ok_out, fail_out, bool(stats_out["errors"]))
     if jr_in is not None:
         _advance_watermark(jr_in, ok_in, fail_in, bool(stats_in["errors"]))
 
@@ -726,11 +990,12 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
         stats["in_mode"] = "incremental" if inc_in else "full"
         stats["in_since"] = since_in.isoformat(sep=" ", timespec="seconds")
 
-    jr.last_run_at = now
-    # 落库只存汇总计数，不存错误明细列表（避免大批量报错撑爆 TEXT 字段；错误明细已记入日志）
-    summary = {k: v for k, v in stats.items() if k != "errors"}
-    jr.last_result = json.dumps(summary, ensure_ascii=False)
-    await put_job(db, jr)
+    if scope in ("ALL", "OUT"):
+        jr.last_run_at = now
+        # 落库只存汇总计数，不存错误明细列表（避免大批量报错撑爆 TEXT 字段；错误明细已记入日志）
+        summary = {k: v for k, v in stats.items() if k != "errors"}
+        jr.last_result = json.dumps(summary, ensure_ascii=False)
+        await put_job(db, jr)
 
     if jr_in is not None and since_in is not None:
         jr_in.last_run_at = now
@@ -749,22 +1014,27 @@ async def sync_docs(db: AsyncSession, full: bool = False, reader=None) -> dict:
     return stats
 
 
-async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "TL", reader=None) -> ErpDoc:
-    """按单号从金蝶取一张退库单（其他入库单 TL）写进单据镜像（领料对账员核销时用，不用先录入或导入）。
-    中台已有这张单就按金蝶最新内容更新；若引用了本地缺失的物料会自动补齐。"""
-    if doc_type != "TL":
-        raise BizError("按单号取单只用于退库单（其他入库单 TL）")
+async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "", reader=None) -> ErpDoc:
+    """按单号从金蝶取一张单据写进单据镜像（支持其他出库单 LL / A 转 B 单 AB / 退库单 TL，默认自动识别单据类型）。
+    中台已有这张单就按金蝶最新内容更新（并将源单补拉 API_REF 晋升为 API）；若引用了本地缺失的物料或源单会自动补齐。"""
+    req_type = (doc_type or "").strip().upper()
+    if req_type == "AUTO":
+        req_type = ""
+    if req_type and req_type not in erp.DOC_TYPES:
+        raise BizError(f"单据类型不正确：{doc_type}，可选 LL / AB / TL 或留空自动识别")
     no = (bill_no or "").strip()
     if not no:
         raise BizError("请输入金蝶单号")
     have = await db.scalar(select(ErpDoc).where(ErpDoc.no == no))
-    if have is not None and have.doc_type != doc_type:
-        raise BizError(f"单据 {no} 在中台已登记为其他类型（{have.doc_type}），请核对单号")
+    # 若显式指定了类型且与本地已登记类型冲突，仅在调用方强指定不同类型时校验；默认留空自动识别时直接按已有/金蝶实际类型更新
+    if req_type and have is not None and have.doc_type != req_type:
+        raise BizError(f"单据 {no} 在中台已登记为 {have.doc_type} 类型，请选择自动识别或核对类型")
+    query_type = req_type or (have.doc_type if have is not None else "")
     own = reader is None
     reader = reader or make_reader()
     ref_rows: list[dict] = []
     try:
-        row = await _maybe(reader.fetch_doc(no, doc_type))
+        row = await _maybe(reader.fetch_doc(no, query_type))
         if row is not None and row.get("lines"):
             fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
             if callable(fetch_by_nos):
@@ -788,14 +1058,23 @@ async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "TL", reader
         raise BizError(f"金蝶单据 {no} 没有明细")
     if ref_rows:
         await _apply_docs(db, ref_rows, notify_errors=False, ref_backfill=True)
-    data = {**row, "no": no, "doc_type": doc_type}
+    resolved_type = (
+        have.doc_type
+        if have is not None
+        else (req_type or str(row.get("doc_type") or "").strip().upper() or ("LL" if no.upper().startswith("QTCK") else "TL"))
+    )
+    data = {**row, "no": no, "doc_type": resolved_type}
     if isinstance(data.get("doc_date"), (date, datetime)):
         data["doc_date"] = (data["doc_date"].date() if isinstance(data["doc_date"], datetime)
                             else data["doc_date"]).isoformat()
     if have is None:
-        return await erp.save_doc(db, None, data, source="API")
-    await _update(db, have, data)
-    return have
+        doc = await erp.save_doc(db, None, data, source="API")
+    else:
+        await _update(db, have, data, promote_api=True)
+        doc = have
+    if doc.doc_type in ("LL", "AB"):
+        await erp.auto_bind(db)
+    return doc
 
 
 async def quarter_sync(db: AsyncSession) -> dict | None:

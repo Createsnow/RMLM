@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from app import db as dbmod
 from app.core import clock
-from app.db.models import ErpLine
+from app.db.models import ErpDoc, ErpLine
 
 from .helpers import erp_doc, make_req
 
@@ -231,3 +231,84 @@ def test_unbound_only_docs_filter_and_enriched_suggestions_and_zero_qty_guard(or
     assert org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true")) == []
     r_zero = org.post("keeper", "/api/erp/bind", {"req_item_id": it_mpo["id"], "erp_line_id": zero_line_id})
     assert r_zero.status_code == 400 and "数量为 0" in r_zero.json()["detail"]
+
+
+def test_erp_docs_material_codes_pagination_and_beyond_300_cap(org, ref):
+    """验证 /api/erp/docs 支持 material_codes 全库精确筛选（突破 300 条截断）、规格/项目搜索及分页。"""
+    req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])
+    it_cable, _ = req["items"]
+
+    # 1. 老单据（M-MPO，带项目码）：稍后会被 305 张更新的 M-CABLE 单据挤到 300 名开外
+    old_mpo = erp_doc(
+        org,
+        "AB",
+        [{"material_code": "M-MPO", "qty": 3, "project_code": "PRJ-OLD-999"}],
+        remark="历史老单",
+    )
+
+    # 2. 混合单据：M-CABLE 已被绑定，但 M-MPO 仍未绑
+    mixed = erp_doc(
+        org,
+        "LL",
+        [
+            {"material_code": "M-CABLE", "qty": 4},
+            {"material_code": "M-MPO", "qty": 2},
+        ],
+    )
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": it_cable["id"], "erp_line_id": mixed["lines"][0]["id"],
+    }))
+
+    # 3. 批量写入 305 张更新的 M-CABLE 未绑单，模拟线上超过 300 张未绑单的场景
+    cable_mat_id = ref.material("M-CABLE")
+    today = clock.today()
+
+    async def _seed_many():
+        async with dbmod.SessionLocal() as db:
+            docs = [
+                ErpDoc(
+                    doc_type="LL",
+                    no=f"LL-BULK-{i:04d}",
+                    doc_date=today,
+                    remark="批量模拟",
+                    source="MANUAL",
+                )
+                for i in range(305)
+            ]
+            db.add_all(docs)
+            await db.flush()
+            db.add_all([
+                ErpLine(doc_id=d.id, line_no=1, material_id=cable_mat_id, qty=1, unit_price=1)
+                for d in docs
+            ])
+            await db.commit()
+
+    asyncio.run(_seed_many())
+
+    # 不带 material_codes 且不分页时仍维持 300 条上限保护
+    capped = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true"))
+    assert len(capped) == 300
+    assert old_mpo["no"] not in {d["no"] for d in capped}
+
+    # 带 material_codes=M-MPO 时可穿透 300 条限制，精确找到历史老单和混合单
+    mpo_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true&material_codes=M-MPO"))
+    assert {d["no"] for d in mpo_docs} == {old_mpo["no"], mixed["no"]}
+
+    # 带 material_codes=M-CABLE 时突破 300 条上限返回全部 305 张，且排除 M-CABLE 已绑定的 mixed 单
+    cable_docs = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true&material_codes=M-CABLE"))
+    assert len(cable_docs) == 305
+    assert mixed["no"] not in {d["no"] for d in cable_docs}
+
+    # q 支持按项目编码与物料规格（母头）穿透 300 条限制搜索
+    by_proj = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true&q=PRJ-OLD-999&page=1&page_size=20"))
+    assert by_proj["total"] == 1 and by_proj["items"][0]["no"] == old_mpo["no"]
+
+    by_spec = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true&q=母头&page=1&page_size=20"))
+    assert by_spec["total"] == 2 and {d["no"] for d in by_spec["items"]} == {old_mpo["no"], mixed["no"]}
+
+    # 分页模式返回准确总数（305 + old_mpo + mixed = 307）
+    p1 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true&page=1&page_size=200"))
+    p2 = org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB&unbound_only=true&page=2&page_size=200"))
+    assert p1["total"] == 307 and len(p1["items"]) == 200
+    assert p2["total"] == 307 and len(p2["items"]) == 107
+    assert old_mpo["no"] in {d["no"] for d in p2["items"]}

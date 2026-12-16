@@ -135,6 +135,7 @@
               size="small"
               type="primary"
               link
+              :disabled="claimBusy"
               @click="doClaimById(row.req_id, row.req_no)"
             >先接单</el-button>
             <span v-else class="muted">{{ row.issue_claimed_by ? '他人处理' : '待接单' }}</span>
@@ -165,7 +166,7 @@
             class="q-tab"
             :class="{ on: queueTab === 'unbound' }"
             @click="switchQueue('unbound')"
-          >未绑单 <span class="q-cnt" :class="{ 'cnt-warn': docs.length > 0 }">{{ docs.length }}</span></button>
+          >未绑单 <span class="q-cnt" :class="{ 'cnt-warn': unboundDocsCount > 0 }">{{ unboundDocsCount }}</span></button>
           <button
             type="button"
             class="q-tab"
@@ -197,6 +198,15 @@
           </button>
         </div>
 
+        <div v-if="queueTab === 'unbound'" class="q-filters">
+          <button type="button" class="qf-btn" :class="{ on: !unboundIncludeBound }" @click="unboundIncludeBound = false">
+            仅未绑完
+          </button>
+          <button type="button" class="qf-btn" :class="{ on: unboundIncludeBound }" @click="unboundIncludeBound = true">
+            全部出库单（含已绑）
+          </button>
+        </div>
+
         <div class="q-list">
           <!-- 未绑金蝶领料单队列（补登兜底 / 处理有单无明细） -->
           <template v-if="queueTab === 'unbound'">
@@ -217,15 +227,20 @@
               <div class="qi-row2">
                 <span class="num">{{ d.doc_date }}</span>
                 <span class="qi-sep">·</span>
-                <span>{{ d.doc_type === 'AB' ? 'A转B' : '领料单' }}</span>
+                <span>{{ d.erp_bill_type || (d.doc_type === 'AB' ? 'A转B' : '领料单') }}</span>
                 <span class="qi-sep">·</span>
                 <span class="num">未绑 {{ unboundLinesOf(d).length }}/{{ d.lines.length }} 行</span>
               </div>
               <div v-if="d.remark" class="qi-remark" :title="d.remark">{{ d.remark }}</div>
             </div>
+            <div v-if="docs.length < unboundMatchTotal" class="q-more">
+              <el-button size="small" link type="primary" :loading="unboundLoadingMore" @click="loadMoreUnboundDocs">
+                加载更多（已显示 {{ docs.length }} / {{ unboundMatchTotal }} 张）
+              </el-button>
+            </div>
             <el-empty
-              v-if="!filteredUnboundDocs.length"
-              description="当前没有未绑定完的金蝶领料单"
+              v-if="!filteredUnboundDocs.length && !unboundSearching"
+              :description="q.trim() ? '无匹配的未绑定金蝶领料单' : '当前没有未绑定完的金蝶领料单'"
               :image-size="48"
               class="q-empty"
             />
@@ -349,10 +364,10 @@
 
             <div class="ub-sec">
               <div class="ub-sec-head">
-                <b>未绑定明细行</b>
+                <b>单据明细行（未绑 {{ unboundLinesOf(selectedUnboundDoc).length }}/{{ selectedUnboundDoc.lines.length }} 行）</b>
                 <span class="muted">先选定下方匹配的待开单申请，接单后即可批量或单行绑定</span>
               </div>
-              <el-table :data="unboundLinesOf(selectedUnboundDoc)" size="small" border>
+              <el-table :data="selectedUnboundDoc.lines" size="small" border>
                 <el-table-column prop="line_no" label="行" width="54" align="center" />
                 <el-table-column label="物料编码" width="145">
                   <template #default="{ row: l }"><span class="mono">{{ l.material_code }}</span></template>
@@ -366,6 +381,13 @@
                 </el-table-column>
                 <el-table-column label="项目号" width="110" show-overflow-tooltip>
                   <template #default="{ row: l }"><span class="mono">{{ l.project_code || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column label="绑定状态" width="130">
+                  <template #default="{ row: l }">
+                    <el-tag v-if="l.bound_line" size="small" type="success" effect="plain">{{ l.bound_line }}</el-tag>
+                    <el-tag v-else-if="toMilli(l.qty) <= 0" size="small" type="danger" effect="plain">数量为 0</el-tag>
+                    <span v-else class="muted">未绑定</span>
+                  </template>
                 </el-table-column>
               </el-table>
             </div>
@@ -437,6 +459,8 @@
                 v-if="!selectedReq.issue_done && !selectedReq.issue_claimed_by && selectedReq.can_claim_issue"
                 size="small"
                 type="primary"
+                :loading="claimBusy"
+                :disabled="claimBusy"
                 @click="doClaim(selectedReq)"
               >接单开单</el-button>
 
@@ -445,6 +469,8 @@
                 size="small"
                 type="primary"
                 plain
+                :loading="claimBusy"
+                :disabled="claimBusy"
                 @click="doClaim(selectedReq)"
               >接管此单</el-button>
 
@@ -487,7 +513,7 @@
               该申请由 {{ selectedReq.issue_claimed_by }} 处理中，须先「接管此单」后方可绑定。
             </span>
             <span v-else>
-              该申请由 {{ selectedReq.issue_claimed_by }} 处理中，暂不可绑定或退单；如需协助请联系其释放接单。
+              该申请已由 {{ selectedReq.issue_claimed_by }} 接单锁定，当前仅 {{ selectedReq.issue_claimed_by }}（或系统管理员）可绑单、退单或释放；如需由您处理，请联系 {{ selectedReq.issue_claimed_by }} 点击「释放接单」。
             </span>
           </div>
 
@@ -510,6 +536,8 @@
               size="small"
               type="primary"
               plain
+              :loading="claimBusy"
+              :disabled="claimBusy"
               @click="doClaim(selectedReq)"
             >{{ selectedReq.issue_claimed_by ? '先接管' : '先接单' }}</el-button>
           </div>
@@ -824,6 +852,8 @@
                   type="primary"
                   plain
                   style="margin-top: 10px"
+                  :loading="claimBusy"
+                  :disabled="claimBusy"
                   @click="doClaim(selectedReq)"
                 >{{ selectedReq.issue_claimed_by ? '接管此单' : '接单开单' }}</el-button>
               </div>
@@ -842,6 +872,7 @@
       v-model="batchDlg"
       :req="selectedReq"
       :docs="docs"
+      :docs-total="unboundAllTotal"
       @bound="afterWrite"
     />
 
@@ -857,7 +888,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -892,15 +923,25 @@ const toMilli = v => Math.round((Number(v) || 0) * 1000)
 
 const loading = ref(false)
 const syncing = ref(false)
+const claimBusy = ref(false)
 const batchSugBusy = ref(false)
+const unboundSearching = ref(false)
+const unboundLoadingMore = ref(false)
 const syncStatus = ref({ configured: false })
 
+const UNBOUND_PAGE_SIZE = 300
 const reqs = ref([])
 const sug = ref([])
 const docs = ref([])
+const unboundAllTotal = ref(0)
+const unboundMatchTotal = ref(0)
+const unboundPage = ref(1)
+let unboundSeq = 0
+let unboundTimer = null
 
 const queueTab = ref('pending') // pending | unsigned | unbound | all
 const subFilter = ref('all') // all | unclaimed | mine | partial
+const unboundIncludeBound = ref(false)
 const q = ref('')
 const selectedReqId = ref(null)
 const selectedUnboundDocId = ref(null)
@@ -926,7 +967,7 @@ const pendingItemCount = computed(() =>
 const totalUnsignedLines = computed(() =>
   reqs.value.reduce((s, r) => s + (r.unsigned_line_count || 0), 0)
 )
-const unboundDocsCount = computed(() => docs.value.length)
+const unboundDocsCount = computed(() => unboundAllTotal.value || docs.value.length)
 
 const reqById = computed(() => {
   const m = new Map()
@@ -1026,14 +1067,7 @@ function unboundLinesOf(doc) {
   return (doc?.lines || []).filter(l => !l.bound_line && toMilli(l.qty) > 0)
 }
 
-const filteredUnboundDocs = computed(() => {
-  const kw = q.value.trim().toLowerCase()
-  if (!kw) return docs.value
-  return docs.value.filter(d => {
-    const hay = [d.no, d.remark, d.erp_bill_type, ...(d.lines || []).flatMap(l => [l.material_code, l.material, l.spec, l.project_code])]
-    return hay.some(v => String(v || '').toLowerCase().includes(kw))
-  })
-})
+const filteredUnboundDocs = computed(() => docs.value)
 
 const selectedUnboundDoc = computed(() => {
   if (selectedUnboundDocId.value) {
@@ -1061,11 +1095,81 @@ const matchedReqsForUnboundDoc = computed(() => {
   return out
 })
 
+async function fetchUnboundDocs({ keyword = '', page = 1, append = false } = {}) {
+  if (!hasPerm('erp:view')) {
+    docs.value = []
+    unboundAllTotal.value = 0
+    unboundMatchTotal.value = 0
+    return
+  }
+  const seq = ++unboundSeq
+  const kw = String(keyword || '').trim()
+  const onlyUnbound = !unboundIncludeBound.value && !kw
+  if (append) unboundLoadingMore.value = true
+  else unboundSearching.value = true
+  try {
+    const res = await listErpDocs({
+      doc_types: 'LL,AB',
+      unbound_only: onlyUnbound,
+      q: kw,
+      page,
+      page_size: UNBOUND_PAGE_SIZE
+    })
+    if (seq !== unboundSeq) return
+    const items = Array.isArray(res) ? res : (res?.items || [])
+    const total = Array.isArray(res) ? items.length : Number(res?.total ?? items.length)
+    if (append) {
+      const seen = new Set(docs.value.map(d => d.id))
+      docs.value = [...docs.value, ...items.filter(d => !seen.has(d.id))]
+    } else {
+      docs.value = items
+      if (!items.some(d => d.id === selectedUnboundDocId.value)) {
+        selectedUnboundDocId.value = items[0]?.id ?? null
+      }
+    }
+    unboundPage.value = page
+    unboundMatchTotal.value = total
+    if (!kw && onlyUnbound) {
+      unboundAllTotal.value = total
+      emitStats()
+    }
+  } finally {
+    if (seq === unboundSeq) {
+      unboundSearching.value = false
+      unboundLoadingMore.value = false
+    }
+  }
+}
+
+async function loadMoreUnboundDocs() {
+  if (unboundLoadingMore.value || docs.value.length >= unboundMatchTotal.value) return
+  await fetchUnboundDocs({ keyword: queueTab.value === 'unbound' ? q.value : '', page: unboundPage.value + 1, append: true })
+}
+
+watch(
+  () => [queueTab.value, q.value, unboundIncludeBound.value],
+  ([tab, kw, inc], [prevTab, , prevInc]) => {
+    clearTimeout(unboundTimer)
+    if (tab === 'unbound') {
+      unboundTimer = setTimeout(() => {
+        fetchUnboundDocs({ keyword: kw, page: 1, append: false })
+      }, prevTab === 'unbound' && inc === prevInc ? 250 : 0)
+    } else if (prevTab === 'unbound' && (String(kw || '').trim() || prevInc)) {
+      unboundIncludeBound.value = false
+      fetchUnboundDocs({ keyword: '', page: 1, append: false })
+    }
+  }
+)
+
+onUnmounted(() => { clearTimeout(unboundTimer) })
+
 function openUnboundDocs(keyword = '') {
+  const targetKw = keyword || ''
+  const unchanged = queueTab.value === 'unbound' && q.value === targetKw
   queueTab.value = 'unbound'
   subFilter.value = 'all'
-  q.value = keyword || ''
-  selectedUnboundDocId.value = filteredUnboundDocs.value[0]?.id ?? null
+  q.value = targetKw
+  if (unchanged) fetchUnboundDocs({ keyword: targetKw, page: 1, append: false })
 }
 
 function jumpToReqFromUnbound(req) {
@@ -1162,8 +1266,8 @@ function bindBlockedTip(req) {
   if (!req.issue_claimed_by) return '请先点击「接单开单」后再绑定'
   if (claimedByOther(req)) {
     return req.can_claim_issue
-      ? `由 ${req.issue_claimed_by} 处理中，请先「接管此单」后再绑定`
-      : `由 ${req.issue_claimed_by} 处理中，暂不可绑定`
+      ? `已由 ${req.issue_claimed_by} 接单锁定，请先「接管此单」后再绑定`
+      : `已由 ${req.issue_claimed_by} 接单锁定，请联系其「释放接单」后再由您接单绑定`
   }
   return ''
 }
@@ -1203,7 +1307,7 @@ function emitStats() {
     unclaimed: unclaimedPendingCount.value,
     partial: partialPendingCount.value,
     pendingItems: pendingItemCount.value,
-    unboundDocs: docs.value.length,
+    unboundDocs: unboundDocsCount.value,
     unsignedLines: totalUnsignedLines.value,
     sugCount: sug.value.length
   })
@@ -1219,22 +1323,31 @@ async function load() {
   try {
     const reqListPromise = listRequisitions({ scope: 'issue' })
     const sugPromise = listErpSuggestions()
+    const docsKw = queueTab.value === 'unbound' ? q.value.trim() : ''
     const docsPromise = hasPerm('erp:view')
-      ? Promise.all([
-          listErpDocs({ doc_type: 'LL', unbound_only: true }),
-          listErpDocs({ doc_type: 'AB', unbound_only: true })
-        ]).then(([ll, ab]) => [...ll, ...ab])
-      : Promise.resolve([])
+      ? listErpDocs({
+          doc_types: 'LL,AB',
+          unbound_only: true,
+          q: docsKw,
+          page: 1,
+          page_size: UNBOUND_PAGE_SIZE
+        })
+      : Promise.resolve({ items: [], total: 0 })
     const syncPromise = !props.embedded && hasPerm('erp:manage')
       ? getErpDocSyncStatus().catch(() => ({ configured: false }))
       : Promise.resolve({ configured: false })
 
-    const [reqRows, sugRows, docRows, syncRes] = await Promise.all([
+    const [reqRows, sugRows, docRes, syncRes] = await Promise.all([
       reqListPromise, sugPromise, docsPromise, syncPromise
     ])
     reqs.value = reqRows || []
     sug.value = sugRows || []
-    docs.value = docRows || []
+    const docItems = Array.isArray(docRes) ? docRes : (docRes?.items || [])
+    const docTotal = Array.isArray(docRes) ? docItems.length : Number(docRes?.total ?? docItems.length)
+    docs.value = docItems
+    unboundPage.value = 1
+    unboundMatchTotal.value = docTotal
+    if (!docsKw) unboundAllTotal.value = docTotal
     syncStatus.value = syncRes || { configured: false }
     emitStats()
 
@@ -1297,21 +1410,39 @@ async function bindSuggestions(list) {
 }
 
 async function doClaim(req) {
-  await claimIssueRequisition(req.id)
-  ElMessage.success(`已接单 ${req.no}，现在可以绑定 ERP 领料单`)
-  await afterWrite()
+  if (claimBusy.value) return
+  claimBusy.value = true
+  try {
+    await claimIssueRequisition(req.id)
+    ElMessage.success(`已接单 ${req.no}，现在可以绑定 ERP 领料单`)
+    await afterWrite()
+  } finally {
+    claimBusy.value = false
+  }
 }
 
 async function doClaimById(id, no) {
-  await claimIssueRequisition(id)
-  ElMessage.success(`已接单 ${no}`)
-  await afterWrite()
+  if (claimBusy.value) return
+  claimBusy.value = true
+  try {
+    await claimIssueRequisition(id)
+    ElMessage.success(`已接单 ${no}`)
+    await afterWrite()
+  } finally {
+    claimBusy.value = false
+  }
 }
 
 async function doRelease(req) {
-  await releaseIssueRequisition(req.id)
-  ElMessage.success(`已释放 ${req.no}`)
-  await afterWrite()
+  if (claimBusy.value) return
+  claimBusy.value = true
+  try {
+    await releaseIssueRequisition(req.id)
+    ElMessage.success(`已释放 ${req.no}，已重新推送给全体领料对账员`)
+    await afterWrite()
+  } finally {
+    claimBusy.value = false
+  }
 }
 
 async function doReturn(req) {
@@ -2201,6 +2332,7 @@ useRefresh(load)
 .de-title { font-size: 14px; font-weight: 600; color: var(--ink); }
 .de-sub { font-size: 12.5px; color: var(--ink2); margin-top: 6px; }
 .ws-empty { padding: 72px 16px; }
+.q-more { padding: 8px 0 4px; text-align: center; }
 
 @media (max-width: 1280px) {
   .workbench { grid-template-columns: 268px minmax(0, 1fr); gap: 14px; }

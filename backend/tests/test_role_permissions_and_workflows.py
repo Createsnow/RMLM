@@ -304,3 +304,72 @@ def test_top_level_manager_approval_fallback_skips_subordinate(org, ref):
     req = make_req(org, ref, who="vp")
     assert req["approver"] != "负责人"
     assert req["approver"] in ("管理员", "管理员二")
+
+
+def test_issue_claim_plan_b_todos_idempotent_and_self_combo_workflow(org, ref):
+    """方案B验证：接单后关闭其他专员重复待办、同人重复接单幂等、未签收撤绑仅推接单人、释放后恢复全体待办；
+    同时验证兼具 申请人+领料对账员+关账复核员 角色时，未被他人锁定时可全程自接单/自绑单/签收/对账/关账。"""
+    keeper_uid = ref.user("keeper")
+    keeper2_uid = _add_user("keeper2_b", "领料对账员B", "USER,KEEPER", ref.user("head"))
+    combo_uid = _add_user("combo_ukf", "全岗经办人", "USER,KEEPER,FINANCE", ref.user("lead_a"))
+
+    req = make_req(org, ref, who="combo_ukf", qty=10)
+    rid = req["id"]
+    org.ok(org.post("lead_a", f"/api/requisitions/{rid}/decide", {"approve": True}))
+
+    async def _open_issue_user_ids():
+        async with dbmod.SessionLocal() as db:
+            rows = (await db.scalars(select(Todo.user_id).where(
+                Todo.ref_type == "req", Todo.ref_id == rid, Todo.kind == "ISSUE", Todo.state == "OPEN"
+            ))).all()
+            return list(rows)
+
+    # 1. 审核通过后，所有领料对账员均收到待开单待办
+    open_before = set(asyncio.run(_open_issue_user_ids()))
+    assert {keeper_uid, keeper2_uid, combo_uid} <= open_before
+
+    # 2. keeper 接单后，仅保留 keeper 的待开单待办，其他专员（含 combo_ukf）待办自动关闭
+    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
+    assert asyncio.run(_open_issue_user_ids()) == [keeper_uid]
+
+    # 3. 同一接单人双击重复接单幂等，不产生重复 ISSUE_CLAIM 日志
+    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-claim"))
+    detail_after_dup = org.ok(org.get("keeper", f"/api/requisitions/{rid}"))
+    assert [lg["action"] for lg in detail_after_dup["logs"]].count("ISSUE_CLAIM") == 1
+
+    # 4. 他人抢单或直接绑单均被拒，并明确提示联系当前接单人释放接单
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
+    bind_body = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}
+    r_claim = org.post("combo_ukf", f"/api/requisitions/{rid}/issue-claim")
+    assert r_claim.status_code == 400 and "释放接单" in r_claim.json()["detail"]
+    r_bind = org.post("combo_ukf", "/api/erp/bind", bind_body)
+    assert r_bind.status_code == 400 and "释放接单" in r_bind.json()["detail"]
+
+    # 5. 接单人绑定后撤绑未签收行，只补发接单人自己的待办，不惊动其他专员
+    tmp_line = org.ok(org.post("keeper", "/api/erp/bind", bind_body))
+    assert asyncio.run(_open_issue_user_ids()) == []
+    org.ok(org.post("keeper", f"/api/erp/unbind/{tmp_line['id']}", {"reason": "先撤回重选"}))
+    assert asyncio.run(_open_issue_user_ids()) == [keeper_uid]
+
+    # 6. keeper 释放接单后，全体领料对账员重新收到待开单待办（且 keeper 自身不重复）
+    org.ok(org.post("keeper", f"/api/requisitions/{rid}/issue-release"))
+    open_after_release = asyncio.run(_open_issue_user_ids())
+    assert {keeper_uid, keeper2_uid, combo_uid} <= set(open_after_release)
+    assert open_after_release.count(keeper_uid) == 1
+
+    # 7. 原申请人 combo_ukf（申请人+领料对账员+关账复核员）可自行接单、绑单、签收、消耗、对账确认与关账
+    claimed_self = org.ok(org.post("combo_ukf", f"/api/requisitions/{rid}/issue-claim"))
+    assert claimed_self["can_bind_issue"] is True
+    assert asyncio.run(_open_issue_user_ids()) == [combo_uid]
+
+    line = org.ok(org.post("combo_ukf", "/api/erp/bind", bind_body))
+    assert "自领自开" in line["flags"]
+    org.ok(org.post("combo_ukf", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("combo_ukf")]}))
+    org.ok(org.post("combo_ukf", f"/api/lines/{line['id']}/consume", {
+        "qty": 10, "dest": "D01", "ship_no": "XSCK-SELF-1", "photos": [org.photo("combo_ukf")],
+    }))
+    org.ok(org.post("combo_ukf", "/api/recon/run"))
+    rec = next(d for d in org.ok(org.get("combo_ukf", "/api/recon/docs")) if d["erp_doc_no"] == doc["no"])
+    org.ok(org.post("combo_ukf", f"/api/recon/docs/{rec['id']}/confirm"))
+    closed = org.ok(org.post("combo_ukf", f"/api/recon/docs/{rec['id']}/close"))
+    assert closed["state"] == "CLOSED"

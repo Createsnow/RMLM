@@ -89,7 +89,7 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
     seen = []
     rows = [_out("QTCK-ADT-26110001", 1, "M-CABLE", 80.0, price=2.5, proj="PDJ001"),
             _out("QTCK-ADT-26110001", 2, "M-MPO", 5.0, head_proj="PDJ002"),
-            _out("QTCK-ADT-26110002", 1, "M-CABLE", 3.0, status="A"),
+            _out("QTCK-ADT-26110002", 1, "M-CABLE", 3.0, status="A", bill_type="标准其他出库单"),
             _out("QTCK-ADT-26110003", 1, "M-CABLE", 1.0, status="D"),
             _out("QTCK-ADT-26110004", 1, "M-CABLE", 2.0, status="C", cancel="B")]
     reader = _reader({"STK_MisDelivery": rows}, seen)
@@ -103,10 +103,9 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
 
     docs = asyncio.run(_fetch())
     f = seen[0]["FilterString"]
-    # 不限金蝶单据状态（暂存/创建/审核中/已审核/重新审核及作废均拉取）
-    assert "FDocumentStatus" not in f and "FStockOrgId.FNumber='100'" in f
-    # 研发测试、客供领料两类其他出库单都属于研发物料管控
-    assert "FBillTypeID.FName IN ('研发测试其他出库单','客供领料其他出库单')" in f and "FModifyDate>='2026-11-01 00:00:00'" in f
+    # 默认不限金蝶单据类型与单据状态（全部其他出库单均拉取，供用户在「金蝶单据」自行筛选）
+    assert "FDocumentStatus" not in f and "FBillTypeID" not in f and "FStockOrgId.FNumber='100'" in f
+    assert "FModifyDate>='2026-11-01 00:00:00'" in f
     assert seen[0]["OrderString"] == "FBillNo ASC, FEntity_FEntryId ASC"
     assert [q["StartRow"] for q in seen] == [0, 2, 4]  # 第一张单的两行跨页也要合并成一张
     assert [d["no"] for d in docs] == [
@@ -126,7 +125,7 @@ def test_fetch_ll_filters_rd_bill_type_merges_pages_and_maps_fields():
         {"line_no": 2, "material_code": "M-MPO", "qty": 5.0, "unit_price": None, "project_code": "PDJ002",
          "erp_entry_id": 1002, "src_bill_type": None, "src_bill_no": None, "src_entry_id": None}]
     assert all("posted" not in d for d in docs)
-    assert docs[1]["erp_doc_status"] == "A"
+    assert docs[1]["erp_doc_status"] == "A" and docs[1]["erp_bill_type"] == "标准其他出库单"
     assert docs[2]["erp_doc_status"] == "D"
     assert docs[3]["erp_doc_status"] == "C" and docs[3]["erp_cancel_status"] == "B"
 
@@ -203,9 +202,11 @@ def test_keeper_fetches_return_doc_by_number_then_allocates(org, ref, k3):
     assert doc2["id"] == doc["id"] and doc2["erp_approved"] is True
     org.ok(org.post("keeper", "/api/returns/allocate", {"erp_doc_id": doc["id"], "event_ids": [ev["id"]]}))
     assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["returned"] == "4"
-    # 按单号取单只支持退库单（其他入库单 TL）
+    # 默认留空（自动识别）取已有单据可直接更新，不报类型冲突；仅当显式强指定冲突类型时才提示核对
+    doc3 = org.ok(org.post("keeper", "/api/erp/docs/fetch", {"no": "QTRK2611000009"}))
+    assert doc3["id"] == doc["id"] and doc3["doc_type"] == "TL"
     r = org.post("keeper", "/api/erp/docs/fetch", {"no": "QTRK2611000009", "doc_type": "LL"})
-    assert r.status_code == 400 and "退库单" in r.json()["detail"]
+    assert r.status_code == 400 and "已登记为 TL" in r.json()["detail"]
 
 
 def test_fetch_requires_k3_config(org):
@@ -238,7 +239,11 @@ def test_pulled_ll_with_req_no_creates_line(org, ref, monkeypatch):
 
 
 def test_default_bill_types_include_customer_supplied():
-    assert settings.k3_ll_bill_types == ["研发测试其他出库单", "客供领料其他出库单"]
+    # 默认同步全部金蝶其他出库单与其他入库单，默认起始窗口保持最近 3 个月
+    assert settings.k3_ll_bill_types == []
+    assert settings.k3_tl_bill_types == []
+    assert settings.k3_in_only_linked_ll is False
+    assert settings.k3_sync_start_months == 3
 
 
 def test_pulled_customer_supplied_ll_creates_line(org, ref):
@@ -544,11 +549,11 @@ def test_erp_docs_summary_and_receive_filters(org, ref):
 
 
 def test_fetch_in_docs_syncs_all_types_as_unified_tl(monkeypatch):
-    """其他入库单默认按源单关联研发领料过滤（K3_IN_ONLY_LINKED_LL=1），全部统一映射为退库单 TL（含报废品其他入库单）。"""
+    """默认不按源单与单据类型过滤，全部其他入库单均统一同步为退库单 TL；若显式开启 K3_IN_ONLY_LINKED_LL=1 仍可按研发源单精准过滤。"""
     assert settings.k3_tl_bill_types == []
-    assert settings.k3_in_only_linked_ll is True
+    assert settings.k3_in_only_linked_ll is False
 
-    seen = []
+    seen_all = []
     out_rows = [
         _out("QTCK-RD-01", 1, "M-CABLE", 10.0, bill_type="研发测试其他出库单", entry_id=5001),
         _out("QTCK-RD-02", 1, "M-MPO", 10.0, bill_type="客供领料其他出库单", entry_id=5002),
@@ -568,6 +573,24 @@ def test_fetch_in_docs_syncs_all_types_as_unified_tl(monkeypatch):
         _in("QTRK-NONRD-DROP", 1, "M-CABLE", 7.0, bill_type="报废品其他入库单", modified="2026-11-20T10:40:00",
             src_bill_type="STK_MisDelivery", src_bill_no="QTCK-STD-99", src_entry_id=5099),
     ]
+    reader_all = _reader({"STK_MISCELLANEOUS": rows, "STK_MisDelivery": out_rows}, seen_all)
+
+    async def _fetch_all():
+        try:
+            return await reader_all.fetch_in_docs(datetime(2026, 11, 1), known_ll_nos={"QTCK-RD-01"})
+        finally:
+            await reader_all.close()
+
+    docs_all = asyncio.run(_fetch_all())
+    f_all = seen_all[0]["FilterString"]
+    assert seen_all[0]["FormId"] == "STK_MISCELLANEOUS"
+    assert "FSrcBillTypeId" not in f_all and "FBillTypeID" not in f_all and "FDocumentStatus" not in f_all
+    assert len(docs_all) == 6 and all(d["doc_type"] == "TL" for d in docs_all)
+
+    # 显式开启 K3_IN_ONLY_LINKED_LL=1 并指定 K3_LL_BILL_TYPES 时仍支持按研发源单过滤
+    monkeypatch.setattr(settings, "k3_in_only_linked_ll", True)
+    monkeypatch.setattr(settings, "k3_ll_bill_types", ["研发测试其他出库单", "客供领料其他出库单"])
+    seen = []
     reader = _reader({"STK_MISCELLANEOUS": rows, "STK_MisDelivery": out_rows}, seen)
 
     async def _fetch():
@@ -763,8 +786,8 @@ def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, 
     assert old_doc["source"] == "API_REF" and old_doc["history_source_only"] is True
     assert old_doc["downstream_count"] == 1
     assert old_doc["lines"][0]["downstream_docs"][0]["doc_no"] == "QTRK-HIST-01"
-    # 出库配单页 unbound_only=true 自动排除未绑定的 API_REF 历史补拉单
-    assert org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true")) == []
+    # 绑单队列不排除 API_REF：未绑定的补拉历史出库单也可在绑单页搜到并按需绑定
+    assert [d["no"] for d in org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true"))] == ["QTCK-OLD-05"]
     # 历史台账总量核对因 QTCK-OLD-05 已补拉，立即显示一致（OK）
     hist_chk = org.ok(org.get("keeper", "/api/history/check"))
     assert hist_chk["summary"]["OK"] == 1 and hist_chk["rows"][0]["state"] == "OK"
@@ -1004,3 +1027,102 @@ def test_erp_docs_pagination_and_scope_slice(org, ref):
     assert m1["total"] == 3 and [d["no"] for d in m1["items"]] == ["TL-PG-M3", "TL-PG-M2"]
     assert m2["total"] == 3 and [d["no"] for d in m2["items"]] == ["TL-PG-M1"]
     assert h1["total"] == 1 and [d["no"] for d in h1["items"]] == ["TL-PG-H1"]
+
+
+def test_flexible_sync_by_date_range_and_bill_nos_and_existing_ll_refetch(org, ref, monkeypatch):
+    """端到端校验灵活同步与放开限制：
+    1. 按单号同步（/api/erp/docs/fetch 默认自动识别 & /api/erp/docs/sync mode=bill_nos）支持任意单据类型（含 QTCK 出库单 LL 与 QTRK 入库单 TL），
+       对本地已登记为 LL 的单据（如 QTCK-ADT-26110540，含 API_REF）可直接更新并晋升为 API，绝不报「已登记为其他类型」；
+    2. 按时间范围同步（mode=range, date_from/date_to, date_field=FDate）拉取全部单据类型（不限 K3_LL_BILL_TYPES 与源单关系），且不污染增量水位；
+    3. 同步后的全部单据均在 /api/erp/docs 列出，可通过 erp_bill_type、CANCELLED 状态、日期范围筛选，且 summary 返回 bill_types 选项。
+    """
+    for k in ("k3_server_url", "k3_acct_id", "k3_username", "k3_app_id", "k3_app_secret"):
+        monkeypatch.setattr(settings, k, "x")
+    # 即使环境里设置了旧筛选参数，UI 灵活同步（all_types=True）也能把全部单据同步过来
+    monkeypatch.setattr(settings, "k3_ll_bill_types", ["研发测试其他出库单"])
+    monkeypatch.setattr(settings, "k3_in_only_linked_ll", True)
+
+    seen = []
+    by_form = {
+        "STK_MisDelivery": [
+            _out("QTCK-ADT-26110540", 1, "M-CABLE", 6.0, status="C", cancel="A", note="标准出库",
+                 modified="2026-11-12T10:00:00", bill_type="标准其他出库单", entry_id=9101),
+            _out("QTCK-ADT-26110541", 1, "M-MPO", 3.0, status="C", cancel="B", note="已作废出库",
+                 modified="2026-11-13T10:00:00", bill_type="研发测试其他出库单", entry_id=9102),
+        ],
+        "STK_MISCELLANEOUS": [
+            _in("QTRK-ADT-26110088", 1, "M-CABLE", 2.0, status="C", cancel="A", note="自由退库",
+                modified="2026-11-14T11:00:00", bill_type="标准其他入库单", entry_id=9201),
+        ],
+    }
+    monkeypatch.setattr(doc_sync, "make_reader", lambda: _reader(by_form, seen))
+
+    # 1. 先模拟本地已存在 QTCK-ADT-26110540（类型为 LL、来源为 API_REF，状态为 A）
+    from app import db as dbmod
+    from app.db.models import ErpDoc, ErpLine
+
+    cable_mat_id = ref.material("M-CABLE")
+
+    async def _seed_api_ref():
+        async with dbmod.SessionLocal() as db:
+            d = ErpDoc(
+                no="QTCK-ADT-26110540", doc_type="LL", doc_date=date(2026, 11, 12),
+                erp_doc_status="A", erp_cancel_status="A", erp_bill_type="标准其他出库单",
+                source="API_REF",
+            )
+            d.lines.append(ErpLine(line_no=1, material_id=cable_mat_id, qty=6))
+            db.add(d)
+            await db.commit()
+
+    asyncio.run(_seed_api_ref())
+
+    # 2. 按单号取单（默认自动识别）拉取已存在的 LL 单据：不报「已登记为其他类型」，直接更新为 C 并晋升为 API
+    fetched = org.ok(org.post("keeper", "/api/erp/docs/fetch", {"no": "QTCK-ADT-26110540"}))
+    assert fetched["no"] == "QTCK-ADT-26110540"
+    assert fetched["doc_type"] == "LL"
+    assert fetched["erp_doc_status"] == "C"
+    assert fetched["source"] == "API"
+
+    # 3. 按多单号同步（同时包含出库单、入库单与不存在的单号）
+    seen.clear()
+    res_nos = org.ok(org.post("keeper", "/api/erp/docs/sync", {
+        "mode": "bill_nos",
+        "bill_nos_text": "QTCK-ADT-26110540\nQTRK-ADT-26110088, QTCK-NOT-EXIST",
+        "doc_scope": "ALL",
+        "all_types": True,
+    }))
+    assert res_nos["mode"] == "bill_nos"
+    assert set(res_nos["synced_nos"]) == {"QTCK-ADT-26110540", "QTRK-ADT-26110088"}
+    assert res_nos["not_found"] == ["QTCK-NOT-EXIST"]
+    assert res_nos["in_created"] == 1
+    # 按单号同步不推进/污染增量水位
+    assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["watermark"] is None
+
+    # 4. 按时间范围同步（FDate + 全部单据类型，不受 K3_LL_BILL_TYPES 与 K3_IN_ONLY_LINKED_LL 限制）
+    seen.clear()
+    res_range = org.ok(org.post("keeper", "/api/erp/docs/sync", {
+        "mode": "range",
+        "date_from": "2026-11-01",
+        "date_to": "2026-11-30",
+        "date_field": "FDate",
+        "doc_scope": "ALL",
+        "all_types": True,
+    }))
+    assert res_range["mode"] == "range"
+    assert res_range["date_field"] == "FDate"
+    assert res_range["created"] == 1  # QTCK-ADT-26110541 新增入库
+    assert all("FBillTypeID" not in q["FilterString"] for q in seen)
+    assert all("FSrcBillTypeId" not in q["FilterString"] for q in seen)
+    assert all("FDate>='2026-11-01 00:00:00'" in q["FilterString"] and "FDate<='2026-11-30 23:59:59'" in q["FilterString"] for q in seen)
+    assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["watermark"] is None
+
+    # 5. 「金蝶单据」列表汇总返回全部金蝶单据类型，且支持按金蝶单据类型、已作废状态与关键词筛选
+    sm = org.ok(org.get("keeper", "/api/erp/docs/summary"))
+    assert sm["total"] == 3
+    assert set(sm["bill_types"]) == {"标准其他出库单", "研发测试其他出库单", "标准其他入库单"}
+    std_out = org.ok(org.get("keeper", "/api/erp/docs?erp_bill_type=标准其他出库单"))
+    assert [d["no"] for d in std_out] == ["QTCK-ADT-26110540"]
+    cancelled = org.ok(org.get("keeper", "/api/erp/docs?erp_doc_status=CANCELLED"))
+    assert [d["no"] for d in cancelled] == ["QTCK-ADT-26110541"]
+    by_bt_kw = org.ok(org.get("keeper", "/api/erp/docs?q=标准其他出库"))
+    assert [d["no"] for d in by_bt_kw] == ["QTCK-ADT-26110540"]

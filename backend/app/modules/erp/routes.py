@@ -75,11 +75,13 @@ async def docs_summary(
     ret = by_type["TL"]
     pending_receive = sum(1 for d in docs if d.doc_type == "TL" and d.erp_approved and not d.received)
     received_docs = sum(1 for d in docs if d.doc_type == "TL" and d.received)
+    bill_types = sorted({d.erp_bill_type.strip() for d in docs if d.erp_bill_type and d.erp_bill_type.strip()})
     return {
         "issue": issue,
         "return": ret,
         "total": len(docs),
         "by_type": by_type,
+        "bill_types": bill_types,
         "pending_receive": pending_receive,
         "received_docs": received_docs,
     }
@@ -89,12 +91,16 @@ async def docs_summary(
 async def list_docs(
     doc_type: str = "",
     doc_types: str = "",
+    erp_bill_type: str = "",
     q: str = "",
     erp_doc_status: str = "",
     erp_approved: str = "",
     received: str = "",
     period: str = "",
+    date_from: str = "",
+    date_to: str = "",
     unbound_only: bool = False,
+    material_codes: str = "",
     biz_state: str = "",
     src_scope: str = "",
     exclude_history_src: bool = False,
@@ -116,8 +122,14 @@ async def list_docs(
         types = [t.strip().upper() for t in doc_types.split(",") if t.strip()]
         if types:
             stmt = stmt.where(ErpDoc.doc_type.in_(types))
+    if erp_bill_type:
+        stmt = stmt.where(ErpDoc.erp_bill_type == erp_bill_type.strip())
     if erp_doc_status:
-        stmt = stmt.where(ErpDoc.erp_doc_status == erp_doc_status.strip().upper())
+        st_code = erp_doc_status.strip().upper()
+        if st_code == "CANCELLED":
+            stmt = stmt.where(ErpDoc.erp_cancel_status == "B")
+        else:
+            stmt = stmt.where(ErpDoc.erp_doc_status == st_code)
     if received in ("1", "true", "True"):
         stmt = stmt.where(ErpDoc.received.is_(True))
     elif received in ("0", "false", "False"):
@@ -133,15 +145,34 @@ async def list_docs(
             raise BizError("月份格式应为 YYYY-MM，如 2026-11")
         y, mo = int(m_p.group(1)), int(m_p.group(2))
         stmt = stmt.where(ErpDoc.doc_date >= date(y, mo, 1), ErpDoc.doc_date <= date(y, mo, calendar.monthrange(y, mo)[1]))
-    if unbound_only:
-        bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
-        has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
-        stmt = stmt.where(ErpDoc.source != "API_REF", ErpDoc.id.in_(has_unbound))
+    if date_from:
+        try:
+            stmt = stmt.where(ErpDoc.doc_date >= date.fromisoformat(date_from.strip()))
+        except ValueError:
+            raise BizError(f"起始日期格式不正确：{date_from}，应为 YYYY-MM-DD") from None
+    if date_to:
+        try:
+            stmt = stmt.where(ErpDoc.doc_date <= date.fromisoformat(date_to.strip()))
+        except ValueError:
+            raise BizError(f"结束日期格式不正确：{date_to}，应为 YYYY-MM-DD") from None
+    bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
     biz_filter = (biz_state or "").strip().upper()
-    if biz_filter == "UNBOUND":
-        bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
+    if unbound_only:
         has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
-        stmt = stmt.where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source != "API_REF", ErpDoc.id.in_(has_unbound))
+        stmt = stmt.where(ErpDoc.id.in_(has_unbound))
+    mat_code_list = list(dict.fromkeys(c.strip() for c in (material_codes or "").split(",") if c.strip()))
+    if mat_code_list:
+        by_mat_codes = (
+            select(ErpLine.doc_id)
+            .join(Material, Material.id == ErpLine.material_id)
+            .where(ErpLine.qty > 0, Material.code.in_(mat_code_list))
+        )
+        if unbound_only or biz_filter == "UNBOUND":
+            by_mat_codes = by_mat_codes.where(ErpLine.id.not_in(bound_erp))
+        stmt = stmt.where(ErpDoc.id.in_(by_mat_codes))
+    if biz_filter == "UNBOUND":
+        has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
+        stmt = stmt.where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.id.in_(has_unbound))
     elif biz_filter == "UNALLOC":
         stmt = stmt.where(ErpDoc.doc_type == "TL")
     elif biz_filter == "PENDING_RECEIVE":
@@ -154,17 +185,18 @@ async def list_docs(
         stmt = stmt.where(ErpDoc.id.in_(issue_ids))
     if q:
         kw = f"%{q.strip()}%"
-        by_src = select(ErpLine.doc_id).where(ErpLine.src_bill_no.like(kw))
+        by_line = select(ErpLine.doc_id).where(or_(ErpLine.src_bill_no.like(kw), ErpLine.project_code.like(kw)))
         by_mat = (
             select(ErpLine.doc_id)
             .join(Material, Material.id == ErpLine.material_id)
-            .where(or_(Material.code.like(kw), Material.name.like(kw)))
+            .where(or_(Material.code.like(kw), Material.name.like(kw), Material.spec.like(kw)))
         )
         stmt = stmt.where(
             or_(
                 ErpDoc.no.like(kw),
+                ErpDoc.erp_bill_type.like(kw),
                 ErpDoc.remark.like(kw),
-                ErpDoc.id.in_(by_src),
+                ErpDoc.id.in_(by_line),
                 ErpDoc.id.in_(by_mat),
             )
         )
@@ -181,6 +213,8 @@ async def list_docs(
         if paginated:
             total = int((await db.scalar(select(func.count()).select_from(stmt.subquery()))) or 0)
             docs = list((await db.scalars(ordered_stmt.offset((page_num - 1) * size).limit(size))).all())
+        elif mat_code_list:
+            docs = list((await db.scalars(ordered_stmt)).all())
         else:
             docs = list((await db.scalars(ordered_stmt.limit(300))).all())
     else:
@@ -344,11 +378,57 @@ async def erp_doc_sync_settings(body: DocAutoSyncIn, user: User = Depends(curren
     return await doc_sync.status(db)
 
 
+class SyncDocsIn(BaseModel):
+    mode: str = ""  # "" | incremental | full | range | bill_nos
+    full: bool = False
+    date_from: date | None = None
+    date_to: date | None = None
+    date_field: str = "FDate"  # FDate | FModifyDate
+    doc_scope: str = "ALL"  # ALL | OUT | IN
+    bill_nos: list[str] = []
+    bill_nos_text: str = ""
+    all_types: bool = True
+
+
 @router.post("/erp/docs/sync")
-async def erp_doc_sync(full: bool = False, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+async def erp_doc_sync(
+    full: bool = False,
+    body: SyncDocsIn | None = Body(default=None),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
     require_perm(user, "erp:manage")
     try:
-        out = await doc_sync.sync_docs(db, full=full)
+        if body is None:
+            out = await doc_sync.sync_docs(db, full=full)
+        else:
+            req_mode = (body.mode or "").strip().lower()
+            raw_nos = [*body.bill_nos, *([body.bill_nos_text] if body.bill_nos_text else [])]
+            if req_mode == "bill_nos" or raw_nos:
+                if not any(str(x or "").strip() for x in raw_nos):
+                    raise BizError("请输入至少一个金蝶单据号")
+                out = await doc_sync.sync_docs(
+                    db,
+                    bill_nos=raw_nos,
+                    doc_scope=body.doc_scope,
+                    all_types=body.all_types,
+                )
+            elif req_mode == "range" or body.date_from is not None or body.date_to is not None:
+                out = await doc_sync.sync_docs(
+                    db,
+                    date_from=body.date_from,
+                    date_to=body.date_to,
+                    date_field=body.date_field,
+                    doc_scope=body.doc_scope,
+                    all_types=body.all_types,
+                )
+            else:
+                out = await doc_sync.sync_docs(
+                    db,
+                    full=full or body.full or req_mode == "full",
+                    doc_scope=body.doc_scope,
+                    all_types=body.all_types,
+                )
     except NotImplementedError as e:
         raise BizError(str(e))
     except K3Error as e:
@@ -359,7 +439,7 @@ async def erp_doc_sync(full: bool = False, user: User = Depends(current_user), d
 
 class FetchDocIn(BaseModel):
     no: str
-    doc_type: str = "TL"
+    doc_type: str = ""
 
 
 @router.post("/erp/docs/fetch")

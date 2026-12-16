@@ -269,6 +269,10 @@ def doc_filter(
     since: datetime | None,
     bill_no: str = "",
     src_bill_type: str = "",
+    *,
+    until: datetime | None = None,
+    date_field: str = "FModifyDate",
+    bill_nos: list[str] | None = None,
 ) -> str:
     """金蝶单据查询过滤条件：不限单据状态（暂存/创建/审核中/已审核/重新审核及作废均拉取），
     以便中台可绑定任意状态的单据；对账与审核生效校验依据落库的 FDocumentStatus / FCancelStatus。"""
@@ -280,10 +284,17 @@ def doc_filter(
         parts.append(f"(FBillTypeID.FName IN ({names}) OR FBillTypeID.FNumber IN ({names}))")
     if src_bill_type:
         parts.append(f"FSrcBillTypeId={_quote(src_bill_type)}")
+    field = "FDate" if date_field == "FDate" else "FModifyDate"
     if since is not None:
-        parts.append(f"FModifyDate>='{since.strftime('%Y-%m-%d %H:%M:%S')}'")
+        parts.append(f"{field}>='{since.strftime('%Y-%m-%d %H:%M:%S')}'")
+    if until is not None:
+        parts.append(f"{field}<='{until.strftime('%Y-%m-%d %H:%M:%S')}'")
     if bill_no:
         parts.append(f"FBillNo={_quote(bill_no)}")
+    elif bill_nos:
+        clean_nos = [n.strip() for n in bill_nos if n and n.strip()]
+        if clean_nos:
+            parts.append(f"FBillNo IN ({','.join(_quote(n) for n in clean_nos)})")
     return " AND ".join(parts)
 
 
@@ -417,13 +428,22 @@ class K3CloudReader:
     async def fetch_projects(self) -> list[dict]:
         raise NotImplementedError("项目档案在金蝶中的表单尚未确认，暂用 Excel 导入")
 
-    async def fetch_docs(self, since: datetime | None = None) -> list[dict]:
-        """研发领料：其他出库单里单据类型为研发领料的（全部状态），按修改日期增量。"""
-        if not settings.k3_ll_bill_types:
-            raise NotImplementedError("未配置研发领料的单据类型（K3_LL_BILL_TYPES），不能自动拉取领料单")
-        rows = await self.client.query(MIS_OUT, DOC_FIELDS[MIS_OUT],
-                                       doc_filter(self.use_org, settings.k3_ll_bill_types, since),
-                                       "FBillNo ASC, FEntity_FEntryId ASC")
+    async def fetch_docs(
+        self,
+        since: datetime | None = None,
+        *,
+        until: datetime | None = None,
+        date_field: str = "FModifyDate",
+        all_types: bool = False,
+    ) -> list[dict]:
+        """其他出库单（映射为 LL，全部状态）：默认不限单据类型（或按 K3_LL_BILL_TYPES 配置筛选），支持时间范围与修改日期增量。"""
+        bill_types = [] if all_types else list(settings.k3_ll_bill_types)
+        rows = await self.client.query(
+            MIS_OUT,
+            DOC_FIELDS[MIS_OUT],
+            doc_filter(self.use_org, bill_types, since, until=until, date_field=date_field),
+            "FBillNo ASC, FEntity_FEntryId ASC",
+        )
         return merge_doc_rows(rows, "LL")
 
     async def fetch_docs_by_nos(
@@ -432,8 +452,7 @@ class K3CloudReader:
         *,
         rd_only: bool = True,
     ) -> list[dict]:
-        """按单号批量精准拉取其他出库单（用于其他入库单同步时自动补拉本地缺失的历史源领料单）：
-        单次批量查询同时完成「校验是否属于研发领料类型（K3_LL_BILL_TYPES）」与「拉回完整表头与明细行」。"""
+        """按单号批量精准拉取其他出库单（用于按单补拉缺失源领料单或按单号批量同步）。"""
         uniq = sorted({n.strip() for n in bill_nos if n and n.strip()})
         if not uniq:
             return []
@@ -458,6 +477,41 @@ class K3CloudReader:
             all_rows.extend(rows)
         return merge_doc_rows(all_rows, "LL")
 
+    async def fetch_docs_by_bill_nos(
+        self,
+        bill_nos: list[str] | set[str],
+        *,
+        doc_scope: str = "ALL",
+    ) -> tuple[list[dict], list[dict]]:
+        """按单据号批量同步：不限单据类型、审核状态与时间范围，跨其他出库单（LL）与其他入库单（TL）拉回完整单据。"""
+        uniq = sorted({n.strip() for n in bill_nos if n and n.strip()})
+        if not uniq:
+            return [], []
+        scope = (doc_scope or "ALL").strip().upper()
+        out_rows: list[dict] = []
+        in_rows: list[dict] = []
+        if scope in ("ALL", "OUT"):
+            for i in range(0, len(uniq), MATERIAL_CODE_BATCH):
+                batch = uniq[i:i + MATERIAL_CODE_BATCH]
+                rows = await self.client.query(
+                    MIS_OUT,
+                    DOC_FIELDS[MIS_OUT],
+                    doc_filter(self.use_org, [], None, bill_nos=batch),
+                    "FBillNo ASC, FEntity_FEntryId ASC",
+                )
+                out_rows.extend(rows)
+        if scope in ("ALL", "IN"):
+            for i in range(0, len(uniq), MATERIAL_CODE_BATCH):
+                batch = uniq[i:i + MATERIAL_CODE_BATCH]
+                rows = await self.client.query(
+                    MIS_IN,
+                    DOC_FIELDS[MIS_IN],
+                    doc_filter(self.use_org, [], None, bill_nos=batch),
+                    "FBillNo ASC, FEntity_FEntryId ASC",
+                )
+                in_rows.extend(rows)
+        return merge_doc_rows(out_rows, "LL"), merge_doc_rows(in_rows, _misc_in_doc_type)
+
     async def filter_rd_src_bill_nos(
         self,
         bill_nos: set[str],
@@ -480,16 +534,20 @@ class K3CloudReader:
         self,
         since: datetime | None = None,
         *,
+        until: datetime | None = None,
+        date_field: str = "FModifyDate",
         known_ll_nos: set[str] | None = None,
+        all_types: bool = False,
     ) -> tuple[list[dict], list[dict]]:
-        """拉取退库其他入库单（统一映射为 TL），同时按单号自动拉回本地缺失的源领料其他出库单（如超出同步起始日期的历史源单）。
-        返回 (过滤后的其他入库单列表, 待自动补拉的缺失源领料单列表)。"""
-        bill_types = list(settings.k3_tl_bill_types) if settings.k3_tl_bill_types else []
-        src_type = MIS_OUT if settings.k3_in_only_linked_ll else ""
+        """拉取其他入库单（统一映射为 TL），同时按单号自动拉回本地缺失的源出库单（如超出同步时间范围的历史源单）。
+        返回 (其他入库单列表, 待自动补拉的缺失源出库单列表)。"""
+        only_linked = False if all_types else settings.k3_in_only_linked_ll
+        bill_types = [] if all_types else (list(settings.k3_tl_bill_types) if settings.k3_tl_bill_types else [])
+        src_type = MIS_OUT if only_linked else ""
         rows = await self.client.query(
             MIS_IN,
             DOC_FIELDS[MIS_IN],
-            doc_filter(self.use_org, bill_types, since, src_bill_type=src_type),
+            doc_filter(self.use_org, bill_types, since, src_bill_type=src_type, until=until, date_field=date_field),
             "FBillNo ASC, FEntity_FEntryId ASC",
         )
         docs = merge_doc_rows(rows, _misc_in_doc_type)
@@ -504,10 +562,10 @@ class K3CloudReader:
         known = set(known_ll_nos or ())
         missing_src_nos = sorted(all_src_nos - known)
         ref_ll_docs = (
-            await self.fetch_docs_by_nos(missing_src_nos, rd_only=settings.k3_in_only_linked_ll)
+            await self.fetch_docs_by_nos(missing_src_nos, rd_only=only_linked)
             if missing_src_nos else []
         )
-        if not settings.k3_in_only_linked_ll:
+        if not only_linked:
             return docs, ref_ll_docs
         rd_nos = (known & all_src_nos) | {d["no"] for d in ref_ll_docs if d.get("no")}
         filtered: list[dict] = []
@@ -524,22 +582,43 @@ class K3CloudReader:
         self,
         since: datetime | None = None,
         *,
+        until: datetime | None = None,
+        date_field: str = "FModifyDate",
         known_ll_nos: set[str] | None = None,
+        all_types: bool = False,
     ) -> list[dict]:
-        """退料 / 报废：其他入库单（全部状态），按修改日期增量拉取。"""
-        in_docs, _ = await self.fetch_in_docs_with_sources(since, known_ll_nos=known_ll_nos)
+        """退料 / 报废：其他入库单（全部状态），按时间范围或修改日期增量拉取。"""
+        in_docs, _ = await self.fetch_in_docs_with_sources(
+            since, until=until, date_field=date_field, known_ll_nos=known_ll_nos, all_types=all_types
+        )
         return in_docs
 
-    async def fetch_doc(self, bill_no: str, doc_type: str = "TL") -> dict | None:
-        """按单号取一张退库单（TL，其他入库单）：QTRK 开头查其他入库单、QTCK 开头查其他出库单，
-        都不是就两张表单各查一次。没找到返回 None。"""
+    async def fetch_doc(self, bill_no: str, doc_type: str = "") -> dict | None:
+        """按单号从金蝶取一张单据（自动识别或按指定类型）：
+        - QTCK 开头优先查其他出库单（STK_MisDelivery → LL）；
+        - QTRK 开头优先查其他入库单（STK_MISCELLANEOUS → TL）；
+        - 其余按顺序查两张表单；不限单据类型、审核状态与修改日期。没找到返回 None。"""
         no = bill_no.strip()
-        forms = ([MIS_IN] if no.upper().startswith("QTRK") else [MIS_OUT] if no.upper().startswith("QTCK")
-                 else [MIS_IN, MIS_OUT])
+        req_type = (doc_type or "").strip().upper()
+        if req_type == "AUTO":
+            req_type = ""
+        if no.upper().startswith("QTCK"):
+            forms = [MIS_OUT, MIS_IN]
+        elif no.upper().startswith("QTRK"):
+            forms = [MIS_IN, MIS_OUT]
+        elif req_type in ("LL", "AB"):
+            forms = [MIS_OUT, MIS_IN]
+        else:
+            forms = [MIS_IN, MIS_OUT]
         for form in forms:
-            rows = await self.client.query(form, DOC_FIELDS[form], doc_filter(self.use_org, [], None, no),
-                                           "FEntity_FEntryId ASC")
-            docs = merge_doc_rows(rows, doc_type)
+            rows = await self.client.query(
+                form,
+                DOC_FIELDS[form],
+                doc_filter(self.use_org, [], None, no),
+                "FEntity_FEntryId ASC",
+            )
+            resolved = req_type or ("LL" if form == MIS_OUT else "TL")
+            docs = merge_doc_rows(rows, resolved)
             if docs:
                 return docs[0]
         return None

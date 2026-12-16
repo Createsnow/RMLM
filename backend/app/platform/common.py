@@ -219,10 +219,19 @@ async def notify(db: AsyncSession, user_id: int, title: str, ref_type: str | Non
     await add_todo(db, user_id, "NOTICE", title, ref_type, ref_id, notice=True)
 
 
-async def close_todos(db: AsyncSession, ref_type: str, ref_id: int, kinds: tuple[str, ...] | None = None) -> None:
+async def close_todos(
+    db: AsyncSession,
+    ref_type: str,
+    ref_id: int,
+    kinds: tuple[str, ...] | None = None,
+    *,
+    exclude_user_id: int | None = None,
+) -> None:
     cond = [Todo.ref_type == ref_type, Todo.ref_id == ref_id, Todo.state == "OPEN"]
     if kinds:
         cond.append(Todo.kind.in_(kinds))
+    if exclude_user_id is not None:
+        cond.append(Todo.user_id != exclude_user_id)
     ids = list((await db.scalars(select(Todo.id).where(*cond))).all())
     if not ids:
         return

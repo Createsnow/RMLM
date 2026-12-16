@@ -98,7 +98,7 @@ function go(t) {
   const link = todoLink(t, true)
   if (link) router.push(link)
 }
-function toPc() { sessionStorage.setItem('rmlm_pc', '1'); router.push('/') }
+function toPc() { sessionStorage.removeItem('rmlm_mobile'); sessionStorage.setItem('rmlm_pc', '1'); router.push('/') }
 onMounted(async () => {
   todos.value = (await api.get('/api/todos')).sort((a, b) => Number(a.is_notice) - Number(b.is_notice))
   loaded.value = true

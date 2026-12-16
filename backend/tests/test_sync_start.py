@@ -35,6 +35,22 @@ def test_months_ago_clamps_month_end():
     assert doc_sync._months_ago(date(2026, 5, 31), 3) == date(2026, 2, 28)
     assert doc_sync._months_ago(date(2024, 5, 31), 3) == date(2024, 2, 29)
     assert doc_sync._months_ago(date(2026, 2, 15), 3) == date(2025, 11, 15)
+    assert doc_sync._prev_month_first(date(2026, 12, 16)) == date(2026, 11, 1)
+    assert doc_sync._prev_month_first(date(2026, 1, 10)) == date(2025, 12, 1)
+
+
+def test_first_sync_defaults_to_last_month_start(org, monkeypatch):
+    """默认同步起始时间为最近 3 个月（如 2026-12-16 → 2026-09-16 起），同时状态接口返回默认时间筛选框区间。"""
+    clock.set_now(datetime(2026, 12, 16, 9, 0))
+    monkeypatch.setattr(settings, "k3_sync_start_date", "")
+    monkeypatch.setattr(settings, "k3_sync_start_months", 3)
+    r = Reader()
+    st = _sync(r)
+    assert r.calls == [datetime(2026, 9, 16, 0, 0)]
+    assert st["mode"] == "full" and st["since"] == "2026-09-16 00:00:00"
+    status = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
+    assert status["default_date_from"] == "2026-09-16"
+    assert status["default_date_to"] == "2026-12-16"
 
 
 def test_first_sync_defaults_to_three_months_then_incremental(org, monkeypatch):
@@ -146,21 +162,23 @@ def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
     assert batch_in0["FormId"]["value"] == "STK_MISCELLANEOUS"
     assert batch_in0["FStockOrgId.FNumber"]["value"] == "100"
     assert batch_in0["FBillTypeID.FName / FBillTypeID.FNumber"]["value"] == []
-    assert batch_in0["FSrcBillTypeId"]["value"] == "STK_MisDelivery"
+    assert batch_in0["FSrcBillTypeId"]["value"] is None
     assert batch_in0["FModifyDate"]["mode"] == "initial"
     assert batch_in0["FModifyDate"]["value"] == "2026-08-01 00:00:00"
-    assert flt0["k3_batch_in"]["only_linked_ll"] is True
+    assert flt0["k3_batch_in"]["only_linked_ll"] is False
     assert "FBillTypeID" not in flt0["k3_batch_in"]["filter_string"]
-    assert "FSrcBillTypeId='STK_MisDelivery'" in flt0["k3_batch_in"]["filter_string"]
+    assert "FSrcBillTypeId" not in flt0["k3_batch_in"]["filter_string"]
     assert "FModifyDate>='2026-08-01 00:00:00'" in flt0["k3_batch_in"]["filter_string"]
 
     fetch_one_fields = {x["field"] for x in flt0["k3_fetch_one"]["fields"]}
     assert fetch_one_fields == {"FormId", "FStockOrgId.FNumber", "FBillNo"}
+    assert flt0["k3_fetch_one"]["doc_types"] == ["LL", "AB", "TL"]
     page_fields = {x["field"]: x for x in flt0["page_query"]["fields"]}
     assert page_fields["doc_type"]["options"] == ["LL", "AB", "TL"]
+    assert "erp_bill_type" in page_fields
     assert page_fields["erp_doc_status"]["options"] == ["Z", "A", "B", "C", "D"]
     assert "posted" not in page_fields
-    assert page_fields["q"]["targets"] == ["no", "remark", "src_bill_no"]
+    assert page_fields["q"]["targets"] == ["no", "erp_bill_type", "remark", "src_bill_no"]
 
     # 同步一次产生水位后：FModifyDate 自动切换为增量水位回退 10 分钟
     _sync(Reader())

@@ -44,7 +44,7 @@ export const TODO_KINDS = {
 export function todoLink(t, mobile = false) {
   const p = mobile ? '/m' : ''
   if (t.ref_type === 'req') {
-    if (t.kind === 'ISSUE' && !mobile) return `/warehouse?tab=issue&req=${t.ref_id}`
+    if (t.kind === 'ISSUE') return `/warehouse?tab=issue&req=${t.ref_id}`
     return `${p}/req/${t.ref_id}`
   }
   if (t.ref_type === 'line') return `${p}/line/${t.ref_id}`

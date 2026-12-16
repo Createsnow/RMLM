@@ -36,48 +36,57 @@
       <div class="dlg-bar">
         <el-input
           v-model="q"
-          placeholder="搜索单据号 / 备注 / 项目号"
+          placeholder="搜索单据号 / 金蝶类型 / 备注 / 项目号"
           clearable
           size="small"
-          style="width: 240px"
+          style="width: 260px"
         >
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
         <el-checkbox v-model="hideCancelled" size="small">隐藏金蝶已作废</el-checkbox>
         <el-checkbox v-model="onlyFit" size="small">仅看单行未超上限</el-checkbox>
         <span class="grow" />
+        <el-button
+          v-if="q.trim() && hasPerm('erp:manage')"
+          size="small"
+          plain
+          :loading="syncingOne"
+          @click="syncSearchedBill"
+        >从金蝶按单号同步</el-button>
         <span class="muted">候选 {{ filteredCandidates.length }} 行</span>
       </div>
 
       <el-table
         ref="tableRef"
+        v-loading="loadingDocs"
         :data="filteredCandidates"
         row-key="id"
         size="small"
         border
         max-height="360"
-        empty-text="暂无可绑定的同物料 ERP 领料单行"
+        empty-text="暂无可绑定的 ERP 出库单行"
         @selection-change="onSelChange"
         @row-click="toggleRow"
       >
-        <el-table-column type="selection" width="42" :selectable="row => !row.exceedsSingle" />
-        <el-table-column label="ERP 单据号" width="185">
+        <el-table-column type="selection" width="42" :selectable="row => row.selectable" />
+        <el-table-column label="ERP 单据号" width="215">
           <template #default="{ row }">
             <div class="doc-cell">
               <span class="mono doc-no">{{ row.doc_no }}</span>
               <el-tag v-if="row.remarkMatch" size="small" type="primary" effect="light">备注匹配</el-tag>
               <el-tag v-if="row.doc_type === 'AB'" size="small" type="info" effect="plain">A转B</el-tag>
             </div>
+            <div v-if="row.erp_bill_type" class="muted" style="font-size: 11px; margin-top: 2px">{{ row.erp_bill_type }}</div>
           </template>
         </el-table-column>
         <el-table-column label="行" width="50" align="center">
           <template #default="{ row }">#{{ row.line_no }}</template>
         </el-table-column>
         <el-table-column prop="doc_date" label="单据日期" width="102" />
-        <el-table-column label="ERP 数量" width="106" align="right">
+        <el-table-column label="ERP 数量" width="125" align="right">
           <template #default="{ row }">
-            <b class="num">{{ row.qty }}</b> {{ item.unit }}
-            <div v-if="row.exceedsSingle" class="over-tip">超可开上限</div>
+            <b class="num">{{ row.qty }}</b> {{ row.unit || item.unit }}
+            <div v-if="row.disabledReason" class="over-tip">{{ row.disabledReason }}</div>
           </template>
         </el-table-column>
         <el-table-column label="金蝶状态" width="90" align="center">
@@ -141,9 +150,10 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { bindErpBatch, bindErpLine } from '../../apis/requisitions'
+import { bindErpBatch, bindErpLine, listErpDocs, syncErpDocs } from '../../apis/requisitions'
+import { hasPerm } from '../../store'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -158,19 +168,113 @@ const fmtMilli = m => String(+(m / 1000).toFixed(3))
 
 const tableRef = ref(null)
 const q = ref('')
-const hideCancelled = ref(true)
+const hideCancelled = ref(false)
 const onlyFit = ref(false)
 const selected = ref([])
 const submitting = ref(false)
+const syncingOne = ref(false)
+const remoteDocs = ref([])
+const searchedDocs = ref([])
+const loadingDocs = ref(false)
+let loadSeq = 0
+let searchSeq = 0
+let searchTimer = null
+
+async function loadItemDocs() {
+  const code = props.item?.material_code
+  if (!code) {
+    remoteDocs.value = []
+    return
+  }
+  const seq = ++loadSeq
+  loadingDocs.value = true
+  try {
+    const res = await listErpDocs({
+      doc_types: 'LL,AB',
+      unbound_only: true,
+      material_codes: [code]
+    })
+    if (seq !== loadSeq) return
+    remoteDocs.value = Array.isArray(res) ? res : (res?.items || [])
+  } catch {
+    if (seq === loadSeq) remoteDocs.value = [...(props.docs || [])]
+  } finally {
+    if (seq === loadSeq) loadingDocs.value = false
+  }
+}
+
+async function searchAnyDocs(kw) {
+  const clean = String(kw || '').trim()
+  if (!clean) {
+    searchedDocs.value = []
+    return
+  }
+  const seq = ++searchSeq
+  loadingDocs.value = true
+  try {
+    const res = await listErpDocs({
+      doc_types: 'LL,AB',
+      q: clean,
+      page: 1,
+      page_size: 100
+    })
+    if (seq !== searchSeq) return
+    searchedDocs.value = Array.isArray(res) ? res : (res?.items || [])
+  } catch {
+    if (seq === searchSeq) searchedDocs.value = []
+  } finally {
+    if (seq === searchSeq) loadingDocs.value = false
+  }
+}
+
+async function syncSearchedBill() {
+  const no = q.value.trim()
+  if (!no || syncingOne.value) return
+  syncingOne.value = true
+  try {
+    const r = await syncErpDocs({ mode: 'bill_nos', bill_nos_text: no, doc_scope: 'ALL', all_types: true })
+    if (r.not_found?.length) {
+      ElMessage.warning(`金蝶里未查到单据 ${r.not_found.join('、')}`)
+    } else {
+      ElMessage.success(`已从金蝶同步 ${r.synced_nos?.join('、') || no}`)
+    }
+    await Promise.all([loadItemDocs(), searchAnyDocs(no)])
+  } finally {
+    syncingOne.value = false
+  }
+}
 
 watch(
   () => [props.modelValue, props.item?.id],
-  () => {
+  ([open]) => {
+    clearTimeout(searchTimer)
     q.value = ''
+    hideCancelled.value = false
+    onlyFit.value = false
     selected.value = []
+    searchedDocs.value = []
     tableRef.value?.clearSelection?.()
+    if (open) {
+      remoteDocs.value = [...(props.docs || [])]
+      loadItemDocs()
+    }
   }
 )
+
+watch(q, val => {
+  clearTimeout(searchTimer)
+  if (!props.modelValue) return
+  const kw = String(val || '').trim()
+  if (!kw) {
+    searchedDocs.value = []
+    return
+  }
+  searchTimer = setTimeout(() => {
+    searchAnyDocs(kw)
+  }, 250)
+})
+
+onUnmounted(() => { clearTimeout(searchTimer) })
 
 const reqQtyMilli = computed(() => toMilli(props.item?.qty))
 const issuedMilli = computed(() => toMilli(props.item?.issued_qty))
@@ -178,22 +282,41 @@ const remMilli = computed(() => toMilli(props.item?.remaining_qty ?? props.item?
 const maxRemMilli = computed(() => toMilli(props.item?.max_remaining_qty ?? props.item?.remaining_qty ?? props.item?.qty))
 const limitMilli = computed(() => issuedMilli.value + maxRemMilli.value)
 
+const mergedDocs = computed(() => {
+  const map = new Map()
+  for (const d of remoteDocs.value || []) map.set(d.id, d)
+  for (const d of searchedDocs.value || []) map.set(d.id, d)
+  return [...map.values()]
+})
+
 const allCandidates = computed(() => {
   if (!props.item || !props.req) return []
   const reqNo = props.req.no || ''
   const matCode = props.item.material_code
+  const searching = Boolean(q.value.trim())
   const out = []
-  for (const d of props.docs || []) {
+  for (const d of mergedDocs.value) {
     const remarkMatch = !!(reqNo && d.remark && String(d.remark).includes(reqNo))
     for (const l of d.lines || []) {
-      if (l.bound_line || toMilli(l.qty) <= 0 || l.material_code !== matCode) continue
+      const sameMat = l.material_code === matCode
+      const isBound = Boolean(l.bound_line)
       const qtyMilli = toMilli(l.qty)
+      // 未输入搜索词时只列未绑定同物料正数行；搜索单号时展示命中单据的全部行并标注不可选原因，避免搜不到
+      if (!searching && (isBound || qtyMilli <= 0 || !sameMat)) continue
+      const exceedsSingle = sameMat && !isBound && qtyMilli > maxRemMilli.value
+      let disabledReason = ''
+      if (isBound) disabledReason = `已绑 ${l.bound_line}`
+      else if (qtyMilli <= 0) disabledReason = '数量为 0'
+      else if (!sameMat) disabledReason = `物料不同(${l.material_code})`
+      else if (exceedsSingle) disabledReason = '超可开上限'
+      const selectable = sameMat && !isBound && qtyMilli > 0 && !exceedsSingle
       out.push({
         ...l,
         qtyMilli,
         doc_id: d.id,
         doc_no: d.no,
         doc_type: d.doc_type,
+        erp_bill_type: d.erp_bill_type,
         doc_date: d.doc_date,
         remark: d.remark,
         erp_approved: d.erp_approved,
@@ -201,11 +324,17 @@ const allCandidates = computed(() => {
         erp_doc_status_name: d.erp_doc_status_name,
         erp_cancel_status: d.erp_cancel_status,
         remarkMatch,
-        exceedsSingle: qtyMilli > maxRemMilli.value
+        sameMat,
+        isBound,
+        exceedsSingle,
+        disabledReason,
+        selectable
       })
     }
   }
   out.sort((a, b) => {
+    if (a.selectable !== b.selectable) return a.selectable ? -1 : 1
+    if (a.sameMat !== b.sameMat) return a.sameMat ? -1 : 1
     if (a.remarkMatch !== b.remarkMatch) return a.remarkMatch ? -1 : 1
     const ac = a.erp_cancel_status === 'B' ? 1 : 0
     const bc = b.erp_cancel_status === 'B' ? 1 : 0
@@ -221,9 +350,10 @@ const filteredCandidates = computed(() => {
   const kw = q.value.trim().toLowerCase()
   return allCandidates.value.filter(r => {
     if (hideCancelled.value && r.erp_cancel_status === 'B') return false
-    if (onlyFit.value && r.exceedsSingle) return false
+    if (onlyFit.value && (!r.selectable)) return false
     if (!kw) return true
-    return [r.doc_no, r.remark, r.project_code].some(v => String(v || '').toLowerCase().includes(kw))
+    return [r.doc_no, r.erp_bill_type, r.remark, r.project_code, r.material_code, r.material]
+      .some(v => String(v || '').toLowerCase().includes(kw))
   })
 })
 
@@ -251,7 +381,7 @@ function onSelChange(rows) {
 }
 
 function toggleRow(row) {
-  if (row.exceedsSingle) return
+  if (!row.selectable) return
   tableRef.value?.toggleRowSelection?.(row)
 }
 

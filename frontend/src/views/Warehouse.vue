@@ -146,27 +146,27 @@
       </el-tab-pane>
     </el-tabs>
 
-    <!-- 共享轻量弹窗：核销缺单时按单号从金蝶即时取回退库单（其他入库单） -->
-    <el-dialog v-model="fetchDlg" title="按单号从金蝶取退库单" width="460px" destroy-on-close>
+    <!-- 共享轻量弹窗：按单号从金蝶即时取回单据（自动识别出库/入库） -->
+    <el-dialog v-model="fetchDlg" title="按单号从金蝶同步单据" width="460px" destroy-on-close>
       <el-form label-width="88px">
         <el-form-item label="单据类型">
-          <el-tag type="success" effect="plain">TL 退库单（其他入库单，退库与报废通用）</el-tag>
+          <el-tag type="primary" effect="plain">自动识别（QTCK 其他出库单 / QTRK 其他入库单）</el-tag>
         </el-form-item>
         <el-form-item label="金蝶单号" required>
           <el-input
             v-model="fetchForm.no"
-            placeholder="如 QTRK…（其他入库单）"
+            placeholder="如 QTRK… 或 QTCK…"
             @keyup.enter="doFetchOne"
           />
         </el-form-item>
       </el-form>
       <div class="muted" style="line-height: 1.55">
-        按输入单号从金蝶拉取并更新本地单据镜像；取回后将自动切至「退库核销」并定位该退库单。
+        按输入单号从金蝶拉取并更新本地单据镜像（不限类型、日期与审核状态）；取回后将自动定位到对应作业页签。
       </div>
       <template #footer>
         <el-button @click="fetchDlg = false">取消</el-button>
         <el-button type="primary" :loading="fetching" :disabled="!fetchForm.no.trim()" @click="doFetchOne">
-          取回并定位
+          同步并定位
         </el-button>
       </template>
     </el-dialog>
@@ -343,18 +343,27 @@ async function doFetchOne() {
   try {
     const d = await api.post('/api/erp/docs/fetch', {
       no: fetchForm.no.trim(),
-      doc_type: 'TL'
+      doc_type: ''
     })
-    if (!d.erp_approved) {
-      ElMessage.warning(`已取回 ${d.no}，但该单在金蝶尚未审核或已作废，审核生效后才能核销与确认实物`)
+    if (d.doc_type === 'TL') {
+      if (!d.erp_approved) {
+        ElMessage.warning(`已同步 ${d.no}，但该单在金蝶尚未审核或已作废，审核生效后才能核销与确认实物`)
+      } else {
+        ElMessage.success(`已同步退库单 ${d.no}`)
+      }
+      fetchDlg.value = false
+      activeTab.value = 'return'
+      await loadHeaderMeta()
+      await nextTick()
+      await returnsRef.value?.focusDoc?.(d.id)
     } else {
-      ElMessage.success(`已取回退库单 ${d.no}`)
+      ElMessage.success(`已同步出库单 ${d.no}`)
+      fetchDlg.value = false
+      activeTab.value = 'issue'
+      await loadHeaderMeta()
+      await nextTick()
+      issueRef.value?.openUnboundDocs?.(d.no)
     }
-    fetchDlg.value = false
-    activeTab.value = 'return'
-    await loadHeaderMeta()
-    await nextTick()
-    await returnsRef.value?.focusDoc?.(d.id)
   } finally {
     fetching.value = false
   }

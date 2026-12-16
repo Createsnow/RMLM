@@ -340,7 +340,7 @@ async def bind(db: AsyncSession, op: User, req_item_id: int, erp_line_id: int) -
             raise BizError("请先接单后再绑定 ERP 领料单")
         if req.issue_claimed_by != op.id:
             claimer = await db.get(User, req.issue_claimed_by)
-            suffix = "，请先接管后再绑定" if is_admin(op) else ""
+            suffix = "，请先接管后再绑定" if is_admin(op) else "，请联系其释放接单后再操作"
             raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中{suffix}")
     return await _bind(db, op, item, erp)
 

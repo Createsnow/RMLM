@@ -104,19 +104,19 @@ class Settings:
         self.k3_app_secret: str = _env("K3_APP_SECRET").strip()
         self.k3_lcid: int = _int("K3_LCID", 2052)  # 2052 = 简体中文
         self.k3_use_org: str = _env("K3_USE_ORG", "100").strip()  # 使用组织编码，100 = 深圳爱德泰
-        # 研发领料在金蝶里的单据类型（其他出库单 STK_MisDelivery 的单据类型名称或编码，逗号分隔可配多个）。
-        # 默认两类都属于研发物料管控：研发测试其他出库单、客供领料其他出库单（2026-11-25 业务补充）。
-        # 只自动拉这些类型：全公司的其他出库单很多，不加区分会全部进对账差异
-        self.k3_ll_bill_types: list[str] = [t.strip() for t in _env("K3_LL_BILL_TYPES", "研发测试其他出库单,客供领料其他出库单").split(",")
+        # 其他出库单（STK_MisDelivery）自动同步时的单据类型筛选（名称或编码，逗号分隔）。
+        # 默认留空 = 不筛选，同步全部其他出库单至「金蝶单据」，由用户在页面通过筛选框自行过滤；
+        # 如需仅自动同步特定类型，可配置如：研发测试其他出库单,客供领料其他出库单
+        self.k3_ll_bill_types: list[str] = [t.strip() for t in _env("K3_LL_BILL_TYPES", "").split(",")
                                             if t.strip()]
         # 其他入库单（STK_MISCELLANEOUS）自动同步时的单据类型与源单过滤规则：
         # 退库与报废在金蝶统一只开一种「退库单（其他入库单）」，全部映射为 TL：
-        # - K3_TL_BILL_TYPES：可选单据类型筛选，默认留空（不筛选，所有满足源单条件的其他入库单均同步为 TL）；
-        # - K3_IN_ONLY_LINKED_LL：1（默认）= 仅同步源单为其他出库单（STK_MisDelivery）且源单属于研发领料类型（K3_LL_BILL_TYPES）
-        #   的其他入库单，避免车间生产补料报废（PRD_FeedMtrl）与非研发入库灌爆镜像与对账池；0 = 不按源单过滤。
+        # - K3_TL_BILL_TYPES：可选单据类型筛选，默认留空（不筛选，同步全部其他入库单为 TL）；
+        # - K3_IN_ONLY_LINKED_LL：默认 0 = 不按源单过滤，全部其他入库单均同步至「金蝶单据」供用户筛选与核销；
+        #   若设为 1，则仅同步源单为其他出库单（STK_MisDelivery）且源单满足 K3_LL_BILL_TYPES 的单据。
         self.k3_tl_bill_types: list[str] = [t.strip() for t in _env("K3_TL_BILL_TYPES", "").split(",")
                                             if t.strip()]
-        self.k3_in_only_linked_ll: bool = _env("K3_IN_ONLY_LINKED_LL", "1") == "1"
+        self.k3_in_only_linked_ll: bool = _env("K3_IN_ONLY_LINKED_LL", "0") == "1"
         # 登录 / 查询 / 查看单据的超时（秒）；旧配置 K3_TIMEOUT 仍可用，作为查询超时的默认值
         self.k3_login_timeout: int = _int("K3_LOGIN_TIMEOUT", 30)
         self.k3_query_timeout: int = _int("K3_QUERY_TIMEOUT", _int("K3_TIMEOUT", 120))
@@ -124,9 +124,9 @@ class Settings:
         # 分页查询失败（超时、断连、5xx）时的重试次数与间隔（秒）
         self.k3_page_retries: int = _int("K3_PAGE_RETRIES", 3)
         self.k3_page_retry_seconds: int = _int("K3_PAGE_RETRY_SECONDS", 10)
-        # 金蝶领料单首次同步（以及手动"全量同步"）的起始日期：只拉修改日期在此之后的单据。
-        # K3_SYNC_START_DATE 填固定日期（YYYY-MM-DD）优先；不填则按 K3_SYNC_START_MONTHS 取"今天往前 N 个月"（默认 3）。
-        # 首次同步之后按增量水位拉取，不再受此限制。
+        # 金蝶单据首次同步（以及默认全量同步）的起始日期：只拉起始日期之后的单据。
+        # K3_SYNC_START_DATE 填固定日期（YYYY-MM-DD）优先；不填则按 K3_SYNC_START_MONTHS 取"今天往前 N 个月"（默认 3 个月）。
+        # 首次同步之后按增量水位拉取；「金蝶单据」页支持随时按时间筛选框或按单据号重新同步。
         self.k3_sync_start_date: str = _env("K3_SYNC_START_DATE").strip()
         self.k3_sync_start_months: int = _int("K3_SYNC_START_MONTHS", 3)
 

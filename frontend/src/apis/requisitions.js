@@ -38,15 +38,44 @@ export const unbindErpBatch = (line_ids, reason = '') => api.post('/api/erp/unbi
 
 export const listErpSuggestions = () => api.get('/api/erp/suggestions')
 
-export const listErpDocs = ({ doc_type = '', unbound_only = false, q = '' } = {}) => {
+export const listErpDocs = ({
+  doc_type = '',
+  doc_types = '',
+  erp_bill_type = '',
+  unbound_only = false,
+  q = '',
+  material_codes = '',
+  date_from = '',
+  date_to = '',
+  page = null,
+  page_size = null
+} = {}) => {
   const params = new URLSearchParams()
   if (doc_type) params.set('doc_type', doc_type)
+  if (doc_types) params.set('doc_types', doc_types)
+  if (erp_bill_type) params.set('erp_bill_type', erp_bill_type)
   if (unbound_only) params.set('unbound_only', 'true')
-  if (q) params.set('q', q)
+  if (q && String(q).trim()) params.set('q', String(q).trim())
+  const codes = Array.isArray(material_codes)
+    ? material_codes.map(c => String(c || '').trim()).filter(Boolean).join(',')
+    : String(material_codes || '').trim()
+  if (codes) params.set('material_codes', codes)
+  if (date_from) params.set('date_from', date_from)
+  if (date_to) params.set('date_to', date_to)
+  if (page != null) params.set('page', String(page))
+  if (page_size != null) params.set('page_size', String(page_size))
   const qs = params.toString()
   return api.get(`/api/erp/docs${qs ? `?${qs}` : ''}`)
 }
 
 export const getErpDocSyncStatus = () => api.get('/api/erp/docs/sync/status')
 
-export const syncErpDocs = (full = false) => api.post(`/api/erp/docs/sync${full ? '?full=true' : ''}`)
+export const syncErpDocs = (opts = false) => {
+  if (typeof opts === 'boolean') {
+    return api.post(`/api/erp/docs/sync${opts ? '?full=true' : ''}`)
+  }
+  return api.post('/api/erp/docs/sync', opts || {})
+}
+
+export const fetchErpDoc = (no, doc_type = '') =>
+  api.post('/api/erp/docs/fetch', { no: String(no || '').trim(), doc_type })

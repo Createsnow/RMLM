@@ -236,11 +236,17 @@ async def issue_done(db: AsyncSession, req: Requisition) -> bool:
 
 
 async def push_issue(db: AsyncSession, req: Requisition) -> None:
-    """蓝图 3.1 ②：审核通过即给领料专员岗派"待开单"待办；开够申请数量（自动或手工绑定金蝶单）后自动关闭。"""
+    """蓝图 3.1 ②：审核通过即给领料专员岗派"待开单"待办；已被专员接单时仅保留/补发当前接单人的待办，开够申请数量后自动关闭。"""
     if await issue_done(db, req):
         return
+    title = f"待开单：领料申请 {req.no}"
+    if req.issue_claimed_by:
+        claimer = await db.get(User, req.issue_claimed_by)
+        if claimer and claimer.active:
+            await add_todo(db, claimer.id, "ISSUE", title, "req", req.id, dedupe=True)
+            return
     for k in await users_with_role(db, "KEEPER"):
-        await add_todo(db, k.id, "ISSUE", f"待开单：领料申请 {req.no}", "req", req.id, dedupe=True)
+        await add_todo(db, k.id, "ISSUE", title, "req", req.id, dedupe=True)
 
 
 async def close_issue_if_done(db: AsyncSession, req: Requisition) -> None:
@@ -309,24 +315,31 @@ async def can_return_req(db: AsyncSession, op: User, req: Requisition) -> bool:
 
 
 async def claim_issue(db: AsyncSession, op: User, req: Requisition) -> Requisition:
-    """领料执行岗接单锁定待开单申请，防止多名领料专员重复在金蝶开单，同时防止开单途中被误改/误删。"""
+    """领料执行岗接单锁定待开单申请，防止多名领料专员重复在金蝶开单，同时防止开单途中被误改/误删。
+    接单成功后关闭其他领料对账员的重复「待开单」待办，避免误导。"""
     require_perm(op, "issue:claim")
+    await db.refresh(req, with_for_update=True)
     if req.status != "APPROVED":
         raise BizError("只能接单已审核通过的领料申请")
     if await issue_done(db, req):
         raise BizError("该申请已全部开单，无需接单")
+    if req.issue_claimed_by == op.id:
+        await close_todos(db, "req", req.id, ("ISSUE",), exclude_user_id=op.id)
+        return req
     if req.issue_claimed_by and req.issue_claimed_by != op.id and not is_admin(op):
         claimer = await db.get(User, req.issue_claimed_by)
-        raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中")
+        raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单锁定，请联系其释放接单")
     req.issue_claimed_by = op.id
     req.issue_claimed_at = clock.now()
+    await close_todos(db, "req", req.id, ("ISSUE",), exclude_user_id=op.id)
     await add_log(db, req, "ISSUE_CLAIM", op, note="已接单，准备开单")
     return req
 
 
 async def release_issue(db: AsyncSession, op: User, req: Requisition) -> Requisition:
-    """释放待开单申请的接单锁定，交回领料执行岗任务池。"""
+    """释放待开单申请的接单锁定，交回领料执行岗任务池并恢复全体领料对账员「待开单」待办。"""
     require_perm(op, "issue:claim")
+    await db.refresh(req, with_for_update=True)
     if not req.issue_claimed_by:
         raise BizError("该申请当前未被接单")
     if req.issue_claimed_by != op.id and not is_admin(op):
@@ -334,6 +347,8 @@ async def release_issue(db: AsyncSession, op: User, req: Requisition) -> Requisi
     req.issue_claimed_by = None
     req.issue_claimed_at = None
     await add_log(db, req, "ISSUE_RELEASE", op, note="释放接单，交回待开单队列")
+    if req.status == "APPROVED":
+        await push_issue(db, req)
     return req
 
 

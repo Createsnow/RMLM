@@ -609,7 +609,7 @@ const kindFilter = ref('ALL') // ALL | GOOD | SCRAP
 const onlyOverdue = ref(false)
 const docQ = ref('')
 const recvQ = ref('')
-const hideHistorySrc = ref(true)
+const hideHistorySrc = ref(false)
 
 const selIds = ref(new Set())
 const selectedDocId = ref(null)
@@ -631,7 +631,7 @@ const docStatsMap = computed(() => {
 })
 
 const unallocDocs = computed(() =>
-  docs.value.filter(d => !d.history_source_only && (docStatsMap.value[d.id]?.unallocM || 0) > 0)
+  docs.value.filter(d => (!hideHistorySrc.value || !d.history_source_only) && (docStatsMap.value[d.id]?.unallocM || 0) > 0)
 )
 const pendingReceiveDocs = computed(() =>
   docs.value.filter(d => d.erp_approved && !d.received)
@@ -824,14 +824,14 @@ async function copyOpenDocHint() {
 async function load() {
   loading.value = true
   try {
-    const docParams = new URLSearchParams({ doc_type: 'TL' })
+    const docParams = new URLSearchParams({ doc_type: 'TL', page: '1', page_size: '1000' })
     if (hideHistorySrc.value) docParams.set('exclude_history_src', 'true')
-    const [pendingRows, docRows] = await Promise.all([
+    const [pendingRows, docRes] = await Promise.all([
       api.get('/api/returns/pending'),
       api.get(`/api/erp/docs?${docParams.toString()}`)
     ])
     rows.value = pendingRows || []
-    docs.value = docRows || []
+    docs.value = Array.isArray(docRes) ? docRes : (docRes?.items || [])
 
     // 清理失效勾选
     const liveIds = new Set(rows.value.map(r => r.event_id))
