@@ -130,7 +130,7 @@ def test_concurrent_consume_cannot_overdraw(org, ref):
 
 
 def test_locked_line_unlocks_after_reversal_fix(org, ref):
-    """结存为负被巡检锁行；IT 复核通过冲销把结存修回正常后自动解锁，行可以继续操作。"""
+    """结存为负被巡检锁行；冲销复核通过把结存修回正常后自动解锁，行可以继续操作。"""
     line = issue(org, ref, qty=10)
     org.ok(org.post("a1", f"/api/lines/{line['id']}/consume",
                     {"qty": 6, "dest": "D02", "photos": [org.photo("a1")]}))

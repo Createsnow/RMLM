@@ -296,7 +296,7 @@
     <div class="card">
       <div class="section-head">
         <h3>事件流水（只增不改） <span class="count-pill">{{ l.events.length }}</span></h3>
-        <span class="muted" style="font-size: 12px">所有流转按时间留痕；如确属录错请联系领料对账员或关账复核员发起冲销</span>
+        <span class="muted" style="font-size: 12px">如有误登，具备冲销发起或关账复核权限的人员可发起冲销，发起人不能自行复核。</span>
       </div>
       <el-timeline v-if="l.events.length">
         <el-timeline-item
@@ -311,13 +311,14 @@
               <b>{{ e.etype_name }}</b>
               <el-tag v-if="+e.qty" size="small" effect="plain" class="num">{{ e.qty }} {{ l.unit }}</el-tag>
               <el-tag v-if="e.status !== 'EFFECTIVE'" size="small" :type="e.status === 'PENDING' ? 'warning' : 'info'">
-                {{ { PENDING: e.etype === 'TRANSFER_REQ' && !e.to_user ? '待认领' : '待确认', ASSIGNED: '已指派', CANCELLED: '已撤回' }[e.status] || '已拒绝' }}
+                {{ eventStatusLabel(e) }}
               </el-tag>
               <el-tag v-if="e.reversed" size="small" type="info">已冲销</el-tag>
+              <el-tag v-else-if="pendingReversalIds.has(e.id)" size="small" type="warning">冲销待复核</el-tag>
               <el-tag v-if="e.is_proxy" size="small" type="warning">代录</el-tag>
               <span class="grow" />
               <el-button v-if="l.lab_pending.includes(e.id) && l.actions.conclusion" size="small" type="warning" plain @click="openConclusion(e)">回填实验结论</el-button>
-              <el-button v-if="l.actions.reversal && canReverse(e)" size="small" link type="danger" @click="reverse(e)">发起冲销</el-button>
+              <el-button v-if="canRequestReversal && canReverse(e)" size="small" link type="danger" @click="reverse(e)">发起冲销</el-button>
             </div>
 
             <div class="ev-meta">
@@ -389,7 +390,7 @@ import { deleteLedgerLine, deleteLineRequest, formatCascadeHint, unbindErpLine }
 import { hasPerm, isAdmin, store } from '../store'
 import { closeTab } from '../tabs'
 import { DOC_TYPES, STATUS_TYPE, copyText, dictName, fmtMoney } from '../utils'
-import { SCENARIO_CHEATSHEET, describeLineFlow, fmtDueCountdown, pendingRequestSummary } from '../ledgerFlow'
+import { SCENARIO_CHEATSHEET, describeLineFlow, eventStatusLabel, fmtDueCountdown, pendingRequestSummary } from '../ledgerFlow'
 import LineOps from '../components/LineOps.vue'
 import PhotoThumbs from '../components/PhotoThumbs.vue'
 import PhotoPicker from '../components/PhotoPicker.vue'
@@ -484,11 +485,15 @@ async function submitConclusion() {
   ElMessage.success('已回填实验结论')
 }
 const evType = e => ({ RETURN: 'success', SCRAP: 'danger', TRANSFER_OK: 'primary', HOLD: 'info', MOVE: 'info', CONCLUSION: 'success', UNLOCK: 'success' })[e.etype] || (e.is_loss ? 'warning' : '')
-const canReverse = e => ['CONSUME', 'RETURN', 'SCRAP', 'SPLIT_OUT'].includes(e.etype) && e.status === 'EFFECTIVE' && !e.reversed
+const canRequestReversal = computed(() => l.value?.actions?.reversal && hasPerm('reversal:request', 'recon:close'))
+const pendingReversalIds = computed(() => new Set((l.value?.events || [])
+  .filter(e => e.etype === 'REVERSAL' && e.status === 'PENDING')
+  .map(e => e.reverses_id)))
+const canReverse = e => ['CONSUME', 'RETURN', 'SCRAP', 'SPLIT_OUT'].includes(e.etype) && e.status === 'EFFECTIVE' && !e.reversed && !pendingReversalIds.value.has(e.id)
 async function reverse(e) {
-  const { value } = await ElMessageBox.prompt('冲销原因（提交后由 IT 复核生效）', `冲销 ${e.etype_name} ${e.qty}`)
+  const { value } = await ElMessageBox.prompt('请填写冲销原因。提交后须由其他具有关账复核权限的人员复核，通过后生效。', `冲销 ${e.etype_name} ${e.qty}`)
   await api.post('/api/reversals', { event_id: e.id, reason: value })
-  ElMessage.success('已提交冲销，等待 IT 复核')
+  ElMessage.success('冲销已提交，等待其他具有关账复核权限的人员复核')
   load()
 }
 async function unbindLine() {

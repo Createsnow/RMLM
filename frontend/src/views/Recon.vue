@@ -1,5 +1,6 @@
 <template>
-  <div class="recon-page">
+  <Reversals v-if="!canViewRecon && canViewReversals" />
+  <div v-else-if="canViewRecon" class="recon-page">
     <!-- 顶栏：角色感知标题 + 流程速查 + 立即对账 -->
     <header class="page-head">
       <div class="head-title">
@@ -119,7 +120,7 @@
         <span class="st-note">单据已由财务确认关账</span>
       </button>
 
-      <template v-if="hasPerm('reversal:view')">
+      <template v-if="canViewReversals">
         <div class="stat-divider" />
         <button
           type="button"
@@ -129,7 +130,7 @@
         >
           <span class="st-label">待复核冲销</span>
           <span class="st-val num" :class="sum.pending_reversals ? 'a' : 'g'">{{ sum.pending_reversals ?? 0 }}</span>
-          <span class="st-note">月结前须由 IT 复核</span>
+          <span class="st-note" title="月结前须由其他具有关账复核权限的人员处理">需关账复核权限</span>
         </button>
       </template>
     </div>
@@ -662,7 +663,7 @@
       </el-tab-pane>
 
       <!-- 2. 冲销复核 -->
-      <el-tab-pane v-if="hasPerm('reversal:view')" name="reversals">
+      <el-tab-pane v-if="canViewReversals" name="reversals">
         <template #label>
           <span class="tab-lbl">
             冲销复核
@@ -715,12 +716,13 @@
             <el-table-column label="门禁② 待复核冲销" width="145" align="right">
               <template #default="{ row }">
                 <el-button
-                  v-if="row.pending_reversals"
+                  v-if="row.pending_reversals && canViewReversals"
                   size="small"
                   link
                   type="warning"
                   @click="tab = 'reversals'"
-                ><b>{{ row.pending_reversals }}</b> 笔（去复核）</el-button>
+                ><b>{{ row.pending_reversals }}</b> 笔（{{ canClose ? '去复核' : '查看' }}）</el-button>
+                <b v-else-if="row.pending_reversals" class="num">{{ row.pending_reversals }}</b>
                 <b v-else class="num" style="color: #1c7f47">0</b>
               </template>
             </el-table-column>
@@ -885,6 +887,7 @@
       </template>
     </el-dialog>
   </div>
+  <el-empty v-else description="当前账号没有查看对账或冲销记录的权限" />
 </template>
 
 <script setup>
@@ -901,6 +904,8 @@ import Reversals from './Reversals.vue'
 const route = useRoute()
 const router = useRouter()
 
+const canViewRecon = computed(() => hasPerm('recon:view'))
+const canViewReversals = computed(() => hasPerm('reversal:view', 'recon:close'))
 const canViewAll = computed(() => hasPerm('recon:view_all'))
 const canClose = computed(() => hasPerm('recon:close'))
 
@@ -920,8 +925,8 @@ const RECON_STEPS = [
   {
     step: '步骤 ③',
     tone: 'ok',
-    title: '冲销复核与月末总关账硬锁',
-    desc: '历史误登如需修正，在「冲销复核」由系统管理员复核生效；当月及之前全部单据逐单关账且无待复核冲销后，由关账复核员执行「月末总关账」，关账后当月单据与流转全面锁定。'
+    title: '冲销复核与月末总关账',
+    desc: '如有误登，可在「物料详情 → 事件流水」发起冲销。其他具有关账复核权限的人员可在「冲销复核」中通过或驳回。当月及之前全部单据已逐单关账且没有待复核冲销时，方可执行「月末总关账」。关账后当月单据与流转全面锁定。'
   }
 ]
 
@@ -940,7 +945,7 @@ const CHECK_STATUS_LABELS = {
 
 const TABS = ['docs', 'reversals', 'close']
 function pickTab(raw) {
-  if (raw === 'reversals' && hasPerm('reversal:view')) return 'reversals'
+  if (raw === 'reversals' && canViewReversals.value) return 'reversals'
   if (raw === 'close') return 'close'
   return 'docs'
 }
@@ -1180,6 +1185,7 @@ async function loadSummaryAndDocs({ skipSync = true } = {}) {
 }
 
 async function load() {
+  if (!canViewRecon.value) return
   // 先由 docs 触发一次同步并同时带回 summary，随后 skip_sync 读取月度关账状态，避免 3 次并发全量对账
   await loadDocs({ skipSync: false, includeSummary: true })
   periods.value = await api.get('/api/recon/periods?skip_sync=true')

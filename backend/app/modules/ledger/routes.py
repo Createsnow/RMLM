@@ -493,7 +493,7 @@ async def reversal_request(body: ReversalIn, user: User = Depends(current_user),
 
 @router.get("/reversals")
 async def reversals(status: str = "PENDING", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    require_perm(user, "reversal:view")
+    require_perm(user, "reversal:view", "recon:close")
     rows = (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == status).order_by(Event.id.desc()))).all()
     out = []
     for e in rows:
@@ -506,6 +506,7 @@ async def reversals(status: str = "PENDING", user: User = Depends(current_user),
             "id": e.id, "line_id": e.line_id, "code": ln.code, "reason": e.reason,
             "target": {"id": t.id, "etype": lineops.etype_name(t.etype), "qty": s(t.qty), "at": s(t.created_at)},
             "operator": op_user.name if op_user else "—", "status": e.status, "created_at": s(e.created_at),
+            "can_review": lineops.can_review_reversal(e, user),
         })
     return out
 

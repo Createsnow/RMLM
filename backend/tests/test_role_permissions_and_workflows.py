@@ -1,4 +1,4 @@
-"""按岗定责权限体系（四大业务角色 + IT 系统管理员、RMLM_STRICT_SOD 内控开关）与领料退单/接单/撤绑/角色迁移测试。"""
+"""按岗定责权限体系（四大业务角色 + 系统管理员、RMLM_STRICT_SOD 内控开关）与领料退单/接单/撤绑/角色迁移测试。"""
 import asyncio
 from datetime import timedelta
 
@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.main import init_db
 from app.db.models import SysSetting, Todo, User
 from app.core.security import hash_password
+from app.platform.policies import ROLE_PERMS
 
 from .conftest import PW
 from .helpers import erp_doc, issue, make_req
@@ -160,6 +161,74 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     assert org.ok(org.post("ap_only", f"/api/users/{ref.user('a1')}/unfreeze"))["frozen"] is False
 
 
+def _review_todos(org, who, rev_id):
+    return [t for t in org.ok(org.get(who, "/api/todos"))
+            if t["kind"] == "REVERSAL_REVIEW" and t["ref_id"] == rev_id]
+
+
+def test_reversal_uses_close_permission_for_request_review_and_todos(org, ref, monkeypatch):
+    """报废退库误登：只持有关账复核权限就能发起、查看及复核，不能处理本人申请。"""
+    line = issue(org, ref, qty=35)
+    out = org.ok(org.post("a1", f"/api/lines/{line['id']}/scrap", {
+        "mode": "WHOLE", "qty": 35, "reason": "F01", "photos": [org.photo("a1")],
+    }))
+    ev = next(e for e in out["events"] if e["etype"] == "SCRAP")
+    body = {"event_id": ev["id"], "reason": "日期填写错误"}
+    # 临时给非财务岗位仅分配关账复核权限，验证流程没有写死岗位或要求额外的冲销权限。
+    monkeypatch.setitem(ROLE_PERMS, "APPROVER", frozenset({"recon:close"}))
+    _add_user("dual", "兼岗复核员", "USER,ADMIN,FINANCE")
+    assert org.ok(org.get("head", f"/api/lines/{line['id']}"))["actions"]["reversal"] is True
+    rev = org.ok(org.post("head", "/api/reversals", body))
+    url = f"/api/reversals/{rev['id']}/decide"
+    assert not _review_todos(org, "head", rev["id"])
+    assert not _review_todos(org, "keeper", rev["id"])
+    for who in ("fin", "admin", "dual", "vp"):
+        assert len(_review_todos(org, who, rev["id"])) == 1
+    for who in ("head", "keeper"):
+        assert org.ok(org.get(who, "/api/reversals"))[0]["can_review"] is False
+        for decision in (True, False):
+            assert org.post(who, url, {"approve": decision}).status_code == 403
+    assert org.ok(org.get("fin", "/api/reversals"))[0]["can_review"] is True
+    assert org.ok(org.post("fin", url, {"approve": False}))["status"] == "REJECTED"
+    assert not _review_todos(org, "dual", rev["id"])
+    assert org.post("admin", url, {"approve": True}).status_code == 400
+
+    rev = org.ok(org.post("fin", "/api/reversals", body))
+    url = f"/api/reversals/{rev['id']}/decide"
+    assert org.post("fin", url, {"approve": True}).status_code == 403
+    assert org.ok(org.post("head", url, {"approve": True}))["status"] == "EFFECTIVE"
+    assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["balance"] == "35"
+    assert not _review_todos(org, "admin", rev["id"])
+
+
+def test_existing_pending_reversal_gets_missing_reviewers_once(org, ref):
+    """旧版仅给管理员派单。升级补派给关账复核员，保留已有待办和原截止时间。"""
+    line = issue(org, ref)
+    out = org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {
+        "qty": 2, "dest": "D01", "ship_no": "XSCK-MIGRATE", "photos": [org.photo("a1")],
+    }))
+    ev = next(e for e in out["events"] if e["etype"] == "CONSUME")
+    rev = org.ok(org.post("keeper", "/api/reversals", {"event_id": ev["id"], "reason": "误登"}))
+    old = _review_todos(org, "admin", rev["id"])[0]
+    missing = _review_todos(org, "fin", rev["id"])[0]
+
+    async def _upgrade():
+        async with dbmod.SessionLocal() as db:
+            await db.delete(await db.get(Todo, missing["id"]))
+            await db.delete(await db.get(SysSetting, "migrated_reversal_close_perm_v1"))
+            await db.commit()
+        clock.set_now(clock.now() + timedelta(hours=3))
+        await init_db()
+        await init_db()
+
+    asyncio.run(_upgrade())
+    assert _review_todos(org, "admin", rev["id"]) == [old]
+    tasks = _review_todos(org, "fin", rev["id"])
+    assert len(tasks) == 1 and tasks[0]["due_at"] == old["due_at"]
+    org.ok(org.post("fin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
+    assert not _review_todos(org, "admin", rev["id"])
+
+
 def test_strict_sod_enforces_separation_even_for_admin(org, ref, monkeypatch):
     """开启 RMLM_STRICT_SOD=1 后，冲销复核仍严格职责分离（管理员不可自发自复）；
     但审核人权限（APPROVER / ADMIN）始终允许在「待我审核」看到并审核本人领料申请与延期（不受 RMLM_STRICT_SOD 限制）。"""
@@ -194,7 +263,7 @@ def test_strict_sod_enforces_separation_even_for_admin(org, ref, monkeypatch):
     assert all(r["id"] != req_lead["id"] for r in org.ok(org.get("lead_a", "/api/requisitions?scope=approve")))
     assert org.post("lead_a", f"/api/requisitions/{req_lead['id']}/decide", {"approve": True}).status_code == 403
 
-    # 2. 管理员发起冲销后不可自己复核，须由另一位 IT 复核
+    # 2. 管理员发起冲销后不可自己复核，须由另一位有关账复核权限的人员复核
     line = issue(org, ref, who="a1")
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {
         "qty": 2, "dest": "D01", "ship_no": "XSCK-SOD", "photos": [org.photo("a1")],

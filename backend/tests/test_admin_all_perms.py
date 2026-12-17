@@ -13,8 +13,8 @@ from .conftest import PW
 from .helpers import erp_doc, issue, make_req
 
 
-def test_admin_single_account_full_workflow(api):
-    """仅有一个系统管理员账号时，单账号也可走通申请→自审→开单绑定→签收→耗用/退库/报废→冲销自复核→对账认领/调整/关闭→关账→字典变更自批准。"""
+def test_admin_full_workflow_with_independent_reversal_review(api):
+    """管理员可独立执行领料与关账操作，但冲销必须由另一名有关账复核权限的人员复核。"""
     async def _seed_solo():
         async with dbmod.SessionLocal() as db:
             await db.execute(text("DELETE FROM users"))
@@ -58,16 +58,23 @@ def test_admin_single_account_full_workflow(api):
         "req_item_id": req["items"][0]["id"], "erp_line_id": ll["lines"][0]["id"],
     }))
 
-    # 3. 签收、耗用、冲销发起 + 自复核
+    # 3. 签收、耗用、冲销发起。即使在联调模式下也禁止自己复核冲销。
     line = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/sign", {"photos": [api.photo("solo_admin")]}))
     assert line["actions"]["reversal"] is True
     out = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/consume", {
         "qty": 3, "dest": "D01", "ship_no": "XSCK-SOLO-1", "photos": [api.photo("solo_admin")],
     }))
     ev = [e for e in out["events"] if e["etype"] == "CONSUME"][0]
-    rev = api.ok(api.post("solo_admin", "/api/reversals", {"event_id": ev["id"], "reason": "测试自发起自复核"}))
-    assert any(t["kind"] == "REVERSAL_REVIEW" for t in api.ok(api.get("solo_admin", "/api/todos")))
-    api.ok(api.post("solo_admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
+    async def _add_reviewer():
+        async with dbmod.SessionLocal() as db:
+            db.add(User(username="fin", name="关账复核员", roles="USER,FINANCE", password_hash=hash_password(PW)))
+            await db.commit()
+
+    asyncio.run(_add_reviewer())
+    rev = api.ok(api.post("solo_admin", "/api/reversals", {"event_id": ev["id"], "reason": "数量录入错误"}))
+    assert not any(t["kind"] == "REVERSAL_REVIEW" for t in api.ok(api.get("solo_admin", "/api/todos")))
+    assert api.post("solo_admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}).status_code == 403
+    api.ok(api.post("fin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
     assert api.ok(api.get("solo_admin", f"/api/lines/{line['id']}"))["balance"] == "10"
 
     # 4. 退库分摊（良品退库 + 报废退库统一匹配单退库单 TL）+ 实物收货确认

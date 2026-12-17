@@ -21,8 +21,7 @@ def is_admin(user: User) -> bool:
 
 
 def admin_bypasses_sod(user: User) -> bool:
-    """职责分离（SoD）豁免判定：开发/测试模式（RMLM_STRICT_SOD=0）下管理员可单账号联调；
-    生产严格内控（RMLM_STRICT_SOD=1）开启后，管理员在冲销复核与账号解冻等环节同样受职责分离约束。"""
+    """仅用于账号解冻的职责分离豁免。冲销始终禁止自审。"""
     return is_admin(user) and not settings.strict_sod
 
 

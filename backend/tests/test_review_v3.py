@@ -35,7 +35,8 @@ def test_cannot_close_period_with_pending_reversal(org, ref):
     clock.set_now(datetime(2026, 12, 2, 9, 0))
     r = org.post("fin", "/api/recon/close/2026-11")
     assert r.status_code == 400 and "待复核的冲销" in r.json()["detail"]
-    org.ok(org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True}))
+    assert "关账复核权限" in r.json()["detail"]
+    org.ok(org.post("fin", f"/api/reversals/{rv['id']}/decide", {"approve": True}))
     close_all_recon_docs(org, period="2026-11")
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 

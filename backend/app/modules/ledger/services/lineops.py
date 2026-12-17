@@ -1,5 +1,5 @@
 """领用行上的全部动作。每个动作 = 校验 + 追加一条事件（只增不改）。"""
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -8,11 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ....core import clock
 from ....core.dicts import HOLD_DESTS, OUT_DESTS, USE_DESTS
 from ....core.errors import BizError, forbid
-from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, User
+from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, Todo, User
 from ....platform import wms
-from ....platform.common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, users_with_role
+from ....platform.common import D, add_months, add_todo, close_todo, close_todos, dict_codes, new_code, new_line_no, notify, users_with_role
 from ....platform.hooks import register_manager_changed_hook
-from ....platform.policies import active_delegates, admin_bypasses_sod, default_approver, has_perm, is_admin, proxy_check, require_perm
+from ....platform.policies import active_delegates, default_approver, has_perm, is_admin, proxy_check, require_perm, roles_with_perm
 from ....platform.queries import period_closed
 from . import ledger
 
@@ -30,7 +30,7 @@ async def _guard(db: AsyncSession, line: LedgerLine, need_signed: bool = True) -
     if line.voided:
         raise BizError("该行已作废")
     if line.locked:
-        raise BizError(f"该行已锁定（{line.lock_reason or '结存异常'}），请联系 IT 处理")
+        raise BizError(f"该行已锁定（{line.lock_reason or '结存异常'}），请联系系统管理员处理")
     if need_signed and not line.signed:
         raise BizError("该行尚未签收")
 
@@ -752,8 +752,48 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
 
 
 # ------------------------------------------------------------------ 冲销（中台侧差错）
+def can_review_reversal(rev: Event, op: User) -> bool:
+    return (rev.etype == "REVERSAL" and rev.status == "PENDING"
+            and rev.operator_id != op.id and has_perm(op, "recon:close"))
+
+
+async def _reversal_reviewer_ids(db: AsyncSession) -> set[int]:
+    """按关账复核权限查找启用账号，同一人兼任多个岗位只分派一次。"""
+    ids = set()
+    for role in roles_with_perm("recon:close"):
+        ids.update(u.id for u in await users_with_role(db, role))
+    return ids
+
+
+async def _assign_reversal_reviews(db: AsyncSession, rev: Event, reviewer_ids: set[int]) -> None:
+    for uid in sorted(reviewer_ids - {rev.operator_id}):
+        await add_todo(db, uid, "REVERSAL_REVIEW", f"冲销复核：{rev.code} 事件 #{rev.reverses_id}",
+                       "event", rev.id, due_at=rev.created_at + timedelta(hours=24))
+
+
+async def sync_reversal_reviews(db: AsyncSession) -> None:
+    """补派升级前的待复核冲销。保留已有的有效待办和原截止时间，不改变冲销状态。"""
+    pending = (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
+    if not pending:
+        return
+    reviewers = await _reversal_reviewer_ids(db)
+    assigned: dict[int, set[int]] = {rev.id: set() for rev in pending}
+    operators = {rev.id: rev.operator_id for rev in pending}
+    tasks = await db.scalars(select(Todo).where(
+        Todo.kind == "REVERSAL_REVIEW", Todo.ref_type == "event", Todo.ref_id.in_(operators),
+        Todo.level == 1, Todo.state == "OPEN",
+    ))
+    for task in tasks:
+        if task.user_id == operators[task.ref_id] or task.user_id not in reviewers:
+            await close_todo(db, task)
+        else:
+            assigned[task.ref_id].add(task.user_id)
+    for rev in pending:
+        await _assign_reversal_reviews(db, rev, reviewers - assigned[rev.id])
+
+
 async def reversal_request(db: AsyncSession, target: Event, op: User, reason: str) -> Event:
-    require_perm(op, "reversal:request", msg="冲销由领料对账员发起")
+    require_perm(op, "reversal:request", "recon:close", msg="发起冲销需要冲销发起或关账复核权限")
     if target.etype not in ("CONSUME", "RETURN", "SCRAP", "SPLIT_OUT") or target.status != "EFFECTIVE":
         raise BizError("只能冲销有效的耗用 / 退库 / 报废 / 拆分事件")
     if await db.scalar(select(Event.id).where(Event.reverses_id == target.id, Event.status.in_(("PENDING", "EFFECTIVE")))):
@@ -767,17 +807,16 @@ async def reversal_request(db: AsyncSession, target: Event, op: User, reason: st
               holder_id=line.holder_id, reverses_id=target.id, reason=reason, status="PENDING")
     db.add(e)
     await db.flush()
-    for a in await users_with_role(db, "ADMIN"):
-        if a.id != op.id or admin_bypasses_sod(op):
-            await add_todo(db, a.id, "REVERSAL_REVIEW", f"冲销复核：{line.code} 事件 #{target.id}", "event", e.id, due_hours=24)
+    await _assign_reversal_reviews(db, e, await _reversal_reviewer_ids(db))
     return e
 
 
 async def reversal_decide(db: AsyncSession, rev: Event, op: User, approve: bool, note: str | None) -> Event:
-    require_perm(op, "reversal:review", msg="冲销由 IT（系统管理员）复核")
+    require_perm(op, "recon:close", msg="复核冲销需要关账复核权限")
+    await db.refresh(rev, with_for_update=True)  # 多人同时处理同一待办时，只允许首个决定生效
     if rev.etype != "REVERSAL" or rev.status != "PENDING":
         raise BizError("该冲销已处理")
-    if rev.operator_id == op.id and not admin_bypasses_sod(op):
+    if rev.operator_id == op.id:
         raise forbid("发起人和复核人不能是同一人")
     target = await db.get(Event, rev.reverses_id)
     line = await db.get(LedgerLine, rev.line_id)
@@ -808,7 +847,7 @@ async def reversal_decide(db: AsyncSession, rev: Event, op: User, approve: bool,
         if c.balance < 0 or c.balance > D(line.qty):
             line.locked, line.lock_reason = True, "冲销后结存异常"
         elif line.locked:
-            # 蓝图 3.6：结存为负锁行，IT 复盘后冲销修正、结存恢复正常即解锁；原因留在冲销事件里
+            # 蓝图 3.6：冲销修正后结存恢复正常即解锁，原因留在冲销事件里
             line.locked, line.lock_reason = False, None
             await close_todos(db, "line", line.id, ("LOCKED_LINE",))
             await notify(db, line.holder_id, f"{line.code} 已通过冲销修正结存（{rev.reason}），解除锁定", "line", line.id)

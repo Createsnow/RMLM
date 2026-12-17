@@ -58,7 +58,7 @@ export const PIPELINE_STAGES = [
     sub: '结存归零闭环',
     tone: 'success',
     guideTitle: '④ 已结案归档',
-    guide: '实物结存已归零且关联单据齐全，全生命周期已闭环。可点开任意行追溯事件流水与现场照片；若确属历史误登请联系领料对账员或关账复核员发起冲销。'
+    guide: '实物结存已归零且关联单据齐全。可点开任意行追溯事件流水与现场照片。如有误登，请联系具备冲销发起或关账复核权限的人员发起冲销。'
   }
 ]
 
@@ -132,6 +132,15 @@ function pendingDocSummary(line) {
   if (+(line.return_pending || 0) > 0) parts.push(`退库 ${line.return_pending}${line.unit || ''}`)
   if (+(line.scrap_pending || 0) > 0) parts.push(`报废 ${line.scrap_pending}${line.unit || ''}`)
   return parts.join('、')
+}
+
+export function eventStatusLabel(e) {
+  if (e.status === 'PENDING') {
+    if (e.etype === 'REVERSAL') return '待复核'
+    return e.etype === 'TRANSFER_REQ' && !e.to_user ? '待认领' : '待确认'
+  }
+  if (e.etype === 'REVERSAL' && e.status === 'REJECTED') return '已驳回'
+  return { ASSIGNED: '已指派', CANCELLED: '已撤回' }[e.status] || '已拒绝'
 }
 
 export function pendingRequestSummary(req) {
@@ -364,11 +373,11 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       priority: a.unlock ? 100 : 88,
       ownerLabel: a.unlock ? '待您解锁' : '待系统管理员',
       ownerIsMe: Boolean(a.unlock),
-      shortNext: a.unlock ? '结存异常已锁 · 请核查后解锁' : '结存异常已锁 · 请联系 IT 处理',
+      shortNext: a.unlock ? '结存异常已锁 · 请核查后解锁' : '结存异常已锁 · 请联系系统管理员',
       detailTitle: `该行已锁定（${line.lock_reason || '结存异常'}）`,
       detailGuide: a.unlock
         ? '请核查事件流水并通过冲销修正结存至正常范围后，点击「管理员解锁」恢复操作。'
-        : '系统检测到结存异常并自动锁定，暂不可继续操作；请联系领料对账员或系统管理员（IT）核查修正。',
+        : '系统检测到结存异常并自动锁定，暂不可继续操作。请联系领料对账员或系统管理员核查修正。',
       primaryAction: a.unlock ? { key: 'unlock', label: '管理员解锁', type: 'danger' } : null
     }
   }
@@ -582,7 +591,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       ownerLabel: '已闭环',
       shortNext: '结存已归零且单据齐全，流程闭环',
       detailTitle: '全生命周期已结案',
-      detailGuide: '该领用行结存已为 0 且关联金蝶单据已齐全，无需再操作。可查阅下方事件流水与现场照片，如确属录错请联系领料对账员或关账复核员发起冲销。'
+      detailGuide: '该领用行结存已为 0 且关联金蝶单据已齐全，无需再操作。可查阅下方事件流水与现场照片。如有误登，请联系具备冲销发起或关账复核权限的人员发起冲销。'
     }
   }
 

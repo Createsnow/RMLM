@@ -130,7 +130,7 @@ async def line_out(
         "qconfirm": can and active and line.long_cycle,
         "renew": can and active and line.long_cycle,
         "due_change": can and active,
-        "reversal": has_perm(viewer, "reversal:request"),
+        "reversal": has_perm(viewer, "reversal:request", "recon:close"),
         "unbind": bool(line.level == 1 and not line.signed and not line.voided and not c.events and has_perm(viewer, "issue:unbind")),
         "unlock": bool(line.locked and not line.voided and is_admin(viewer)),
         "delete": is_admin(viewer),

@@ -1328,7 +1328,7 @@ async def close_period(db: AsyncSession, op: User, period: str) -> dict:
         if target_ev and period_of(target_ev.created_at) <= period:
             pending_revs.append(r)
     if pending_revs:
-        raise BizError(f"{period} 及之前还有 {len(pending_revs)} 笔待复核的冲销，请先由系统管理员复核后再关账")
+        raise BizError(f"{period} 及之前还有 {len(pending_revs)} 笔待复核的冲销，请先由具有关账复核权限的人员处理")
     await run(db)
     unclosed = list(
         (

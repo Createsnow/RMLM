@@ -19,7 +19,9 @@ from .db.schema import ensure_schema_async, mysql_schema_lock_async
 from .db.seed import seed_initial_data
 from .middleware import audit_middleware, request_id_middleware
 from .modules import ALL_MODULES
+from .modules.ledger import api as ledger
 from .modules.ops.services import jobs
+from .platform.common import kv_get, kv_set
 from .platform.registry import register_modules, run_module_startup_hooks
 from .platform.wecom import install_push_hook, install_request_todo_hook
 
@@ -36,6 +38,12 @@ async def init_db() -> None:
     async with mysql_schema_lock_async(dbmod.engine):
         await ensure_schema_async(dbmod.engine, hold_lock=False)
         await seed_initial_data()
+        # 与建表共用启动锁，避免多个 worker 重复给存量冲销派单。
+        async with dbmod.SessionLocal() as db:
+            if not await kv_get(db, "migrated_reversal_close_perm_v1"):
+                await ledger.sync_reversal_reviews(db)
+                await kv_set(db, "migrated_reversal_close_perm_v1", True)
+                await db.commit()
     run_module_startup_hooks(ALL_MODULES)
 
 
@@ -57,10 +65,10 @@ def arm_exit_watchdog(grace: float = EXIT_GRACE_SECONDS) -> None:
 @asynccontextmanager
 async def lifespan(_app):
     check_jwt_secret(settings.jwt_secret)
-    await init_db()
     install_request_todo_hook()
     if settings.wecom_enabled:
         install_push_hook()
+    await init_db()
     if settings.enable_scheduler:
         scheduler.start(jobs.tick_locked)
     yield

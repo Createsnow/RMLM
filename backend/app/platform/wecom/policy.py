@@ -52,7 +52,7 @@ REALTIME_TODO_META: list[dict] = [
     {"code": "TRANSFER_ASSIGN", "name": "外部受让待指派", "desc": "受让人不在通讯录，需领料专员指派系统账号", "recipients": "领料专员"},
     {"code": "RETURN_DOC", "name": "退库待开退料单", "desc": "持有人登记退库后，通知在金蝶开具退料单", "recipients": "领料专员"},
     {"code": "LINE_APPROVE", "name": "续期 / 改归还日待审", "desc": "长周期续期或修改预计归还日审批", "recipients": "直属上级 / 代理人 / 审核员"},
-    {"code": "REVERSAL_REVIEW", "name": "冲销待复核", "desc": "对账专员发起事件冲销，待 IT 复核生效", "recipients": "系统管理员"},
+    {"code": "REVERSAL_REVIEW", "name": "冲销待复核", "desc": "冲销申请经另一人复核通过后生效", "recipients": "具有关账复核权限的人员（发起人除外）"},
     {"code": "DICT_APPROVE", "name": "字典变更待批准", "desc": "系统管理员提出数据字典新增/停用/改名", "recipients": "管理员"},
 ]
 REALTIME_TODO_KINDS: tuple[str, ...] = tuple(x["code"] for x in REALTIME_TODO_META)

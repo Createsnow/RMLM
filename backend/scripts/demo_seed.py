@@ -46,7 +46,7 @@ async def _seed() -> None:
         keeper = await mk("demo_keeper", "演示-领料对账员甲", "助理工艺工程师", "USER,KEEPER", head)
         await mk("demo_keeper2", "演示-领料对账员乙", "工艺计划员", "USER,KEEPER", head)
         await mk("demo_fin", "演示-关账复核员", "成本会计", "USER,FINANCE")
-        await mk("demo_it", "演示-IT", "系统管理员", "USER,ADMIN")
+        await mk("demo_admin", "演示-系统管理员", "系统管理员", "USER,ADMIN")
         await mk("demo_approver", "演示-审核人", "项目管理工程师", "USER,APPROVER", head)
 
         db.add_all([

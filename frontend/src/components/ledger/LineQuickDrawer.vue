@@ -185,7 +185,7 @@
                 <b>{{ e.etype_name }}</b>
                 <el-tag v-if="+e.qty" size="small" effect="plain" class="num">{{ e.qty }} {{ detail.unit }}</el-tag>
                 <el-tag v-if="e.status !== 'EFFECTIVE'" size="small" :type="e.status === 'PENDING' ? 'warning' : 'info'">
-                  {{ { PENDING: e.etype === 'TRANSFER_REQ' && !e.to_user ? '待认领' : '待确认', ASSIGNED: '已指派', CANCELLED: '已撤回' }[e.status] || '已拒绝' }}
+                  {{ eventStatusLabel(e) }}
                 </el-tag>
                 <el-tag v-if="e.reversed" size="small" type="info">已冲销</el-tag>
                 <el-tag v-if="e.is_proxy" size="small" type="warning">代录</el-tag>
@@ -237,7 +237,7 @@ import { api } from '../../api'
 import { deleteLedgerLine, formatCascadeHint, unbindErpLine } from '../../apis/requisitions'
 import { hasPerm, store } from '../../store'
 import { STATUS_TYPE, copyText, dictName, fmtMoney } from '../../utils'
-import { describeLineFlow, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
+import { describeLineFlow, eventStatusLabel, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
 import BalanceBar from '../BalanceBar.vue'
 import LineOps from '../LineOps.vue'
 import PhotoPicker from '../PhotoPicker.vue'

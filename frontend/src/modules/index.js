@@ -42,7 +42,7 @@ export const MODULE_SPECS = [
   {
     key: 'fin', backendModule: 'recon', titleKey: 'mod.fin.title', descKey: 'mod.fin.desc', icon: 'Money',
     items: [
-      { path: '/recon', nameKey: 'menu.recon.name', descKey: 'menu.recon.desc', icon: 'Finished', show: perms('recon:view'), kinds: ['RECON_CONFIRM', 'RECON_CLOSE', 'REVERSAL_REVIEW', 'CLOSE_REMIND'], quick: true },
+      { path: '/recon', nameKey: 'menu.recon.name', descKey: 'menu.recon.desc', icon: 'Finished', show: perms('recon:view', 'reversal:view', 'recon:close'), kinds: ['RECON_CONFIRM', 'RECON_CLOSE', 'REVERSAL_REVIEW', 'CLOSE_REMIND'], quick: true },
       { path: '/reports', nameKey: 'menu.reports.name', descKey: 'menu.reports.desc', icon: 'DataAnalysis', quick: () => hasPerm('report:monthly') || isApprover() || hasPerm('issue:view', 'recon:view') },
       { path: '/history', nameKey: 'menu.history.name', descKey: 'menu.history.desc', icon: 'Clock', show: perms('history:view') }
     ]

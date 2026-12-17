@@ -3,14 +3,16 @@
     <div v-if="!embedded" class="page-head">
       <div class="head-title">
         <h2>冲销复核</h2>
-        <span class="sub">领料对账员在物料详情的事件流水上发起，系统管理员（IT）复核后生效；发起人与复核人须为不同人员</span>
+        <span class="sub">冲销经复核通过后生效，发起人不能复核本人提交的冲销。</span>
       </div>
     </div>
 
     <div class="rev-guide">
       <el-icon><InfoFilled /></el-icon>
-      <span>中台侧误登（耗用、良品退库、报废退库、未发生后续业务的拆分）请在对应「物料详情 → 事件流水」发起冲销，待复核冲销会阻断当月总关账。</span>
-      <span class="grow" />
+      <div class="rev-instructions">
+        <div>具备冲销发起或关账复核权限的人员可在「物料详情 → 事件流水」发起冲销。<b>须由其他具有关账复核权限的人员复核。</b></div>
+        <div>可冲销误登的耗用、良品退库、报废退库和未发生后续业务的拆分。存在待复核冲销时，无法完成当月总关账。</div>
+      </div>
       <el-button size="small" link type="primary" @click="router.push('/ledger')">前往领用台账查找物料 ›</el-button>
     </div>
 
@@ -57,15 +59,20 @@
           <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
         </el-table-column>
         <el-table-column
-          v-if="(status === 'PENDING' && hasPerm('reversal:review')) || (status !== 'EFFECTIVE' && isAdmin())"
+          v-if="canReview || (status !== 'EFFECTIVE' && isAdmin())"
           label="操作"
           :width="status === 'PENDING' && isAdmin() ? 190 : 145"
           fixed="right"
           align="center"
         >
           <template #default="{ row }">
-            <el-button v-if="status === 'PENDING' && hasPerm('reversal:review')" size="small" type="primary" :loading="busyId === row.id" @click="decide(row, true)">通过</el-button>
-            <el-button v-if="status === 'PENDING' && hasPerm('reversal:review')" size="small" plain :loading="busyId === row.id" @click="decide(row, false)">驳回</el-button>
+            <template v-if="canReview">
+              <span v-if="row.can_review === false" class="muted">本人发起，须他人复核</span>
+              <template v-else>
+                <el-button size="small" type="primary" :loading="busyId === row.id" @click="decide(row, true)">通过</el-button>
+                <el-button size="small" plain :loading="busyId === row.id" @click="decide(row, false)">驳回</el-button>
+              </template>
+            </template>
             <el-button v-if="status !== 'EFFECTIVE' && isAdmin()" size="small" link type="danger" :loading="busyId === row.id" @click="removeReversal(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -75,7 +82,7 @@
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -101,6 +108,7 @@ const loading = ref(false)
 const busyId = ref(null)
 const rows = ref([])
 const status = ref('PENDING')
+const canReview = computed(() => status.value === 'PENDING' && hasPerm('recon:close'))
 
 watch(() => props.refreshKey, () => { load() })
 
@@ -112,6 +120,7 @@ async function load() {
 }
 
 async function decide(row, approve) {
+  if (!canReview.value || row.can_review === false) return
   busyId.value = row.id
   try {
     await api.post(`/api/reversals/${row.id}/decide`, { approve })
@@ -155,5 +164,5 @@ useRefresh(load)
   color: #274c77;
   font-size: 12.5px;
 }
-.rev-guide .grow { flex: 1; }
+.rev-instructions { flex: 1 1 460px; line-height: 1.6; }
 </style>
