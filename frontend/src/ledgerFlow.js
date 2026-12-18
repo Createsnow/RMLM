@@ -398,15 +398,18 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   // 2. S0 待签收
   if (st === 'S0') {
     if (line.erp_approved === false) {
+      const cancelled = line.erp_cancel_status === 'B'
       return {
         ...base,
         urgency: 'waiting',
         needsMyAction: false,
         priority: 62,
-        ownerLabel: '待金蝶审核',
-        shortNext: '金蝶领料单未审核 / 已作废，暂不可签收',
-        detailTitle: '等待金蝶领料单审核生效',
-        detailGuide: '关联的金蝶领料出库单尚未审核或已作废，系统限制暂不可签收；请在金蝶审核过账后再由使用人签收，若绑错单据可由领料对账员撤销绑定。',
+        ownerLabel: cancelled ? '待领料对账员核对' : '待金蝶审核',
+        shortNext: cancelled ? '出库单已作废，无法签收' : '金蝶审核通过后可签收',
+        detailTitle: cancelled ? '关联的金蝶出库单已作废' : '等待金蝶领料单审核生效',
+        detailGuide: cancelled
+          ? '请联系领料对账员在申请详情中核对并撤销未签收行的绑定，重新配单。'
+          : '金蝶审核通过后，由使用人本人签收。若单据有误，领料对账员可在申请详情撤销绑定。',
         primaryAction: a.unbind ? { key: 'unbind', label: '撤销绑定', type: 'danger', plain: true } : null
       }
     }
@@ -539,7 +542,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   if (st === 'S6') {
     const what = pendingTxt || '退库 / 报废'
     if (canDispose) {
-      const route = '/warehouse?tab=return'
+      const route = '/returns?view=pending'
       return {
         ...base,
         urgency: 'action',

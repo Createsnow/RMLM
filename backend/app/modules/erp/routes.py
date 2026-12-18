@@ -14,7 +14,7 @@ from sqlalchemy.orm import noload
 from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import DocRecon, ErpDoc, ErpLine, LedgerLine, Material, User
+from ...db.models import DocAlloc, DocRecon, ErpDoc, ErpLine, Event, LedgerLine, Material, User
 from ...platform.common import D
 from ...platform.k3cloud import K3Error
 from ...platform.policies import has_perm, require_perm
@@ -125,6 +125,8 @@ async def list_docs(
     doc_types: str = "",
     erp_bill_type: str = "",
     q: str = "",
+    exact_no: str = "",
+    no_contains: str = "",
     erp_doc_status: str = "",
     erp_approved: str = "",
     received: str = "",
@@ -132,6 +134,7 @@ async def list_docs(
     date_from: str = "",
     date_to: str = "",
     unbound_only: bool = False,
+    exclude_cancelled: bool = False,
     material_codes: str = "",
     biz_state: str = "",
     src_scope: str = "",
@@ -144,10 +147,10 @@ async def list_docs(
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
     stmt = select(ErpDoc).options(noload(ErpDoc.lines))
-    approved_expr = and_(
-        ErpDoc.erp_doc_status == "C",
-        or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
-    )
+    not_cancelled = or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B")
+    approved_expr = and_(ErpDoc.erp_doc_status == "C", not_cancelled)
+    if exclude_cancelled:
+        stmt = stmt.where(not_cancelled)
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
     elif doc_types:
@@ -169,6 +172,9 @@ async def list_docs(
     if erp_approved in ("1", "true", "True", "0", "false", "False"):
         if erp_approved in ("1", "true", "True"):
             stmt = stmt.where(approved_expr)
+        elif exclude_cancelled:
+            # 作业队列的未审核分组也包含同步时未返回审核状态的单据。
+            stmt = stmt.where(approved_expr.is_not(True))
         else:
             stmt = stmt.where(not_(approved_expr))
     if period:
@@ -207,6 +213,26 @@ async def list_docs(
         stmt = stmt.where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.id.in_(has_unbound))
     elif biz_filter == "UNALLOC":
         stmt = stmt.where(ErpDoc.doc_type == "TL")
+    elif biz_filter == "RETURN_WORK":
+        # 按行判断余量，与 live_alloc_by_erp_line 一致：仅生效的冲销会释放分摊。
+        # 在分页前筛选，保留未审核和历史源单供试算或手动选择。
+        reversed_event = select(Event.id).where(
+            Event.reverses_id == DocAlloc.event_id,
+            Event.etype == "REVERSAL",
+            Event.status == "EFFECTIVE",
+        ).exists()
+        allocated = (
+            select(func.coalesce(func.round(func.sum(DocAlloc.qty), 3), 0))
+            .where(DocAlloc.erp_line_id == ErpLine.id, ~reversed_event)
+            .scalar_subquery()
+        )
+        has_remainder = select(ErpLine.id).where(
+            ErpLine.doc_id == ErpDoc.id, ErpLine.qty > 0, ErpLine.qty > allocated,
+        ).exists()
+        stmt = stmt.where(
+            ErpDoc.doc_type == "TL",
+            or_(has_remainder, and_(approved_expr, ErpDoc.received.is_(False))),
+        )
     elif biz_filter == "PENDING_RECEIVE":
         stmt = stmt.where(ErpDoc.doc_type == "TL", approved_expr, ErpDoc.received.is_(False))
     elif biz_filter == "RECON_CLOSED":
@@ -215,7 +241,12 @@ async def list_docs(
     elif biz_filter == "HAS_DIFF":
         issue_ids = select(DocRecon.erp_doc_id).where(DocRecon.issue_count > 0, DocRecon.state != "CLOSED")
         stmt = stmt.where(ErpDoc.id.in_(issue_ids))
-    if q:
+    if exact_no.strip():
+        stmt = stmt.where(ErpDoc.no == exact_no.strip())
+    elif no_contains.strip():
+        # 作业页按单号检索，分页前排除备注和来源单中的同名记录。
+        stmt = stmt.where(ErpDoc.no.icontains(no_contains.strip(), autoescape=True))
+    elif q:
         kw = f"%{q.strip()}%"
         by_line = select(ErpLine.doc_id).where(or_(ErpLine.src_bill_no.like(kw), ErpLine.project_code.like(kw)))
         by_mat = (
@@ -304,17 +335,17 @@ async def list_docs(
         if mat_ids else {}
     )
     line_ids = [ln.id for ln in all_lines]
-    bound_codes_by_line: dict[int, list[str]] = defaultdict(list)
+    bound_lines: dict[int, list[dict]] = defaultdict(list)
     if line_ids:
-        for elid, code in (
+        for elid, lid, code, req_id in (
             await db.execute(
-                select(LedgerLine.erp_line_id, LedgerLine.code)
+                select(LedgerLine.erp_line_id, LedgerLine.id, LedgerLine.code, LedgerLine.requisition_id)
                 .where(LedgerLine.erp_line_id.in_(line_ids), LedgerLine.level == 1)
                 .order_by(LedgerLine.id)
             )
         ).all():
             if elid is not None:
-                bound_codes_by_line[int(elid)].append(code)
+                bound_lines[int(elid)].append({"id": lid, "code": code, "requisition_id": req_id})
     closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
 
     uid_set = {d.received_by for d in docs if d.received_by}
@@ -338,7 +369,7 @@ async def list_docs(
             downstream_by_line=downstream_map,
             alloc_by_line=alloc_map,
             materials_by_id=materials_by_id,
-            bound_codes_by_line=bound_codes_by_line,
+            bound_lines=bound_lines,
             closed_periods=closed_periods,
         )
         for d in docs

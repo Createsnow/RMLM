@@ -23,7 +23,7 @@ async def erp_doc_out(
     downstream_by_line: dict[int, list[dict]] | None = None,
     alloc_by_line: dict[int, Decimal] | None = None,
     materials_by_id: dict[int, Material] | None = None,
-    bound_codes_by_line: dict[int, list[str]] | None = None,
+    bound_lines: dict[int, list[dict]] | None = None,
     closed_periods: set[str] | None = None,
 ) -> dict:
     doc_lines = (
@@ -67,19 +67,16 @@ async def erp_doc_out(
         m = materials_by_id.get(ln.material_id) if materials_by_id is not None else None
         if m is None:
             m = await db.get(Material, ln.material_id)
-        if bound_codes_by_line is not None:
-            codes = bound_codes_by_line.get(ln.id, [])
+        if bound_lines is not None:
+            bindings = bound_lines.get(ln.id, [])
         else:
-            codes = list(
-                (
-                    await db.scalars(
-                        select(LedgerLine.code)
-                        .where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1)
-                        .order_by(LedgerLine.id)
-                    )
-                ).all()
+            result = await db.execute(
+                select(LedgerLine.id, LedgerLine.code, LedgerLine.requisition_id)
+                .where(LedgerLine.erp_line_id == ln.id, LedgerLine.level == 1)
+                .order_by(LedgerLine.id)
             )
-        bound = "、".join(codes) if codes else None
+            bindings = [dict(row) for row in result.mappings()]
+        bound = "、".join(item["code"] for item in bindings) or None
         if bound:
             bound_line_count += 1
         total_qty += D(ln.qty)
@@ -112,6 +109,7 @@ async def erp_doc_out(
                 "unallocated_qty": s(unalloc_q),
             })
         elif doc.doc_type in ("LL", "AB"):
+            row["bound_lines"] = bindings
             row["downstream_docs"] = down_list
         lines.append(row)
 

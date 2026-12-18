@@ -1,0 +1,16 @@
+// 兼容旧待办与收藏地址，保留单据定位、搜索词和散列。
+export function legacyWarehouseLocation({ path, query, hash }, preferReturns = false) {
+  const { tab, ...params } = query
+  const receive = tab === 'receive' || query.view === 'receive'
+  const returns = path.replace(/\/$/, '') !== '/warehouse' || receive || query.doc ||
+    ['return', 'returns', 'scrap'].includes(tab) || (!tab && !query.req && !query.view && preferReturns)
+  if (receive) params.view = 'receive'
+  return { path: returns ? '/returns' : '/issue', query: params, hash }
+}
+
+// 明确的跳转目标和用户手动选择优先。默认进入时才根据在管待办选择列表。
+export function returnView(query, stats) {
+  if (query.view === 'receive' || query.tab === 'receive') return 'receive'
+  if (query.view === 'pending' || query.doc) return 'pending'
+  return stats.pendingEvents === 0 && stats.pendingReceive > 0 ? 'receive' : 'pending'
+}

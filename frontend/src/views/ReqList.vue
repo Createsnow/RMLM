@@ -133,6 +133,12 @@
             </template>
             <span v-else-if="row.status === 'APPROVED'" class="muted">待专员接单</span>
             <span v-else class="muted">—</span>
+            <div v-if="row.unsigned_line_count">
+              <router-link
+                :to="{ path: '/ledger', query: { scope: 'visible', status: 'S0', q: row.no } }"
+                @click.stop
+              >待签收 {{ row.unsigned_line_count }} 行 ›</router-link>
+            </div>
           </template>
         </el-table-column>
 
@@ -175,6 +181,11 @@
         <el-table-column label="操作" width="215" fixed="right">
           <template #default="{ row }">
             <el-button size="small" link type="primary" @click.stop="openDetail(row)">详情</el-button>
+            <el-button
+              v-if="hasPerm('issue:view') && row.status === 'APPROVED' && !row.issue_done"
+              size="small" link type="primary"
+              @click.stop="router.push({ path: '/issue', query: { req: row.id } })"
+            >去配单</el-button>
             <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="openEdit(row)">
               {{ row.status === 'PENDING' ? '修改' : '重提' }}
             </el-button>
@@ -232,7 +243,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -243,7 +254,7 @@ import {
   listRequisitions
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
-import { isAdmin } from '../store'
+import { hasPerm, isAdmin } from '../store'
 import { closeTab, findTab } from '../tabs'
 import { useRefresh } from '../useRefresh'
 import { REQ_STATUS, dictName } from '../utils'
@@ -267,6 +278,13 @@ const selectedReqs = ref([])
 const batchDeleting = ref(false)
 const editOpen = ref(false)
 const editingReq = ref(null)
+
+watch(() => route.path, (path, previous) => {
+  if (path !== '/reqs' || previous !== '/issue' || !route.query.scope) return
+  if (VALID_SCOPES.includes(route.query.scope)) scope.value = route.query.scope
+  if (VALID_STATUSES.includes(route.query.status)) status.value = route.query.status
+  q.value = ''
+})
 
 const counts = computed(() => {
   const c = { all: rows.value.length, PENDING: 0, APPROVED: 0, REJECTED: 0, RETURNED: 0, CANCELLED: 0 }

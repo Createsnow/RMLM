@@ -1,8 +1,9 @@
 /** 领料申请、审核、专员接单/退单与 ERP 多单绑定/撤绑接口封装。 */
 import { api } from '../api'
 
-export const listRequisitions = ({ scope = 'mine', status = '', q = '' } = {}) => {
+export const listRequisitions = ({ scope = 'mine', status = '', q = '', pending_only = false } = {}) => {
   const params = new URLSearchParams({ scope })
+  if (pending_only) params.set('pending_only', 'true')
   if (status) params.set('status', status)
   if (q) params.set('q', q)
   return api.get(`/api/requisitions?${params.toString()}`)
@@ -65,8 +66,13 @@ export const listErpDocs = ({
   doc_type = '',
   doc_types = '',
   erp_bill_type = '',
+  erp_approved = '',
+  biz_state = '',
   unbound_only = false,
+  exclude_cancelled = false,
   q = '',
+  exact_no = '',
+  no_contains = '',
   material_codes = '',
   date_from = '',
   date_to = '',
@@ -77,7 +83,12 @@ export const listErpDocs = ({
   if (doc_type) params.set('doc_type', doc_type)
   if (doc_types) params.set('doc_types', doc_types)
   if (erp_bill_type) params.set('erp_bill_type', erp_bill_type)
+  if (erp_approved) params.set('erp_approved', erp_approved)
+  if (biz_state) params.set('biz_state', biz_state)
+  if (exact_no) params.set('exact_no', exact_no)
+  if (no_contains) params.set('no_contains', no_contains)
   if (unbound_only) params.set('unbound_only', 'true')
+  if (exclude_cancelled) params.set('exclude_cancelled', 'true')
   if (q && String(q).trim()) params.set('q', String(q).trim())
   const codes = Array.isArray(material_codes)
     ? material_codes.map(c => String(c || '').trim()).filter(Boolean).join(',')

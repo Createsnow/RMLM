@@ -44,7 +44,7 @@ export const TODO_KINDS = {
 export function todoLink(t, mobile = false) {
   const p = mobile ? '/m' : ''
   if (t.ref_type === 'req') {
-    if (t.kind === 'ISSUE') return `/warehouse?tab=issue&req=${t.ref_id}`
+    if (t.kind === 'ISSUE') return `/issue?req=${t.ref_id}`
     return `${p}/req/${t.ref_id}`
   }
   if (t.ref_type === 'line') return `${p}/line/${t.ref_id}`
@@ -52,12 +52,12 @@ export function todoLink(t, mobile = false) {
     if (t.kind === 'TRANSFER_CONFIRM') return `${p}/todos?transfer=${t.ref_id}`
     if (t.kind === 'LINE_APPROVE') return `${p}/approve`
     if (t.kind === 'REVERSAL_REVIEW') return '/recon?tab=reversals'
-    if (t.kind === 'RETURN_DOC') return '/warehouse?tab=return'
+    if (t.kind === 'RETURN_DOC') return '/returns?view=pending'
     if (t.kind === 'TRANSFER_ASSIGN') return '/ledger?ext=1'
   }
   if (t.ref_type === 'diff' || t.ref_type === 'docrecon') return '/recon'
   if (t.ref_type === 'erpdoc') return '/erp'
-  if (t.ref_type === 'erpline') return '/warehouse?tab=issue&view=unbound'
+  if (t.ref_type === 'erpline') return '/issue?view=unbound'
   if (t.ref_type === 'user') return '/team'
   if (t.ref_type === 'period') return '/recon?tab=close'
   if (t.ref_type === 'dictchange') return '/dicts'

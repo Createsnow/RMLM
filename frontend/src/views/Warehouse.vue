@@ -1,480 +1,352 @@
 <template>
   <div class="wh-page">
-    <!-- 统一极简顶栏 -->
-    <header class="page-head">
-      <div class="head-title">
-        <div class="head-row">
-          <h2>出入库作业</h2>
-          <el-popover placement="bottom-start" :width="600" trigger="click" popper-class="wh-guide-pop">
-            <template #reference>
-              <button type="button" class="guide-trigger">
-                <el-icon :size="14"><QuestionFilled /></el-icon>
-                <span>作业流程速查</span>
-              </button>
-            </template>
-            <div class="wg-wrap">
-              <div class="wg-head">
-                <b>出入库作业统一指引（左看中台待办 → 右配金蝶单据）</b>
-                <span class="muted">全量金蝶同步单据与定时设置请前往「仓储与单据 → 金蝶单据」</span>
-              </div>
-              <div class="wg-list">
-                <div v-for="g in GUIDE_ITEMS" :key="g.title" class="wg-item">
-                  <div class="wg-top">
-                    <span class="wg-badge" :class="`tone-${g.tone}`">{{ g.title }}</span>
-                    <span class="wg-steps">{{ g.steps }}</span>
-                  </div>
-                  <div class="wg-rule">{{ g.rule }}</div>
-                </div>
-              </div>
-            </div>
-          </el-popover>
-        </div>
-        <span class="sub">领料对账员统一作业台：左看中台待办任务、右配金蝶同步单据，一站完成出库配单、退库核销（含良品与报废）及实物收货确认</span>
-      </div>
-
-      <div class="head-actions">
-        <el-tooltip
-          v-if="hasPerm('erp:manage') && syncStatus.configured"
-          :content="`最近同步：${syncStatus.last_run_at || '尚未同步'}（全量同步与定时设置请前往「金蝶单据」）`"
-          placement="bottom"
-        >
-          <el-button size="small" :loading="syncing" @click="doSyncK3">
-            <el-icon v-if="!syncing"><Download /></el-icon>同步最新
-          </el-button>
-        </el-tooltip>
-        <el-button v-if="hasPerm('erp:view')" size="small" @click="router.push('/erp')">
-          <el-icon><Files /></el-icon>金蝶单据
-        </el-button>
-        <el-tooltip content="刷新当前作业台" placement="bottom">
-          <el-button size="small" :loading="loading" @click="refreshAll">
-            <el-icon v-if="!loading"><Refresh /></el-icon>
-          </el-button>
-        </el-tooltip>
-      </div>
+    <header class="heading">
+      <h1>{{ isIssue ? '出库配单' : '退库核销' }}</h1>
+      <button class="help" @click="guideVisible = true">
+        <el-icon :size="15"><QuestionFilled /></el-icon>作业指引
+      </button>
+      <span class="spacer"></span>
+      <span v-if="syncTime" class="last" :class="{ warn: syncWarning }" :title="syncStatus.last_run_at">
+        <i class="dot"></i>{{ syncWarning ? '上次同步有异常' : '金蝶同步于' }} {{ syncTime }}
+      </span>
+      <button v-if="canLookup" class="btn" @click="openLookup()">
+        <el-icon :size="16"><Search /></el-icon>按单号查找
+      </button>
+      <button v-if="canSync" class="btn" :disabled="busy" @click="syncLatest">
+        <el-icon :size="16" :class="{ 'is-loading': syncing }"><Download /></el-icon>
+        {{ syncing ? '同步中' : '同步最新' }}
+      </button>
+      <button class="icon refresh" title="刷新作业数据" aria-label="刷新作业数据" :disabled="busy" @click="refresh">
+        <el-icon :size="17" :class="{ 'is-loading': loading }"><Refresh /></el-icon>
+      </button>
     </header>
 
-    <!-- 轻量单行全局态势条 -->
-    <div class="stat-bar">
-      <button
-        v-if="canIssue"
-        type="button"
-        class="stat-item"
-        :class="{ active: activeTab === 'issue' }"
-        @click="jumpTab('issue')"
-      >
-        <span class="st-label">待开单申请</span>
-        <span class="st-val num" :class="issueStats.pendingReqs ? 'b' : 'muted-v'">
-          {{ issueStats.pendingReqs }}
-        </span>
-        <span class="st-note">
-          待接 {{ issueStats.unclaimed }} · 未绑出库单 {{ issueStats.unboundDocs }}
-          <template v-if="issueStats.sugCount"> · 建议 {{ issueStats.sugCount }}</template>
-        </span>
-      </button>
-
-      <div v-if="canIssue && canDispose" class="stat-divider" />
-
-      <button
-        v-if="canDispose"
-        type="button"
-        class="stat-item"
-        :class="{ active: activeTab === 'return' }"
-        @click="jumpTab('return')"
-      >
-        <span class="st-label">待核销退库（良品 + 报废）</span>
-        <span class="st-val num" :class="dispSummary.return_pending_events ? 'b' : 'muted-v'">
-          {{ dispSummary.return_pending_events }}
-        </span>
-        <span class="st-note">
-          良品 {{ dispSummary.return_good_events }} · 报废 {{ dispSummary.return_scrap_events }} · 待摊退库单 {{ dispSummary.return_unalloc_docs }} 张
-          <template v-if="dispSummary.return_overdue_events"> · 超期 {{ dispSummary.return_overdue_events }}</template>
-        </span>
-      </button>
-
-      <div v-if="canDispose" class="stat-divider" />
-
-      <button
-        v-if="canDispose"
-        type="button"
-        class="stat-item"
-        :class="{ highlight: dispSummary.pending_receive_managed > 0, danger: dispSummary.overdue_total > 0 && !dispSummary.pending_receive_managed }"
-        @click="jumpReceiveQueue"
-      >
-        <span class="st-label">待确认实物（退库单）</span>
-        <span class="st-val num" :class="dispSummary.pending_receive_managed ? 'g' : 'muted-v'">
-          {{ dispSummary.pending_receive_managed }}
-        </span>
-        <span class="st-note">
-          待收退库单 {{ dispSummary.return_pending_receive }} 张
-          <template v-if="dispSummary.overdue_total"> · 超期预警 {{ dispSummary.overdue_total }}</template>
-        </span>
-      </button>
-    </div>
-
-    <!-- 两平级页签：出库配单 | 退库核销（良品退库与报废退库统一核销退库单） -->
-    <el-tabs v-model="activeTab" class="page-tabs">
-      <el-tab-pane v-if="canIssue" name="issue">
-        <template #label>
-          <span class="tab-lbl">
-            出库配单
-            <span v-if="issueStats.pendingReqs" class="tab-badge primary">{{ issueStats.pendingReqs }}</span>
-            <span v-else-if="issueStats.unboundDocs" class="tab-badge warn">单 {{ issueStats.unboundDocs }}</span>
-          </span>
+    <section v-if="canOpen" class="work" :class="{ showQueue }" @keydown.esc="showQueue = false">
+      <div class="tabs">
+        <template v-if="isIssue">
+          <button :class="{ active: mode === 'pending' }" :aria-pressed="mode === 'pending'"
+                  title="已通过且未开齐的申请" @click="switchView('pending')">
+            <el-icon :size="18"><Tickets /></el-icon>待开单申请<b>{{ stats.pendingReqs ?? '–' }}</b>
+          </button>
+          <button v-if="canErp" :class="{ active: mode === 'unbound' }" :aria-pressed="mode === 'unbound'"
+                  title="仍有未绑定物料行的出库单，不含作废单" @click="switchView('unbound')">
+            <el-icon :size="18"><Files /></el-icon>未绑出库单<b>{{ stats.unboundDocs ?? '–' }}</b>
+          </button>
         </template>
-        <Issue
-          ref="issueRef"
-          embedded
-          @stats="onIssueStats"
-          @changed="loadHeaderMeta"
-        />
-      </el-tab-pane>
-
-      <el-tab-pane v-if="canDispose" name="return">
-        <template #label>
-          <span class="tab-lbl">
-            退库核销
-            <span v-if="dispSummary.return_pending_events" class="tab-badge primary">{{ dispSummary.return_pending_events }}</span>
-            <span v-else-if="dispSummary.return_pending_receive" class="tab-badge ok">收 {{ dispSummary.return_pending_receive }}</span>
-          </span>
+        <template v-else>
+          <button :class="{ active: mode === 'pending' }" :aria-pressed="mode === 'pending'"
+                  title="待核销的良品和报废退库记录数" @click="switchView('pending')">
+            <el-icon :size="18"><Connection /></el-icon>待核销<b>{{ stats.pendingEvents ?? '–' }}</b>
+          </button>
+          <button :class="{ active: mode === 'receive' }" :aria-pressed="mode === 'receive'"
+                  title="待确认实物收货的退库单数，不含纯历史来源" @click="switchView('receive')">
+            <el-icon :size="18"><Finished /></el-icon>待收货<b>{{ stats.pendingReceive ?? '–' }}</b>
+          </button>
         </template>
-        <Returns
-          ref="returnsRef"
-          embedded
-          @changed="loadHeaderMeta"
-          @open-fetch="openFetchDlg"
-        />
-      </el-tab-pane>
-    </el-tabs>
+        <span class="spacer"></span>
+        <button v-if="shortcut" class="shortcut" @click="showDocuments">
+          <el-icon :size="16"><Files /></el-icon>{{ shortcut.name }}
+          <strong>{{ shortcut.count ?? '–' }}</strong><el-icon><ArrowRight /></el-icon>
+        </button>
+      </div>
+      <div v-if="isIssue || mode === 'pending'" class="compact-toolbar">
+        <button class="link" @click="showQueue = !showQueue">
+          <el-icon><ArrowLeft v-if="showQueue" /><List v-else /></el-icon>
+          {{ showQueue ? '返回作业详情' : queueLabel }}
+        </button>
+        <span class="spacer"></span>
+        <button v-if="shortcut" class="link" @click="showDocuments">
+          {{ shortcut.name }} {{ shortcut.count }}<el-icon><ArrowRight /></el-icon>
+        </button>
+      </div>
+      <Issue v-if="isIssue" ref="workRef" :mode="mode" @mode="switchView" @stats="stats = $event"
+             @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
+      <Returns v-else ref="workRef" :mode="mode" @mode="switchView" @stats="stats = $event"
+               @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
+    </section>
+    <div v-else class="empty">暂无{{ isIssue ? '出库配单' : '退库核销' }}权限</div>
 
-    <!-- 共享轻量弹窗：按单号从金蝶即时取回单据（自动识别出库/入库） -->
-    <el-dialog v-model="fetchDlg" title="按单号从金蝶同步单据" width="460px" destroy-on-close>
-      <el-form label-width="88px">
-        <el-form-item label="单据类型">
-          <el-tag type="primary" effect="plain">自动识别（QTCK 其他出库单 / QTRK 其他入库单）</el-tag>
-        </el-form-item>
-        <el-form-item label="金蝶单号" required>
-          <el-input
-            v-model="fetchForm.no"
-            placeholder="如 QTRK… 或 QTCK…"
-            @keyup.enter="doFetchOne"
-          />
-        </el-form-item>
-      </el-form>
-      <div class="muted" style="line-height: 1.55">
-        按输入单号从金蝶拉取并更新本地单据镜像（不限类型、日期与审核状态）；取回后将自动定位到对应作业页签。
+    <el-dialog v-model="guideVisible" append-to-body destroy-on-close title="作业指引" width="min(580px, 94vw)">
+      <div class="guide-content">
+        <template v-if="isIssue">
+          <h3>待开单申请</h3>
+          <p>先在「待接单」领取申请。本人接单后，未开过的在「待配单」，部分开单的在「待补单」。要查看他人已接的申请，请选「全部」。</p>
+          <p>核对申请和金蝶其他出库单（LL / AB）的物料与数量，可分批绑定。未审核的出库单可手动绑定，金蝶审核生效后使用人才能扫码签收。</p>
+          <p>开齐后申请自动移出。需要纠错时，在申请详情或台账中撤销符合条件的未签收绑定，仍有待开数量的申请会回到这里。</p>
+          <template v-if="canErp">
+            <h3>未绑出库单</h3>
+            <p>已知出库单号时，可在这里查找仍有未绑行的单据。核对备注和物料，选择对应申请前往配单。已作废的单据可在「金蝶单据」查询。</p>
+          </template>
+          <div>
+            <el-button link type="primary" @click="navigate(approvedRoute)">查看已通过申请</el-button>
+            <el-button link type="primary" @click="navigate(unsignedRoute)">跟进待签收</el-button>
+          </div>
+        </template>
+        <template v-else>
+          <h3>待核销</h3>
+          <p>良品和报废共用金蝶其他入库单（TL）。选择已审核生效的退库单，先试算再核销。优先匹配源出库单，同等条件按时间先后分摊。</p>
+          <h3>待收货</h3>
+          <p>只有实际收到并核对无误后才能确认收货。收货与核销分别记录，收货不代替核销。纯历史来源单默认隐藏，可在「待收货」中勾选「包含历史源单」查看。</p>
+        </template>
+        <el-button v-if="canErp" link type="primary" @click="navigate('/erp')">查看金蝶单据与同步设置</el-button>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="lookupVisible" append-to-body destroy-on-close title="按单号查找" width="min(520px, 94vw)"
+               :close-on-click-modal="false" @opened="lookupInput?.focus()">
+      <div class="lookup-box">
+        <el-input ref="lookupInput" v-model="keyword" clearable placeholder="输入金蝶出库单号或退库单号"
+                  :disabled="finding || fetching" @input="matches = null" @keyup.enter="findDocuments">
+          <template #append><el-button :disabled="!keyword.trim() || fetching" :loading="finding" @click="findDocuments">查找</el-button></template>
+        </el-input>
+        <template v-if="matches">
+          <p v-if="!matches.total">未找到本地单据。{{ canSync ? '可输入完整单号从金蝶同步。' : '请核对单号或联系同步管理员。' }}</p>
+          <div v-else class="lookup-list">
+            <p v-if="matches.total > matches.items.length">共 {{ matches.total }} 张，显示前 {{ matches.items.length }} 张，请补充单号缩小范围。</p>
+            <button v-for="doc in matches.items" :key="doc.id" :disabled="busy" @click="locate(doc)">
+              <strong>{{ doc.no }}</strong>
+              <span>{{ doc.doc_type === 'TL' ? '退库单' : '出库单' }} · {{ doc.doc_date }}</span>
+              <el-icon><ArrowRight /></el-icon>
+            </button>
+          </div>
+        </template>
+        <p v-else>按单号查找本地单据，选择后定位到对应作业。{{ canSync ? '单据未同步或有更新时，可按完整单号同步。' : '' }}</p>
       </div>
       <template #footer>
-        <el-button @click="fetchDlg = false">取消</el-button>
-        <el-button type="primary" :loading="fetching" :disabled="!fetchForm.no.trim()" @click="doFetchOne">
-          同步并定位
-        </el-button>
+        <el-button v-if="canErp" @click="navigate('/erp')">金蝶单据</el-button>
+        <el-button v-if="canSync" type="primary" :disabled="!keyword.trim() || busy" :loading="fetching"
+                   @click="fetchOne">同步并定位</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onActivated, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { api } from '../api'
 import { hasPerm } from '../store'
-import { useRefresh } from '../useRefresh'
+import { tabKeyOf } from '../tabs'
+import { fetchErpDoc, getErpDocSyncStatus, listErpDocs, syncErpDocs } from '../apis/requisitions'
+import { returnView } from '../components/warehouse/navigation'
 import Issue from './Issue.vue'
 import Returns from './Returns.vue'
+import './warehouse.css'
 
 const route = useRoute()
 const router = useRouter()
-
-const GUIDE_ITEMS = [
-  {
-    title: '出库配单',
-    tone: 'primary',
-    steps: '左选待开单申请 → 接单锁定 → 右侧绑定金蝶其他出库单（LL / AB）生成领用行 → 通知使用人签收',
-    rule: '支持备注自动匹配一键绑、多单分批补齐、未签收错绑撤绑及退单打回；切至「未绑金蝶单」可直接补登。'
-  },
-  {
-    title: '退库核销（含良品与报废）',
-    tone: 'ok',
-    steps: '左看待核销记录（良品退库 & 报废退库统一队列） → 右选同源金蝶退库单（其他入库单 TL）试算分摊 → 同步确认实物收货',
-    rule: '退库与报废在金蝶统一只开一种退库单（其他入库单）；优先按源出库单精确匹配，其次按时间先进先出。核销后自动进入「对账关账」核对源单、物料与数量。'
-  }
-]
-
+const refreshCounts = inject('refreshTodoCounts', () => {})
 const canIssue = computed(() => hasPerm('issue:view'))
 const canDispose = computed(() => hasPerm('disposal:view'))
+const canErp = computed(() => hasPerm('erp:view'))
+const canLookup = computed(() => canErp.value || canDispose.value)
+const canSync = computed(() => hasPerm('erp:manage') && syncStatus.value.configured)
+const approvedRoute = '/reqs?scope=all&status=APPROVED'
+const unsignedRoute = '/ledger?scope=visible&status=S0'
 
-function resolveTab(raw) {
-  const v = String(raw || '').toLowerCase()
-  if ((v === 'return' || v === 'returns' || v === 'receive' || v === 'scrap') && canDispose.value) return 'return'
-  if (v === 'issue' && canIssue.value) return 'issue'
-  if (canIssue.value) return 'issue'
-  if (canDispose.value) return 'return'
-  return 'issue'
+// 两条路由共用顶部查单与同步操作，桌面端分别缓存两个实例。
+// 实例所属页面固定，避免切换顶栏页签时让后台页面跟着全局路由改变。
+const pagePath = tabKeyOf(route)
+const isIssue = pagePath === '/issue'
+const canOpen = isIssue ? canIssue : canDispose
+const workRef = ref(null)
+const stats = ref({})
+const mode = ref(isIssue ? 'pending' : returnView(route.query, stats.value))
+const queueLabel = computed(() => !isIssue ? '选择退库记录' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
+const showQueue = ref(false)
+const guideVisible = ref(false)
+const shortcut = computed(() => !isIssue && mode.value === 'pending'
+  ? { name: '待分摊退库单', count: stats.value.unallocDocs } : null)
+
+function showDocuments() {
+  showQueue.value = false
+  workRef.value.showDocs()
 }
 
-const activeTab = ref(resolveTab(route.query.tab))
-const issueRef = ref(null)
-const returnsRef = ref(null)
+function navigate(target) {
+  guideVisible.value = false
+  lookupVisible.value = false
+  return router.push(target)
+}
+
+function switchView(view) {
+  if (!active || tabKeyOf(route) !== pagePath) return
+  showQueue.value = false
+  mode.value = view
+  const query = isIssue && view === 'pending' ? {} : { view }
+  if (route.query.view !== query.view) return router.replace({ path: pagePath, query })
+}
 
 const loading = ref(false)
 const syncing = ref(false)
-const syncStatus = ref({ configured: false })
-
-const issueStats = reactive({
-  pendingReqs: 0,
-  unclaimed: 0,
-  partial: 0,
-  pendingItems: 0,
-  unboundDocs: 0,
-  unsignedLines: 0,
-  sugCount: 0
+const syncStatus = ref({})
+const syncTime = computed(() => {
+  const { configured, last_run_at: last } = syncStatus.value
+  if (!configured || !last) return ''
+  const today = new Date().toLocaleDateString('sv-SE')
+  return last.startsWith(today) ? last.slice(11, 16) : last.slice(5, 16)
 })
+const syncWarning = computed(() => !!syncStatus.value.last_result?.errors?.length)
 
-const dispSummary = reactive({
-  return_pending_events: 0,
-  return_good_events: 0,
-  return_scrap_events: 0,
-  return_overdue_events: 0,
-  return_unalloc_docs: 0,
-  return_pending_receive: 0,
-  return_pending_receive_history: 0,
-  pending_receive_managed: 0,
-  pending_receive_history: 0,
-  overdue_total: 0
-})
-
-const fetchDlg = ref(false)
-const fetching = ref(false)
-const fetchForm = reactive({ no: '' })
-
-function onIssueStats(st) {
-  Object.assign(issueStats, st || {})
-}
-
-async function applyRouteIntent() {
-  const nextTab = resolveTab(route.query.tab)
-  if (route.query.tab && nextTab !== activeTab.value) {
-    activeTab.value = nextTab
-  }
-  await nextTick()
-  const qView = String(route.query.view || '').toLowerCase()
-  const qDoc = Number(route.query.doc || 0)
-  const qReq = Number(route.query.req || 0)
-  const qKw = typeof route.query.q === 'string' ? route.query.q : ''
-
-  if (activeTab.value === 'issue') {
-    if (qView === 'unbound') {
-      issueRef.value?.openUnboundDocs?.(qKw)
-    } else if (qReq) {
-      issueRef.value?.focusReq?.(qReq)
-    }
-  } else if (activeTab.value === 'return') {
-    if (qView === 'receive' || String(route.query.tab || '').toLowerCase() === 'receive') {
-      await returnsRef.value?.openReceiveQueue?.(qDoc || null)
-    } else if (qDoc) {
-      await returnsRef.value?.focusDoc?.(qDoc)
-    }
-  }
-}
-
-watch(
-  () => [route.query.tab, route.query.view, route.query.doc, route.query.req, route.query.q],
-  () => { applyRouteIntent() }
-)
-
-async function loadHeaderMeta() {
+async function refresh() {
   loading.value = true
   try {
-    const tasks = []
-    if (canDispose.value) {
-      tasks.push(api.get('/api/disposal/summary').then(s => Object.assign(dispSummary, s)).catch(() => {}))
+    const tasks = [workRef.value?.load()]
+    if (canErp.value || hasPerm('erp:manage')) {
+      tasks.push(getErpDocSyncStatus().then(status => { syncStatus.value = status }))
     }
-    if (hasPerm('erp:manage') || hasPerm('erp:view')) {
-      tasks.push(api.get('/api/erp/docs/sync/status').then(st => { syncStatus.value = st }).catch(() => {}))
-    }
-    await Promise.all(tasks)
+    // 同步状态加载失败时仍可办理本地待办。
+    await Promise.allSettled(tasks)
   } finally {
     loading.value = false
   }
 }
 
-async function refreshAll() {
-  await Promise.all([
-    loadHeaderMeta(),
-    issueRef.value?.load?.(),
-    returnsRef.value?.load?.()
-  ])
-}
+// 只消费一次定位参数，保留页签，切回时沿用用户最后的筛选和选择。
+let active = false
+async function followLink() {
+  if (!active || tabKeyOf(route) !== pagePath || !canOpen.value) return
+  const { view, req, doc, q, tab } = route.query
+  if (isIssue) {
+    if (view === 'unsigned') return router.replace(unsignedRoute)
+    if (view === 'all') return router.replace(approvedRoute)
+    const unbound = view === 'unbound' && canErp.value
+    mode.value = unbound ? 'unbound' : 'pending'
+    if (unbound) {
+      if (!q) return
+      showQueue.value = false
+      workRef.value?.openUnboundDocs(String(q))
+      return router.replace({ path: pagePath, query: { view } })
+    }
+    if (view === 'unbound') return router.replace(pagePath)
+    if (!Number(req)) return
+    await router.replace(pagePath)
+    if (!active || tabKeyOf(route) !== pagePath) return
+    showQueue.value = false
+    await workRef.value?.focusReq(Number(req))
+    return
+  }
 
-async function jumpTab(tabName) {
-  activeTab.value = tabName
+  const target = returnView(route.query, stats.value)
+  mode.value = target
+  if (!doc && !tab) return
+  await router.replace({ path: pagePath, query: { view: target } })
   await nextTick()
-  if (tabName === 'return') returnsRef.value?.openPendingQueue?.()
+  if (!active || tabKeyOf(route) !== pagePath || !Number(doc)) return
+  showQueue.value = false
+  if (target === 'receive') await workRef.value?.openReceiveQueue(Number(doc))
+  else await workRef.value?.focusDoc(Number(doc))
 }
 
-async function jumpReceiveQueue() {
-  if (!canDispose.value) return
-  activeTab.value = 'return'
-  await nextTick()
-  await returnsRef.value?.openReceiveQueue?.()
+// 新开页签可能在首次挂载后才加入缓存，按激活状态去重，不跳过第一次切回。
+async function enterPage() {
+  if (active) return
+  active = true
+  await refresh()
+  await followLink()
 }
+onMounted(enterPage)
+onActivated(enterPage)
+watch(() => route.fullPath, () => {
+  if (!loading.value) followLink()
+})
+onDeactivated(() => {
+  active = false
+  guideVisible.value = false
+  lookupVisible.value = false
+})
 
-async function doSyncK3() {
+async function syncLatest() {
+  if (busy.value) return
   syncing.value = true
   try {
-    const r = await api.post('/api/erp/docs/sync')
-    ElMessage[r.errors?.length ? 'warning' : 'success'](
-      `金蝶同步完成：取回 ${r.fetched}（出库 ${r.out_fetched ?? r.fetched}，退库 ${r.in_fetched ?? 0}），新增 ${r.created}，更新 ${r.updated}${r.auto_bound ? `，自动绑 ${r.auto_bound}` : ''}`
+    const result = await syncErpDocs()
+    const errors = result.errors?.length || 0
+    ElMessage[errors ? 'warning' : 'success'](
+      `金蝶同步完成，取回 ${result.fetched} 张，新增 ${result.created}，更新 ${result.updated}` +
+      (result.auto_bound ? `，自动绑定 ${result.auto_bound}` : '') + (errors ? `，异常 ${errors} 项` : '')
     )
-    await refreshAll()
+    await Promise.all([refresh(), refreshCounts()])
+  } catch (error) {
+    if (!error.status) ElMessage.error('未能确认金蝶同步结果，请刷新后核对')
   } finally {
     syncing.value = false
   }
 }
 
-function openFetchDlg() {
-  fetchForm.no = ''
-  fetchDlg.value = true
+const lookupVisible = ref(false)
+const lookupInput = ref(null)
+const keyword = ref('')
+const matches = ref(null)
+const finding = ref(false)
+const fetching = ref(false)
+const busy = computed(() => loading.value || syncing.value || finding.value || fetching.value)
+
+function openLookup(no) {
+  keyword.value = typeof no === 'string' ? no : ''
+  matches.value = null
+  lookupVisible.value = true
 }
 
-async function doFetchOne() {
+async function findDocuments() {
+  const q = keyword.value.trim()
+  if (!q || finding.value || fetching.value) return
+  finding.value = true
+  matches.value = null
+  try {
+    const result = await listErpDocs({ doc_types: canErp.value ? 'LL,AB,TL' : 'TL', no_contains: q, page: 1, page_size: 20 })
+    if (keyword.value.trim() === q) matches.value = result
+  } catch (error) {
+    if (!error.status) ElMessage.error('查询失败，请重试')
+  } finally {
+    finding.value = false
+  }
+}
+
+async function fetchOne() {
+  if (!keyword.value.trim() || busy.value) return
   fetching.value = true
   try {
-    const d = await api.post('/api/erp/docs/fetch', {
-      no: fetchForm.no.trim(),
-      doc_type: ''
-    })
-    if (d.doc_type === 'TL') {
-      if (!d.erp_approved) {
-        ElMessage.warning(`已同步 ${d.no}，但该单在金蝶尚未审核或已作废，审核生效后才能核销与确认实物`)
-      } else {
-        ElMessage.success(`已同步退库单 ${d.no}`)
-      }
-      fetchDlg.value = false
-      activeTab.value = 'return'
-      await loadHeaderMeta()
-      await nextTick()
-      await returnsRef.value?.focusDoc?.(d.id)
-    } else {
-      ElMessage.success(`已同步出库单 ${d.no}`)
-      fetchDlg.value = false
-      activeTab.value = 'issue'
-      await loadHeaderMeta()
-      await nextTick()
-      issueRef.value?.openUnboundDocs?.(d.no)
-    }
+    const doc = await fetchErpDoc(keyword.value)
+    await Promise.all([refresh(), refreshCounts()])
+    ElMessage.success(`已同步 ${doc.no}`)
+    if (lookupVisible.value) await locate(doc)
+  } catch (error) {
+    if (!error.status) ElMessage.error('单据暂时无法定位，请刷新后查找')
   } finally {
     fetching.value = false
   }
 }
 
-useRefresh(async () => {
-  await Promise.all([
-    loadHeaderMeta(),
-    applyRouteIntent()
-  ])
-})
+// 查单可以跨业务跳转；目标页面已打开时仍交给同一套定位逻辑处理。
+function locate(doc) {
+  lookupVisible.value = false
+  if (doc.doc_type === 'TL' && canDispose.value && doc.erp_approved) {
+    const pending = Number(doc.unallocated_qty) > 0 && !doc.history_source_only
+    if (pending || !doc.received) {
+      return navigate({ path: '/returns', query: { view: pending ? 'pending' : 'receive', doc: doc.id } })
+    }
+  } else if (['LL', 'AB'].includes(doc.doc_type) && canIssue.value && canErp.value &&
+             doc.erp_cancel_status !== 'B' && doc.lines.some(line => !line.bound_line && Number(line.qty) > 0)) {
+    return navigate({ path: '/issue', query: { view: 'unbound', q: doc.no } })
+  }
+  if (doc.doc_type === 'TL' && !doc.erp_approved) ElMessage.warning('退库单尚未审核或已作废，不能核销或确认收货')
+  if (canErp.value) return navigate({ path: '/erp', query: { q: doc.no, exact: '1' } })
+  ElMessage.info('该单据暂无可办理的作业')
+}
 </script>
 
 <style scoped>
-.wh-page {
-  min-width: 0;
+.guide-content, .lookup-box { display: grid; gap: 12px; line-height: 1.7; }
+.guide-content h3 { font-size: 15px; margin: 0; color: var(--ink); }
+.guide-content p, .lookup-box p { color: var(--ink2); margin: 0; }
+.guide-content > .el-button { justify-self: start; }
+.lookup-list { max-height: 42vh; overflow: auto; }
+.lookup-list button {
+  cursor: pointer; display: flex; align-items: center; gap: 10px; width: 100%;
+  background: white; border: 0; border-bottom: 1px solid var(--line); padding: 12px 6px;
+  color: var(--ink2); font: inherit;
 }
-.guide-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid #d5e4fa;
-  background: var(--brand-soft);
-  color: var(--brand);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
-}
-.guide-trigger:hover {
-  background: #e1eeff;
-  border-color: #b4d0fa;
-}
-
-.wg-wrap { display: flex; flex-direction: column; gap: 10px; }
-.wg-head { display: flex; flex-direction: column; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line-soft); }
-.wg-head b { font-size: 14px; color: var(--ink); }
-.wg-list { display: flex; flex-direction: column; gap: 9px; }
-.wg-item { padding: 8px 10px; border-radius: 8px; background: var(--surface-sub); border: 1px solid var(--line-soft); }
-.wg-top { display: flex; align-items: baseline; gap: 8px; line-height: 1.5; }
-.wg-badge { flex-shrink: 0; font-size: 11.5px; font-weight: 700; padding: 1px 7px; border-radius: 5px; }
-.wg-badge.tone-primary { background: #e8f1ff; color: var(--brand); }
-.wg-badge.tone-ok { background: #e7f6ee; color: var(--ok); }
-.wg-steps { font-size: 12.5px; color: var(--ink); font-weight: 500; }
-.wg-rule { font-size: 12px; color: var(--ink2); margin-top: 4px; line-height: 1.45; }
-
-.stat-bar {
-  display: flex;
-  align-items: stretch;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  margin-bottom: 12px;
-  overflow: hidden;
-}
-.stat-item {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 10px 16px;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.14s;
-}
-.stat-item:hover { background: var(--surface-sub); }
-.stat-item.active { background: #f4f8ff; box-shadow: inset 0 -2px 0 var(--brand); }
-.stat-item.highlight { background: #f7fbf9; }
-.stat-item.danger { background: #fff9f8; }
-.stat-divider { width: 1px; background: var(--line-soft); margin: 10px 0; }
-.st-label { font-size: 12px; color: var(--ink2); font-weight: 500; }
-.st-val { font-size: 21px; font-weight: 700; line-height: 1.25; }
-.st-val.b { color: var(--brand); }
-.st-val.a { color: var(--warn); }
-.st-val.g { color: var(--ok); }
-.st-val.muted-v { color: var(--ink3); }
-.st-note {
-  font-size: 11.5px;
-  color: var(--ink2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-}
-
-.tab-lbl { display: inline-flex; align-items: center; gap: 6px; }
-.tab-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 9px;
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.tab-badge.primary { background: #e8f1ff; color: var(--brand); }
-.tab-badge.warn { background: #fef3c7; color: var(--warn); }
-.tab-badge.ok { background: #e7f6ee; color: var(--ok); }
-
-@media (max-width: 960px) {
-  .stat-bar { flex-wrap: wrap; }
-  .stat-item { flex: 1 1 48%; border-bottom: 1px solid var(--line-soft); }
-  .stat-divider { display: none; }
-}
+.lookup-list button:hover { background: var(--brand-soft); }
+.lookup-list strong { color: var(--brand); margin-right: auto; overflow-wrap: anywhere; }
 </style>

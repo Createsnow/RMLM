@@ -1050,9 +1050,10 @@ function goMatFix(doc, mat) {
   const act = matFixAction(doc, mat)
   if (!act) return
   if (act.kind === 'issue') {
-    router.push({ path: '/warehouse', query: { tab: 'issue', view: 'unbound', q: doc.erp_doc_no } })
+    router.push({ path: '/issue', query: { view: 'unbound', q: doc.erp_doc_no } })
   } else if (act.kind === 'return') {
-    router.push({ path: '/warehouse', query: { tab: 'return' } })
+    const query = doc.doc_type === 'TL' && doc.erp_doc_id ? { doc: doc.erp_doc_id } : { view: 'pending' }
+    router.push({ path: '/returns', query })
   } else if (act.kind === 'line' && act.lineId) {
     router.push(`/line/${act.lineId}`)
   } else if (act.kind === 'erp') {

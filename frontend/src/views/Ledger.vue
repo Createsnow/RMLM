@@ -54,7 +54,7 @@
           size="small"
           link
           type="warning"
-          @click="router.push('/warehouse?tab=return')"
+          @click="router.push('/returns?view=pending')"
         >前往退库核销 ›</el-button>
         <el-button
           v-else-if="stage === 'S0'"
@@ -372,10 +372,17 @@
           </template>
         </el-table-column>
 
-        <!-- 列 3：项目 -->
-        <el-table-column label="项目" width="142" show-overflow-tooltip>
+        <!-- 待签收按申请和出库单追溯，其他阶段按项目和期限跟进。 -->
+        <el-table-column :label="trackingSignatures ? '申请号' : '项目'" :width="trackingSignatures ? 166 : 142" show-overflow-tooltip>
           <template #default="{ row }">
+            <template v-if="trackingSignatures">
+              <router-link v-if="row.requisition_id" :to="`/req/${row.requisition_id}`" class="mono" @click.stop>
+                {{ row.requisition_no }}
+              </router-link>
+              <span v-else class="muted">—</span>
+            </template>
             <span
+              v-else
               class="mono proj-txt"
               :title="[row.project, row.project_name, row.customer_code ? `客户 ${row.customer_code}` : '', row.erp_doc_no].filter(Boolean).join(' · ')"
             >{{ row.project || '—' }}</span>
@@ -392,9 +399,10 @@
         </el-table-column>
 
         <!-- 列 5：结存 / 初始（右对齐等宽数字，悬停展示完整去向构成） -->
-        <el-table-column label="结存 / 初始" width="132" align="right">
+        <el-table-column :label="trackingSignatures ? '领用数量' : '结存 / 初始'" :width="trackingSignatures ? 96 : 132" align="right">
           <template #default="{ row }">
-            <el-tooltip placement="top" :show-after="160">
+            <span v-if="trackingSignatures" class="num">{{ row.qty }} {{ row.unit }}</span>
+            <el-tooltip v-else placement="top" :show-after="160">
               <template #content>
                 <div class="bal-tip-content">
                   <div>初始领用：{{ row.qty }} {{ row.unit }}</div>
@@ -415,9 +423,15 @@
         </el-table-column>
 
         <!-- 列 6：到期（单行极简日期与超期/临期色标） -->
-        <el-table-column label="到期" width="118">
+        <el-table-column :label="trackingSignatures ? '出库单 / 行号' : '到期'" :width="trackingSignatures ? 162 : 118" show-overflow-tooltip>
           <template #default="{ row }">
+            <template v-if="trackingSignatures">
+              <router-link v-if="row.erp_doc_no && hasPerm('erp:view')" class="mono" :to="{ path: '/erp', query: { q: row.erp_doc_no, exact: '1' } }" @click.stop>{{ row.erp_doc_no }}</router-link>
+              <span v-else class="mono">{{ row.erp_doc_no || '—' }}</span>
+              <span v-if="row.erp_line_no" class="muted"> #{{ row.erp_line_no }}</span>
+            </template>
             <span
+              v-else
               class="due-inline num"
               :class="`due-${row._dueBrief.tone}`"
               :title="row.due_date ? `预计归还日：${row.due_date}` : '未设置预计归还日'"
@@ -447,8 +461,13 @@
         <el-table-column label="操作" width="114" fixed="right" align="right">
           <template #default="{ row }">
             <div class="op-cell" @click.stop>
+              <router-link
+                v-if="trackingSignatures && row.requisition_id && (!row._flow.primaryAction || row._flow.primaryAction.key === 'unbind')"
+                class="op-link op-primary"
+                :to="`/req/${row.requisition_id}`"
+              >绑定明细</router-link>
               <button
-                v-if="row._flow.primaryAction"
+                v-else-if="row._flow.primaryAction"
                 type="button"
                 class="op-link"
                 :class="`op-${row._flow.primaryAction.type || 'primary'}`"
@@ -523,6 +542,7 @@
       :line-id="drawerLineId"
       :initial-line="drawerInitialLine"
       @updated="onDrawerUpdated"
+      @unbind="unbindLine"
     />
 
     <!-- 列表页直接发起登记操作弹窗（不离开当前筛选与位置） -->
@@ -535,7 +555,8 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { batchDeleteLedgerLines, deleteLedgerLine, formatCascadeHint, unbindErpLine } from '../apis/requisitions'
+import { batchDeleteLedgerLines, deleteLedgerLine, formatCascadeHint } from '../apis/requisitions'
+import { useIssueUnbind } from '../useIssueUnbind'
 import { hasPerm, isAdmin, store } from '../store'
 import { closeTab, findTab } from '../tabs'
 import { fmtMoney } from '../utils'
@@ -563,6 +584,7 @@ const extExpanded = ref(route.query.ext === '1')
 
 const scope = ref(route.query.scope === 'mine' ? 'mine' : 'visible')
 const stage = ref('all') // all | active | S0 | S5 | S7
+const trackingSignatures = computed(() => stage.value === 'S0')
 const subStatus = ref('') // '' | in_use | S1 | S2 | S3 | S4 | S6 | due_soon
 const onlyMineAction = ref(false)
 const projectFilter = ref('')
@@ -578,6 +600,7 @@ const pageSize = ref(50)
 const drawerOpen = ref(false)
 const drawerLineId = ref(null)
 const drawerInitialLine = ref(null)
+const { unbindLine } = useIssueUnbind(load, () => { drawerOpen.value = false })
 
 // Inline LineOps state
 const opTarget = ref(null)
@@ -598,6 +621,11 @@ const viewTabs = [
 ]
 
 function applyRouteQuery(query) {
+  if (query.status === 'S0') {
+    projectFilter.value = ''
+    holderFilter.value = ''
+    q.value = ''
+  }
   if (query.scope === 'mine' || query.scope === 'visible') {
     scope.value = query.scope
   }
@@ -607,6 +635,7 @@ function applyRouteQuery(query) {
   if (typeof query.holder === 'string') {
     holderFilter.value = query.holder
   }
+  if (typeof query.q === 'string') q.value = query.q
   const st = typeof query.status === 'string' ? query.status : undefined
   if (st === undefined) return
   subStatus.value = ''
@@ -634,20 +663,13 @@ function applyRouteQuery(query) {
 
 applyRouteQuery(route.query)
 
-watch(
-  () => [route.path, route.query.scope, route.query.status, route.query.project, route.query.holder],
-  ([path, newScope, newStatus, newProj, newHolder], oldVal) => {
-    if (path !== '/ledger') return
-    const prevScope = oldVal?.[1]
-    if (newScope !== undefined || newStatus !== undefined || newProj !== undefined || newHolder !== undefined) {
-      const beforeScope = scope.value
-      applyRouteQuery(route.query)
-      if (scope.value !== beforeScope && scope.value !== prevScope) {
-        load()
-      }
-    }
-  }
-)
+watch(() => route.fullPath, (_, previous) => {
+  if (route.path !== '/ledger') return
+  const beforeScope = scope.value
+  applyRouteQuery(route.query)
+  // 从其他页签进入时 useRefresh 会按新范围取数。
+  if (previous.split('?')[0] === '/ledger' && scope.value !== beforeScope) load()
+})
 
 const currentYear = String(new Date().getFullYear())
 function shortDate(dateStr) {
@@ -675,7 +697,11 @@ function buildDotStatus(row) {
   if (row.locked) return { label: '已锁定', tone: 'danger' }
   if (row.status === 'VOID') return { label: '已作废', tone: 'muted' }
   if (row.status === 'S5') return { label: '超期未结案', tone: 'danger' }
-  if (row.status === 'S0') return { label: '待签收', tone: 'warning' }
+  if (row.status === 'S0') {
+    if (row.erp_cancel_status === 'B') return { label: '金蝶已作废', tone: 'danger' }
+    if (row.erp_approved === false) return { label: '金蝶未审核', tone: 'warning' }
+    return { label: '待签收', tone: 'warning' }
+  }
   if (row.pending_transfer) {
     return {
       label: row.actions?.confirm_transfer ? '待确认转交' : '转交待确认',
@@ -941,7 +967,7 @@ async function runRowAction(row, key, act) {
     return router.push(`/labels?ids=${row.id}`)
   }
   if (key === 'go_dispose') {
-    return router.push(act?.route || '/warehouse?tab=return')
+    return router.push(act?.route || '/returns?view=pending')
   }
   if (key === 'accept_transfer' && row.pending_transfer) {
     try {
@@ -963,20 +989,7 @@ async function runRowAction(row, key, act) {
     ElMessage.success('已撤回转交')
     return load()
   }
-  if (key === 'unbind') {
-    let reason = ''
-    try {
-      const res = await ElMessageBox.prompt(
-        `确认撤销未签收领用行 ${row.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
-        '撤销绑定',
-        { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
-      )
-      reason = res.value || ''
-    } catch { return }
-    await unbindErpLine(row.id, reason)
-    ElMessage.success(`已撤销 ${row.code} 的开单绑定`)
-    return load()
-  }
+  if (key === 'unbind') return unbindLine(row)
   if (key === 'delete') {
     return deleteSingleLine(row)
   }

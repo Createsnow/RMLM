@@ -1,7 +1,7 @@
 /**
  * 前端业务模块菜单声明（与后端 app/modules/* 职责对应，支持多语言词条键）。
  *
- * 左侧栏结构：首页（置顶）→ 工作台 → 领用管理 → 仓储与单据 → 核算与报表 → 基础资料 → 系统管理。
+ * 左侧栏结构：首页（置顶）→ 工作台 → 领用管理 → 出入库作业 → 核算与报表 → 基础资料 → 系统管理。
  * 某模块对当前用户只有 1 个可见功能时，侧栏直接平铺该功能，不再套一层折叠组（见 PcLayout）。
  */
 import { hasPerm, store } from '../store'
@@ -35,13 +35,14 @@ export const MODULE_SPECS = [
   {
     key: 'wh', backendModule: 'erp', titleKey: 'mod.wh.title', descKey: 'mod.wh.desc', icon: 'Box',
     items: [
-      { path: '/warehouse', nameKey: 'menu.warehouse.name', descKey: 'menu.warehouse.desc', icon: 'Sell', show: perms('issue:view', 'disposal:view'), kinds: ['ISSUE', 'ERP_UNBOUND', 'RETURN_DOC'], quick: true },
-      { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true }
+      { path: '/issue', nameKey: 'menu.issue.name', descKey: 'menu.issue.desc', icon: 'Sell', show: perms('issue:view'), kinds: ['ISSUE', 'ERP_UNBOUND'], quick: true },
+      { path: '/returns', nameKey: 'menu.returns.name', descKey: 'menu.returns.desc', icon: 'Connection', show: perms('disposal:view'), kinds: ['RETURN_DOC'], quick: true }
     ]
   },
   {
     key: 'fin', backendModule: 'recon', titleKey: 'mod.fin.title', descKey: 'mod.fin.desc', icon: 'Money',
     items: [
+      { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true },
       { path: '/recon', nameKey: 'menu.recon.name', descKey: 'menu.recon.desc', icon: 'Finished', show: perms('recon:view', 'reversal:view', 'recon:close'), kinds: ['RECON_CONFIRM', 'RECON_CLOSE', 'REVERSAL_REVIEW', 'CLOSE_REMIND'], quick: true },
       { path: '/reports', nameKey: 'menu.reports.name', descKey: 'menu.reports.desc', icon: 'DataAnalysis', quick: () => hasPerm('report:monthly') || isApprover() || hasPerm('issue:view', 'recon:view') },
       { path: '/history', nameKey: 'menu.history.name', descKey: 'menu.history.desc', icon: 'Clock', show: perms('history:view') }

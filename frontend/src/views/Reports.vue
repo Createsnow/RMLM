@@ -45,7 +45,7 @@
                   size="small"
                   type="primary"
                   plain
-                  @click="router.push('/warehouse?tab=return')"
+                  @click="router.push('/returns?view=pending')"
                 >前往退库核销 ›</el-button>
                 <span class="muted">点击行可直达对应明细办理</span>
               </div>

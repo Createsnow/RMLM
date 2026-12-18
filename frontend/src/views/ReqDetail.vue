@@ -428,7 +428,10 @@
                       <el-tag :type="l.signed ? 'success' : 'info'" size="small" effect="plain">
                         {{ l.signed ? '已签收' : '待签收' }}
                       </el-tag>
-                      <el-button v-if="l.can_unbind" size="small" link type="danger" @click="doUnbind(l)">撤销绑定</el-button>
+                      <el-button
+                        v-if="hasPerm('issue:unbind') && l.can_unbind && !l.signed"
+                        size="small" link type="danger" :disabled="unbinding" @click="unbindLine(l)"
+                      >撤销绑定</el-button>
                     </div>
                   </div>
                   <span v-else class="val-empty">未开单</span>
@@ -538,11 +541,24 @@
             </div>
 
             <div v-if="r.bound_docs?.length" class="rail-docs">
-              <div class="rail-sub-label">已绑金蝶 ERP 单（{{ r.bound_docs.length }}）</div>
+              <div class="rail-sub-label ip-row">
+                已绑金蝶单据（{{ r.bound_docs.length }}）
+                <router-link
+                  v-if="!mobile && r.unsigned_line_count"
+                  :to="{ path: '/ledger', query: { scope: 'visible', status: 'S0', q: r.no } }"
+                >待签收 {{ r.unsigned_line_count }} 行 ›</router-link>
+              </div>
               <div class="bound-docs-wrap">
-                <span v-for="doc in r.bound_docs" :key="doc.id" class="bound-doc-pill copy-host">
-                  <span class="mono"><b>{{ doc.no }}</b></span>
-                  <span class="muted">{{ doc.erp_line_count }}行</span>
+                <div v-for="doc in r.bound_docs" :key="doc.id" class="bound-doc-pill copy-host">
+                  <router-link
+                    v-if="!mobile && hasPerm('erp:view')"
+                    :to="{ path: '/erp', query: { q: doc.no, exact: '1' } }"
+                    class="mono"
+                  ><b>{{ doc.no }}</b></router-link>
+                  <b v-else class="mono">{{ doc.no }}</b>
+                  <el-button link class="copy-ic-btn hover-copy" title="复制 ERP 单号" @click="doCopy(doc.no, 'ERP 单号')">
+                    <el-icon><CopyDocument /></el-icon>
+                  </el-button>
                   <el-tag v-if="doc.erp_cancel_status === 'B'" size="small" type="danger">已作废</el-tag>
                   <el-tag
                     v-else-if="doc.erp_doc_status_name"
@@ -550,10 +566,15 @@
                     :type="doc.erp_doc_status === 'C' ? 'success' : 'warning'"
                     effect="plain"
                   >{{ doc.erp_doc_status_name }}</el-tag>
-                  <el-button link class="copy-ic-btn hover-copy" title="复制 ERP 单号" @click="doCopy(doc.no, 'ERP 单号')">
-                    <el-icon><CopyDocument /></el-icon>
-                  </el-button>
-                </span>
+                  <div class="bound-doc-progress">
+                    <span class="muted">已签收 {{ doc.signed_count }}/{{ doc.line_count }} 行</span>
+                    <el-button
+                      v-if="unbindableIds(doc).length"
+                      size="small" link type="danger" :disabled="unbinding"
+                      @click="unbindDoc(r, doc)"
+                    >撤销未签绑定（{{ unbindableIds(doc).length }}）</el-button>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -723,9 +744,9 @@ import {
   formatCascadeHint,
   getRequisition,
   releaseIssueRequisition,
-  returnRequisition,
-  unbindErpLine
+  returnRequisition
 } from '../apis/requisitions'
+import { unbindableIds, useIssueUnbind } from '../useIssueUnbind'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
 import { hasPerm, isAdmin, store } from '../store'
 import { closeTab } from '../tabs'
@@ -746,6 +767,7 @@ const pushingTodo = ref(false)
 const deciding = ref(false)
 const claimBusy = ref(false)
 const editOpen = ref(false)
+const { unbinding, unbindLine, unbindDoc } = useIssueUnbind(load)
 
 const statusTone = computed(() => {
   const t = REQ_STATUS[r.value?.status]?.[1]
@@ -906,7 +928,7 @@ function copyReq() { router.push(`${mobile.value ? '/m' : ''}/apply?copy=${r.val
 function goIssueWorkbench() {
   sessionStorage.removeItem('rmlm_mobile')
   sessionStorage.setItem('rmlm_pc', '1')
-  router.push(`/warehouse?tab=issue&req=${r.value.id}`)
+  router.push(`/issue?req=${r.value.id}`)
 }
 async function doClaimIssue() {
   if (claimBusy.value) return
@@ -940,21 +962,6 @@ async function doReturnReq() {
   } catch { return }
   await returnRequisition(r.value.id, reason)
   ElMessage.success('已退单并通知申请人')
-  load()
-}
-
-async function doUnbind(line) {
-  let reason = ''
-  try {
-    const res = await ElMessageBox.prompt(
-      `确认撤销未签收领用行 ${line.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
-      '撤销绑定',
-      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因（如绑错单据行）' }
-    )
-    reason = res.value || ''
-  } catch { return }
-  await unbindErpLine(line.id, reason)
-  ElMessage.success(`已撤销 ${line.code} 的开单绑定`)
   load()
 }
 
@@ -1651,6 +1658,14 @@ useRefresh(load)
 
 /* ---- 绑定单据与领用行徽章 ---- */
 .bound-docs-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.rail-docs .bound-doc-pill { width: 100%; flex-wrap: wrap; padding: 6px 8px; }
+.bound-doc-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  width: 100%;
+}
 .bound-doc-pill {
   display: inline-flex;
   align-items: center;

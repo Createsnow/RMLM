@@ -125,14 +125,14 @@
     "vi-VN": "Yêu cầu, phê duyệt và sổ theo dõi"
   },
   "mod.wh.title": {
-    "zh-CN": "仓储与单据",
-    "en-US": "Warehouse & Docs",
-    "vi-VN": "Kho & Chứng từ"
+    "zh-CN": "出入库作业",
+    "en-US": "Warehouse Ops",
+    "vi-VN": "Xuất nhập kho"
   },
   "mod.wh.desc": {
-    "zh-CN": "出入库作业与金蝶单据",
-    "en-US": "Warehouse operations and Kingdee documents",
-    "vi-VN": "Tác nghiệp xuất nhập kho và chứng từ Kingdee"
+    "zh-CN": "出库配单、退库核销与实物收货",
+    "en-US": "Issue matching, return reconciliation and receipt confirmation",
+    "vi-VN": "Ghép phiếu xuất kho, đối soát trả kho và xác nhận hàng về"
   },
   "mod.fin.title": {
     "zh-CN": "核算与报表",
@@ -140,9 +140,9 @@
     "vi-VN": "Hạch toán & Báo cáo"
   },
   "mod.fin.desc": {
-    "zh-CN": "对账关账、统计报表与历史台账",
-    "en-US": "Reconciliation & closing, reports, and history baseline",
-    "vi-VN": "Đối soát khóa sổ, báo cáo và dữ liệu lịch sử"
+    "zh-CN": "金蝶单据、对账关账、统计报表与历史台账",
+    "en-US": "Kingdee documents, reconciliation and closing, reports and historical records",
+    "vi-VN": "Chứng từ Kingdee, đối soát và khóa sổ, báo cáo và dữ liệu lịch sử"
   },
   "mod.base.title": {
     "zh-CN": "基础资料",
@@ -234,15 +234,25 @@
     "en-US": "Subordinate overdue monitoring, unfreeze, and clearance check",
     "vi-VN": "Giám sát quá hạn, mở khóa và kiểm tra tất toán của cấp dưới"
   },
-  "menu.warehouse.name": {
-    "zh-CN": "出入库作业",
-    "en-US": "Warehouse Ops",
-    "vi-VN": "Xuất nhập kho"
+  "menu.issue.name": {
+    "zh-CN": "出库配单",
+    "en-US": "Issue Matching",
+    "vi-VN": "Ghép phiếu xuất kho"
   },
-  "menu.warehouse.desc": {
-    "zh-CN": "出库配单、退库核销（含报废退库）与实物收货确认",
-    "en-US": "Issue matching, unified return/scrap write-off, and receipt confirmation",
-    "vi-VN": "Ghép đơn xuất kho, đối trừ trả kho hợp nhất và xác nhận nhận hàng"
+  "menu.issue.desc": {
+    "zh-CN": "接单并为待开单申请匹配、绑定金蝶出库单",
+    "en-US": "Claim pending requisitions and link them to Kingdee issue documents",
+    "vi-VN": "Tiếp nhận yêu cầu và liên kết với phiếu xuất kho Kingdee"
+  },
+  "menu.returns.name": {
+    "zh-CN": "退库核销",
+    "en-US": "Return Reconciliation",
+    "vi-VN": "Đối soát trả kho"
+  },
+  "menu.returns.desc": {
+    "zh-CN": "核销良品和报废退库，确认实物收货",
+    "en-US": "Reconcile returns of usable and scrapped materials and confirm physical receipt",
+    "vi-VN": "Đối soát vật tư tốt và vật tư phế phẩm trả kho, xác nhận hàng thực nhận"
   },
   "menu.erp.name": {
     "zh-CN": "金蝶单据",

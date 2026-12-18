@@ -166,10 +166,13 @@
         clearable
         size="small"
         style="width: 235px"
+        @input="filter.exact = false"
         @change="onFilterChange"
-        @clear="onFilterChange"
       >
-        <template #prefix><el-icon><Search /></el-icon></template>
+        <template #prefix>
+          <span v-if="filter.exact">单号</span>
+          <el-icon v-else><Search /></el-icon>
+        </template>
       </el-input>
 
       <el-button v-if="hasActiveFilter" size="small" link type="primary" @click="resetFilters">重置</el-button>
@@ -216,9 +219,15 @@
 
                   <!-- 出库单行关联 -->
                   <template v-if="row.doc_type === 'LL' || row.doc_type === 'AB'">
-                    <el-table-column label="已绑领用行" min-width="140">
+                    <el-table-column label="已绑领用行" min-width="184">
                       <template #default="{ row: l }">
-                        <span v-if="l.bound_line" class="mono">{{ l.bound_line }}</span>
+                        <template v-if="l.bound_lines?.length">
+                          <div v-for="line in l.bound_lines" :key="line.id" class="tag-group">
+                            <router-link :to="`/line/${line.id}`" class="mono">{{ line.code }}</router-link>
+                            <router-link v-if="line.requisition_id" :to="`/req/${line.requisition_id}`">申请详情</router-link>
+                          </div>
+                        </template>
+                        <span v-else-if="l.bound_line" class="mono">{{ l.bound_line }}</span>
                         <span v-else class="muted">未绑定</span>
                       </template>
                     </el-table-column>
@@ -719,15 +728,21 @@ const summary = reactive({
   bill_types_by_type: { LL: [], AB: [], TL: [] }
 })
 
-const filter = reactive({
-  docType: VALID_TYPES.has(String(route.query.doc_type || '').toUpperCase()) ? String(route.query.doc_type || '').toUpperCase() : '',
-  erpBillType: typeof route.query.erp_bill_type === 'string' ? route.query.erp_bill_type : '',
-  erpStatus: '',
-  bizState: typeof route.query.biz_state === 'string' ? route.query.biz_state.toUpperCase() : '',
-  srcScope: '',
-  period: typeof route.query.period === 'string' ? route.query.period : '',
-  q: typeof route.query.q === 'string' ? route.query.q : ''
-})
+function filtersFromQuery(query) {
+  const docType = String(query.doc_type || '').toUpperCase()
+  const q = typeof query.q === 'string' ? query.q.trim() : ''
+  return {
+    docType: VALID_TYPES.has(docType) ? docType : '',
+    erpBillType: typeof query.erp_bill_type === 'string' ? query.erp_bill_type : '',
+    erpStatus: '',
+    bizState: typeof query.biz_state === 'string' ? query.biz_state.toUpperCase() : '',
+    srcScope: '',
+    period: typeof query.period === 'string' ? query.period : '',
+    exact: !!q && query.exact === '1',
+    q
+  }
+}
+const filter = reactive(filtersFromQuery(route.query))
 
 const pager = reactive({ page: 1, pageSize: DEFAULT_PAGE_SIZE, total: 0 })
 const rows = ref([])
@@ -763,37 +778,14 @@ const availableBizStates = computed(() => {
   return ALL_BIZ_STATES.filter(o => o.types.includes(filter.docType))
 })
 
-watch(
-  () => [route.query.q, route.query.doc_type, route.query.erp_bill_type, route.query.biz_state, route.query.period],
-  ([rawQ, rawType, rawBillType, rawBiz, rawPeriod]) => {
-    let changed = false
-    if (typeof rawQ === 'string' && rawQ !== filter.q) {
-      filter.q = rawQ
-      changed = true
-    }
-    if (typeof rawType === 'string') {
-      const nt = rawType.toUpperCase()
-      if (VALID_TYPES.has(nt) && nt !== filter.docType) {
-        filter.docType = nt
-        if (nt !== 'TL') filter.srcScope = ''
-        changed = true
-      }
-    }
-    if (typeof rawBillType === 'string' && rawBillType !== filter.erpBillType) {
-      filter.erpBillType = rawBillType
-      changed = true
-    }
-    if (typeof rawBiz === 'string' && rawBiz.toUpperCase() !== filter.bizState) {
-      filter.bizState = rawBiz.toUpperCase()
-      changed = true
-    }
-    if (typeof rawPeriod === 'string' && rawPeriod !== filter.period) {
-      filter.period = rawPeriod
-      changed = true
-    }
-    if (changed) onFilterChange()
+watch(() => route.fullPath, () => {
+  if (route.path !== '/erp' || !Object.keys(route.query).length) return
+  const next = filtersFromQuery(route.query)
+  if (Object.keys(next).some(key => filter[key] !== next[key])) {
+    Object.assign(filter, next)
+    onFilterChange()
   }
-)
+})
 
 const rangeStart = computed(() => (rows.value.length ? (pager.page - 1) * pager.pageSize + 1 : 0))
 const rangeEnd = computed(() => (rows.value.length ? rangeStart.value + rows.value.length - 1 : 0))
@@ -870,17 +862,17 @@ function canEditStatus(row) {
   return hasPerm('erp:manage') && row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed
 }
 function rowAction(row) {
-  if ((row.doc_type === 'LL' || row.doc_type === 'AB') && !isFullyBound(row) && hasPerm('issue:view')) {
+  if (['LL', 'AB'].includes(row.doc_type) && hasPerm('issue:view') &&
+      row.erp_cancel_status !== 'B' && row.lines.some(line => !line.bound_line && Number(line.qty) > 0)) {
     return { label: '去配单', type: 'primary', run: () => goWorkIssue(row) }
   }
-  if (row.doc_type === 'TL' && hasPerm('disposal:view')) {
+  if (row.doc_type === 'TL' && row.erp_approved && hasPerm('disposal:view')) {
     const needAlloc = !row.history_source_only && Number(row.unallocated_qty || 0) > 0
-    const needRecv = Boolean(row.erp_approved && !row.received)
     if (needAlloc) {
       return { label: '去核销', type: 'primary', run: () => goWorkDispose('return', row) }
     }
-    if (needRecv) {
-      return { label: '确认实物', type: 'primary', run: () => goWorkDispose('return', row) }
+    if (!row.received) {
+      return { label: '确认实物', type: 'primary', run: () => goWorkDispose('receive', row) }
     }
   }
   if (row.open_diff_count > 0 && hasPerm('recon:view')) {
@@ -934,7 +926,7 @@ async function load() {
     if (filter.bizState) params.set('biz_state', filter.bizState)
     if (filter.srcScope) params.set('src_scope', filter.srcScope)
     if (filter.period) params.set('period', filter.period)
-    if (filter.q.trim()) params.set('q', filter.q.trim())
+    if (filter.q.trim()) params.set(filter.exact ? 'exact_no' : 'q', filter.q.trim())
     params.set('page', String(pager.page))
     params.set('page_size', String(pager.pageSize))
 
@@ -949,6 +941,7 @@ async function load() {
     }
     rows.value = items
     await nextTick()
+    if (filter.exact && items.length === 1) tableRef.value?.toggleRowExpansion(rows.value[0], true)
     tableRef.value?.doLayout?.()
   } finally {
     if (seq === loadSeq) loading.value = false
@@ -979,24 +972,11 @@ function onFilterChange() {
 }
 
 function resetFilters() {
-  filter.docType = ''
-  filter.erpBillType = ''
-  filter.erpStatus = ''
-  filter.bizState = ''
-  filter.srcScope = ''
-  filter.period = ''
-  filter.q = ''
-  onFilterChange()
+  locateDoc('')
 }
 
 function locateDoc(keyword) {
-  filter.docType = ''
-  filter.erpBillType = ''
-  filter.erpStatus = ''
-  filter.bizState = ''
-  filter.srcScope = ''
-  filter.period = ''
-  filter.q = keyword || ''
+  Object.assign(filter, filtersFromQuery({ q: keyword }))
   onFilterChange()
 }
 
@@ -1020,15 +1000,13 @@ async function doCopy(val) {
 }
 
 function goWorkIssue(row) {
-  router.push({ path: '/warehouse', query: { tab: 'issue', view: 'unbound', q: row.no } })
+  router.push({ path: '/issue', query: { view: 'unbound', q: row.no } })
 }
 
 function goWorkDispose(targetTab, row) {
-  const needReceiveOnly = (row.history_source_only || Number(row.unallocated_qty || 0) <= 0) && row.erp_approved && !row.received
-  router.push({
-    path: '/warehouse',
-    query: { tab: targetTab, doc: String(row.id), ...(needReceiveOnly ? { view: 'receive' } : {}) }
-  })
+  const query = { doc: String(row.id) }
+  if (targetTab === 'receive') query.view = 'receive'
+  router.push({ path: '/returns', query })
 }
 
 function openAuto() {

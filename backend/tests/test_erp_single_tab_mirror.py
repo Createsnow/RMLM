@@ -1,5 +1,65 @@
 """单页签「金蝶单据」统一查询、按类型汇总与业务进度筛选接口测试。"""
+import asyncio
+
+from app import db as dbmod
+from app.db.models import ErpDoc
+
 from .helpers import erp_doc, issue
+
+
+def test_unbound_queue_filters_before_counting_and_paging(org, ref):
+    issue(org, ref)
+    lines = [{"material_code": "M-CABLE", "qty": 1}]
+    approved = erp_doc(org, "LL", lines)
+    draft = erp_doc(org, "AB", lines, erp_doc_status="A")
+    unknown = erp_doc(org, "LL", lines)
+    cancelled = erp_doc(org, "LL", lines, erp_cancel_status="B")
+    erp_doc(org, "TL", lines)
+
+    async def clear_status():
+        async with dbmod.SessionLocal() as db:
+            doc = await db.get(ErpDoc, unknown["id"])
+            doc.erp_doc_status = doc.erp_cancel_status = None
+            await db.commit()
+
+    asyncio.run(clear_status())
+    url = "/api/erp/docs?doc_types=LL,AB&unbound_only=true&page=1"
+    mirror = org.ok(org.get("keeper", url))
+    assert mirror["total"] == 4 and mirror["items"][0]["no"] == cancelled["no"]
+
+    queue = url + "&exclude_cancelled=true"
+    first = org.ok(org.get("keeper", queue + "&page_size=1"))
+    assert first["total"] == 3 and first["items"][0]["no"] == unknown["no"]
+    audited = org.ok(org.get("keeper", queue + "&erp_approved=1"))
+    assert [d["no"] for d in audited["items"]] == [approved["no"]]
+    pending = org.ok(org.get("keeper", queue + "&erp_approved=0"))
+    assert {d["no"] for d in pending["items"]} == {draft["no"], unknown["no"]}
+    exact = org.ok(org.get("keeper", queue + "&exact_no=" + cancelled["no"]))
+    assert exact["total"] == 0
+
+
+def test_erp_exact_number_excludes_related_docs_and_keeps_history(org, ref):
+    line = issue(org, ref, qty=10)
+    no = line["_doc"]["no"]
+    returned = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 2, "src_bill_no": no}])
+    draft = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 1}], erp_doc_status="A", remark=no)
+    cancelled = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 1}], erp_cancel_status="B")
+
+    fuzzy = org.ok(org.get("keeper", f"/api/erp/docs?q={no}"))
+    assert {d["no"] for d in fuzzy} == {no, returned["no"], draft["no"]}
+    by_no = org.ok(org.get("keeper", f"/api/erp/docs?no_contains={no[1:].lower()}&page=1&page_size=1"))
+    assert by_no["total"] == 1 and by_no["items"][0]["no"] == no
+    for target in (no, draft["no"], cancelled["no"]):
+        exact = org.ok(org.get("keeper", f"/api/erp/docs?exact_no={target}&page=1"))
+        assert exact["total"] == 1
+        doc = exact["items"][0]
+        assert doc["no"] == target
+        if target == no:
+            detail = doc["lines"][0]
+            assert detail["bound_line"] == line["code"]
+            assert detail["bound_lines"] == [
+                {"id": line["id"], "code": line["code"], "requisition_id": line["requisition_id"]}
+            ]
 
 
 def test_erp_docs_single_tab_summary_biz_state_and_material_search(org, ref):

@@ -219,7 +219,8 @@
             <el-descriptions-item label="关联 ERP 单">
               <template v-if="l.erp_doc_no">
                 <span class="inline-copy">
-                  <span class="mono">{{ l.erp_doc_no }}</span>
+                  <router-link v-if="!mobile && hasPerm('erp:view')" class="mono" :to="{ path: '/erp', query: { q: l.erp_doc_no, exact: '1' } }">{{ l.erp_doc_no }}</router-link>
+                  <span v-else class="mono">{{ l.erp_doc_no }}</span>
                   <span class="muted">第 {{ l.erp_line_no }} 行</span>
                   <el-button link class="copy-ic-btn" title="复制 ERP 单号" @click="doCopy(l.erp_doc_no, 'ERP 单号')">
                     <el-icon><CopyDocument /></el-icon>
@@ -386,7 +387,8 @@ import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { deleteLedgerLine, deleteLineRequest, formatCascadeHint, unbindErpLine } from '../apis/requisitions'
+import { deleteLedgerLine, deleteLineRequest, formatCascadeHint } from '../apis/requisitions'
+import { useIssueUnbind } from '../useIssueUnbind'
 import { hasPerm, isAdmin, store } from '../store'
 import { closeTab } from '../tabs'
 import { DOC_TYPES, STATUS_TYPE, copyText, dictName, fmtMoney } from '../utils'
@@ -405,6 +407,7 @@ const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
 const p = computed(() => mobile.value ? '/m' : '')
 const l = ref(null)
+const { unbindLine } = useIssueUnbind()
 const ops = ref()
 const assignTo = ref(null)
 const cdlg = ref(false)
@@ -434,13 +437,13 @@ function handleGuideAction(key, act) {
     return
   }
   if (key === 'go_dispose') {
-    router.push(act?.route || '/warehouse?tab=return')
+    router.push(act?.route || '/returns?view=pending')
     return
   }
   if (key === 'accept_transfer') return decideTransfer(true)
   if (key === 'reject_transfer') return decideTransfer(false)
   if (key === 'cancel_transfer') return cancelTransfer()
-  if (key === 'unbind') return unbindLine()
+  if (key === 'unbind') return unbindLine(l.value)
   if (key === 'unlock') return unlockLine()
   if (key === 'conclusion') {
     if (firstPendingLabEvent.value) return openConclusion(firstPendingLabEvent.value)
@@ -495,20 +498,6 @@ async function reverse(e) {
   await api.post('/api/reversals', { event_id: e.id, reason: value })
   ElMessage.success('冲销已提交，等待其他具有关账复核权限的人员复核')
   load()
-}
-async function unbindLine() {
-  let reason = ''
-  try {
-    const res = await ElMessageBox.prompt(
-      `确认撤销未签收领用行 ${l.value.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
-      '撤销绑定',
-      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
-    )
-    reason = res.value || ''
-  } catch { return }
-  const out = await unbindErpLine(l.value.id, reason)
-  ElMessage.success(`已撤销 ${l.value.code} 的开单绑定`)
-  router.replace(out.req_id ? `${p.value}/req/${out.req_id}` : `${p.value}/ledger`)
 }
 async function unlockLine() {
   let reason = ''

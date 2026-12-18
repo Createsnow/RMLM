@@ -162,7 +162,8 @@
               <span class="kv-k">关联 ERP 单</span>
               <span class="kv-v">
                 <template v-if="detail.erp_doc_no">
-                  <span class="mono">{{ detail.erp_doc_no }}</span>
+                  <router-link v-if="hasPerm('erp:view')" class="mono" :to="{ path: '/erp', query: { q: detail.erp_doc_no, exact: '1' } }" @click="open = false">{{ detail.erp_doc_no }}</router-link>
+                  <span v-else class="mono">{{ detail.erp_doc_no }}</span>
                   <span class="muted"> #{{ detail.erp_line_no }}</span>
                 </template>
                 <span v-else class="muted">—</span>
@@ -234,7 +235,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../../api'
-import { deleteLedgerLine, formatCascadeHint, unbindErpLine } from '../../apis/requisitions'
+import { deleteLedgerLine, formatCascadeHint } from '../../apis/requisitions'
 import { hasPerm, store } from '../../store'
 import { STATUS_TYPE, copyText, dictName, fmtMoney } from '../../utils'
 import { describeLineFlow, eventStatusLabel, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
@@ -250,7 +251,7 @@ const props = defineProps({
   lineId: { type: Number, default: null },
   initialLine: { type: Object, default: null }
 })
-const emit = defineEmits(['update:modelValue', 'updated'])
+const emit = defineEmits(['update:modelValue', 'updated', 'unbind'])
 
 const router = useRouter()
 const open = computed({
@@ -325,13 +326,13 @@ async function handleAction(key, act) {
   }
   if (key === 'go_dispose') {
     open.value = false
-    router.push(act?.route || '/warehouse?tab=return')
+    router.push(act?.route || '/returns?view=pending')
     return
   }
   if (key === 'accept_transfer') return decideTransfer(true)
   if (key === 'reject_transfer') return decideTransfer(false)
   if (key === 'cancel_transfer') return cancelTransfer()
-  if (key === 'unbind') return unbindLine()
+  if (key === 'unbind') return emit('unbind', detail.value)
   if (key === 'unlock') return unlockLine()
   if (key === 'conclusion') {
     if (firstPendingLabEvent.value) return openConclusion(firstPendingLabEvent.value)
@@ -391,22 +392,6 @@ async function submitConclusion() {
   } finally {
     savingConclusion.value = false
   }
-}
-
-async function unbindLine() {
-  let reason = ''
-  try {
-    const res = await ElMessageBox.prompt(
-      `确认撤销未签收领用行 ${detail.value.code} 的开单绑定？撤销后可重新绑定正确的金蝶领料单行。`,
-      '撤销绑定',
-      { confirmButtonText: '确认撤销', inputPlaceholder: '选填：撤销原因' }
-    )
-    reason = res.value || ''
-  } catch { return }
-  await unbindErpLine(detail.value.id, reason)
-  ElMessage.success(`已撤销 ${detail.value.code} 的开单绑定`)
-  open.value = false
-  emit('updated', null)
 }
 
 async function unlockLine() {

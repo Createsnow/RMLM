@@ -428,7 +428,7 @@ const kpiCards = computed(() => {
   ]
   if (ops.value) {
     list.push(
-      { key: 'scrap', label: '待退库核销', value: c.scrap_pending, path: can('/warehouse') ? '/warehouse?tab=return' : '', tone: c.scrap_pending ? 'warn' : '' },
+      { key: 'scrap', label: '待退库核销', value: c.scrap_pending, path: can('/returns') ? '/returns?view=pending' : '', tone: c.scrap_pending ? 'warn' : '' },
       { key: 'recon', label: '对账异常', value: c.recon_open, path: can('/recon') ? '/recon' : '', tone: c.recon_open ? 'danger' : '' }
     )
   }

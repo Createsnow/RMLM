@@ -9,6 +9,12 @@ from app.db.models import ErpDoc, ErpLine
 from .helpers import erp_doc, make_req
 
 
+def _pending_ids(org):
+    rows = org.ok(org.get("keeper", "/api/requisitions?scope=issue&pending_only=true"))
+    assert all(r["status"] == "APPROVED" and not r["issue_done"] for r in rows)
+    return [r["id"] for r in rows]
+
+
 def _make_multi_req(org, ref, items, who="a1", approver="lead_a", claim=True):
     req = make_req(
         org,
@@ -28,6 +34,7 @@ def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, r
     req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])
     it_cable, it_mpo = req["items"]
     assert req["issue_done"] is False
+    assert _pending_ids(org) == [req["id"]]
     assert (req["issued_item_count"], req["partial_item_count"], req["total_item_count"]) == (0, 0, 2)
     assert req["bound_docs"] == []
     assert (it_cable["issued_qty"], it_cable["remaining_qty"]) == ("0", "10")
@@ -61,6 +68,7 @@ def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, r
 
     mid = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
     assert mid["issue_done"] is False
+    assert _pending_ids(org) == [req["id"]]
     assert (mid["issued_item_count"], mid["partial_item_count"], mid["unsigned_line_count"]) == (1, 1, 2)
     mid_cable, mid_mpo = mid["items"]
     assert (mid_cable["issued_qty"], mid_cable["remaining_qty"], mid_cable["issue_done"]) == ("6", "4", False)
@@ -82,6 +90,8 @@ def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, r
     done = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
     assert done["issue_done"] is True
     assert (done["issued_item_count"], done["partial_item_count"], done["unsigned_line_count"]) == (2, 0, 3)
+    assert _pending_ids(org) == []
+    assert org.ok(org.get("keeper", "/api/requisitions?scope=issue"))[0]["id"] == req["id"]
     assert [d["no"] for d in done["bound_docs"]] == [doc1["no"], doc2["no"]]
     assert sorted((l["erp_doc_no"], l["qty"]) for l in done["items"][0]["lines"]) == [
         (doc1["no"], "6"),
@@ -166,6 +176,7 @@ def test_unbind_batch_restores_progress_and_rolls_back_on_signed_line(org, ref):
     assert r_fail.status_code == 400 and "已签收" in r_fail.json()["detail"]
     still = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
     assert still["issue_done"] is True and still["unsigned_line_count"] == 1
+    assert _pending_ids(org) == []
 
     # 仅撤绑未签收行成功，申请重新变为未开齐并派回待开单待办
     ok_u = org.ok(org.post("keeper", "/api/erp/unbind-batch", {
@@ -175,6 +186,7 @@ def test_unbind_batch_restores_progress_and_rolls_back_on_signed_line(org, ref):
     assert ok_u["count"] == 1
     reopened = org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
     assert reopened["issue_done"] is False
+    assert _pending_ids(org) == [req["id"]]
     assert reopened["items"][1]["remaining_qty"] == "5"
     assert any(t["kind"] == "ISSUE" and t["ref_id"] == req["id"] for t in org.ok(org.get("keeper", "/api/todos")))
 

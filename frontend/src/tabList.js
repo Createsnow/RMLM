@@ -20,14 +20,14 @@ export function withHome(tabs) {
 /**
  * 进入某页（菜单、页签、页面内跳转、浏览器前进后退都走这里）。
  * 没打开过：追加在末尾。已打开且地址相同：沿用原页面（保留填了一半的内容）。
- * 已打开但地址不同（换了一张单据、带了新参数）：换新版本，页面按新地址重新打开——各页面只在打开时读取地址参数。
- * @param {Tab[]} tabs @param {{ key: string, fullPath: string }} to @returns {Tab[]}
+ * 已打开但地址不同：默认换新版本。能自行处理查询参数的页面可以声明 reuseOnQuery 保留原实例。
+ * @param {Tab[]} tabs @param {{ key: string, fullPath: string, reuseOnQuery?: boolean }} to @returns {Tab[]}
  */
 export function visit(tabs, to) {
   const i = tabs.findIndex(t => t.key === to.key)
   if (i < 0) return [...tabs, { key: to.key, fullPath: to.fullPath, ver: maxVer(tabs) + 1 }]
   if (tabs[i].fullPath === to.fullPath) return tabs
-  const next = { ...tabs[i], fullPath: to.fullPath, ver: maxVer(tabs) + 1 }
+  const next = { ...tabs[i], fullPath: to.fullPath, ver: to.reuseOnQuery ? tabs[i].ver : maxVer(tabs) + 1 }
   return tabs.map((t, k) => (k === i ? next : t))
 }
 

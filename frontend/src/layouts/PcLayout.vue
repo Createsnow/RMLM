@@ -201,7 +201,7 @@
 </template>
 
 <script setup>
-import { computed, defineComponent, h, markRaw, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineComponent, h, markRaw, onMounted, onUnmounted, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Avatar, CirclePlus, Iphone, Lock, Switch, SwitchButton } from '@element-plus/icons-vue'
 import { api } from '../api'
@@ -311,7 +311,9 @@ restoreTabs(store.user?.id, t => {
 })
 watch(() => route.fullPath, () => {
   // 离开电脑版框架（打印标签、手机版、登录页）时不记页签
-  if (route.matched[0]?.path === '/') visitTab({ key: tabKeyOf(route), fullPath: route.fullPath })
+  if (route.matched[0]?.path === '/') {
+    visitTab({ key: tabKeyOf(route), fullPath: route.fullPath, reuseOnQuery: route.meta.reuseOnQuery })
+  }
 }, { immediate: true })
 // 切换页面时顺带更新待办数（侧栏、铃铛上的数字；首页与待办页自身会刷新，跳过重复请求）
 watch(() => route.path, p => {
@@ -370,6 +372,7 @@ async function refreshCounts() {
     .finally(() => { countsPending = null })
   return countsPending
 }
+provide('refreshTodoCounts', refreshCounts)
 async function refresh() {
   try {
     const [me] = await Promise.all([

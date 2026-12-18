@@ -21,8 +21,8 @@ const MENU_OF = {
   '/apply': '/reqs',
   '/line/:id': '/ledger',
   '/reversals': '/recon',
-  '/issue': '/warehouse',
-  '/dispose': '/warehouse'
+  '/dispose': '/returns',
+  '/scrap': '/returns'
 }
 export const menuOf = key => MENU_OF[key] || key
 
@@ -80,10 +80,10 @@ export function quickEntries(mods = visibleModules()) {
 export const FLOW = [
   { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
   { name: '审核把关', who: '直属上级 / 审核人', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
-  { name: '出库配单', who: '领料对账员', hint: '接单配单、绑定出库单或退单打回', paths: ['/warehouse?tab=issue'], mine: perms('issue:view') },
+  { name: '出库配单', who: '领料对账员', hint: '接单后绑定金蝶出库单，无法开单时退回申请', paths: ['/issue'], mine: perms('issue:view') },
   { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
   { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
-  { name: '退库 · 报废退库', who: '持有人 → 领料对账员', hint: '退库与报废统一开具退库单（其他入库单）核销', paths: ['/warehouse?tab=return', '/ledger'], mine: () => true },
+  { name: '退库核销', who: '持有人 → 领料对账员', hint: '登记良品或报废退库，按金蝶退库单核销并确认实物收货', paths: ['/returns', '/ledger'], mine: () => true },
   { name: '对账关账', who: '领料对账员 · 关账复核员', hint: '单对单/物料/数量核对确认，财务复核关账', paths: ['/recon'], mine: perms('recon:confirm', 'recon:close') }
 ]
 

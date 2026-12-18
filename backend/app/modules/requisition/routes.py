@@ -3,13 +3,13 @@ from datetime import date
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...core import clock
 from ...core.errors import BizError, forbid
-from ...db.models import Delegate, LedgerLine, Project, Requisition, Todo, User
+from ...db.models import Delegate, ErpLine, LedgerLine, Project, ReqItem, Requisition, Todo, User
 from ...platform.hooks import emit_recon_refresh
 from ...platform.policies import has_perm, is_admin, require_perm, visible_user_ids
 from ...schemas import BatchIdsIn, DecideIn
@@ -60,6 +60,7 @@ async def list_reqs(
     scope: str = "mine",
     status: str = "",
     q: str = "",
+    pending_only: bool = False,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -100,7 +101,25 @@ async def list_reqs(
                 Requisition.user_id.in_(user_ids),
             )
         )
-    if scope == "issue":
+    if scope == "issue" and pending_only:
+        # 按明细判断是否开齐，与 issued_qty 一致。一码拆成多码仍只计一次金蝶行，
+        # 不以签收状态或最近 300 张申请为界，撤绑后自然恢复。
+        bindings = (
+            select(LedgerLine.req_item_id, LedgerLine.erp_line_id)
+            .where(LedgerLine.level == 1, LedgerLine.erp_line_id.is_not(None))
+            .distinct()
+            .subquery()
+        )
+        pending = (
+            select(ReqItem.req_id)
+            .outerjoin(bindings, bindings.c.req_item_id == ReqItem.id)
+            .outerjoin(ErpLine, ErpLine.id == bindings.c.erp_line_id)
+            .group_by(ReqItem.req_id, ReqItem.id, ReqItem.qty)
+            .having(func.round(func.coalesce(func.sum(ErpLine.qty), 0), 3) < ReqItem.qty)
+        )
+        stmt = stmt.where(Requisition.id.in_(pending))
+        rows = list((await db.scalars(stmt.order_by(Requisition.id.desc()))).all())
+    elif scope == "issue":
         recent = list((await db.scalars(stmt.order_by(Requisition.id.desc()).limit(300))).all())
         recent_ids = {r.id for r in recent}
         open_issue_ids = select(Todo.ref_id).where(

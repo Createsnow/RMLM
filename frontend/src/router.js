@@ -1,7 +1,8 @@
 import { watch } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
-import { store, safeNext } from './store'
+import { hasPerm, store, safeNext } from './store'
 import { isMobile } from './utils'
+import { legacyWarehouseLocation } from './components/warehouse/navigation'
 
 const PcLayout = () => import('./layouts/PcLayout.vue')
 const MobileLayout = () => import('./layouts/MobileLayout.vue')
@@ -29,22 +30,15 @@ const routes = [
       { path: '', component: v('Dashboard'), meta: { title: '首页' } },
       ...shared,
       { path: 'team', component: v('Team'), meta: { title: '团队管控' } },
-      { path: 'warehouse', component: v('Warehouse'), meta: { title: '出入库作业' } },
-      { path: 'issue', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'issue' } }) },
+      { path: 'issue', component: v('Warehouse'), meta: { title: '出库配单', fixedLayout: true, reuseOnQuery: true } },
+      { path: 'returns', component: v('Warehouse'), meta: { title: '退库核销', fixedLayout: true, reuseOnQuery: true } },
       {
-        path: 'dispose',
-        redirect: to => ({
-          path: '/warehouse',
-          query: {
-            ...to.query,
-            tab: 'return',
-            ...(to.query.tab === 'receive' ? { view: 'receive' } : {})
-          }
-        })
+        path: 'warehouse',
+        redirect: to => legacyWarehouseLocation(to, !hasPerm('issue:view') && hasPerm('disposal:view'))
       },
+      { path: 'dispose', redirect: legacyWarehouseLocation },
+      { path: 'scrap', redirect: legacyWarehouseLocation },
       { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据', fixedLayout: true } },
-      { path: 'returns', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'return' } }) },
-      { path: 'scrap', redirect: to => ({ path: '/warehouse', query: { ...to.query, tab: 'return' } }) },
       { path: 'recon', component: v('Recon'), meta: { title: '对账关账' } },
       { path: 'reversals', redirect: '/recon?tab=reversals' },
       { path: 'reports', component: v('Reports'), meta: { title: '统计报表' } },

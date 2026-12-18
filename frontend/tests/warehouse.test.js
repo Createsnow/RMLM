@@ -1,0 +1,139 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { ambiguousLines, restoreChecked, reviewPlan, safeMatches } from '../src/components/issue/matching.js'
+import { filterForRequest, issueGroups, issueProgress, issueStage } from '../src/components/issue/queue.js'
+import { simulateAllocation } from '../src/disposalFlow.js'
+import { visit } from '../src/tabList.js'
+import { legacyWarehouseLocation, returnView } from '../src/components/warehouse/navigation.js'
+
+const item = { id: 1, material_code: 'M1', material: '光缆', unit: '米', remaining_qty: '0.300', max_remaining_qty: '0.310' }
+const req = { items: [item] }
+const line = (id, qty) => ({ erp_line_id: id, req_item_id: item.id, material_code: item.material_code, qty })
+
+test('待开单按经办阶段互斥分组，全部优先显示本人，保留组内业务顺序', () => {
+  const rows = [
+    { id: 1, issue_claimed_by_id: 20, has_lines: true },
+    { id: 2, issue_claimed_by_id: null, has_lines: true },
+    { id: 3, issue_claimed_by_id: 10, has_lines: true },
+    { id: 4, issue_claimed_by_id: 10, has_lines: false },
+    { id: 5, issue_claimed_by_id: null, has_lines: false },
+    { id: 6, issue_claimed_by_id: 20, has_lines: false }
+  ]
+  const groups = issueGroups(rows, 10)
+  assert.deepEqual(groups.全部.map(row => row.id), [3, 4, 2, 5, 1, 6])
+  assert.deepEqual(groups.待接单, [rows[1], rows[4]])
+  assert.deepEqual(groups.待配单, [rows[3]])
+  assert.deepEqual(groups.待补单, [rows[2]])
+  assert.equal(issueStage(rows[0], 10), '他人已接')
+  assert.equal(filterForRequest(rows[0], 10), '全部')
+})
+
+test('开单进度区分整项开齐和只开部分数量', () => {
+  const progress = { issued_item_count: 0, partial_item_count: 0, total_item_count: 3 }
+  assert.equal(issueProgress(progress), '待开 3 项')
+  assert.equal(issueProgress({ ...progress, partial_item_count: 1 }), '1 项部分开单')
+  assert.equal(issueProgress({ ...progress, issued_item_count: 2 }), '已开齐 2/3 项')
+})
+
+test('接单、部分绑定、释放、重新接单和撤销最后一条绑定后都能定位当前申请', () => {
+  const row = { issue_claimed_by_id: null, has_lines: false }
+  for (const [owner, hasLines, stage] of [
+    [null, false, '待接单'], [10, false, '待配单'], [10, true, '待补单'],
+    [null, true, '待接单'], [10, true, '待补单'], [10, false, '待配单']
+  ]) {
+    row.issue_claimed_by_id = owner
+    row.has_lines = hasLines
+    assert.equal(filterForRequest(row, 10), stage)
+    assert.deepEqual(issueGroups([row], 10)[stage], [row])
+  }
+})
+
+test('多张出库单分批配齐，数量按千分位计算', () => {
+  const rows = [line(10, '0.100'), line(11, '0.200')]
+  assert.deepEqual(safeMatches(req, rows, ambiguousLines(rows)), rows)
+  const result = reviewPlan(req, rows)
+  assert.equal(result.error, '')
+  assert.equal(result.finished, 1)
+  assert.equal(result.extra, false)
+})
+
+test('同一出库行匹配多个申请、同物料多明细、作废单均不预选', () => {
+  const row = line(10, '0.2')
+  assert.deepEqual(safeMatches(req, [row], ambiguousLines([row, { ...row, req_item_id: 2 }])), [])
+  assert.deepEqual(safeMatches({ items: [item, { ...item, id: 2 }] }, [row], new Set()), [])
+  const cancelled = { ...row, erp_cancel_status: 'B' }
+  assert.deepEqual(safeMatches(req, [cancelled], new Set()), [])
+  assert.ok(reviewPlan(req, [cancelled]).error)
+  assert.ok(reviewPlan(req, [row, row]).error)
+})
+
+test('配置允许的小幅超开须人工选择，开齐后不能继续追加', () => {
+  const extra = [line(10, '0.100'), line(11, '0.210')]
+  assert.deepEqual(safeMatches(req, extra, new Set()), [])
+  assert.equal(reviewPlan(req, extra).extra, true)
+  assert.equal(reviewPlan(req, extra).error, '')
+  assert.ok(reviewPlan(req, [line(10, '0.311')]).error)
+  assert.ok(reviewPlan(req, [line(10, '0.300'), line(11, '0.001')]).error)
+})
+
+test('切回出库时不重新勾选已取消的行，也不沿用失效或已变化的选项', () => {
+  const rows = [10, 11, 12, 13, 14, 15].map(id => ({ ...line(id, '0.1'), erp_approved: true }))
+  const current = [
+    { ...rows[0], qty: '0.100' }, rows[1], { ...rows[2], qty: '0.2' },
+    { ...rows[3], erp_cancel_status: 'B' }, { ...rows[4], erp_approved: false }
+  ]
+  assert.deepEqual(restoreChecked(rows.filter(r => r.erp_line_id !== 11), current), [current[0]])
+})
+
+test('退库优先匹配同源分录，再按时间分摊同源记录，跳过冲销记录', () => {
+  const doc = { lines: [{ id: 1, material_code: 'M1', src_bill_no: 'LL1', src_entry_id: 3, unallocated_qty: '0.150' }] }
+  const event = id => ({ event_id: id, material_code: 'M1', source_doc: 'LL1', rest: '0.100', created_at: '2026-12-01' })
+  const events = [{ ...event(1), reversed: true }, event(5), event(4), { ...event(7), source_erp_entry_id: 3 }]
+  const plan = simulateAllocation(doc, events)
+  assert.equal(plan.eventPreviews[7].willAlloc, 0.1)
+  assert.equal(plan.eventPreviews[4].willAlloc, 0.05)
+  assert.equal(plan.eventPreviews[5].willAlloc, 0)
+  assert.equal(plan.eventPreviews[1], undefined)
+  assert.equal(plan.totalAllocQty, 0.15)
+})
+
+test('出库与退库独立缓存，切换收货列表不会重建页面', () => {
+  const initial = visit([], { key: '/issue', fullPath: '/issue?req=9' })
+  const next = visit(initial, { key: '/issue', fullPath: '/issue', reuseOnQuery: true })
+  assert.equal(next[0].ver, initial[0].ver)
+  assert.equal(next[0].fullPath, '/issue')
+  const pending = visit(next, { key: '/returns', fullPath: '/returns' })
+  const receive = visit(pending, { key: '/returns', fullPath: '/returns?view=receive', reuseOnQuery: true })
+  assert.deepEqual(receive.map(t => t.key), ['/issue', '/returns'])
+  assert.notEqual(receive[0].ver, receive[1].ver)
+  assert.equal(receive[1].ver, pending[1].ver)
+  assert.equal(receive[1].fullPath, '/returns?view=receive')
+  const first = visit(next, { key: '/req/:id', fullPath: '/req/9' })
+  const second = visit(first, { key: '/req/:id', fullPath: '/req/10' })
+  assert.notEqual(second[1].ver, first[1].ver)
+})
+
+test('旧作业链接保留申请、单号与收货定位，默认入口兼容仅退库权限', () => {
+  const resolve = (query, path = '/warehouse') => legacyWarehouseLocation({ path, query, hash: '' })
+  assert.equal(resolve({}).path, '/issue')
+  assert.equal(legacyWarehouseLocation({ path: '/warehouse', query: {} }, true).path, '/returns')
+  assert.deepEqual(resolve({ tab: 'issue', req: '9' }), { path: '/issue', query: { req: '9' }, hash: '' })
+  assert.deepEqual(resolve({ tab: 'issue', view: 'unbound', q: 'LL1' }).query, { view: 'unbound', q: 'LL1' })
+  for (const path of ['/warehouse', '/dispose']) {
+    assert.deepEqual(resolve({ tab: 'receive', doc: '5' }, path),
+      { path: '/returns', query: { view: 'receive', doc: '5' }, hash: '' })
+  }
+  assert.equal(resolve({ tab: 'return', doc: '3' }).path, '/returns')
+  assert.equal(resolve({ tab: 'return', view: 'receive' }).query.view, 'receive')
+  assert.equal(resolve({}, '/scrap').path, '/returns')
+})
+
+test('仅有在管待收单据时默认打开待收货，用户指定的目标优先', () => {
+  const onlyReceive = { pendingEvents: 0, pendingReceive: 2 }
+  assert.equal(returnView({}, onlyReceive), 'receive')
+  assert.equal(returnView({ view: 'pending' }, onlyReceive), 'pending')
+  assert.equal(returnView({ doc: '5' }, onlyReceive), 'pending')
+  assert.equal(returnView({ view: 'receive', doc: '5' }, { pendingEvents: 1 }), 'receive')
+  assert.equal(returnView({}, { pendingEvents: 2, pendingReceive: 3 }), 'pending')
+  assert.equal(returnView({}, { pendingEvents: 0, pendingReceive: 0 }), 'pending')
+})
