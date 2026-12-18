@@ -53,6 +53,7 @@ def _recons(org, no):
 def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(org, ref, reader):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     reader.rows = [_ll("QTCK-1", req["no"], 10)]
     assert _sync(reader)["auto_bound"] == 1
     line = org.ok(org.get("a1", "/api/lines"))[0]
@@ -134,6 +135,7 @@ def test_cross_doc_flag_follows_actual_allocation(org, ref):
 def test_second_delivery_auto_binds(org, ref, reader):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     reader.rows = [_ll("QTCK-A", req["no"], 6)]
     assert _sync(reader)["auto_bound"] == 1
     reader.rows = [_ll("QTCK-B", req["no"], 4, modified=datetime(2026, 11, 3, 9, 0))]

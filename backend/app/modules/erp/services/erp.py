@@ -1,7 +1,7 @@
 """金蝶单据镜像（只读，不回写金蝶）与开单绑定 / 错绑撤销。
 
-主路径：系统定时从金蝶拉取单据（doc_sync.py），领料单过账后按备注里的申请号自动生成领用行，
-使用人直接签收，不需要人工导入。手工录入 / Excel 导入只作应急兜底（接口未通或故障时）。
+主路径：领料申请审核通过并接单后，按金蝶非作废出库单备注中的申请号匹配明细，
+唯一匹配时自动生成领用行，金蝶审核生效后使用人签收。手工录入 / Excel 导入只作应急兜底。
 主数据：物料已接金蝶 WebAPI（master_sync.py）；项目档案的表单待确认。
 """
 import asyncio
@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
@@ -196,14 +196,22 @@ async def warehouse_receive_batch(db: AsyncSession, op: User, doc_ids: list[int]
 REQ_NO = re.compile(r"REQ-\d{8}-\d{4}")
 
 
+def _matching_doc_filters():
+    return (
+        ErpDoc.doc_type.in_(("LL", "AB")),
+        or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
+        ErpDoc.remark.like("%REQ-%"),
+    )
+
+
 async def suggestions(db: AsyncSession) -> list[dict]:
-    """自动匹配：领料专员开金蝶单时在备注里写中台申请号，系统按申请号 + 物料给出绑定建议。"""
+    """返回非作废单据的候选明细。保留未接单候选，供前端识别同一出库行命中多份申请的歧义。"""
     docs = list(
         (
             await db.scalars(
                 select(ErpDoc)
                 .options(noload(ErpDoc.lines))
-                .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.remark.like("%REQ-%"))
+                .where(*_matching_doc_filters())
                 .order_by(ErpDoc.id.desc())
             )
         ).all()
@@ -363,16 +371,14 @@ async def line_bound(db: AsyncSession, erp_line_id: int) -> bool:
 
 
 async def auto_bind(db: AsyncSession) -> int:
-    """自动生成领用行：金蝶拉来的（或导入的）领料单（不限金蝶审核状态），备注里写了申请号，
-    且该单据行在这些申请里恰好对上一条同物料、审核通过、还没开单的明细，就直接绑定。
-    对不上（没写申请号、申请未审核、同物料多条候选）的留给领料专员手工绑定，
-    超过 24 小时由每 15 分钟的巡检对已审核未绑定单据派"ERP 有单无明细"待办。返回本次绑定的行数。"""
+    """为同步或导入的非作废出库行匹配已通过的申请。唯一命中的申请已接单才绑定。
+    未审核的金蝶单据可先绑定，审核生效后才能签收。返回本次绑定的行数。"""
     bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
     rows = (
         await db.execute(
             select(ErpLine, ErpDoc).join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
-            .where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.source.in_(AUTO_SOURCES),
-                   ErpDoc.remark.like("%REQ-%"), ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
+            .where(*_matching_doc_filters(), ErpDoc.source.in_(AUTO_SOURCES),
+                   ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
             .order_by(ErpDoc.id, ErpLine.line_no)
         )
     ).all()
@@ -393,10 +399,15 @@ async def auto_bind(db: AsyncSession) -> int:
                     continue  # 已开够申请数量；分批到货没开够的，下一张单仍可自动绑定
                 if issued + D(ln.qty) > issue_limit(it):
                     continue  # 这张单超出申请剩余数量：不自动绑定，24 小时后派"ERP 有单无明细"由领料专员核对
-                cands.append(it)
-        if len(cands) == 1:
-            await _bind(db, None, cands[0], ln)
-            n += 1
+                cands.append((r, it))
+        # 先判唯一再检查接单，避免合单时把尚未接单的同物料候选错误排除。
+        if len(cands) != 1:
+            continue
+        req, item = cands[0]
+        if not req.issue_claimed_by:
+            continue
+        await _bind(db, None, item, ln)
+        n += 1
     await db.flush()
     return n
 
@@ -408,14 +419,6 @@ async def bind(db: AsyncSession, op: User, req_item_id: int, erp_line_id: int) -
     erp = await db.get(ErpLine, erp_line_id)
     if not item or not erp:
         raise BizError("申请明细或 ERP 单据行不存在")
-    req = await db.get(Requisition, item.req_id)
-    if req and req.status == "APPROVED":
-        if not req.issue_claimed_by:
-            raise BizError("请先接单后再绑定 ERP 领料单")
-        if req.issue_claimed_by != op.id:
-            claimer = await db.get(User, req.issue_claimed_by)
-            suffix = "，请先接管后再绑定" if is_admin(op) else "，请联系其释放接单后再操作"
-            raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中{suffix}")
     return await _bind(db, op, item, erp)
 
 
@@ -438,10 +441,15 @@ async def bind_batch(db: AsyncSession, op: User, pairs: list[tuple[int, int]]) -
 
 async def _bind(db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine) -> LedgerLine:
     """把审核通过的申请明细绑定到金蝶领料单行（一物一行），生成领用行。op 为空表示系统自动绑定。"""
-    req = await db.get(Requisition, item.req_id)
-    doc = await db.get(ErpDoc, erp.doc_id)
+    # 最终写入时按最新单据和申请状态复核，防止选单后发生作废、释放或接管。
+    doc = await db.get(ErpDoc, erp.doc_id, with_for_update=True, populate_existing=True)
+    req = await db.get(Requisition, item.req_id, with_for_update=True, populate_existing=True)
+    if not doc or not req:
+        raise BizError("申请或 ERP 单据不存在")
     if doc.doc_type not in ("LL", "AB"):
         raise BizError("只能绑定领料出库单 / A 转 B 单")
+    if doc.erp_cancel_status == "B":
+        raise BizError(f"金蝶单据 {doc.no} 已作废，不能绑定")
     if D(erp.qty) <= 0:
         raise BizError("该 ERP 单据行数量为 0（可能已在金蝶删除），不能绑定")
     if erp.material_id != item.material_id:
@@ -454,6 +462,12 @@ async def _bind(db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine) 
         raise BizError(f"申请 {req.no} 已退单，请待申请人修改重提并重新审核后再开单")
     if req.status != "APPROVED":
         raise BizError("申请未经直属上级审核，不能开单")
+    if not req.issue_claimed_by:
+        raise BizError("请先接单后再绑定 ERP 领料单")
+    if op is not None and req.issue_claimed_by != op.id:
+        claimer = await db.get(User, req.issue_claimed_by)
+        suffix = "，请先接管后再绑定" if is_admin(op) else "，请联系其释放接单后再操作"
+        raise BizError(f"该申请已由 {claimer.name if claimer else '其他专员'} 接单处理中{suffix}")
     issued = await issued_qty(db, item)
     if issued >= D(item.qty):
         raise BizError(f"申请 {req.no} 的这项物料已开够申请数量 {D(item.qty)}，不能再绑定")

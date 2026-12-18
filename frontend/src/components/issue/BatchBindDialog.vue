@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import { listErpDocs } from '../../apis/requisitions'
 import { fmtQty, toMilli } from '../../disposalFlow'
-import { hasPerm } from '../../store'
 import { availableLines, outstanding, pairFor, references, reviewPlan, safeMatches } from './matching'
 
 const props = defineProps({
@@ -10,9 +9,11 @@ const props = defineProps({
   selected: Array,
   ambiguous: Set,
   keyword: String,
-  focusLine: Number
+  focusLine: Number,
+  canSync: Boolean,
+  syncing: Boolean
 })
-const emit = defineEmits(['close', 'apply', 'open-fetch'])
+const emit = defineEmits(['close', 'apply', 'sync'])
 const visible = ref(true)
 const search = ref(props.keyword || '')
 const page = ref(1)
@@ -45,7 +46,7 @@ watch([search, page, retry], ([keyword, num], previous, onCleanup) => {
   const timer = setTimeout(async () => {
     try {
       const result = await listErpDocs({
-        doc_types: 'LL,AB', unbound_only: true, material_codes: [...byCode.value.keys()],
+        doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, material_codes: [...byCode.value.keys()],
         q: keyword, page: num, page_size: size, line_id: props.focusLine
       })
       if (stale) return
@@ -72,7 +73,7 @@ const documents = computed(() => {
       && (!props.focusLine || line.id === props.focusLine))
     return { ...doc, lines, matched: references(doc, props.req) }
   })
-  return list.sort((a, b) => Number(b.matched) - Number(a.matched))
+  return list.filter(doc => doc.lines.length).sort((a, b) => Number(b.matched) - Number(a.matched))
 })
 
 function targetId(line) {
@@ -104,36 +105,43 @@ function selectDoc(doc) {
 <template>
   <el-dialog v-model="visible" append-to-body width="min(760px, 94vw)" top="7vh"
     title="选择出库单与物料行"
-    :close-on-click-modal="false" @closed="emit('close')">
-    <p v-if="focusLine">仅显示待办对应的出库行，其他行可从未绑出库单中另行配对。</p>
-    <el-input v-else v-model="search" clearable prefix-icon="Search" placeholder="搜索单号、备注、项目或物料" />
-    <div class="pool" v-loading="loading">
+    :close-on-click-modal="false" :close-on-press-escape="!syncing" :show-close="!syncing" @closed="emit('close')">
+    <p v-if="focusLine">仅显示待办对应的出库行，请核对物料和数量。</p>
+    <div v-else class="tools">
+      <el-input class="grow" v-model="search" clearable prefix-icon="Search" :disabled="syncing"
+        placeholder="搜索单号、备注、项目或物料" />
+      <el-button v-if="canSync" :loading="syncing" :disabled="!search.trim()" @click="emit('sync', search.trim(), chosen)">
+        按单号同步
+      </el-button>
+    </div>
+    <div class="pool" v-loading="loading || syncing">
       <div v-if="failed" class="empty">
         出库单加载失败 <el-button link type="primary" @click="retry++">重新加载</el-button>
       </div>
       <div v-else-if="!loading && !documents.length" class="empty">
-        没有找到同物料的未绑出库单
+        没有找到与本申请物料一致的可绑定行
+        <small v-if="canSync && !focusLine">如单据尚未同步，请输入完整的金蝶出库单号，再点击「按单号同步」。</small>
       </div>
       <article v-for="doc in documents" :key="doc.id">
         <header>
           <b>{{ doc.no }}</b>
-          <span :class="{ warn: !doc.erp_approved }">{{ doc.erp_cancel_status === 'B' ? '已作废' : doc.erp_approved ? '已审核' : '未审核' }}</span>
+          <span :class="{ warn: !doc.erp_approved }">{{ doc.erp_approved ? '已审核' : '未审核' }}</span>
           <span v-if="doc.matched" class="blue">备注匹配</span>
-          <span class="grow">{{ doc.doc_date }}</span>
-          <el-button v-if="doc.lines.length > 1 && doc.erp_cancel_status !== 'B'" link type="primary"
+          <span class="doc-date">{{ doc.doc_date }}</span>
+          <el-button v-if="doc.lines.length > 1" link type="primary" :disabled="syncing"
             @click="selectDoc(doc)">勾选明确匹配行</el-button>
           <small v-if="doc.remark">{{ doc.remark }}</small>
         </header>
         <div v-for="line in doc.lines" :key="line.id" class="material">
           <label class="line-check">
-            <input type="checkbox" :checked="choices.has(line.id)" :disabled="doc.erp_cancel_status === 'B' || !targetId(line)"
+            <input type="checkbox" :checked="choices.has(line.id)" :disabled="!targetId(line) || syncing"
               @change="toggle(doc, line, $event.target.checked)" />
             <span>#{{ line.line_no }}</span>
             <span><b>{{ line.material }}</b><small>{{ line.material_code }} {{ line.spec }}</small></span>
           </label>
           <b>{{ fmtQty(line.qty) }} {{ line.unit }}</b>
           <el-select v-if="byCode.get(line.material_code).length > 1" :model-value="targetId(line)"
-            placeholder="选择同物料明细" :disabled="doc.erp_cancel_status === 'B'" style="width: 170px"
+            placeholder="选择同物料明细" :disabled="syncing" style="width: 170px"
             @change="id => setTarget(doc, line, id)">
             <el-option v-for="item in byCode.get(line.material_code)" :key="item.id" :value="item.id"
               :label="'第 ' + item.position + ' 项 · 待开 ' + fmtQty(item.remaining_qty) + ' ' + item.unit" />
@@ -144,15 +152,14 @@ function selectDoc(doc) {
     </div>
     <div class="tools">
       <el-pagination v-if="total > size" small layout="prev, pager, next" v-model:current-page="page"
-        :total="total" :page-size="size" :pager-count="5" />
-      <el-button v-if="hasPerm('erp:manage')" link type="primary" @click="emit('open-fetch', search.trim())">按单号查找</el-button>
+        :total="total" :page-size="size" :pager-count="5" :disabled="syncing" />
     </div>
     <template #footer>
       <div class="tools">
         <span>已选 {{ chosen.length }} 行</span>
         <span class="grow warn">{{ review.error || (review.extra ? '超出申请量，在允许上限内' : '') }}</span>
-        <el-button link :disabled="!chosen.length" @click="chosen = []">清空</el-button>
-        <el-button type="primary" :disabled="!!review.error || !chosen.length" @click="emit('apply', chosen)">带入配单明细</el-button>
+        <el-button link :disabled="syncing || !chosen.length" @click="chosen = []">清空</el-button>
+        <el-button type="primary" :disabled="syncing || !!review.error || !chosen.length" @click="emit('apply', chosen)">带入配单明细</el-button>
       </div>
     </template>
   </el-dialog>
@@ -173,6 +180,7 @@ article { border-radius: 8px; border: 1px solid #e6ecf4; overflow: hidden; }
 article + article { margin-top: 12px; }
 article .material:last-child { border: none; }
 header { background: #f4f7fc; font-size: 13px; row-gap: 2px; }
+.doc-date { flex: 1 0 auto; white-space: nowrap; }
 header small { flex-basis: 100%; }
 .line-check { cursor: pointer; flex: 1 1 200px; flex-wrap: nowrap; overflow-wrap: anywhere; }
 .line-check input { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--el-color-primary); }

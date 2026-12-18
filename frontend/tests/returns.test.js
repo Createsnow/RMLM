@@ -1,7 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { legacyWarehouseLocation, positiveRouteId, returnEventId, returnView } from '../src/components/warehouse/navigation.js'
-import { allocationReceipt, awaitingReceipt, pendingEvents, returnSelection } from '../src/components/warehouse/returnWork.js'
+import {
+  allocationReceipt, awaitingReceipt, groupReturnEvents, pendingEvents, returnDate,
+  returnGroupKey, returnSelection, setReturnSelection
+} from '../src/components/warehouse/returnWork.js'
 import { simulateAllocation } from '../src/disposalFlow.js'
 
 const event = (id, extra = {}) => ({ event_id: id, material_code: 'M1', source_doc: 'LL1', rest: '0.300', ...extra })
@@ -40,6 +43,59 @@ test('直接进入不勾选，刷新仅保留有效人工勾选，重复定位�
     assert.deepEqual(returnSelection(pending, cached, id).map(e => e.event_id), [id])
   }
   for (const id of [0, 73, 74, 76]) assert.deepEqual(returnSelection(pending, cached, id), [])
+})
+
+test('登记日期按原始年月日显示，不随浏览器时区跨日', () => {
+  assert.equal(returnDate('2026-12-09T23:59:59-08:00'), '12/09')
+  assert.equal(returnDate('2026-01-02 08:30:00'), '01/02')
+  assert.equal(returnDate('2026-09-01'), '09/01')
+  for (const missing of [null, undefined, '']) assert.equal(returnDate(missing), '—')
+})
+
+test('源单按首次出现排序，保留同一领用行的多次退库及同单不同物料、单位和类型', () => {
+  const first = event(71, { line_id: 5, code: 'RM5', unit: '米', return_kind: 'GOOD', overdue_diff: true })
+  const second = { ...first, event_id: 72, overdue_diff: false }
+  const otherDoc = event(77, { source_doc: 'LL2', line_id: 6, code: 'RM6' })
+  const scrap = event(73, { line_id: 7, code: 'RM7', material_code: 'M2', unit: '箱', return_kind: 'SCRAP' })
+  const rows = Object.freeze([first, otherDoc, second, scrap])
+  const groups = groupReturnEvents(rows, new Set([72]))
+  assert.deepEqual(groups.map(g => g.source), ['LL1', 'LL2'])
+  assert.deepEqual(groups[0], {
+    key: returnGroupKey(first), source: 'LL1', code: 'RM5',
+    items: [first, second, scrap], selectedCount: 1, overdueCount: 1
+  })
+  assert.equal(groups[0].items[1], second)
+  assert.equal(groups[1].items[0], otherDoc)
+})
+
+test('无源单按领用行归组，无领用行时每条独立，源单号与行号或事件号相同也不会误合并', () => {
+  const rows = [
+    event(1, { source_doc: '5' }),
+    event(2, { source_doc: null, line_id: 5, code: 'RM5' }),
+    event(3, { source_doc: ' ', line_id: 5, code: 'RM5' }),
+    event(4, { source_doc: '', line_id: 6 }),
+    event(5, { source_doc: null }),
+    event(6, { source_doc: null })
+  ]
+  const groups = groupReturnEvents(rows, new Set())
+  assert.deepEqual(groups.map(g => g.items.map(e => e.event_id)), [[1], [2, 3], [4], [5], [6]])
+  assert.equal(groups[1].source, '')
+  assert.equal(groups[1].code, 'RM5')
+})
+
+test('父级勾选和取消只作用于筛选命中的记录，保留同源隐藏项和其他源单的选择', () => {
+  const checked = new Set([71, 72, 76])
+  const visible = [event(72), event(75), event(76, { source_doc: 'LL2' })]
+  const [group] = groupReturnEvents(visible, checked)
+  assert.equal(group.selectedCount, 1)
+  const all = setReturnSelection(checked, group.items, true)
+  assert.deepEqual(all, new Set([71, 72, 75, 76]))
+  assert.equal(groupReturnEvents(visible, all)[0].selectedCount, 2)
+  const cleared = setReturnSelection(all, group.items, false)
+  assert.deepEqual(cleared, new Set([71, 76]))
+  assert.equal(groupReturnEvents(visible, cleared)[0].selectedCount, 0)
+  assert.deepEqual(checked, new Set([71, 72, 76]))
+  assert.deepEqual(setReturnSelection(all, visible, false), new Set([71]))
 })
 
 test('试算区分本次核销和整单应收，保留多选、跨单和部分分摊', () => {

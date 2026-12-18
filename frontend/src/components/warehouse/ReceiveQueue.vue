@@ -193,7 +193,7 @@ defineExpose({ focus, reset })
         <el-icon :size="17"><Box /></el-icon>批量确认收货{{ selected.length ? ' (' + selected.length + ')' : '' }}
       </button>
     </footer>
-    <el-dialog append-to-body width="min(580px, 94vw)" top="8vh" :model-value="!!confirming.length"
+    <el-dialog class="return-dialog" append-to-body width="min(580px, 94vw)" top="8vh" :model-value="!!confirming.length"
       :title="confirming.length > 1 ? '批量确认实物收货' : '确认实物收货'" :show-close="!submitting"
       :close-on-click-modal="!submitting" :close-on-press-escape="!submitting" @close="confirming = []">
       请核对以下 {{ confirming.length }} 张退库单，确认已收到整单实物。
@@ -219,24 +219,37 @@ defineExpose({ focus, reset })
 
 <style scoped>
 .receive { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; --pad: 24px; }
-.toolbar { display: flex; align-items: center; gap: 15px; flex-wrap: wrap; padding: 18px var(--pad); }
+.toolbar { display: flex; align-items: center; gap: 13px; flex-wrap: wrap; padding: 21px var(--pad); }
+.toolbar > .muted { padding: 3px 9px; border-radius: 5px; background: #ebf3ff; color: #2158bb; font-size: 12px; }
 .toolbar .search { width: clamp(235px, 26vw, 335px); }
 .scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--pad) 16px; }
 table { min-width: 810px; white-space: nowrap; }
-th { position: sticky; top: 0; z-index: 1; background: #f6f8fb; }
+th { position: sticky; top: 0; z-index: 1; padding-block: 13px; background: #f5f8fc; font-size: 12.5px; color: #526680; }
+th, .doc .status, .doc .end .link { white-space: normal; word-break: keep-all; }
 .end { text-align: right; padding-right: 18px; }
 .doc { cursor: pointer; }
-.doc td { height: 58px; }
-.doc:hover, .doc.open { background: #f8fafd; }
-.doc.chosen { background: #f0f6ff; }
+.doc td { height: 62px; }
+.doc:hover td { background: #f8fafd; }
+.doc.chosen td { background: #f0f6ff; }
+.doc.open td { background: #eef5ff; border-color: #dce9fa; }
+.doc .status { font-size: 12.5px; }
+.doc .end button {
+  padding: 6px 11px; border: 1px solid #dce8ff; border-radius: 7px;
+  background: #f1f6ff; color: #2054c8; text-decoration: none;
+}
+.doc.open .end button { background: #fff; }
+.doc .end button:enabled:hover { background: var(--blue); color: #fff; }
 .doc .clip { max-width: clamp(110px, 14vw, 280px); overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: middle; }
 .doc .tag { display: inline-flex; margin-left: 6px; }
-.expander { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.expander {
+  display: inline-flex; align-items: center; gap: 8px; max-width: clamp(128px, 22cqi, 300px);
+  font-size: 15px; font-weight: 600; color: #23416b; white-space: normal; overflow-wrap: anywhere; text-align: left;
+}
 .expander .el-icon { color: var(--muted); }
 .doc.open .expander, .doc.open .expander .el-icon { color: var(--blue); }
-.lines { padding: 2px 4% 8px 6%; background: #f8fafd; white-space: normal; overflow-wrap: anywhere; }
-.source { font-size: 12px; color: var(--muted); padding: 6px 0; flex-wrap: wrap; }
-.item { display: grid; grid-template-columns: 34px 1.15fr 2.3fr 1fr 1fr; gap: 10px; align-items: center; min-height: 38px; font-size: 13px; }
+.lines { padding: 8px 4% 12px 6%; background: #f8fafd; white-space: normal; overflow-wrap: anywhere; }
+.source { font-size: 12px; color: #496585; padding: 6px 0; flex-wrap: wrap; }
+.item { display: grid; grid-template-columns: 34px 1.15fr 2.3fr 1fr 1fr; gap: 10px; align-items: center; min-height: 42px; font-size: 13px; }
 .item + .item { border-top: 1px dashed var(--line); }
 .review { overflow: auto; max-height: 55vh; margin-top: 12px; }
 .review article { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; font-size: 13px; }
@@ -244,7 +257,7 @@ th { position: sticky; top: 0; z-index: 1; background: #f6f8fb; }
 .review article div { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; gap: 10px; overflow-wrap: anywhere; }
 .review article div:first-child { background: var(--surface-sub); }
 .review article div + div { border-top: 1px solid var(--line); }
-.review b { white-space: nowrap; }
+.review article div:not(:first-child) b { white-space: nowrap; }
 .review small { display: block; color: var(--ink2); font-size: 12px; }
 @container warehouse (max-width: 1120px) {
   .receive { --pad: 14px; }
@@ -252,8 +265,18 @@ th { position: sticky; top: 0; z-index: 1; background: #f6f8fb; }
   .summary { display: none; }
 }
 @container warehouse (max-width: 660px) {
-  .doc .expander { white-space: normal; overflow-wrap: anywhere; }
-  .lines { padding-inline: 4px; }
+  .toolbar > .muted { padding-inline: 6px; }
+  th { padding-block: 10px; }
+  .doc td { height: 55px; }
+  .doc .expander { font-size: 13px; }
+  .doc .end button { padding: 5px 6px; }
+  .lines { padding-inline: 5px; }
+  .item { min-height: 38px; }
+}
+@container warehouse (max-width: 360px) {
+  .doc .expander { font-size: 12px; }
+  .doc .end button { padding-inline: 3px; }
+  .doc .status .dot { display: none; }
 }
 @media (max-width: 660px) {
   .review article div:first-child { flex-wrap: wrap; }

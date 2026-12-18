@@ -191,6 +191,31 @@ def test_unbind_batch_restores_progress_and_rolls_back_on_signed_line(org, ref):
     assert any(t["kind"] == "ISSUE" and t["ref_id"] == req["id"] for t in org.ok(org.get("keeper", "/api/todos")))
 
 
+def test_cancelled_doc_rejects_new_batch_but_keeps_existing_binding(org, ref):
+    req = _make_multi_req(org, ref, [("M-CABLE", 10)])
+    item_id = req["items"][0]["id"]
+    row = {"material_code": "M-CABLE", "qty": 2}
+    doc = erp_doc(org, "AB", [row, row], remark=req["no"])
+    valid = erp_doc(org, "LL", [row], remark=req["no"])
+    original = org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item_id, "erp_line_id": doc["lines"][0]["id"],
+    }))
+    # 选单后作废，已绑行保留，未绑行不再推荐，包含该行的整批提交应回滚。
+    org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/erp-status", {
+        "erp_doc_status": "C", "erp_cancel_status": "B",
+    }))
+    sugs = org.ok(org.get("keeper", "/api/erp/suggestions"))
+    assert [s["erp_doc_id"] for s in sugs] == [valid["id"]]
+    resp = org.post("keeper", "/api/erp/bind-batch", {"items": [
+        {"req_item_id": item_id, "erp_line_id": valid["lines"][0]["id"]},
+        {"req_item_id": item_id, "erp_line_id": doc["lines"][1]["id"]},
+    ]})
+    assert resp.status_code == 400 and "已作废" in resp.json()["detail"]
+    assert [line["id"] for line in org.ok(org.get("a1", "/api/lines"))] == [original["id"]]
+    sign = org.post("a1", f"/api/lines/{original['id']}/sign", {"photos": [org.photo("a1")]})
+    assert sign.status_code == 400 and "作废" in sign.json()["detail"]
+
+
 def test_unbound_only_docs_filter_and_enriched_suggestions_and_zero_qty_guard(org, ref):
     """unbound_only=true 仅返回仍有未绑定正数行的 ERP 单；建议列表包含完整物料/申请/单据字段并跳过 0 数量行。"""
     req = _make_multi_req(org, ref, [("M-CABLE", 10), ("M-MPO", 5)])

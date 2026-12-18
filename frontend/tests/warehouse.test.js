@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ambiguousLines, restoreChecked, reviewPlan, safeMatches } from '../src/components/issue/matching.js'
+import { ambiguousLines, availableLines, pairFor, restoreChecked, restoreManualRows, reviewPlan, safeMatches } from '../src/components/issue/matching.js'
 import { filterForRequest, issueGroups, issueProgress, issueStage } from '../src/components/issue/queue.js'
 import { simulateAllocation } from '../src/disposalFlow.js'
 import { visit } from '../src/tabList.js'
@@ -45,6 +45,29 @@ test('接单、部分绑定、释放、重新接单和撤销最后一条绑定�
     row.has_lines = hasLines
     assert.equal(filterForRequest(row, 10), stage)
     assert.deepEqual(issueGroups([row], 10)[stage], [row])
+  }
+})
+
+test('选单和恢复手选仅保留有效单据的正数未绑行，未审核可先配单', () => {
+  const doc = { erp_approved: false, lines: [
+    { qty: '0.001' }, { qty: '0.000' }, { qty: '-1' }, { qty: '1', bound_line: { id: 3 } }
+  ] }
+  assert.deepEqual(availableLines(doc), [doc.lines[0]])
+  assert.deepEqual(availableLines({ ...doc, erp_cancel_status: 'B' }), [])
+})
+
+test('按单号同步后分别复核主表与弹窗勾选，剔除开齐、已绑、作废或数量有变的行', () => {
+  const row = { id: 10, material_code: 'M1', qty: '0.2' }
+  const doc = { id: 8, no: 'LL-8', erp_approved: true, lines: [row] }
+  const items = [item, { ...item, id: 2 }]
+  const applied = [pairFor(doc, row, 1)]
+  const chosen = [pairFor(doc, row, 2)]
+  assert.deepEqual(restoreManualRows(applied, [doc], items), applied)
+  assert.deepEqual(restoreManualRows(chosen, [doc], items), chosen)
+  assert.deepEqual(restoreManualRows(chosen, [doc], [item, { ...items[1], issue_done: true }]), [])
+  assert.deepEqual(restoreManualRows(chosen, [{ ...doc, erp_cancel_status: 'B' }], items), [])
+  for (const change of [{ qty: '0.1' }, { bound_line: { id: 9 } }, { material_code: 'M2' }]) {
+    assert.deepEqual(restoreManualRows(chosen, [{ ...doc, lines: [{ ...row, ...change }] }], items), [])
   }
 })
 

@@ -3,18 +3,18 @@ import { computed, nextTick, onDeactivated, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  bindErpBatch, claimIssueRequisition, deleteRequisition, formatCascadeHint, listErpDocs,
+  bindErpBatch, claimIssueRequisition, deleteRequisition, fetchErpDoc, formatCascadeHint, listErpDocs,
   listErpSuggestions, listRequisitions, releaseIssueRequisition, returnRequisition
 } from '../apis/requisitions'
 import BatchBindDialog from '../components/issue/BatchBindDialog.vue'
 import UnboundDocs from '../components/issue/UnboundDocs.vue'
 import { filterForRequest, issueGroups, issueProgress, issueStage, stageTones } from '../components/issue/queue'
-import { ambiguousLines, availableLines, outstanding, pairFor, restoreChecked, reviewPlan, safeMatches } from '../components/issue/matching'
+import { ambiguousLines, outstanding, restoreChecked, restoreManualRows, reviewPlan, safeMatches } from '../components/issue/matching'
 import { fmtQty, fromMilli, toMilli } from '../disposalFlow'
 import { hasPerm, store } from '../store'
 import { copyText, dictName } from '../utils'
 
-defineProps({ mode: { type: String, required: true } })
+const props = defineProps({ mode: { type: String, required: true }, canSync: Boolean })
 const emit = defineEmits(['stats', 'changed', 'select', 'open-fetch', 'mode'])
 const router = useRouter()
 const pending = ref([])
@@ -60,7 +60,6 @@ const requests = computed(() => groups.value[filter.value])
 const r = computed(() => requests.value.find(req => req.id === currentId.value) || requests.value[0])
 const locked = computed(() => !r.value || !canBind(r.value))
 const left = computed(() => r.value.items.filter(outstanding))
-const shown = computed(() => onlyLeft.value ? left.value : r.value.items)
 const ambiguous = computed(() => ambiguousLines(suggestions.value))
 const suggestionsByReq = computed(() => {
   const map = new Map()
@@ -72,6 +71,7 @@ const suggestionsByReq = computed(() => {
 })
 
 function recommendations(req) {
+  if (!req.issue_claimed_by_id) return []
   const rows = suggestionsByReq.value.get(req.id) || []
   return safeMatches(req, rows.filter(row => row.issue_claimed_by_id === req.issue_claimed_by_id), ambiguous.value)
 }
@@ -87,8 +87,23 @@ const documents = computed(() => [...new Map(options.value.map(pair => [pair.erp
 const billNumbers = computed(() => documents.value.map(pair => pair.erp_doc_no).join('、'))
 const unapproved = computed(() => documents.value.some(pair => !pair.erp_approved))
 const allChecked = computed(() => options.value.length > 0 && selected.value.length === options.value.length)
-const itemOptions = item => options.value.filter(pair => pair.req_item_id === item.id)
+// 同一申请项可对应多张单的多行，展示和勾选均保留原候选顺序。
+const optionsByItem = computed(() => {
+  const map = new Map()
+  for (const pair of options.value) {
+    if (!map.has(pair.req_item_id)) map.set(pair.req_item_id, [])
+    map.get(pair.req_item_id).push(pair)
+  }
+  return map
+})
+const itemOptions = item => optionsByItem.value.get(item.id) || []
 const planned = item => review.value.totals.get(item.id) || 0
+
+// 项次与选单弹窗一致，按原申请顺序编号，筛选未开齐项时保留原号。
+const shown = computed(() => {
+  const rows = r.value.items.map((item, index) => ({ item, position: index + 1, pairs: itemOptions(item) }))
+  return onlyLeft.value ? rows.filter(({ item }) => outstanding(item)) : rows
+})
 
 function setOptions(rows, isManual) {
   manual.value = isManual
@@ -128,11 +143,15 @@ watch([filter, search], () => {
 // 定位请求可以先于首轮加载到达。读取失败时保留意图，重试成功后再判断是否仍待开单。
 let afterLoad = null
 let draft = null
+function captureDraft() {
+  return { id: r.value.id, tab: tab.value, manual: manual.value, options: options.value, checked: selected.value }
+}
 onDeactivated(() => {
   afterLoad = null
   dialog.value = null
+  if (draft) draft.chooser = null
   if (phase.value === 'ready' && !saving.value && r.value) {
-    draft = { id: r.value.id, tab: tab.value, manual: manual.value, options: options.value, checked: selected.value }
+    draft = captureDraft()
   }
 })
 
@@ -166,8 +185,8 @@ function openUnboundDocs(keyword, lineId = null) {
   focusKey.value++
 }
 
-function choose(keyword = '') {
-  if (phase.value === 'ready' && !locked.value && canPick.value) dialog.value = { req: r.value, keyword }
+function choose(keyword = '', checked = selected.value) {
+  if (phase.value === 'ready' && !locked.value && canPick.value) dialog.value = { req: r.value, keyword, checked }
 }
 
 // 反查时保留来源。若已接单，直接展示这张单的候选行；否则在接单后继续。
@@ -181,9 +200,18 @@ async function fromDoc(id, doc) {
   if (!locked.value && !options.value.length) choose(doc.no)
 }
 
-function lookup(keyword) {
-  dialog.value = null
-  emit('open-fetch', keyword)
+async function syncForRequest(no, chosen) {
+  const origin = dialog.value
+  if (!origin || !props.canSync || locked.value || origin.req !== r.value || saving.value || !no) return
+  // 单号同步也会触发自动绑定。只在原申请仍可办理时恢复选单，并复核原有勾选。
+  await save(async () => {
+    const doc = await fetchErpDoc(no)
+    if (origin !== dialog.value) return
+    if (doc.erp_cancel_status === 'B') ElMessage.warning('该单据已作废，无法绑定')
+    else if (doc.doc_type === 'TL') ElMessage.warning('该单据为退库单，无法用于出库配单')
+    else ElMessage.success(`已同步 ${doc.no}`)
+    draft = { ...captureDraft(), chooser: { keyword: doc.no, chosen } }
+  }, origin.req)
 }
 
 function applySelection(rows) {
@@ -210,17 +238,14 @@ function copyOutstanding() {
 }
 
 // 手选的行可能没有申请号备注，不在推荐列表中。只复核本次手选涉及的单据。
-async function reloadManualRows(previous) {
-  if (!previous?.manual || !canPick.value) return []
-  const numbers = [...new Set(previous.options.map(row => row.erp_doc_no))]
+async function reloadManualDocs(previous) {
+  if (!previous || !canPick.value) return []
+  const rows = previous.manual ? previous.options : []
+  const numbers = [...new Set(rows.concat(previous.chooser?.chosen || []).map(row => row.erp_doc_no))]
   const docs = await Promise.all(numbers.map(no =>
-    listErpDocs({ doc_types: 'LL,AB', unbound_only: true, exact_no: no }).catch(() => [])
+    listErpDocs({ doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, exact_no: no }).catch(() => [])
   ))
-  const targets = new Map(previous.options.map(row => [row.erp_line_id, row.req_item_id]))
-  const fresh = docs.flat().flatMap(doc =>
-    availableLines(doc).map(line => pairFor(doc, line, targets.get(line.id)))
-  )
-  return restoreChecked(previous.options, fresh)
+  return docs.flat()
 }
 
 // 写入后以服务端返回的实际状态定位。申请开齐或移出时，优先接着办当前列表的下一份。
@@ -236,15 +261,15 @@ let sequence = 0
 async function load(follow) {
   const token = ++sequence
   const previous = draft
+  const active = r.value
+  const index = requests.value.indexOf(active)
   phase.value = 'loading'
   dialog.value = null
   try {
-    // 申请与建议均要求 issue:view。仅在有 erp:view 时加载选单和反查所用的金蝶单据。
-    const [reqs, rows, docs, manualRows] = await Promise.all([
+    const [reqs, rows, manualDocs] = await Promise.all([
       listRequisitions({ scope: 'issue', pending_only: true }),
       listErpSuggestions().catch(() => null),
-      canPick.value ? listErpDocs({ doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, page: 1, page_size: 1 }).catch(() => null) : null,
-      reloadManualRows(previous)
+      reloadManualDocs(previous)
     ])
     if (sequence !== token) return
     draft = null
@@ -252,14 +277,15 @@ async function load(follow) {
     suggestionsFailed.value = !rows
     suggestions.value = rows || []
     if (follow) continueQueue(follow)
-    else if (previous && requests.value.some(req => req.id === previous.id)) {
+    else if (active && !requests.value.some(req => req.id === active.id)) continueQueue({ id: active.id, index })
+    if (previous && requests.value.some(req => req.id === previous.id)) {
       currentId.value = previous.id
       await nextTick()
       if (sequence !== token) return
       tab.value = previous.tab
       if (!locked.value && previous.options.length) {
         if (previous.manual) {
-          options.value = manualRows.filter(row => left.value.some(item => item.id === row.req_item_id))
+          options.value = restoreManualRows(previous.options, manualDocs, r.value.items)
           manual.value = true
         }
         selected.value = restoreChecked(previous.checked, options.value)
@@ -267,14 +293,20 @@ async function load(follow) {
       }
     }
     phase.value = 'ready'
+    if (previous?.chooser && previous.id === r.value?.id && props.mode === 'pending' && !locked.value) {
+      const { keyword, chosen } = previous.chooser
+      const checked = restoreManualRows(chosen, manualDocs, r.value.items)
+      if (checked.length !== chosen.length) ElMessage.warning('部分勾选行已变化或无法核实，请重新核对')
+      choose(keyword, checked)
+    }
     version.value++
-    emit('stats', { pendingReqs: pending.value.length, unboundDocs: docs?.total })
+    emit('stats', { pendingReqs: pending.value.length })
   } catch {
     if (sequence !== token) return
     phase.value = 'error'
     pending.value = []
     suggestions.value = []
-    emit('stats', { pendingReqs: null, unboundDocs: null })
+    emit('stats', { pendingReqs: null })
     return
   }
   await nextTick()
@@ -492,6 +524,12 @@ defineExpose({ load, focusReq, openUnboundDocs })
           <div class="grow" v-else-if="source?.id === r.id">
             <b>来源出库单 {{ source.no }}</b><small>{{ locked ? '接单后可核对出库行' : '请手动确认需绑定的物料行' }}</small>
           </div>
+          <div class="grow" v-else-if="!r.issue_claimed_by_id">
+            <b>申请已通过审核，等待接单</b><small>接单后在金蝶开具出库单，并在备注中填写申请号。</small>
+          </div>
+          <div class="grow" v-else-if="locked">
+            <b>当前仅可查看</b><small>请由接单人核对出库明细。</small>
+          </div>
           <div class="grow" v-else-if="suggestionsFailed">
             <b>匹配建议加载失败</b><small>{{ canPick ? '可重新加载或手动选择出库单。' : '请重新加载匹配建议。' }}</small>
           </div>
@@ -502,9 +540,9 @@ defineExpose({ load, focusReq, openUnboundDocs })
             <b>匹配行需要核对</b><small>请核对出库单状态、物料和可开数量后手动选单。</small>
           </div>
           <div class="grow" v-else>
-            <b>未找到可直接匹配的出库单</b><small>可手动选单，或复制申请号填入金蝶单据备注后同步。</small>
+            <b>未找到可直接匹配的出库单</b><small>在金蝶开单并备注申请号，同步后若未自动绑定，请手动选择出库单。</small>
           </div>
-          <button v-if="suggestionsFailed && !documents.length" class="link" @click="load()">重新加载</button>
+          <button v-if="suggestionsFailed && !locked && !documents.length" class="link" @click="load()">重新加载</button>
           <button class="link" @click="choose()" v-else-if="!locked && canPick && documents.length" title="可从多张出库单中选择物料行">
             <el-icon><Switch /></el-icon>更换或追加
           </button>
@@ -516,49 +554,66 @@ defineExpose({ load, focusReq, openUnboundDocs })
           <div class="spacer"></div>
           <label class="check" v-if="tab === 'items'"><input type="checkbox" v-model="onlyLeft" />仅看未开齐</label>
         </div>
-        <table v-if="tab === 'items'" class="materials">
-          <thead>
-            <tr>
-              <th class="tick" v-if="!locked">
-                <input type="checkbox" aria-label="全选可配物料" :disabled="!options.length" :checked="allChecked"
-                  :indeterminate="!!selected.length && !allChecked" @change="selected = $event.target.checked ? [...options] : []" />
-              </th>
-              <th>物料名称 / 编码</th><th class="num">申请数量</th><th class="num">已开数量</th>
-              <th class="num">{{ locked ? '待开数量' : '本次绑定' }}</th><th class="result">配单结果</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in shown" :key="item.id">
-              <td class="tick" v-if="!locked">
-                <input type="checkbox" :aria-label="item.material" :disabled="!itemOptions(item).length"
-                  :checked="!!planned(item)" @change="toggleItem(item, $event.target.checked)" />
-              </td>
-              <td>
-                <b>{{ item.material }}</b>
-                <small><button title="复制物料编码" @click="copy(item.material_code)">{{ item.material_code }}</button>
-                  <span v-if="item.spec" class="spec"> · {{ item.spec }}</span>
-                </small>
-              </td>
-              <td class="num">{{ fmtQty(item.qty) }} {{ item.unit }}</td>
-              <td class="num">{{ fmtQty(item.issued_qty) }} {{ item.unit }}</td>
-              <td class="num" :title="'待开 ' + fmtQty(item.remaining_qty) + ' ' + item.unit">
-                <b v-if="locked">{{ fmtQty(item.remaining_qty) }} {{ item.unit }}</b>
-                <strong v-else-if="planned(item)" :class="planned(item) > toMilli(item.remaining_qty) ? 'warn' : 'blue'">
-                  {{ fromMilli(planned(item)) }} {{ item.unit }}
-                </strong>
-                <span v-else class="subtle">—</span>
-              </td>
-              <td class="result">
-                <span v-if="!outstanding(item)" class="status muted"><el-icon><Check /></el-icon>已开齐</span>
-                <span v-else-if="planned(item) === toMilli(item.remaining_qty)" class="status ok"><el-icon><CircleCheck /></el-icon>数量一致</span>
-                <span v-else-if="planned(item) > toMilli(item.remaining_qty)" class="status warn">超出待开量</span>
-                <span v-else-if="planned(item)" class="status warn">还差 {{ fromMilli(toMilli(item.remaining_qty) - planned(item)) }} {{ item.unit }}</span>
-                <span v-else-if="locked || itemOptions(item).length || !canPick" class="muted">{{ itemOptions(item).length && !locked ? '未勾选' : '待开单' }}</span>
-                <button v-else class="link" @click="choose(item.material_code)">选单配对</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="tab === 'items'" class="issue-card">
+          <div class="table-shell" role="region" aria-label="申请物料明细" tabindex="0">
+            <table class="issue-items">
+              <thead>
+                <tr>
+                  <th class="tick" v-if="!locked">
+                    <input type="checkbox" aria-label="全选可配物料" :disabled="!options.length" :checked="allChecked"
+                      :indeterminate="!!selected.length && !allChecked" @change="selected = $event.target.checked ? [...options] : []" />
+                  </th>
+                  <th>申请项次</th>
+                  <th class="code-cell">物料编码</th>
+                  <th title="本次候选的金蝶出库行">ERP 行号</th>
+                  <th class="num">申请数量</th>
+                  <th>物料名称 / 规格</th>
+                  <th class="num">已开数量</th>
+                  <th class="num">待开数量</th>
+                  <th v-if="!locked" class="num">本次绑定</th>
+                  <th class="result">配单结果</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="{ item, position, pairs } in shown" :key="item.id">
+                  <td class="tick" v-if="!locked">
+                    <input type="checkbox" :aria-label="item.material" :disabled="!pairs.length"
+                      :checked="!!planned(item)" @change="toggleItem(item, $event.target.checked)" />
+                  </td>
+                  <td>{{ position }}</td>
+                  <td class="code-cell">
+                    <button title="复制物料编码" @click="copy(item.material_code)">{{ item.material_code }}</button>
+                  </td>
+                  <td class="erpnos">
+                    <span v-for="pair in pairs" :key="pair.erp_line_id"
+                      :title="pair.erp_doc_no + ' #' + (pair.erp_line_no ?? '—') + ' · ' + fmtQty(pair.qty) + ' ' + item.unit">
+                      {{ documents.length > 1 ? pair.erp_doc_no + ' #' : '' }}{{ pair.erp_line_no ?? '—' }}
+                    </span>
+                    <template v-if="!pairs.length">—</template>
+                  </td>
+                  <td class="num">{{ fmtQty(item.qty) }} {{ item.unit }}</td>
+                  <td class="name-cell">{{ item.material }}<span v-if="item.spec"> · {{ item.spec }}</span></td>
+                  <td class="num">{{ fmtQty(item.issued_qty) }} {{ item.unit }}</td>
+                  <td class="num">{{ fmtQty(item.remaining_qty) }} {{ item.unit }}</td>
+                  <td v-if="!locked" class="num">
+                    <strong v-if="planned(item)" :class="planned(item) > toMilli(item.remaining_qty) ? 'warn' : 'blue'">
+                      {{ fromMilli(planned(item)) }} {{ item.unit }}
+                    </strong>
+                    <span v-else class="subtle">—</span>
+                  </td>
+                  <td class="result">
+                    <span v-if="!outstanding(item)" class="status muted"><el-icon><Check /></el-icon>已开齐</span>
+                    <span v-else-if="planned(item) === toMilli(item.remaining_qty)" class="status ok"><el-icon><CircleCheck /></el-icon>数量一致</span>
+                    <span v-else-if="planned(item) > toMilli(item.remaining_qty)" class="status warn">超出待开量</span>
+                    <span v-else-if="planned(item)" class="status warn">还差 {{ fromMilli(toMilli(item.remaining_qty) - planned(item)) }} {{ item.unit }}</span>
+                    <span v-else-if="locked || pairs.length || !canPick" class="muted">{{ pairs.length && !locked ? '未勾选' : '待开单' }}</span>
+                    <button v-else class="link" @click="choose(item.material_code)">选单配对</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
 
         <template v-else>
           <div class="empty" v-if="!r.bound_docs.length">当前申请还没有关联出库单</div>
@@ -614,13 +669,13 @@ defineExpose({ load, focusReq, openUnboundDocs })
       <button v-if="filtered" class="link" @click="clearFilters">清空搜索和筛选</button>
     </div>
     <BatchBindDialog v-if="dialog" :req="dialog.req" :keyword="dialog.keyword" :focus-line="source?.lineId"
-      :selected="selected" :ambiguous="ambiguous" @close="dialog = null"
-      @apply="applySelection" @open-fetch="lookup" />
+      :selected="dialog.checked" :ambiguous="ambiguous" @close="dialog = null"
+      :can-sync="canSync" :syncing="saving" @apply="applySelection" @sync="syncForRequest" />
   </div>
   <UnboundDocs v-if="canPick" v-show="mode === 'unbound' && phase === 'ready'"
     :active="mode === 'unbound' && phase === 'ready'" :version="version" :pending="pending"
     :focus-no="focusNo" :focus-line="focusLine" :focus-key="focusKey" @focus="fromDoc" @select="emit('select')"
-    @open-fetch="lookup" />
+    @open-fetch="emit('open-fetch', $event)" />
 </template>
 
 <style scoped>
@@ -630,7 +685,59 @@ defineExpose({ load, focusReq, openUnboundDocs })
 .row .progress { white-space: nowrap; margin-left: auto; font-size: 12px; color: var(--muted); }
 .delete { color: var(--el-color-danger); }
 .note { display: flex; align-items: center; gap: 13px; color: var(--muted); font-size: 12px; margin: -5px 0 12px; }
-.note button:hover, .materials button:hover { color: var(--blue); }
-.meta > div, .materials td { overflow-wrap: anywhere; }
+.note button:hover, .code-cell button:hover { color: var(--blue); }
+.meta > div { overflow-wrap: anywhere; }
 .bound .line { flex-wrap: wrap; }
+
+/* 滚动只发生在物料表内，保持申请信息、匹配提示和操作栏的原有布局。 */
+.issue-card {
+  container: issue-items / inline-size;
+  border: 1px solid #6799f7;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.table-shell {
+  overflow: auto;
+  max-height: clamp(185px, calc(100dvh - 546px), 62dvh);
+  scrollbar-width: thin;
+  scrollbar-color: #c5d1e2 transparent;
+}
+.table-shell:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.table-shell .issue-items { display: table; font-size: 12px; line-height: 1.5; color: #384c65; }
+.issue-card .table-shell .issue-items :is(th, td) {
+  padding: 5px 8px;
+  border-bottom: 1px solid #e8eef6;
+  vertical-align: middle;
+}
+.issue-card .table-shell .issue-items tr > :is(th, td):first-child:not(.tick) { width: auto; min-width: 0; }
+.issue-items th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 32px;
+  background: #fafbfd;
+  color: #687b95;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 0;
+}
+.issue-items td { height: 51px; }
+.issue-card .table-shell .issue-items tr:last-child > td { border-bottom: 0; }
+.issue-card .table-shell .issue-items .tick { padding: 0 6px 0 13px; width: 34px; min-width: 30px; }
+.issue-card .table-shell .issue-items .result { padding-inline: 10px 12px; width: 1%; }
+.issue-items input[type=checkbox] { width: 13px; height: 13px; }
+.issue-items .code-cell { position: sticky; left: 0; min-width: 84px; }
+.issue-items th.code-cell { z-index: 3; }
+.issue-items td.code-cell { z-index: 1; background: white; }
+.issue-items tr:hover td.code-cell { background: #fafcff; }
+.code-cell button { color: #385775; max-width: min(24ch, 40cqw); white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.erpnos span { display: block; white-space: nowrap; }
+.issue-items .name-cell { min-width: 150px; overflow-wrap: anywhere; }
+.name-cell span { color: #566d8b; }
+.issue-items :is(.status, .link, strong) { font-size: 12px; gap: 4px; }
+@container issue-items (max-width: 840px) {
+  .issue-card .table-shell .issue-items :is(th, td) { padding-inline: 5px; }
+  .issue-card .table-shell .issue-items .tick { padding-inline: 9px 4px; width: 28px; }
+  .issue-card .table-shell .issue-items .result { padding-inline: 6px 8px; }
+}
 </style>

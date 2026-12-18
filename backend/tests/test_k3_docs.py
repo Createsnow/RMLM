@@ -218,6 +218,7 @@ def test_pulled_ll_with_req_no_creates_line(org, ref, monkeypatch):
     """端到端：金蝶其他出库单（研发类型）→ 单据镜像 → 按备注申请号自动生成领用行。"""
     req = make_req(org, ref, qty=80)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     seen = []
     reader = _reader({"STK_MisDelivery": [_out("QTCK-ADT-26110001", 1, "M-CABLE", 80.0, note=f"工程验证 {req['no']}",
                                                 modified="2026-11-02T08:00:00")]}, seen)
@@ -250,6 +251,7 @@ def test_pulled_customer_supplied_ll_creates_line(org, ref):
     """客供领料其他出库单同样是研发领料：拉回后按备注申请号自动生成领用行，走同一套签收、对账。"""
     req = make_req(org, ref, qty=5, material="M-MPO")
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     seen = []
     reader = _reader({"STK_MisDelivery": [_out("QTCK-ADT-26110009", 1, "M-MPO", 5.0, note=req["no"],
                                                 modified="2026-11-02T08:00:00", bill_type="客供领料其他出库单")]},
@@ -351,18 +353,20 @@ def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_back
     assert mats["MAT-RET-DIS"].active is False
 
 
-def test_bind_any_status_recon_and_doc_closing_workflow(org, ref):
+def test_bind_non_cancelled_recon_and_doc_closing_workflow(org, ref):
     """端到端校验新口径：
     1. 拉取不限状态，完整落库展示 FDocumentStatus/FCancelStatus/FBillTypeID.FName/FModifyDate；
-    2. 任何状态（含创建 A、已作废 B）均可绑定/自动绑定，未审核/作废不可签收且在对账中标为 ERP_INVALID；
-    3. 金蝶审核（C 未作废）后即可签收，领料对账员从公共池认领并确认对账，关账复核员逐单关账，后续同步不覆盖关账状态。
+    2. 已接单申请可绑定未审核但未作废的出库单，作废单不能新增绑定；未审核/作废对账均为 ERP_INVALID；
+    3. 金蝶审核（C 未作废）后即可签收，接单人确认对账，关账复核员逐单关账，后续同步不覆盖关账状态。
     """
     from app import db as dbmod
 
     req1 = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req1['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req1['id']}/issue-claim"))
     req2 = make_req(org, ref, qty=5, material="M-MPO")
     org.ok(org.post("lead_a", f"/api/requisitions/{req2['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req2['id']}/issue-claim"))
 
     seen = []
     reader1 = _reader({"STK_MisDelivery": [
@@ -382,7 +386,7 @@ def test_bind_any_status_recon_and_doc_closing_workflow(org, ref):
             await r.close()
 
     st = asyncio.run(_sync_r(reader1))
-    assert (st["created"], st["auto_bound"]) == (2, 2)
+    assert (st["created"], st["auto_bound"]) == (2, 1)
 
     docs = {d["no"]: d for d in org.ok(org.get("fin", "/api/erp/docs"))}
     d_a, d_can = docs["QTCK-NEW-A"], docs["QTCK-NEW-CAN"]
@@ -393,10 +397,16 @@ def test_bind_any_status_recon_and_doc_closing_workflow(org, ref):
     assert d_a["erp_modified_at"] == "2026-11-02 08:00:00"
     assert (d_can["erp_doc_status"], d_can["erp_cancel_status"], d_can["erp_approved"]) == ("C", "B", False)
 
-    # 未审核/已作废：不可签收；对账标为 ERP_INVALID
+    # 未审核不可签收，已作废无领用行、无配单建议，也不能手工补绑。
     lines = {l["erp_doc_no"]: l for l in org.ok(org.get("a1", "/api/lines"))}
+    assert set(lines) == {"QTCK-NEW-A"}
     assert org.post("a1", f"/api/lines/{lines['QTCK-NEW-A']['id']}/sign", {"photos": [org.photo("a1")]}).status_code == 400
-    assert org.post("a1", f"/api/lines/{lines['QTCK-NEW-CAN']['id']}/sign", {"photos": [org.photo("a1")]}).status_code == 400
+    assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
+    resp = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req2["items"][0]["id"], "erp_line_id": d_can["lines"][0]["id"],
+    })
+    assert resp.status_code == 400 and "已作废" in resp.json()["detail"]
+    assert not org.ok(org.get("keeper", f"/api/requisitions/{req2['id']}"))["issue_done"]
     org.ok(org.post("fin", "/api/recon/run"))
     fin_recons = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
     assert fin_recons["QTCK-NEW-A"]["check_status"] == "ERP_INVALID"
@@ -412,8 +422,8 @@ def test_bind_any_status_recon_and_doc_closing_workflow(org, ref):
     assert any(t["kind"] == "SIGN" for t in org.ok(org.get("a1", "/api/todos")))
     org.ok(org.post("a1", f"/api/lines/{lines['QTCK-NEW-A']['id']}/sign", {"photos": [org.photo("a1")]}))
 
-    # 3. 领料对账员从公共池认领并确认，关账复核员关账，后续同步备注不覆盖关账状态
-    pool = {d["erp_doc_no"]: d for d in org.ok(org.get("keeper", "/api/recon/docs?scope=unclaimed"))}
+    # 3. 接单人确认，关账复核员关账，后续同步备注不覆盖关账状态
+    pool = {d["erp_doc_no"]: d for d in org.ok(org.get("keeper", "/api/recon/docs?scope=mine"))}
     rec_a = pool["QTCK-NEW-A"]
     assert rec_a["check_status"] == "IN_USE" and rec_a["issue_count"] == 0
     org.ok(org.post("keeper", f"/api/recon/docs/{rec_a['id']}/confirm"))
@@ -437,9 +447,11 @@ def test_doc_batch_close_import_and_month_close_gate(org, ref):
     clock.set_now(datetime(2026, 10, 15, 9, 0))
     req_oct = make_req(org, ref, qty=5)
     org.ok(org.post("lead_a", f"/api/requisitions/{req_oct['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req_oct['id']}/issue-claim"))
     clock.set_now(datetime(2026, 11, 5, 9, 0))
     req_nov = make_req(org, ref, qty=8)
     org.ok(org.post("lead_a", f"/api/requisitions/{req_nov['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req_nov['id']}/issue-claim"))
 
     seen = []
     rows = [
@@ -716,6 +728,7 @@ def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, 
     monkeypatch.setattr(settings, "k3_sync_start_date", "2026-08-20")
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
 
     # 1. 导入历史台账基线（含旧领料单 QTCK-OLD-05）
     wb = Workbook()

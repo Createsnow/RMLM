@@ -1,0 +1,103 @@
+/* 仅退库页使用。出库配单也会加载 Warehouse 和它的基础样式。 */
+.return-workspace {
+  --blue: #225de1;
+  --ok: #08795b;
+  --warn: #a75809;
+  --muted: #60728b;
+  --ink: #142640;
+  --line: #e5eaf2;
+  --return-gap: clamp(9px, 3vh - 12px, 16px);
+}
+.return-workspace .heading { gap: 12px; padding-bottom: var(--return-gap); }
+.return-workspace .return-mark {
+  display: grid; place-items: center; color: white; width: 36px; height: 36px; border-radius: 10px;
+  background: linear-gradient(140deg, #367ef6, #1d52cb); box-shadow: 0 3px 7px #2461c630;
+}
+.return-workspace .return-layout {
+  display: flex; gap: 2px; padding: 3px; border: 1px solid #dfe6ef; border-radius: 9px; background: #e5ebf4;
+}
+.return-workspace .return-layout button {
+  height: 29px; flex: 1; border-radius: 6px; padding-inline: 12px; font-size: 13px; color: #53657c;
+}
+.return-workspace .return-layout button:hover { background: #f2f6fc; }
+.return-workspace .return-layout [aria-pressed=true] {
+  color: #174fce; background: white; font-weight: 600; box-shadow: 0 1px 4px #203f6d1a;
+}
+.return-workspace .work { border-radius: 14px; box-shadow: 0 4px 18px #203d6707; }
+.return-workspace .tabs { height: clamp(46px, 6.5vh, 58px); }
+.return-workspace .tabs b { font-size: 12px; line-height: 22px; padding-inline: 8px; }
+.return-workspace .tabs .shortcut {
+  align-self: center; color: #475d7c; background: #f5f8fd; border: 1px solid #e4ebf5;
+  border-radius: 7px; padding: 5px 10px;
+}
+.return-workspace .tabs .shortcut:hover { background: #eef4ff; border-color: #bcd2ff; }
+.return-workspace .work input[type=checkbox] {
+  appearance: none; display: inline-grid; place-content: center; border: 1px solid #acbdd2;
+  background: white; border-radius: 4px; vertical-align: middle;
+}
+.return-workspace .work input[type=checkbox]:is(:checked, :indeterminate) { background: var(--blue); border-color: var(--blue); }
+.return-workspace input[type=checkbox]:checked::after {
+  content: ''; border: solid white; border-width: 0 2px 2px 0; width: 4px; height: 8px;
+  transform: translateY(-1px) rotate(45deg);
+}
+.return-workspace input[type=checkbox]:indeterminate::after { content: ''; width: 9px; height: 2px; background: white; }
+.return-workspace input[type=checkbox]:hover { box-shadow: 0 0 0 3px #2265df13; }
+.return-workspace input[type=checkbox]:focus-visible { outline: 3px solid #9cbfff; outline-offset: 1px; }
+.return-workspace .search { height: 38px; border-color: #d9e2ee; border-radius: 8px; }
+.return-workspace .search:focus-within { border-color: #729bf2; }
+.return-workspace .search .el-icon { font-size: 16px; }
+.return-workspace .kind { font-size: 12px; line-height: 19px; padding: 0 6px; border-radius: 5px; white-space: nowrap; }
+.return-workspace .kind.ok { background: #def5eb; color: #08734f; }
+.return-workspace .kind.warn { background: #fff0da; color: #985215; }
+.return-workspace h2 { font-size: 19px; }
+.return-workspace table th { font-size: 13px; color: #526680; background: #f5f8fc; }
+.return-workspace .work .action {
+  gap: 16px; min-height: 0; padding-block: clamp(8px, 3vh - 13px, 14px);
+  box-shadow: 0 -3px 10px #164c9704;
+}
+.return-workspace .action strong { font-size: 19px; margin-inline: 3px; }
+.return-workspace .action .primary, .return-workspace .queue .primary {
+  height: clamp(37px, 4.7vh, 41px); border-radius: 8px; padding-inline: 20px; font-weight: 600;
+  background: var(--blue); border-color: var(--blue); box-shadow: 0 3px 6px #1759d425;
+}
+.return-workspace .primary:hover:enabled { background: #164bc4; }
+
+/* 两个页签的确认弹窗挂载在 body 下。 */
+.el-dialog.return-dialog {
+  --el-dialog-border-radius: 15px;
+  --el-dialog-padding-primary: clamp(14px, 3vw, 22px);
+  --el-color-primary: #225de1;
+  box-shadow: 0 25px 65px #10234124;
+}
+.return-dialog .el-dialog__title { font-weight: 600; }
+.return-dialog .el-button { min-height: 35px; border-radius: 7px; }
+@container warehouse (max-width: 940px) {
+  .return-workspace .heading { gap: 8px; }
+  .return-workspace .heading .last { display: none; }
+  .return-workspace .work .action { gap: 9px; }
+  .return-workspace .action .primary { padding-inline: 13px; }
+}
+@container warehouse (max-width: 720px) {
+  .return-workspace .return-layout { order: 1; width: 100%; }
+  .return-workspace .return-layout button { height: 27px; }
+  .return-workspace .return-mark { width: 31px; height: 31px; border-radius: 8px; }
+  .return-workspace .return-mark svg { width: 20px; height: 20px; }
+  .return-workspace .work { border-radius: 10px; }
+  .return-workspace .tabs { height: 45px; }
+  .return-workspace .tabs button { gap: 6px; }
+  .return-workspace .tabs b { padding-inline: 6px; }
+  .return-workspace h2 { font-size: 16px; }
+  .return-workspace .action strong { font-size: 16px; }
+  .return-workspace .work .action { gap: 7px; padding: 9px 11px; }
+}
+@container warehouse (max-width: 410px) {
+  .return-workspace .heading { gap: 5px; }
+  .return-workspace .heading .refresh { width: 26px; }
+  .return-workspace .heading .btn { padding-inline: 6px; }
+  .return-workspace .compact-toolbar { padding-inline: 9px; }
+  .return-workspace .compact-toolbar .link { font-size: 12px; }
+}
+@container warehouse (max-width: 350px) {
+  .return-workspace .return-mark { display: none; }
+  .return-workspace .tabs { gap: 4px; padding-inline: 4px; }
+}

@@ -4,13 +4,17 @@ import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { listErpDocs } from '../apis/requisitions'
 import { bestEventMatchTier, countMatchedEvents, docQtyStats, fmtQty, simulateAllocation, srcScopeMeta } from '../disposalFlow'
-import { allocationReceipt, awaitingReceipt, pendingEvents, returnSelection } from '../components/warehouse/returnWork'
+import {
+  allocationReceipt, awaitingReceipt, pendingEvents, returnDate, returnSelection, setReturnSelection
+} from '../components/warehouse/returnWork'
 import { hasPerm } from '../store'
 import { copyText, dictName } from '../utils'
 import ReceiveQueue from '../components/warehouse/ReceiveQueue.vue'
+import ReturnGroups from '../components/warehouse/ReturnGroups.vue'
 
 const props = defineProps({
   mode: { type: String, default: 'pending' },
+  grouped: { type: Boolean, default: true },
   eventId: { type: Number, default: null }
 })
 const emit = defineEmits(['mode', 'stats', 'changed', 'open-fetch', 'select', 'clear-event'])
@@ -60,13 +64,6 @@ const all = computed(() => visible.value.length > 0 && selectedVisible.value.len
 
 function selectRows(events) {
   checked.value = new Set(events.map(e => e.event_id))
-}
-
-function toggleAll(on) {
-  for (const e of visible.value) {
-    if (on) checked.value.add(e.event_id)
-    else checked.value.delete(e.event_id)
-  }
 }
 
 function resetFilters() {
@@ -134,6 +131,9 @@ const compatible = computed(() => rows.value.filter(e => bestEventMatchTier(doc.
 const sim = computed(() => simulateAllocation(doc.value, selected.value))
 const tierNames = ['同源单行', '同源单号', '同料跨单', '不匹配']
 const preview = e => sim.value.eventPreviews[e.event_id]
+const remainingEvent = computed(() => sim.value.eventRemains.length === 1
+  ? selected.value.find(e => e.event_id === sim.value.eventRemains[0].event_id)
+  : null)
 const canReceive = computed(() => hasPerm('wh:receive') && awaitingReceipt(doc.value))
 const withReceipt = computed(() => alsoReceive.value && canReceive.value)
 const blocked = computed(() => {
@@ -364,26 +364,13 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
         <div class="all">
           <label class="check">
             <input type="checkbox" :checked="all" :disabled="!visible.length" :indeterminate="!all && !!selectedVisible.length"
-              @change="toggleAll($event.target.checked)" />全选当前 {{ visible.length }} 条
+              @change="checked = setReturnSelection(checked, visible, $event.target.checked)" />全选当前 {{ visible.length }} 条
           </label>
           <button v-if="selected.length" class="link" @click="checked.clear()">清空已选</button>
         </div>
-        <div ref="queue" class="scroll">
-          <label class="row event" :class="{ selected: checked.has(e.event_id) }" v-for="e in visible" :key="e.event_id">
-            <input type="checkbox" v-model="checked" :value="e.event_id" />
-            <span class="grow">
-              <span class="line">
-                <strong :title="[e.material, e.material_code, e.spec].filter(Boolean).join(' · ')">{{ e.material }}</strong>
-                <span class="kind" :class="e.return_kind === 'SCRAP' ? 'warn' : 'ok'">{{ e.return_kind === 'SCRAP' ? '报废' : '良品' }}</span>
-                <b class="num">{{ fmtQty(e.rest) }} {{ e.unit }}</b>
-              </span>
-              <span class="line">
-                <span class="code" :title="e.source_doc || e.code">{{ e.source_doc || e.code }}<template v-if="e.source_line_no"> #{{ e.source_line_no }}</template></span>
-                <span class="muted">{{ e.holder }}</span>
-                <span v-if="e.overdue_diff" class="danger">超期</span>
-              </span>
-            </span>
-          </label>
+        <div ref="queue" class="scroll" :class="{ grouped }">
+          <ReturnGroups v-model="checked" :events="visible" :grouped="grouped"
+            :filtered="ledgerLine !== null || filter !== 'ALL' || !!query.trim()" />
           <div v-if="!visible.length && !loading" class="empty">
             {{ rows.length ? '没有匹配的退库记录' : '暂无待核销记录' }}
             <button v-if="rows.length" class="link" @click="resetFilters">清空筛选</button>
@@ -413,7 +400,7 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
               </template>
               <div v-if="receipt.details.length" class="receipt-lines">
                 <div v-for="r in receipt.details" :key="r.event_id">
-                  {{ r.code }} · 已核销 {{ fmtQty(r.allocated) }} {{ r.unit }}
+                  {{ r.code }} · 登记 #{{ r.event_id }} · 已核销 {{ fmtQty(r.allocated) }} {{ r.unit }}
                   <strong v-if="Number(r.remaining) > 0">，仍有 {{ fmtQty(r.remaining) }} {{ r.unit }} 待核销</strong>
                 </div>
               </div>
@@ -447,14 +434,40 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
                 <template v-else>{{ doc.received ? '实物已收' : '实物待收' }}</template>
               </small>
             </div>
-            <button class="link" @click="showDocs"><el-icon :size="15"><Switch /></el-icon>更换单据</button>
+            <button class="link change-bill" @click="showDocs"><el-icon :size="15"><Switch /></el-icon>更换单据</button>
           </div>
-          <div v-if="doc" class="line picks">
-            <button v-if="pinnedId" class="link" @click="pinnedId = null">恢复自动推荐</button>
-            <div class="spacer"></div>
-            <button class="link" :disabled="!sameSource.length" @click="selectMatches(sameSource)">选同源记录 ({{ sameSource.length }})</button>
-            <button class="link" :disabled="!compatible.length" @click="selectMatches(compatible)">选同物料 ({{ compatible.length }})</button>
-          </div>
+          <details v-if="doc" class="bill-details" :key="doc.id" open>
+            <summary>
+              <el-icon><ArrowDown /></el-icon>
+              <b>退库单明细</b><span class="muted">{{ doc.lines.length }} 行</span>
+              <span class="spacer"></span>
+              <span class="status" :class="sim.leftoverLines.length ? 'warn' : 'ok'">
+                <el-icon><Warning v-if="sim.leftoverLines.length" /><CircleCheck v-else /></el-icon>
+                {{ sim.leftoverLines.length ? '试算后 ' + sim.leftoverLines.length + ' 行仍有余量' : '本次可全部分摊' }}
+              </span>
+            </summary>
+            <table>
+              <thead>
+                <tr><th>物料 / 源单行</th><th class="num">待摊</th><th class="num">本次分摊</th><th class="num">剩余待摊</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="l in doc.lines" :key="l.id">
+                  <td>
+                    <span class="muted">#{{ l.line_no }}</span> <b>{{ l.material }}</b>
+                    <span class="muted">{{ l.material_code }}</span>
+                    <span v-if="l.src_bill_no" class="muted">
+                      <router-link v-if="hasPerm('erp:view')" :to="{ path: '/erp', query: { q: l.src_bill_no, exact: '1' } }">{{ l.src_bill_no }}</router-link>
+                      <template v-else>{{ l.src_bill_no }}</template>
+                      <template v-if="l.src_line_no"> #{{ l.src_line_no }}</template>
+                    </span>
+                  </td>
+                  <td class="num">{{ sim.linePreviews[l.id].before }} {{ l.unit }}</td>
+                  <td class="num blue"><b>{{ sim.linePreviews[l.id].willAlloc }} {{ l.unit }}</b></td>
+                  <td class="num" :class="{ warn: sim.linePreviews[l.id].after }">{{ sim.linePreviews[l.id].after }} {{ l.unit }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
           <div v-else-if="!loading && selected.length" class="info missing">
             暂无在管待分摊退库单。
             <button class="link" @click="emit('open-fetch')">按单号查找</button>
@@ -466,32 +479,42 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
           </div>
 
           <div v-if="doc || selected.length" class="line sub">
-            <h3>{{ doc ? '分摊试算' : '已选退库明细' }}</h3><div class="spacer"></div>
-            <span v-if="doc" class="muted">同源优先，同级按登记时间分摊</span>
+            <h3>{{ doc ? '退库记录试算' : '已选退库明细' }}</h3><div class="spacer"></div>
+            <div v-if="doc" class="line picks">
+              <button v-if="pinnedId" class="link" @click="pinnedId = null">恢复自动推荐</button>
+              <button class="link" :disabled="!sameSource.length" @click="selectMatches(sameSource)">选同源记录 <b>{{ sameSource.length }}</b></button>
+              <button class="link" :disabled="!compatible.length" @click="selectMatches(compatible)">选同物料 <b>{{ compatible.length }}</b></button>
+            </div>
           </div>
           <table v-if="selected.length" class="trial">
             <thead>
               <tr>
-                <th>退库物料 / 源单</th><th>类型</th><th class="num">待核销</th>
-                <template v-if="doc"><th class="num">本次核销</th><th class="num">余量</th><th class="result">匹配结果</th></template>
+                <th>退库物料 / 源单</th><th>持有人 / 登记日</th><th class="num">待核销</th>
+                <template v-if="doc">
+                  <th class="num">本次核销</th><th class="num">剩余待核销</th>
+                  <th class="result" title="同源优先，同级按登记时间分摊">匹配结果 <el-icon><InfoFilled /></el-icon></th>
+                </template>
                 <th aria-label="移出选择"></th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="e in selected" :key="e.event_id">
                 <td>
-                  <b :title="[e.material_code, e.spec].filter(Boolean).join(' · ')">{{ e.material }}</b>
-                  <small>{{ e.source_doc || '无源单' }}<template v-if="e.source_line_no"> #{{ e.source_line_no }}</template> · {{ e.holder || '—' }}</small>
+                  <div class="line material">
+                    <b :title="[e.material_code, e.spec].filter(Boolean).join(' · ')">{{ e.material }}</b>
+                    <span class="kind" :class="e.return_kind === 'SCRAP' ? 'warn' : 'ok'">{{ e.return_kind === 'SCRAP' ? '报废' : '良品' }}</span>
+                  </div>
                   <small>
+                    {{ e.source_doc || '无源单' }}<template v-if="e.source_line_no"> #{{ e.source_line_no }}</template> ·
                     <router-link :to="'/line/' + e.line_id" :title="e.created_at">{{ e.code }}</router-link>
                     <template v-if="e.scrap_reason"> · {{ dictName('SCRAP_REASON', e.scrap_reason) }}</template>
                   </small>
                 </td>
-                <td>{{ e.return_kind === 'SCRAP' ? '报废' : '良品' }}</td>
+                <td class="holder">{{ e.holder || '—' }}<small :title="e.created_at">{{ returnDate(e.created_at) }}</small></td>
                 <td class="num" data-label="待核销">{{ fmtQty(e.rest) }} {{ e.unit }}</td>
                 <template v-if="doc">
                   <td class="num blue" data-label="本次核销"><b>{{ preview(e).willAlloc }} {{ e.unit }}</b></td>
-                  <td class="num" data-label="余量" :class="{ warn: preview(e).after }">{{ preview(e).after }} {{ e.unit }}</td>
+                  <td class="num" data-label="剩余待核销" :class="{ warn: preview(e).after }">{{ preview(e).after }} {{ e.unit }}</td>
                   <td class="result">
                     <span class="status" :class="preview(e).tier < 2 ? 'ok' : 'warn'">
                       <el-icon :size="15"><CircleCheck v-if="preview(e).tier < 2" /><Warning v-else /></el-icon>
@@ -508,31 +531,18 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
             </tbody>
           </table>
           <div v-else-if="doc" class="empty">{{ rows.length ? '请勾选退库记录，或选择同源记录试算。' : '暂无待核销记录' }}</div>
+          <div v-if="sim.eventRemains.length" class="info caution remainder" role="status">
+            <el-icon :size="17"><InfoFilled /></el-icon><b>余量提醒</b>
+            <span v-if="remainingEvent">
+              {{ remainingEvent.holder }} {{ returnDate(remainingEvent.created_at) }} 登记的{{ remainingEvent.material }}仍有
+              <strong>{{ preview(remainingEvent).after }} {{ remainingEvent.unit }}</strong> 待核销。
+            </span>
+            <span v-else>{{ sim.eventRemains.length }} 条记录仍有余量，需继续核销。</span>
+          </div>
           <div v-if="sim.crossDoc || sim.unmatchedSelected.length" class="info caution">
             {{ sim.crossDoc ? '包含不同源出库单，请核对跨单分摊。' : '' }}
             {{ sim.unmatchedSelected.length ? sim.unmatchedSelected.length + ' 条物料不匹配，本次不会核销。' : '' }}
           </div>
-          <details v-if="doc" class="bill-details" :key="doc.id" :open="!!sim.leftoverLines.length">
-            <summary>
-              退库单明细 · {{ doc.lines.length }} 行
-              <span :class="sim.leftoverLines.length ? 'warn' : 'ok'">
-                {{ sim.leftoverLines.length ? '试算后 ' + sim.leftoverLines.length + ' 行仍有余量' : '本次可全部分摊' }}
-              </span>
-            </summary>
-            <div class="line" v-for="l in doc.lines" :key="l.id">
-              <span class="muted">#{{ l.line_no }}</span>
-              <div class="grow">
-                {{ l.material }} · {{ l.material_code }}
-                <small v-if="l.src_bill_no">
-                  <router-link v-if="hasPerm('erp:view')" :to="{ path: '/erp', query: { q: l.src_bill_no, exact: '1' } }">{{ l.src_bill_no }}</router-link>
-                  <template v-else>{{ l.src_bill_no }}</template>
-                  <template v-if="l.src_line_no"> #{{ l.src_line_no }}</template>
-                </small>
-              </div>
-              <span>待摊 {{ sim.linePreviews[l.id].before }} {{ l.unit }}</span>
-              <span>剩余 {{ sim.linePreviews[l.id].after }} {{ l.unit }}</span>
-            </div>
-          </details>
         </div>
         <footer class="action">
           <span v-if="blocked" class="warn">{{ blocked }}</span>
@@ -554,7 +564,7 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
     <ReceiveQueue v-show="mode === 'receive' && !failed" ref="receiveQueue" :docs="waiting"
       :active="mode === 'receive' && !failed" :loading="loading || allocating" @received="afterReceive" />
 
-    <el-dialog v-model="reviewing" append-to-body destroy-on-close width="min(560px, 94vw)" top="8vh"
+    <el-dialog v-model="reviewing" class="return-dialog" append-to-body destroy-on-close width="min(560px, 94vw)" top="8vh"
       :title="withReceipt ? '核销并确认整单收货' : '仅确认核销'">
       <div v-if="doc" class="review">
         <div>退库单 <b>{{ doc.no }}</b> · 已选 {{ selected.length }} 条记录</div>
@@ -586,7 +596,7 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
       </template>
     </el-dialog>
 
-    <el-dialog v-model="picking" append-to-body title="选择待分摊退库单" width="min(610px, 94vw)" top="8vh">
+    <el-dialog v-model="picking" class="return-dialog" append-to-body title="选择待分摊退库单" width="min(610px, 94vw)" top="8vh">
       <div class="pick-search">
         <el-input v-model="docQuery" clearable placeholder="搜索单号、源单号、物料或备注" aria-label="搜索待分摊退库单" />
         <el-checkbox v-model="includeHistory">包含历史源单</el-checkbox>
@@ -628,32 +638,78 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
 .review th { position: sticky; top: 0; background: #f5f8fc; font-weight: 500; }
 .review th:first-child, .review td:first-child { text-align: left; white-space: normal; }
 .review small { display: block; color: var(--ink2); }
-.all { display: flex; justify-content: space-between; align-items: center; padding: 10px 18px 10px 21px; border-bottom: 1px solid var(--line); background: #fafbfd; }
-.event { display: flex; align-items: center; gap: 12px; }
-.event strong, .event .line + .line .code { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.event .kind { font-size: 12px; padding: 1px 5px; border-radius: 4px; flex: none; }
-.kind.ok { background: #e6f6ef; }
-.kind.warn { background: #fff4df; }
-.event .num { margin-left: auto; }
-.event .line + .line { justify-content: flex-start; gap: 12px; font-size: 12px; white-space: nowrap; }
-.event .muted { overflow: hidden; text-overflow: ellipsis; }
-.detail { min-width: 0; }
+.split { grid-template-columns: clamp(344px, 29%, 413px) minmax(0, 1fr); }
+.queue { background: #f8fafd; }
+.tools { padding: var(--return-gap) 15px 10px; background: white; border: 0; }
+.filters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; background: #f2f5f9; padding: 3px; border-radius: 8px; }
+.filters button { padding: 6px 0; }
+.filters button.on { background: white; box-shadow: 0 1px 4px #273c5b21; color: #1b58da; }
+.all {
+  display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 4px 17px 12px; border-bottom: 1px solid var(--line); background: white;
+}
+.grouped { padding: 14px; }
+.queue .compact-toolbar { background: white; border-block: 1px solid var(--line); }
+.queue .primary { width: 100%; }
+.detail { min-width: 0; --pad: clamp(18px, 1.9vw, 32px); }
+.detail-scroll { padding-block: var(--return-gap); }
+.title-row .link { color: #425b7a; }
 .receipt { display: flex; align-items: flex-start; }
-.missing, .picks { flex-wrap: wrap; }
+.receipt:not(.caution) { background: #f0f9f6; border-color: #d2eddf; color: #11694f; }
+.missing, .picks, .sub, .material { flex-wrap: wrap; }
 .receipt-lines { margin-top: 5px; max-height: 104px; overflow: auto; line-height: 1.6; }
 .receipt-lines strong { color: #985600; }
-.suggest small, .receipt, .trial td:first-child, .bill-details .grow { overflow-wrap: anywhere; }
-.picks { margin: 13px 0 21px; gap: 20px; }
-.sub { margin: 18px 0 12px; }
-.sub .muted { font-size: 12px; }
-.trial .result { padding-left: 12px; width: auto; }
-.trial td + td { white-space: nowrap; }
-.trial .remove { padding-inline: 0; width: 24px; }
-.remove button { width: 24px; height: 24px; }
-.bill-details { border: 1px solid var(--line); margin-top: 18px; border-radius: 8px; font-size: 13px; }
-summary { cursor: pointer; padding: 14px; background: #f8fafd; border-radius: 8px; }
-summary span { float: right; }
-.bill-details .line { padding: 11px 15px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.suggest, .receipt, td, .remainder { overflow-wrap: anywhere; }
+.detail .suggest {
+  margin-top: var(--return-gap); padding: clamp(7px, 4vh - 22px, 15px) 16px;
+  border-radius: 11px 11px 0 0;
+}
+.suggest .symbol { width: 42px; height: 42px; border: 1px solid #dae8ff; color: var(--blue); background: white; }
+.suggest .bill { font-size: 18px; color: #16396c; }
+.suggest a:hover .bill { color: var(--blue); }
+.suggest .verified { padding: 2px 7px; border-radius: 6px; background: #def5ea; }
+.suggest .change-bill {
+  background: white; color: #255ecf; border: 1px solid #cfdef8; border-radius: 7px; padding: 7px 11px;
+}
+.suggest .change-bill:hover { background: #f7faff; border-color: #9ebbf2; text-decoration: none; }
+.bill-details { border: 1px solid #d5e4fc; border-top: 0; border-radius: 0 0 11px 11px; overflow: hidden; }
+.caution + .bill-details { border-color: #fae8bf; }
+summary {
+  cursor: pointer; display: flex; gap: 7px; align-items: center; flex-wrap: wrap; font-size: 13px;
+  padding: clamp(5px, 3vh - 17px, 10px) 17px; list-style: none;
+}
+summary:hover { background: #fafcff; }
+summary::-webkit-details-marker { display: none; }
+summary > .el-icon { color: #577296; }
+details:not([open]) summary > .el-icon { transform: rotate(-90deg); }
+.bill-details :is(td, th) { padding: clamp(5px, 2.5vh - 13px, 9px) 17px; }
+.bill-details td .muted { font-size: 12px; margin-right: 4px; }
+.bill-details td b { margin-right: 5px; }
+.bill-details tr:last-child td { border-bottom: none; }
+.bill-details .status { font-size: 12px; }
+.sub { margin: var(--return-gap) 0 10px; }
+.sub h3 { font-size: 17px; }
+.sub .picks { margin: 0; gap: 12px; }
+.picks b { background: #eef4ff; border-radius: 5px; padding-inline: 5px; font-size: 12px; line-height: 20px; }
+.detail td.num { font-size: 15px; font-variant-numeric: tabular-nums; }
+.detail td.blue b { font-size: inherit; font-weight: 650; }
+.detail td.blue + td { color: #76869d; }
+.detail td.blue + td.warn { color: #ae5a07; font-weight: 650; }
+.trial td { padding-block: clamp(5px, 3vh - 17px, 11px); }
+.trial small { margin-top: 3px; color: #627692; }
+.trial .material b { font-weight: 600; }
+.trial .result { padding-left: clamp(12px, 2vw, 38px); width: auto; }
+.trial th .el-icon { color: #8496ae; vertical-align: middle; }
+.trial .holder { max-width: 13em; }
+.trial .remove { padding-inline: 0; width: 30px; }
+.remove button { width: 26px; height: 26px; }
+.remove button:hover { color: #be3e30; background: #ffeeea; }
+.remainder {
+  display: flex; align-items: center; gap: 9px; background: #fff8eb; border-color: #f8e6c7; color: #835017;
+  margin-top: var(--return-gap); padding: 9px 13px;
+}
+.remainder > b { flex: none; }
+.remainder .el-icon { color: #d48217; }
 .pick-search { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .options { display: grid; gap: 9px; min-height: 70px; max-height: 54vh; overflow: auto; }
 .options button {
@@ -668,13 +724,46 @@ summary span { float: right; }
 .options small:last-child { display: block; margin-top: 5px; }
 .options .matched { color: var(--ok); }
 .options .partial { color: var(--warn); }
+@container warehouse (max-width: 1150px) {
+  .split { grid-template-columns: 306px minmax(0, 1fr); }
+  .grouped { padding: 10px; }
+  .detail { --pad: 16px; }
+  .trial :is(th, td) { padding-inline: 6px; }
+  .trial .result, .bill-details :is(td, th) { padding-inline: 10px; }
+}
+@container warehouse (max-width: 960px) {
+  .split { grid-template-columns: 284px minmax(0, 1fr); }
+  .detail { --pad: 13px; }
+  .detail .suggest { padding-inline: 10px; }
+  .suggest .bill { font-size: 15px; }
+  .trial .result .el-icon { display: none; }
+  .trial :is(th, td), .trial .result { padding-inline: 4px; font-size: 12px; }
+  .detail td.num { font-size: 14px; }
+  .trial .remove { width: 25px; }
+  .sub .picks { gap: 8px; }
+}
 @container warehouse (max-width: 660px) {
-  .bill-details summary { padding: 9px; font-size: 12px; }
-  .bill-details .line { padding-inline: 9px; }
-  .bill-details .grow { min-width: 90px; }
+  .detail { --pad: 11px; }
+  .detail-scroll .bill-details table, .detail-scroll .trial { display: table; }
+  .detail .suggest { position: relative; display: block; }
+  .suggest .grow > .line { padding-right: 74px; }
+  .suggest .change-bill { position: absolute; top: 8px; right: 8px; padding: 4px 6px; font-size: 12px; }
+  .suggest .change-bill .el-icon, .suggest .verified .el-icon { display: none; }
+  .bill-details summary { padding: 7px 9px; font-size: 12px; gap: 5px; }
+  .sub h3 { font-size: 15px; }
+  .sub button { font-size: 12px; }
+  .remainder { font-size: 12px; align-items: baseline; }
 }
 @container warehouse (max-width: 560px) {
   .target-info { padding: 8px 11px; font-size: 12px; }
+  .bill-details { overflow-x: auto; }
+  /* 在窄屏上允许物料列收窄，保留数量的小数位。 */
+  .detail .detail-scroll .bill-details table tr > :is(th, td):first-child { min-width: 0; width: auto; white-space: normal; }
+  .detail-scroll .bill-details table .num { white-space: normal; overflow-wrap: normal; font-size: 12px; }
+  .detail-scroll .bill-details table th.num { white-space: nowrap; }
+  .detail-scroll .bill-details table td.blue b { margin: 0; font-size: inherit; }
+  .bill-details td .muted:not(:first-child) { display: block; font-size: 11px; }
+  .detail-scroll .trial { display: block; }
   .detail-scroll .trial thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .trial tbody { display: grid; gap: 8px; }
   .trial tr {
@@ -682,10 +771,11 @@ summary span { float: right; }
     border: 1px solid var(--line); border-radius: 8px; padding: 8px; gap: 8px 0;
   }
   .detail-scroll .trial tr td { padding: 0; border: none; white-space: normal; overflow-wrap: anywhere; }
-  .detail-scroll .trial tr td:first-child { grid-area: 1 / 1 / 2 / 3; min-width: 0; }
+  .detail-scroll .trial tr td:first-child { grid-area: 1 / 1 / 2 / 4; min-width: 0; padding-right: 24px; }
   .trial .remove { grid-area: 1 / 3; justify-self: end; align-self: start; }
-  .trial td:nth-child(2) { grid-area: 3 / 1; }
-  .trial .result { grid-area: 3 / 2 / 4 / 4; justify-self: end; }
+  .trial .holder { grid-area: 3 / 1 / 4 / 3; display: flex; align-items: center; gap: 5px; }
+  .trial .holder small { margin-top: 0; }
+  .trial .result { grid-area: 3 / 3; justify-self: end; }
   .detail-scroll .trial tr .num { grid-row: 2; text-align: center; background: #f5f8fc; padding-block: 6px; }
   .trial .num::before { content: attr(data-label); display: block; font-size: 11px; color: var(--ink2); margin-bottom: 3px; }
   .action .check { order: -1; flex-basis: 100%; max-width: none; }

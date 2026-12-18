@@ -4,6 +4,48 @@ export function pendingEvents(records) {
   return records.filter(e => !e.reversed && toMilli(e.rest) > 0)
 }
 
+// 保留登记时的本地日期，避免浏览器时区转换使日期跨天。
+export function returnDate(value) {
+  const date = /^\d{4}-(\d{2})-(\d{2})/.exec(value)
+  return date ? `${date[1]}/${date[2]}` : '—'
+}
+
+// 无源单时只归并同一领用行的记录，无法定位领用行时单独展示。
+export function returnGroupKey(event) {
+  const source = event.source_doc?.trim()
+  if (source) return `doc:${source}`
+  return event.line_id ? `line:${event.line_id}` : `event:${event.event_id}`
+}
+
+// 先筛选再分组。每次退库仍独立核销，组头只统计条数，避免跨单位合计。
+export function groupReturnEvents(visible, checked) {
+  const groups = new Map()
+  for (const event of visible) {
+    const key = returnGroupKey(event)
+    let group = groups.get(key)
+    if (!group) {
+      group = {
+        key, source: event.source_doc?.trim() || '', code: event.code,
+        items: [], selectedCount: 0, overdueCount: 0
+      }
+      groups.set(key, group)
+    }
+    group.items.push(event)
+    if (checked.has(event.event_id)) group.selectedCount++
+    if (event.overdue_diff) group.overdueCount++
+  }
+  return [...groups.values()]
+}
+
+export function setReturnSelection(checked, events, on) {
+  const next = new Set(checked)
+  for (const event of events) {
+    if (on) next.add(event.event_id)
+    else next.delete(event.event_id)
+  }
+  return next
+}
+
 // 待办只允许选中指定事件。普通刷新只保留仍在队列中的人工勾选。
 export function returnSelection(rows, checked, eventId) {
   if (eventId === null) return rows.filter(e => checked.has(e.event_id))

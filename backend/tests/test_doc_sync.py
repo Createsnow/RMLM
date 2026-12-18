@@ -1,4 +1,4 @@
-"""金蝶单据自动拉取：开单过账后系统自动生成领用行，使用人直接签收，不需要人工导入。
+"""金蝶单据自动拉取：审核并接单后系统自动生成领用行，金蝶审核生效后使用人签收。
 
 金蝶不真正连接：用假读取器返回 ErpReader.fetch_docs 格式的单据。
 """
@@ -60,14 +60,15 @@ def _line_of(item_id):
     return asyncio.run(_q())
 
 
-def _approved_req(api, ref, **kw):
+def _claimed_req(api, ref, **kw):
     req = make_req(api, ref, **kw)
     api.ok(api.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    api.ok(api.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     return req
 
 
 def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
-    req = _approved_req(org, ref)
+    req = _claimed_req(org, ref)
     reader.rows = [_ll("QTCK-0001", f"研发领料 {req['no']}", [{"material_code": "M-CABLE", "qty": 10, "unit_price": 2.5}])]
 
     assert org.post("a1", "/api/erp/docs/sync").status_code == 403
@@ -76,7 +77,7 @@ def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
 
     line = _line_of(req["items"][0]["id"])
     assert line is not None and line.qty == Decimal("10") and line.unit_price == Decimal("2.5")
-    assert line.issued_by is None and line.self_issue is False  # 系统生成，没有经手的领料专员
+    assert line.issued_by is None and line.self_issue is False  # 系统生成，接单人不作为手工绑定人
     async def _doc_source():
         async with dbmod.SessionLocal() as db:
             return (await db.scalar(select(ErpDoc).where(ErpDoc.no == "QTCK-0001"))).source
@@ -95,8 +96,8 @@ def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
 
 
 def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
-    req = _approved_req(org, ref)
-    # 任何状态均可自动绑定（创建 A 态也会自动绑定，但不派签收待办且不可签收）
+    req = _claimed_req(org, ref)
+    # 未作废的创建 A 态可自动绑定，但不派签收待办且不可签收。
     reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
                        erp_doc_status="A")]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
@@ -133,26 +134,47 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     assert asyncio.run(_line_qty()) == 0
 
 
-def test_waits_for_approval_and_skips_ambiguous(org, ref, reader):
+def test_waits_for_approval_and_claim_before_binding_existing_doc(org, ref, reader):
     pending = make_req(org, ref)
     reader.rows = [_ll("QTCK-0003", pending["no"], [{"material_code": "M-CABLE", "qty": 10}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0  # 申请还没审核
     org.ok(org.post("lead_a", f"/api/requisitions/{pending['id']}/decide", {"approve": True}))
+    assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0  # 已审但未接单
+    assert org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))["auto_bound"] == 0
+    assert _line_of(pending["items"][0]["id"]) is None
+    org.ok(org.post("keeper", f"/api/requisitions/{pending['id']}/issue-claim"))
     out = org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
-    assert out["auto_bound"] == 1  # 审核通过后，下一次巡检自动生成
+    assert out["auto_bound"] == 1  # 已接单后，下一次巡检自动生成
     assert _line_of(pending["items"][0]["id"]) is not None
 
+
+def test_auto_bind_skips_ambiguous_items(org, ref, reader):
     # 同一申请里同一物料两条明细：对不上唯一一条，留给领料专员手工绑定
-    two = _approved_req(org, ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 5},
-                                         {"material_id": ref.material("M-CABLE"), "qty": 5}])
+    two = _claimed_req(org, ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 5},
+                                        {"material_id": ref.material("M-CABLE"), "qty": 5}])
     reader.rows = [_ll("QTCK-0004", two["no"], [{"material_code": "M-CABLE", "qty": 5}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0
     sug = org.ok(org.get("keeper", "/api/erp/suggestions"))
     assert {s["req_item_id"] for s in sug} == {it["id"] for it in two["items"]}
 
 
+def test_released_request_stays_in_matching_but_cannot_auto_bind(org, ref, reader):
+    first = _claimed_req(org, ref)
+    other = _claimed_req(org, ref)
+    org.ok(org.post("keeper", f"/api/requisitions/{other['id']}/issue-release"))
+    rows = [{"material_code": "M-CABLE", "qty": 5}]
+    reader.rows = [
+        _ll("QTCK-RELEASED", other["no"], rows),
+        _ll("QTCK-SHARED", f"{first['no']} {other['no']}", rows),
+    ]
+    assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0
+    sugs = org.ok(org.get("keeper", "/api/erp/suggestions"))
+    assert {s["req_id"] for s in sugs if s["erp_doc_no"] == "QTCK-SHARED"} == {first["id"], other["id"]}
+    assert org.ok(org.get("a1", "/api/lines")) == []
+
+
 def test_manual_doc_is_not_auto_bound(org, ref):
-    req = _approved_req(org, ref)
+    req = _claimed_req(org, ref)
     erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])  # 手工录入
     assert org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))["auto_bound"] == 0
     assert _line_of(req["items"][0]["id"]) is None
@@ -178,7 +200,7 @@ def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, r
     assert "连接超时" in out["doc_sync"]["error"] and len(admin_fail_todos()) == 1
 
     # 单张单据有问题（物料编码不存在）：跳过这张、其他照常，派待办
-    req = _approved_req(org, ref)
+    req = _claimed_req(org, ref)
     reader.error = None
     reader.rows = [_ll("QTCK-0006", "", [{"material_code": "NOPE", "qty": 1}]),
                    _ll("QTCK-0007", req["no"], [{"material_code": "M-CABLE", "qty": 10}])]

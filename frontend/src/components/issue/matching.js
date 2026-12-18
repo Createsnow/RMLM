@@ -1,7 +1,8 @@
 import { fromMilli, toMilli } from '../../disposalFlow.js'
 
 export const outstanding = item => !item.issue_done && toMilli(item.remaining_qty) > 0
-export const availableLines = doc => doc.lines.filter(line => !line.bound_line && toMilli(line.qty) > 0)
+export const availableLines = doc => doc.erp_cancel_status === 'B' ? []
+  : doc.lines.filter(line => !line.bound_line && toMilli(line.qty) > 0)
 export const references = (doc, req) => Boolean(doc.remark?.includes(req.no))
 
 // 手工选择和后端建议共用同一份配单数据，最后只提交两个 ID。
@@ -28,6 +29,20 @@ export function restoreChecked(previous, current) {
         row.erp_cancel_status !== 'B' && row.erp_approved === old.erp_approved &&
         toMilli(row.qty) === toMilli(old.qty)) return row
   }).filter(Boolean)
+}
+
+// 主表和弹窗可能把同一出库行指向不同申请项。复用复查到的单据，分别恢复各自的选择。
+export function restoreManualRows(previous, docs, items) {
+  const targets = new Map(items.filter(outstanding).map(item => [item.id, item.material_code]))
+  const lines = new Map(docs.flatMap(doc => availableLines(doc).map(line => [line.id, { doc, line }])))
+  const current = []
+  for (const row of previous) {
+    const found = lines.get(row.erp_line_id)
+    if (found && targets.get(row.req_item_id) === found.line.material_code) {
+      current.push(pairFor(found.doc, found.line, row.req_item_id))
+    }
+  }
+  return restoreChecked(previous, current)
 }
 
 export function ambiguousLines(suggestions) {

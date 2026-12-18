@@ -86,6 +86,7 @@ def test_manual_bind_cannot_exceed_requested_qty(org, ref):
 def test_auto_bind_skips_doc_exceeding_requested_qty(org, ref):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     from app import db as dbmod
     from app.modules.erp.services import doc_sync
 

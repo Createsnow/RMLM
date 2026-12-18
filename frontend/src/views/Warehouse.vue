@@ -1,7 +1,17 @@
 <template>
-  <div class="wh-page">
-    <header class="heading">
-      <h1>{{ isIssue ? '出库配单' : '退库核销' }}</h1>
+  <div class="wh-page" :class="{ 'return-workspace': !isIssue }">
+    <header class="heading" :class="{ 'issue-heading': isIssue }">
+      <span v-if="!isIssue" class="return-mark" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+             stroke-linecap="round" stroke-linejoin="round">
+          <path d="m3 7 9-5 9 5-9 5zM3 7v10l9 5 4-2m-4 2V12M7.5 4.5l9 5M21 7v4"/>
+          <path d="M17.6 13.3 15 16l2.6 2.7M15 16h4.2c2.2 0 2.8 1.5 2.8 3v1"/>
+        </svg>
+      </span>
+      <h1>{{ !isIssue ? '退库核销' : isUnbound ? '未绑定出库单' : '出库配单' }}</h1>
+      <span v-if="isIssue && canOpen && !isUnbound" class="pending-count" title="全部已通过且未开齐的申请，含部分开单">
+        待开 <b>{{ stats.pendingReqs ?? '–' }}</b> 份
+      </span>
       <button class="help" @click="guideVisible = true">
         <el-icon :size="15"><QuestionFilled /></el-icon>作业指引
       </button>
@@ -9,6 +19,13 @@
       <span v-if="syncTime" class="last" :class="{ warn: syncWarning }" :title="syncStatus.last_run_at">
         <i class="dot"></i>{{ syncWarning ? '上次同步有异常' : '金蝶同步于' }} {{ syncTime }}
       </span>
+      <div v-if="!isIssue && canOpen && mode === 'pending'" class="return-layout" role="group" aria-label="退库记录展示方式">
+        <button :aria-pressed="!grouped" @click="grouped = false"><el-icon><List /></el-icon>平铺</button>
+        <button :aria-pressed="grouped" @click="grouped = true"><el-icon><Files /></el-icon>按源单分组</button>
+      </div>
+      <button v-if="isUnbound" class="btn back-to-requests" @click="switchView('pending')">
+        <el-icon><ArrowLeft /></el-icon>返回申请列表
+      </button>
       <button v-if="canLookup" class="btn" @click="openLookup()">
         <el-icon :size="16"><Search /></el-icon>按单号查找
       </button>
@@ -22,27 +39,15 @@
     </header>
 
     <section v-if="canOpen" class="work" :class="{ showQueue }" @keydown.esc="showQueue = false">
-      <div class="tabs">
-        <template v-if="isIssue">
-          <button :class="{ active: mode === 'pending' }" :aria-pressed="mode === 'pending'"
-                  title="已通过且未开齐的申请" @click="switchView('pending')">
-            <el-icon :size="18"><Tickets /></el-icon>待开单申请<b>{{ stats.pendingReqs ?? '–' }}</b>
-          </button>
-          <button v-if="canErp" :class="{ active: mode === 'unbound' }" :aria-pressed="mode === 'unbound'"
-                  title="仍有未绑定物料行的出库单，不含作废单" @click="switchView('unbound')">
-            <el-icon :size="18"><Files /></el-icon>未绑出库单<b>{{ stats.unboundDocs ?? '–' }}</b>
-          </button>
-        </template>
-        <template v-else>
-          <button :class="{ active: mode === 'pending' }" :aria-pressed="mode === 'pending'"
-                  title="待核销的良品和报废退库记录数" @click="switchView('pending')">
-            <el-icon :size="18"><Connection /></el-icon>待核销<b>{{ stats.pendingEvents ?? '–' }} 条</b>
-          </button>
-          <button :class="{ active: mode === 'receive' }" :aria-pressed="mode === 'receive'"
-                  title="待确认实物收货的退库单数，不含纯历史来源" @click="switchView('receive')">
-            <el-icon :size="18"><Finished /></el-icon>待收货<b>{{ stats.pendingReceive ?? '–' }} 单</b>
-          </button>
-        </template>
+      <div v-if="!isIssue" class="tabs">
+        <button :class="{ active: mode === 'pending' }" :aria-pressed="mode === 'pending'"
+                title="待核销的良品和报废退库记录数" @click="switchView('pending')">
+          <el-icon :size="18"><Tickets /></el-icon>待核销<b>{{ stats.pendingEvents ?? '–' }} 条</b>
+        </button>
+        <button :class="{ active: mode === 'receive' }" :aria-pressed="mode === 'receive'"
+                title="待确认实物收货的退库单数，不含纯历史来源" @click="switchView('receive')">
+          <el-icon :size="18"><Box /></el-icon>待收货<b>{{ stats.pendingReceive ?? '–' }} 单</b>
+        </button>
         <span class="spacer"></span>
         <button v-if="shortcut" class="shortcut" @click="showDocuments">
           <el-icon :size="16"><Files /></el-icon>{{ shortcut.name }}
@@ -55,13 +60,16 @@
           {{ showQueue ? '返回作业详情' : queueLabel }}
         </button>
         <span class="spacer"></span>
+        <button v-if="isUnbound" class="link" @click="switchView('pending')">
+          <el-icon><ArrowLeft /></el-icon>返回申请列表
+        </button>
         <button v-if="shortcut" class="link" @click="showDocuments">
           {{ shortcut.name }} {{ shortcut.count }}<el-icon><ArrowRight /></el-icon>
         </button>
       </div>
-      <Issue v-if="isIssue" ref="workRef" :mode="mode" @mode="switchView" @stats="stats = $event"
+      <Issue v-if="isIssue" ref="workRef" :mode="mode" :can-sync="canSync" @mode="switchView" @stats="stats = $event"
              @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
-      <Returns v-else ref="workRef" :mode="mode" :event-id="eventId" @clear-event="clearReturnEvent"
+      <Returns v-else ref="workRef" :mode="mode" :grouped="grouped" :event-id="eventId" @clear-event="clearReturnEvent"
                @mode="switchView" @stats="stats = $event"
                @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
     </section>
@@ -70,14 +78,17 @@
     <el-dialog v-model="guideVisible" append-to-body destroy-on-close title="作业指引" width="min(580px, 94vw)">
       <div class="guide-content">
         <template v-if="isIssue">
-          <h3>待开单申请</h3>
-          <p>先在「待接单」领取申请。本人接单后，未开过的在「待配单」，部分开单的在「待补单」。要查看他人已接的申请，请选「全部」。</p>
-          <p>核对申请和金蝶其他出库单（LL / AB）的物料与数量，可分批绑定。未审核的出库单可手动绑定，金蝶审核生效后使用人才能扫码签收。</p>
-          <p>开齐后申请自动移出。需要纠错时，在申请详情或台账中撤销符合条件的未签收绑定，仍有待开数量的申请会回到这里。</p>
-          <template v-if="canErp">
-            <h3>未绑出库单</h3>
-            <p>已知出库单号时，可在这里查找仍有未绑行的单据。核对备注和物料，选择对应申请前往配单。已作废的单据可在「金蝶单据」查询。</p>
+          <template v-if="isUnbound">
+            <h3>核对未绑定的出库行</h3>
+            <p>核对单据备注、物料和数量，从同物料的申请中选择对应申请。前往配单只会定位申请，确认绑定前请核对带入的行。</p>
           </template>
+          <h3>按申请配单</h3>
+          <p>在「待接单」选择申请，点「接单并开始配单」。本人已接的申请分为「待配单」和「待补单」，他人已接的申请可在「全部」中查看。</p>
+          <p>在金蝶开具出库单（LL / AB），把申请号填入单据备注。同步时，系统按申请号、物料和可开数量匹配待开明细。只有唯一匹配且申请已接单时才会自动绑定。</p>
+          <h3>未自动绑定时</h3>
+          <p v-if="canErp">没有匹配建议时，点「选择出库单」，按单号搜索。<span v-if="canSync">单据尚未同步时，可输入完整单号，点「按单号同步」。</span>勾选仍需手工绑定的物料行，点「带入配单明细」。</p>
+          <p>核对系统匹配或手工选择的物料和数量，点「确认绑定」。可分批配单，剩余数量在「待补单」中继续办理。开齐后申请自动移出列表。</p>
+          <p>未审核的出库单可以先绑定，金蝶审核生效后使用人才能扫码签收。作废单不可新增绑定。如需纠错，可在申请详情或台账中撤销符合条件的未签收绑定。</p>
           <div>
             <el-button link type="primary" @click="navigate(approvedRoute)">查看已通过申请</el-button>
             <el-button link type="primary" @click="navigate(unsignedRoute)">跟进待签收</el-button>
@@ -85,6 +96,7 @@
         </template>
         <template v-else>
           <h3>待核销</h3>
+          <p>退库记录默认按源出库单分组，无源单的记录按领用行分组。展开可逐条勾选，勾选组头只选择本组符合筛选条件的记录。折叠或切换为平铺保留勾选。</p>
           <p>良品和报废共用金蝶其他入库单（TL）。选择已审核生效的退库单，先试算再核销。优先匹配源出库单，同等条件按时间先后分摊。</p>
           <h3>待收货</h3>
           <p>默认仅核销。整单实物已收到并核对无误后，可同时确认收货，也可稍后在「待收货」中办理。收货与核销分别记录。纯历史来源单默认隐藏，可勾选「包含历史源单」查看。</p>
@@ -133,6 +145,7 @@ import { positiveRouteId, returnEventId, returnView } from '../components/wareho
 import Issue from './Issue.vue'
 import Returns from './Returns.vue'
 import './warehouse.css'
+import './returns.css'
 
 const route = useRoute()
 const router = useRouter()
@@ -140,12 +153,11 @@ const refreshCounts = inject('refreshTodoCounts', () => {})
 const canIssue = computed(() => hasPerm('issue:view'))
 const canDispose = computed(() => hasPerm('disposal:view'))
 const canErp = computed(() => hasPerm('erp:view'))
-const canLookup = computed(() => canErp.value || canDispose.value)
-const canSync = computed(() => hasPerm('erp:manage') && syncStatus.value.configured)
+const canSync = computed(() => hasPerm('erp:manage') && !!syncStatus.value.configured)
 const approvedRoute = '/reqs?scope=all&status=APPROVED'
 const unsignedRoute = '/ledger?scope=visible&status=S0'
 
-// 两条路由共用顶部查单与同步操作，桌面端分别缓存两个实例。
+// 两条路由共用同步操作，桌面端分别缓存两个实例。
 // 实例所属页面固定，避免切换顶栏页签时让后台页面跟着全局路由改变。
 const pagePath = tabKeyOf(route)
 const isIssue = pagePath === '/issue'
@@ -153,9 +165,12 @@ const canOpen = isIssue ? canIssue : canDispose
 const workRef = ref(null)
 const stats = ref({})
 const mode = ref(isIssue ? 'pending' : returnView(route.query, stats.value))
+const isUnbound = computed(() => isIssue && mode.value === 'unbound')
+const canLookup = computed(() => isIssue ? isUnbound.value && canErp.value : canErp.value || canDispose.value)
 const eventId = computed(() => !isIssue && tabKeyOf(route) === pagePath ? returnEventId(route.query) : null)
 const queueLabel = computed(() => !isIssue ? '选择退库记录' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
 const showQueue = ref(!isIssue && eventId.value === null)
+const grouped = ref(true)
 const guideVisible = ref(false)
 const shortcut = computed(() => !isIssue && mode.value === 'pending'
   ? { name: '待分摊退库单', count: stats.value.unallocDocs } : null)
@@ -195,6 +210,7 @@ const syncTime = computed(() => {
 const syncWarning = computed(() => !!syncStatus.value.last_result?.errors?.length)
 
 async function refresh() {
+  if (isIssue && !canOpen.value) return
   loading.value = true
   try {
     const tasks = [workRef.value?.load()]
@@ -217,19 +233,19 @@ async function followLink() {
   if (isIssue) {
     if (view === 'unsigned') return router.replace(unsignedRoute)
     if (view === 'all') return router.replace(approvedRoute)
-    const unbound = view === 'unbound' && canErp.value
-    mode.value = unbound ? 'unbound' : 'pending'
-    if (unbound) {
+    if (view === 'unbound' && canErp.value) {
       const line = route.query.line === undefined ? null : positiveRouteId(route.query.line)
       if (route.query.line !== undefined && !line) {
         ElMessage.warning('出库行编号无效，请返回待办刷新')
         return router.replace('/todos')
       }
+      mode.value = 'unbound'
       if (!q && !line) return
       showQueue.value = false
       workRef.value?.openUnboundDocs(String(q || ''), line)
       return router.replace({ path: pagePath, query: { view } })
     }
+    mode.value = 'pending'
     if (view === 'unbound') return router.replace(pagePath)
     if (!Number(req)) return
     await router.replace(pagePath)
@@ -272,11 +288,13 @@ async function enterPage() {
 }
 onMounted(enterPage)
 onActivated(enterPage)
-watch(() => route.fullPath, () => {
+watch([() => route.fullPath, () => isIssue && canErp.value], () => {
   if (!loading.value) followLink()
 })
 onDeactivated(() => {
   active = false
+  // 重新进入时等当前链接完成定位，避免提前加载上次处理的出库单。
+  if (isIssue) mode.value = 'pending'
   guideVisible.value = false
   lookupVisible.value = false
 })
@@ -362,6 +380,26 @@ function locate(doc) {
 </script>
 
 <style scoped>
+.pending-count {
+  display: inline-flex; align-items: center; gap: 4px; margin-left: 2px;
+  color: var(--muted); font-size: 13px; white-space: nowrap;
+}
+.pending-count b { font-size: 14px; }
+.heading .back-to-requests { border-color: #bfd6f8; color: var(--blue); padding-inline: 12px; }
+@container warehouse (max-width: 880px) {
+  .issue-heading .last { display: none; }
+}
+@container warehouse (max-width: 845px) {
+  .heading .back-to-requests { display: none; }
+}
+@container warehouse (max-width: 545px) {
+  .pending-count { display: none; }
+}
+@container warehouse (max-width: 370px) {
+  .issue-heading { gap: 5px; }
+  .issue-heading .btn { padding-inline: 6px; }
+  .issue-heading .refresh { width: 26px; }
+}
 @container warehouse (max-width: 265px) {
   .compact-toolbar { padding-inline: 8px; gap: 3px; flex-wrap: wrap; }
   .compact-toolbar .link { font-size: 12px; }
