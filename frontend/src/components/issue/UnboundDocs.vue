@@ -11,16 +11,19 @@ const props = defineProps({
   active: Boolean,
   version: Number,
   focusNo: String,
+  focusLine: Number,
   focusKey: Number
 })
 const emit = defineEmits(['focus', 'select', 'open-fetch'])
 const filters = { 全部: '', 已审核: '1', 未审核: '0' }
 const size = 40
 const search = ref('')
+const targetLine = ref(null)
 const keyword = computed({
   get: () => search.value,
   set: value => {
     search.value = value
+    targetLine.value = null
     exactNo = ''
     load(1, 250)
   }
@@ -35,9 +38,11 @@ const queue = ref(null)
 const loading = ref(false)
 const failed = ref(false)
 const request = shallowRef(null)
-const filtered = computed(() => Boolean(search.value.trim() || approved.value))
+const filtered = computed(() => Boolean(search.value.trim() || approved.value || targetLine.value))
 const current = computed(() => docs.value.find(doc => doc.id === selectedId.value))
-const empty = computed(() => failed.value ? '未绑出库单加载失败' : filtered.value ? '没有符合条件的未绑出库单' : '暂无未绑出库单')
+const empty = computed(() => failed.value ? '未绑出库单加载失败'
+  : targetLine.value ? '该出库行已绑定或不在当前范围'
+    : filtered.value ? '没有符合条件的未绑出库单' : '暂无未绑出库单')
 
 let exactNo = ''
 let lastVersion = 0
@@ -52,6 +57,7 @@ function load(num = 1, delay = 0) {
     delay,
     params: {
       doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, erp_approved: approved.value,
+      line_id: targetLine.value,
       ...(exactNo ? { exact_no: exactNo } : { q: search.value.trim() }), page: num, page_size: size
     }
   }
@@ -66,7 +72,10 @@ watch(request, ({ params, delay }, _, onCleanup) => {
       total.value = result.total
       // 刷新时最后一页可能已全部绑定。
       if (params.page > Math.max(pages.value, 1)) return load(Math.max(pages.value, 1))
-      docs.value = result.items.map(doc => ({ ...doc, lines: availableLines(doc) }))
+      docs.value = result.items.map(doc => ({
+        ...doc, targetLine: params.line_id,
+        lines: availableLines(doc).filter(line => !params.line_id || line.id === params.line_id)
+      })).filter(doc => doc.lines.length)
       if (!current.value) {
         selectedId.value = docs.value[0]?.id
         if (queue.value) queue.value.scrollTop = 0
@@ -89,6 +98,9 @@ watch(request, ({ params, delay }, _, onCleanup) => {
 watch(() => [props.active, props.version, props.focusKey], ([active, version, focusKey]) => {
   if (!active || !version || (version === lastVersion && focusKey === lastFocus)) return
   if (focusKey !== lastFocus) {
+    targetLine.value = props.focusLine
+    selectedId.value = null
+    docs.value = []
     exactNo = props.focusNo?.trim() || ''
     search.value = exactNo
     approved.value = ''
@@ -100,6 +112,7 @@ watch(() => [props.active, props.version, props.focusKey], ([active, version, fo
 }, { immediate: true })
 
 function reset() {
+  targetLine.value = null
   approved.value = ''
   search.value = exactNo = ''
   load()
@@ -119,7 +132,11 @@ const candidates = computed(() => {
 <template>
   <div class="split">
     <aside class="queue issue-queue" aria-label="未绑出库单列表">
-      <div class="tools">
+      <div v-if="targetLine" class="tools">
+        <span>仅显示待办对应的出库行</span>
+        <button class="link" @click="reset">查看全部未绑出库单</button>
+      </div>
+      <div v-else class="tools">
         <label class="search">
           <el-icon :size="16"><Search /></el-icon>
           <input type="search" v-model="keyword" placeholder="搜索单号、备注、项目或物料" aria-label="搜索未绑出库单"
@@ -142,7 +159,7 @@ const candidates = computed(() => {
             </span>
           </span>
           <span class="line row-meta">
-            <span>未绑 {{ doc.lines.length }} 行</span>
+            <span>{{ targetLine ? '待办行 ' + doc.lines[0].line_no : '未绑 ' + doc.lines.length + ' 行' }}</span>
             <span class="truncate" :title="doc.remark || doc.lines[0]?.material">{{ doc.remark || doc.lines[0]?.material }}</span>
             <time>{{ doc.doc_date }}</time>
           </span>
@@ -150,7 +167,7 @@ const candidates = computed(() => {
         <div v-if="!loading && !docs.length" class="empty" role="status">
           {{ empty }}
           <button v-if="failed" class="link" @click="load(page)">重新加载</button>
-          <button v-else-if="filtered" class="link" @click="reset">清空搜索和筛选</button>
+          <button v-else-if="filtered && !targetLine" class="link" @click="reset">清空搜索和筛选</button>
           <button v-if="!failed" class="link compact-only" @click="emit('open-fetch', search.trim())">按单号查找</button>
         </div>
       </div>

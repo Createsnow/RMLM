@@ -1,5 +1,8 @@
 """运维与通用协同模块路由：站内待办、企微 JS-SDK 与原生待办、现场照片、审计日志、定时任务触发。"""
-from fastapi import APIRouter, Depends, File, UploadFile
+from datetime import date, datetime, time, timedelta
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -31,6 +34,14 @@ async def todos(
     state: str = "OPEN",
     scope: str = "mine",
     user_id: int | None = None,
+    q: Annotated[str, Query(max_length=255)] = "",
+    kind: str = "",
+    category: Literal["", "task", "notice"] = "",
+    due: Literal["", "late", "today", "future", "none"] = "",
+    created_from: date | None = None,
+    created_to: date | None = None,
+    page: Annotated[int | None, Query(ge=1)] = None,
+    page_size: Annotated[int, Query(ge=1, le=300)] = 20,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -39,27 +50,72 @@ async def todos(
     view_others = scope == "all" or (user_id is not None and user_id != user.id)
     if view_others and not is_admin(user):
         raise forbid("仅系统管理员可查看他人或全员待办")
-    stmt = select(Todo).order_by(Todo.id.desc()).limit(300)
-    if view_others:
-        if user_id is not None:
-            stmt = stmt.where(Todo.user_id == user_id)
-    else:
-        stmt = stmt.where(Todo.user_id == user.id)
+    if created_from and created_to and created_from > created_to:
+        raise BizError("产生日期的起始日期不能晚于结束日期")
+    if due and state != "OPEN":
+        raise BizError("仅未完成事项可按截止期限筛选")
+
+    now = clock.now()
+    stmt = select(Todo)
+    owner = user_id if view_others else user.id
+    if owner is not None:
+        stmt = stmt.where(Todo.user_id == owner)
     if state != "ALL":
         stmt = stmt.where(Todo.state == state)
-    rows = list((await db.scalars(stmt)).all())
+    keyword = q.strip()
+    if keyword:
+        stmt = stmt.where(Todo.title.icontains(keyword, autoescape=True))
+    if category:
+        stmt = stmt.where(Todo.is_notice.is_(category == "notice"))
+    if created_from:
+        stmt = stmt.where(Todo.created_at >= datetime.combine(created_from, time.min))
+    if created_to and created_to < date.max:
+        stmt = stmt.where(Todo.created_at < datetime.combine(created_to + timedelta(days=1), time.min))
+    if due:
+        tomorrow = datetime.combine(now.date() + timedelta(days=1), time.min)
+        if due == "late":
+            stmt = stmt.where(Todo.due_at < now)
+        elif due == "today":
+            stmt = stmt.where(Todo.due_at >= now, Todo.due_at < tomorrow)
+        elif due == "future":
+            stmt = stmt.where(Todo.due_at >= tomorrow)
+        else:
+            stmt = stmt.where(Todo.due_at.is_(None))
+
+    if page is not None:
+        # 类型标签显示其余条件下的完整分布，不受已选类型和当前页影响。
+        counts = await db.execute(
+            stmt.with_only_columns(Todo.kind, func.count())
+            .group_by(Todo.kind)
+            .order_by(func.max(Todo.id).desc())
+        )
+        by_kind = {k: n for k, n in counts}
+        total = by_kind.get(kind, 0) if kind else sum(by_kind.values())
+        offset = (page - 1) * page_size
+        if offset >= total:
+            return {"items": [], "total": total, "by_kind": by_kind}
+        stmt = stmt.offset(offset).limit(page_size)
+    else:
+        # 电脑和手机首页仍使用原有数组响应。
+        stmt = stmt.limit(300)
+    if kind:
+        stmt = stmt.where(Todo.kind == kind)
+    rows = list((await db.scalars(stmt.order_by(Todo.id.desc()))).all())
     uids = {t.user_id for t in rows}
     names = {u.id: u.name for u in (await db.scalars(select(User).where(User.id.in_(uids)))).all()} if uids else {}
-    return [
+    items = [
         {
             "id": t.id, "user_id": t.user_id, "user_name": names.get(t.user_id),
             "kind": t.kind, "title": t.title, "ref_type": t.ref_type, "ref_id": t.ref_id,
             "level": t.level, "is_notice": t.is_notice, "due_at": s(t.due_at), "state": t.state,
-            "created_at": s(t.created_at), "overdue": bool(t.due_at and t.due_at < clock.now()),
+            "created_at": s(t.created_at), "overdue": bool(t.due_at and t.due_at < now),
             "wecom_todo_id": t.wecom_todo_id, "wecom_todo_state": t.wecom_todo_state,
         }
         for t in rows
     ]
+    if page is None:
+        return items
+    return {"items": items, "total": total, "by_kind": by_kind}
 
 
 @router.get("/todos/count")

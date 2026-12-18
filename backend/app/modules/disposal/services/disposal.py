@@ -68,9 +68,18 @@ async def _effective_return_events(db: AsyncSession, etype: str | None = None) -
 
 async def pending_events(db: AsyncSession, etype: str | None = None) -> list[dict]:
     """返回尚未摊满退库单（其他入库单）的退库事件（良品退库 + 报废退库）。"""
+    events = await _effective_return_events(db, etype)
+    if not events:
+        return []
+    # 首页汇总和退库明细都要读取整个池子。按事件批量汇总，保留原事件顺序和单条余量。
+    allocated = dict((await db.execute(
+        select(DocAlloc.event_id, func.sum(DocAlloc.qty))
+        .where(DocAlloc.event_id.in_([e.id for e in events]))
+        .group_by(DocAlloc.event_id)
+    )).all())
     out = []
-    for e in await _effective_return_events(db, etype):
-        rest = D(e.qty) - await _allocated(db, event_id=e.id)
+    for e in events:
+        rest = D(e.qty) - D(allocated.get(e.id, 0))
         if rest > 0:
             out.append({"event": e, "rest": rest})
     return out
@@ -132,6 +141,9 @@ async def allocate(db: AsyncSession, op: User, doc: ErpDoc, event_ids: list[int]
     )
     line_by_id = {ln.id: ln for ln in doc_lines}
     created, leftover = [], []
+    # 回执按退库事件汇总实际写入量。单据剩余容量与持有人仍待核销的数量是两个不同的值。
+    event_qty: dict[int, Decimal] = defaultdict(Decimal)
+    event_rest: dict[int, Decimal] = {}
     source_matched = 0
     for ln in doc_lines:
         rest = D(ln.qty) - await _allocated(db, erp_line_id=ln.id)
@@ -150,6 +162,8 @@ async def allocate(db: AsyncSession, op: User, doc: ErpDoc, event_ids: list[int]
             db.add(a)
             await db.flush()
             created.append(a)
+            event_qty[e.id] += q
+            event_rest[e.id] = e_rest - q
             if _match_tier(ln, ev_src_info[e.id][0], ev_src_info[e.id][2]) < 2:
                 source_matched += 1
             rest -= q
@@ -177,6 +191,10 @@ async def allocate(db: AsyncSession, op: User, doc: ErpDoc, event_ids: list[int]
     await recon_api.run(db)
     return {
         "allocations": len(created),
+        "event_results": [
+            {"event_id": eid, "allocated": str(qty), "remaining": str(event_rest[eid])}
+            for eid, qty in event_qty.items()
+        ],
         "leftover": leftover,
         "cross_doc": any(a.cross_doc for a in created),
         "source_matched": source_matched,

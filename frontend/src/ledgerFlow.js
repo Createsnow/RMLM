@@ -542,7 +542,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   if (st === 'S6') {
     const what = pendingTxt || '退库 / 报废'
     if (canDispose) {
-      const route = '/returns?view=pending'
+      const route = `/returns?view=pending&ledgerLine=${line.id}`
       return {
         ...base,
         urgency: 'action',

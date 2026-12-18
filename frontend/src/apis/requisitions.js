@@ -63,6 +63,7 @@ export const unbindErpBatch = (line_ids, reason = '') => api.post('/api/erp/unbi
 export const listErpSuggestions = () => api.get('/api/erp/suggestions')
 
 export const listErpDocs = ({
+  line_id = null,
   doc_type = '',
   doc_types = '',
   erp_bill_type = '',
@@ -80,6 +81,7 @@ export const listErpDocs = ({
   page_size = null
 } = {}) => {
   const params = new URLSearchParams()
+  if (line_id != null) params.set('line_id', String(line_id))
   if (doc_type) params.set('doc_type', doc_type)
   if (doc_types) params.set('doc_types', doc_types)
   if (erp_bill_type) params.set('erp_bill_type', erp_bill_type)

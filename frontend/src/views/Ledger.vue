@@ -85,7 +85,7 @@
       </div>
     </header>
 
-    <!-- 2. 纯粹 5 态下划线视图栏 + 搜索 + 折叠筛选面板 -->
+    <!-- 2. 台账状态视图 + 搜索 + 折叠筛选面板 -->
     <div class="ls-bar">
       <nav class="view-tabs" role="tablist" aria-label="台账状态视图">
         <button
@@ -93,7 +93,7 @@
           :key="v.key"
           type="button"
           class="view-tab"
-          :class="{ on: stage === v.key && subStatus !== 'S6' }"
+          :class="{ on: (subStatus === 'S6' ? 'S6' : stage) === v.key }"
           @click="selectStage(v.key)"
         >
           <span>{{ v.label }}</span>
@@ -243,17 +243,19 @@
     </div>
 
     <!-- 外部受让待认领（仅存在待指派记录且具备指派权限时展示） -->
-    <section v-if="extTransfers.length" class="ext-strip">
+    <TodoFocus v-if="extEventId && !loading" label="外部受让记录" :found="!!visibleTransfers.length"
+      :target="{ path: '/ledger', query: { ext: '1' } }" />
+    <section v-if="visibleTransfers.length" class="ext-strip">
       <div class="ext-head" @click="extExpanded = !extExpanded">
         <span class="ext-dot" />
         <b class="ext-title">外部受让待认领</b>
-        <span class="ext-pill num">{{ extTransfers.length }}</span>
+        <span class="ext-pill num">{{ visibleTransfers.length }}</span>
         <span class="muted">持有人转交给了通讯录外人员，请指派系统账号承接确认</span>
         <span class="grow" />
         <el-button link size="small" type="primary">{{ extExpanded ? '收起' : '展开处理' }}</el-button>
       </div>
       <div v-show="extExpanded" class="ext-table-box">
-        <el-table :data="extTransfers" size="small">
+        <el-table :data="visibleTransfers" size="small">
           <el-table-column label="物料码" width="135">
             <template #default="{ row }">
               <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
@@ -551,16 +553,19 @@
 </template>
 
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { batchDeleteLedgerLines, deleteLedgerLine, formatCascadeHint } from '../apis/requisitions'
 import { useIssueUnbind } from '../useIssueUnbind'
+import { hasActiveBalance } from '../dashboardMetrics'
 import { hasPerm, isAdmin, store } from '../store'
 import { closeTab, findTab } from '../tabs'
 import { fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
+import TodoFocus from '../components/TodoFocus.vue'
+import { businessId } from '../todoLink'
 import {
   IN_USE_SUBFILTERS,
   SCENARIO_CHEATSHEET,
@@ -579,6 +584,10 @@ const router = useRouter()
 const loading = ref(false)
 const rawRows = ref([])
 const extTransfers = ref([])
+const refreshCounts = inject('refreshTodoCounts', () => {})
+const extEventId = computed(() => route.query.ext === '1' && hasPerm('transfer:assign') && businessId(route.query.event))
+const visibleTransfers = computed(() => extEventId.value
+  ? extTransfers.value.filter(row => row.event_id === extEventId.value) : extTransfers.value)
 const extAssign = reactive({})
 const extExpanded = ref(route.query.ext === '1')
 
@@ -614,14 +623,20 @@ const subStatusOptions = IN_USE_SUBFILTERS.filter(sf => sf.key)
 
 const viewTabs = [
   { key: 'all', label: '全部' },
-  { key: 'active', label: '在制' },
+  { key: 'active', label: '在制结存' },
   { key: 'S0', label: '待签收' },
   { key: 'S5', label: '超期', danger: true },
+  { key: 'S6', label: '退库待核销' },
   { key: 'S7', label: '已结案' }
 ]
 
 function applyRouteQuery(query) {
-  if (query.status === 'S0') {
+  if (query.from === 'dashboard') {
+    // 仅本次从看板进入时清掉旧筛选和翻页。普通切回页签不重复清空。
+    resetLocalFilters()
+    page.value = 1
+    router.replace({ path: '/ledger', query: { ...query, from: undefined } })
+  } else if (query.status === 'S0') {
     projectFilter.value = ''
     holderFilter.value = ''
     q.value = ''
@@ -731,9 +746,10 @@ const enrichedRows = computed(() => {
 const counts = computed(() => {
   const c = { S0: 0, in_use: 0, S5: 0, S6: 0, S7: 0, active: 0, all: enrichedRows.value.length }
   for (const r of enrichedRows.value) {
-    if (r._stage === 'S0') { c.S0 += 1; c.active += 1 }
-    else if (r._stage === 'in_use') { c.in_use += 1; c.active += 1 }
-    else if (r._stage === 'S5') { c.S5 += 1; c.active += 1 }
+    if (hasActiveBalance(r)) c.active += 1
+    if (r._stage === 'S0') c.S0 += 1
+    else if (r._stage === 'in_use') c.in_use += 1
+    else if (r._stage === 'S5') c.S5 += 1
     else if (r._stage === 'S6') c.S6 += 1
     else if (r._stage === 'S7') c.S7 += 1
   }
@@ -781,7 +797,7 @@ const filteredRows = computed(() => {
   if (subStatus.value === 'S6') {
     list = list.filter(r => r._stage === 'S6')
   } else if (stage.value === 'active') {
-    list = list.filter(r => !['S6', 'S7', 'VOID'].includes(r.status))
+    list = list.filter(hasActiveBalance)
   } else if (stage.value !== 'all') {
     list = list.filter(r => r._stage === stage.value)
   }
@@ -863,6 +879,11 @@ function rowClassName({ row }) {
 }
 
 function selectStage(key) {
+  if (key === 'S6') {
+    stage.value = 'all'
+    subStatus.value = 'S6'
+    return
+  }
   stage.value = key
   if (subStatus.value === 'S6' || (key !== 'active' && key !== 'all' && subStatus.value)) {
     subStatus.value = ''
@@ -941,6 +962,7 @@ async function load() {
 
 async function doAssignExternal(row) {
   await api.post(`/api/transfers/${row.event_id}/assign?to_user_id=${extAssign[row.event_id]}`)
+  refreshCounts()
   ElMessage.success('已指派，等待受让人确认')
   delete extAssign[row.event_id]
   await load()

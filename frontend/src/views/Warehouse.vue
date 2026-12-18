@@ -36,11 +36,11 @@
         <template v-else>
           <button :class="{ active: mode === 'pending' }" :aria-pressed="mode === 'pending'"
                   title="待核销的良品和报废退库记录数" @click="switchView('pending')">
-            <el-icon :size="18"><Connection /></el-icon>待核销<b>{{ stats.pendingEvents ?? '–' }}</b>
+            <el-icon :size="18"><Connection /></el-icon>待核销<b>{{ stats.pendingEvents ?? '–' }} 条</b>
           </button>
           <button :class="{ active: mode === 'receive' }" :aria-pressed="mode === 'receive'"
                   title="待确认实物收货的退库单数，不含纯历史来源" @click="switchView('receive')">
-            <el-icon :size="18"><Finished /></el-icon>待收货<b>{{ stats.pendingReceive ?? '–' }}</b>
+            <el-icon :size="18"><Finished /></el-icon>待收货<b>{{ stats.pendingReceive ?? '–' }} 单</b>
           </button>
         </template>
         <span class="spacer"></span>
@@ -61,7 +61,8 @@
       </div>
       <Issue v-if="isIssue" ref="workRef" :mode="mode" @mode="switchView" @stats="stats = $event"
              @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
-      <Returns v-else ref="workRef" :mode="mode" @mode="switchView" @stats="stats = $event"
+      <Returns v-else ref="workRef" :mode="mode" :event-id="eventId" @clear-event="clearReturnEvent"
+               @mode="switchView" @stats="stats = $event"
                @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
     </section>
     <div v-else class="empty">暂无{{ isIssue ? '出库配单' : '退库核销' }}权限</div>
@@ -86,7 +87,7 @@
           <h3>待核销</h3>
           <p>良品和报废共用金蝶其他入库单（TL）。选择已审核生效的退库单，先试算再核销。优先匹配源出库单，同等条件按时间先后分摊。</p>
           <h3>待收货</h3>
-          <p>只有实际收到并核对无误后才能确认收货。收货与核销分别记录，收货不代替核销。纯历史来源单默认隐藏，可在「待收货」中勾选「包含历史源单」查看。</p>
+          <p>默认仅核销。整单实物已收到并核对无误后，可同时确认收货，也可稍后在「待收货」中办理。收货与核销分别记录。纯历史来源单默认隐藏，可勾选「包含历史源单」查看。</p>
         </template>
         <el-button v-if="canErp" link type="primary" @click="navigate('/erp')">查看金蝶单据与同步设置</el-button>
       </div>
@@ -128,7 +129,7 @@ import { ElMessage } from 'element-plus'
 import { hasPerm } from '../store'
 import { tabKeyOf } from '../tabs'
 import { fetchErpDoc, getErpDocSyncStatus, listErpDocs, syncErpDocs } from '../apis/requisitions'
-import { returnView } from '../components/warehouse/navigation'
+import { positiveRouteId, returnEventId, returnView } from '../components/warehouse/navigation'
 import Issue from './Issue.vue'
 import Returns from './Returns.vue'
 import './warehouse.css'
@@ -152,8 +153,9 @@ const canOpen = isIssue ? canIssue : canDispose
 const workRef = ref(null)
 const stats = ref({})
 const mode = ref(isIssue ? 'pending' : returnView(route.query, stats.value))
+const eventId = computed(() => !isIssue && tabKeyOf(route) === pagePath ? returnEventId(route.query) : null)
 const queueLabel = computed(() => !isIssue ? '选择退库记录' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
-const showQueue = ref(false)
+const showQueue = ref(!isIssue && eventId.value === null)
 const guideVisible = ref(false)
 const shortcut = computed(() => !isIssue && mode.value === 'pending'
   ? { name: '待分摊退库单', count: stats.value.unallocDocs } : null)
@@ -167,6 +169,10 @@ function navigate(target) {
   guideVisible.value = false
   lookupVisible.value = false
   return router.push(target)
+}
+
+function clearReturnEvent() {
+  if (active && eventId.value !== null) return router.replace({ path: pagePath, query: { view: 'pending' } })
 }
 
 function switchView(view) {
@@ -200,9 +206,10 @@ async function refresh() {
   } finally {
     loading.value = false
   }
+  await followLink()
 }
 
-// 只消费一次定位参数，保留页签，切回时沿用用户最后的筛选和选择。
+// 事件参数保留到用户更改勾选，刷新时仍能定位。其余定位参数只消费一次。
 let active = false
 async function followLink() {
   if (!active || tabKeyOf(route) !== pagePath || !canOpen.value) return
@@ -213,9 +220,14 @@ async function followLink() {
     const unbound = view === 'unbound' && canErp.value
     mode.value = unbound ? 'unbound' : 'pending'
     if (unbound) {
-      if (!q) return
+      const line = route.query.line === undefined ? null : positiveRouteId(route.query.line)
+      if (route.query.line !== undefined && !line) {
+        ElMessage.warning('出库行编号无效，请返回待办刷新')
+        return router.replace('/todos')
+      }
+      if (!q && !line) return
       showQueue.value = false
-      workRef.value?.openUnboundDocs(String(q))
+      workRef.value?.openUnboundDocs(String(q || ''), line)
       return router.replace({ path: pagePath, query: { view } })
     }
     if (view === 'unbound') return router.replace(pagePath)
@@ -229,6 +241,20 @@ async function followLink() {
 
   const target = returnView(route.query, stats.value)
   mode.value = target
+  if (eventId.value !== null) {
+    showQueue.value = false
+    return
+  }
+  if (target === 'pending' && route.query.ledgerLine !== undefined) {
+    const lineId = positiveRouteId(route.query.ledgerLine) ?? 0
+    showQueue.value = workRef.value?.focusLedgerLine(lineId) !== 1
+    return router.replace({ path: pagePath, query: { view: target } })
+  }
+  if (route.query.from === 'dashboard') {
+    workRef.value?.resetQueue()
+    showQueue.value = target === 'pending'
+    return router.replace({ path: pagePath, query: { view: target } })
+  }
   if (!doc && !tab) return
   await router.replace({ path: pagePath, query: { view: target } })
   await nextTick()
@@ -243,7 +269,6 @@ async function enterPage() {
   if (active) return
   active = true
   await refresh()
-  await followLink()
 }
 onMounted(enterPage)
 onActivated(enterPage)
@@ -337,6 +362,11 @@ function locate(doc) {
 </script>
 
 <style scoped>
+@container warehouse (max-width: 265px) {
+  .compact-toolbar { padding-inline: 8px; gap: 3px; flex-wrap: wrap; }
+  .compact-toolbar .link { font-size: 12px; }
+  .compact-toolbar .el-icon { display: none; }
+}
 .guide-content, .lookup-box { display: grid; gap: 12px; line-height: 1.7; }
 .guide-content h3 { font-size: 15px; margin: 0; color: var(--ink); }
 .guide-content p, .lookup-box p { color: var(--ink2); margin: 0; }

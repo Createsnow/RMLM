@@ -38,31 +38,10 @@ export const TODO_KINDS = {
   ERP_UNBOUND: '补登', REVERSAL_REVIEW: '冲销复核', LOCKED_LINE: '锁行修正', RENEW_REMIND: '续期提醒',
   PROJECT_CLOSED: '结项清零', CLOSE_REMIND: '关账', DICT_APPROVE: '字典变更', NOTICE: '通知',
   LAB_CONCLUSION: '回填实验结论', TRANSFER_ASSIGN: '外部受让认领', SYNC_FAIL: '同步失败', JOB_FAIL: '定时任务出错',
-  ERP_UNPOSTED: '单据反审核'
+  ERP_UNPOSTED: '单据反审核', OFFBOARD: '离职清零'
 }
 
-export function todoLink(t, mobile = false) {
-  const p = mobile ? '/m' : ''
-  if (t.ref_type === 'req') {
-    if (t.kind === 'ISSUE') return `/issue?req=${t.ref_id}`
-    return `${p}/req/${t.ref_id}`
-  }
-  if (t.ref_type === 'line') return `${p}/line/${t.ref_id}`
-  if (t.ref_type === 'event') {
-    if (t.kind === 'TRANSFER_CONFIRM') return `${p}/todos?transfer=${t.ref_id}`
-    if (t.kind === 'LINE_APPROVE') return `${p}/approve`
-    if (t.kind === 'REVERSAL_REVIEW') return '/recon?tab=reversals'
-    if (t.kind === 'RETURN_DOC') return '/returns?view=pending'
-    if (t.kind === 'TRANSFER_ASSIGN') return '/ledger?ext=1'
-  }
-  if (t.ref_type === 'diff' || t.ref_type === 'docrecon') return '/recon'
-  if (t.ref_type === 'erpdoc') return '/erp'
-  if (t.ref_type === 'erpline') return '/issue?view=unbound'
-  if (t.ref_type === 'user') return '/team'
-  if (t.ref_type === 'period') return '/recon?tab=close'
-  if (t.ref_type === 'dictchange') return '/dicts'
-  return null
-}
+export { todoLink } from './todoLink'
 
 export const fmtMoney = v => (v === null || v === undefined || v === '') ? '-' : Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 

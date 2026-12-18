@@ -29,7 +29,7 @@ export const MODULE_SPECS = [
         path: '/ledger', nameKey: 'menu.ledger.name', descKey: 'menu.ledger.desc', icon: 'Tickets', quick: true,
         kinds: ['TRANSFER_ASSIGN', 'OVERDUE', 'MUST_RETURN', 'QCONFIRM', 'LOCKED_LINE', 'RENEW_REMIND', 'LAB_CONCLUSION', 'PROJECT_CLOSED']
       },
-      { path: '/team', nameKey: 'menu.team.name', descKey: 'menu.team.desc', icon: 'User', show: isTeamManager, kinds: ['UNFREEZE'], quick: true }
+      { path: '/team', nameKey: 'menu.team.name', descKey: 'menu.team.desc', icon: 'User', show: isTeamManager, kinds: ['UNFREEZE', 'OFFBOARD'], quick: true }
     ]
   },
   {
@@ -59,7 +59,7 @@ export const MODULE_SPECS = [
   {
     key: 'sys', backendModule: 'org', titleKey: 'mod.sys.title', descKey: 'mod.sys.desc', icon: 'Setting',
     items: [
-      { path: '/users', nameKey: 'menu.users.name', descKey: 'menu.users.desc', icon: 'UserFilled', show: perms('sys:users'), kinds: ['OFFBOARD', 'SYNC_FAIL', 'JOB_FAIL'], quick: true },
+      { path: '/users', nameKey: 'menu.users.name', descKey: 'menu.users.desc', icon: 'UserFilled', show: perms('sys:users'), kinds: ['SYNC_FAIL', 'JOB_FAIL'], quick: true },
       { path: '/recon-push', nameKey: 'menu.reconPush.name', descKey: 'menu.reconPush.desc', icon: 'Message', show: perms('sys:sync_settings') },
       { path: '/audit', nameKey: 'menu.audit.name', descKey: 'menu.audit.desc', icon: 'List', show: perms('sys:audit') }
     ]

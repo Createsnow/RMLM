@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="todos" :class="{ 'todos-mobile': mobile }">
     <div class="page-head">
       <div v-if="!mobile" class="head-title">
         <h2>{{ scope === 'all' ? '全员待办' : '我的待办' }}</h2>
@@ -16,32 +16,84 @@
       </div>
     </div>
 
-    <div class="filter-bar">
-      <el-radio-group v-if="isAdmin()" v-model="scope" size="small" @change="onScopeChange">
-        <el-radio-button value="mine">我的待办</el-radio-button>
-        <el-radio-button value="all">全员待办</el-radio-button>
-      </el-radio-group>
-      <el-radio-group v-model="state" size="small" @change="load">
-        <el-radio-button value="OPEN">未完成</el-radio-button>
-        <el-radio-button value="DONE">已完成</el-radio-button>
-      </el-radio-group>
-      <RemoteSelect
-        v-if="isAdmin() && scope === 'all'"
-        v-model="filterUserId"
-        kind="user"
-        placeholder="按人员筛选（全部）"
-        style="width: 190px"
-        @update:model-value="load"
-      />
-      <span class="grow" />
-      <span class="count-hint">显示 <b>{{ rows.length }}</b> 条</span>
+    <div class="filter-bar todo-filters">
+      <div class="todo-toolbar">
+        <div v-if="isAdmin()" class="todo-scope">
+          <el-radio-group v-model="scope" size="small" aria-label="查看范围" @change="onScopeChange">
+            <el-radio-button value="mine">我的待办</el-radio-button>
+            <el-radio-button value="all">全员待办</el-radio-button>
+          </el-radio-group>
+          <RemoteSelect
+            v-if="scope === 'all'"
+            v-model="filterUserId"
+            kind="user"
+            placeholder="按人员筛选（全部）"
+            class="todo-owner"
+            @update:model-value="applyFilters"
+          />
+        </div>
+        <el-radio-group v-model="state" size="small" aria-label="完成状态" @change="onStateChange">
+          <el-radio-button value="OPEN">未完成</el-radio-button>
+          <el-radio-button value="DONE">已完成</el-radio-button>
+        </el-radio-group>
+        <el-input
+          v-model="filters.q"
+          class="todo-search"
+          placeholder="搜事项说明、申请号或物料码"
+          aria-label="搜索事项说明"
+          maxlength="255"
+          clearable
+          @input="search"
+          @keyup.enter="applyFilters"
+        >
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-button
+          class="todo-toggle"
+          :class="{ active: expanded || applied.length }"
+          :aria-expanded="expanded"
+          @click="expanded = !expanded"
+        >
+          <el-icon><Filter /></el-icon>筛选<template v-if="applied.length"> ({{ applied.length }})</template>
+          <el-icon :class="{ up: expanded }"><ArrowDown /></el-icon>
+        </el-button>
+        <el-button link type="primary" :disabled="!hasFilters" @click="resetFilters">重置</el-button>
+        <span class="count-hint" role="status">
+          <template v-if="!loadError">{{ hasFilters ? '匹配' : '共' }} <b>{{ total }}</b> 条</template>
+        </span>
+      </div>
+      <div v-show="expanded" class="todo-extra">
+        <div class="todo-field">
+          <span>事项性质</span>
+          <el-select v-model="filters.category" aria-label="事项性质" :empty-values="[null, undefined]" @change="applyFilters">
+            <el-option v-for="(label, key) in categories" :key="key" :label="label" :value="key" />
+          </el-select>
+        </div>
+        <div v-if="state === 'OPEN'" class="todo-field">
+          <span>截止期限</span>
+          <el-select v-model="filters.due" aria-label="截止期限" :empty-values="[null, undefined]" @change="applyFilters">
+            <el-option v-for="(label, key) in deadlines" :key="key" :label="label" :value="key" />
+          </el-select>
+        </div>
+        <div class="todo-field todo-period">
+          <span>产生日期</span>
+          <div class="date-range">
+            <input type="date" aria-label="起始日期" :value="filters.created_from" :max="filters.created_to || '9999-12-31'" @change="setDate('created_from', $event)">
+            <span>至</span>
+            <input type="date" aria-label="结束日期" :value="filters.created_to" :min="filters.created_from" max="9999-12-31" @change="setDate('created_to', $event)">
+          </div>
+        </div>
+      </div>
+      <div v-if="!expanded && applied.length" class="todo-applied">
+        <el-tag v-for="tag in applied" :key="tag.key" closable @close="removeFilter(tag.key)">{{ tag.label }}</el-tag>
+      </div>
     </div>
 
     <!-- 按类型快速筛选 -->
-    <div v-if="kinds.length > 1 || kind" class="kinds">
-      <button type="button" class="kchip" :class="{ on: !kind }" @click="kind = ''">全部 <b>{{ all.length }}</b></button>
-      <button v-for="k in kinds" :key="k.kind" type="button" class="kchip" :class="{ on: kind === k.kind }" @click="kind = k.kind">
-        {{ TODO_KINDS[k.kind] || k.kind }} <b>{{ k.n }}</b>
+    <div v-if="kinds.length" class="kinds" role="group" aria-label="事项类型">
+      <button type="button" class="kchip" :aria-pressed="!filters.kind" @click="selectKind('')">全部 <b>{{ kindTotal }}</b></button>
+      <button v-for="[kind, n] in kinds" :key="kind" type="button" class="kchip" :aria-pressed="filters.kind === kind" @click="selectKind(kind)">
+        {{ TODO_KINDS[kind] || kind }} <b>{{ n }}</b>
       </button>
     </div>
 
@@ -89,11 +141,17 @@
         ref="tableRef"
         :data="rows"
         row-key="id"
-        empty-text="当前没有待办事项"
         style="cursor: pointer"
         @row-click="onRowClick"
         @selection-change="onSelectionChange"
       >
+        <template #empty>
+          <div v-if="!loading">
+            {{ emptyText }}
+            <el-button v-if="loadError" link type="primary" @click="load">重试</el-button>
+            <el-button v-else-if="hasFilters" link type="primary" @click="resetFilters">清空筛选条件</el-button>
+          </div>
+        </template>
         <el-table-column v-if="isAdmin()" type="selection" width="42" />
         <el-table-column label="事项类型" width="140">
           <template #default="{ row }">
@@ -112,9 +170,9 @@
         <el-table-column label="产生时间" width="150">
           <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
         </el-table-column>
-        <el-table-column label="截止期限" width="150">
+        <el-table-column label="截止期限" width="160">
           <template #default="{ row }">
-            <span v-if="row.due_at" class="num" :style="{ color: row.overdue ? '#c0392b' : 'var(--ink2)', fontWeight: row.overdue ? 600 : 400 }">
+            <span v-if="row.due_at" class="num deadline" :class="{ late: row.state === 'OPEN' && row.overdue }">
               {{ row.due_at }}
             </span>
             <span v-else class="muted">—</span>
@@ -161,7 +219,7 @@
             </el-tag>
             <el-tag v-if="scope === 'all' && t.user_name" size="small" type="info" effect="plain">{{ t.user_name }}</el-tag>
           </div>
-          <span v-if="t.overdue" class="muted" style="color: #c0392b; font-weight: 600">已超期</span>
+          <span v-if="t.state === 'OPEN' && t.overdue" class="muted late">已超期</span>
         </div>
         <div style="font-size: 13.5px; font-weight: 500; margin-bottom: 6px">{{ t.title }}</div>
         <div class="m-card-foot">
@@ -174,13 +232,24 @@
           </div>
         </div>
       </div>
-      <el-empty v-if="!rows.length" description="暂无待办" :image-size="60" />
+      <el-empty v-if="!rows.length && !loading" :description="emptyText" :image-size="60">
+        <el-button v-if="loadError" @click="load">重试</el-button>
+        <el-button v-else-if="hasFilters" @click="resetFilters">清空筛选条件</el-button>
+      </el-empty>
+    </div>
+    <div v-if="rows.length" class="todo-pager">
+      <span>第 {{ (page - 1) * pageSize + 1 }}–{{ (page - 1) * pageSize + rows.length }} 条，共 {{ total }} 条</span>
+      <el-pagination
+        v-if="total > pageSize" background size="small" layout="prev, pager, next"
+        :current-page="page" :page-size="pageSize" :total="total" :pager-count="mobile ? 5 : 7"
+        :disabled="loading" @update:current-page="changePage"
+      />
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -198,8 +267,18 @@ const scope = ref(isAdmin() && route.query.scope === 'all' ? 'all' : 'mine')
 const filterUserId = ref(null)
 const state = ref('OPEN')
 const loading = ref(false)
-const all = ref([])
-const kind = ref(typeof route.query.kind === 'string' ? route.query.kind : '')
+const loadError = ref('')
+const rows = ref([])
+const page = ref(1)
+const pageSize = 20
+const total = ref(0)
+const byKind = ref({})
+const expanded = ref(!mobile.value)
+const categories = { '': '全部事项', task: '业务待办', notice: '仅通知' }
+const deadlines = { '': '全部期限', late: '已超期', today: '今日将到期', future: '明日及以后', none: '无截止期限' }
+const emptyFilters = { q: '', kind: '', category: '', due: '', created_from: '', created_to: '' }
+const routeKind = () => typeof route.query.kind === 'string' ? route.query.kind : ''
+const filters = reactive({ ...emptyFilters, kind: routeKind() })
 const inWx = inWeCom()
 const wxTodoReady = ref(false)
 const pushingId = ref(null)
@@ -208,11 +287,27 @@ const selectedTodos = ref([])
 const batchDeleting = ref(false)
 
 const kinds = computed(() => {
-  const m = new Map()
-  for (const t of all.value) m.set(t.kind, (m.get(t.kind) || 0) + 1)
-  return [...m].map(([k, n]) => ({ kind: k, n }))
+  const entries = Object.entries(byKind.value)
+  // 其它条件使所选类型变为 0 条时，仍保留该标签，便于用户看出原因和切回全部。
+  if (filters.kind && !Object.hasOwn(byKind.value, filters.kind)) entries.push([filters.kind, 0])
+  return entries
 })
-const rows = computed(() => kind.value ? all.value.filter(t => t.kind === kind.value) : all.value)
+const kindTotal = computed(() => kinds.value.reduce((sum, [, n]) => sum + n, 0))
+const applied = computed(() => {
+  const tags = []
+  if (filters.category) tags.push({ key: 'category', label: categories[filters.category] })
+  if (filters.due) tags.push({ key: 'due', label: deadlines[filters.due] })
+  if (filters.created_from || filters.created_to) {
+    tags.push({ key: 'date', label: `产生日期 ${filters.created_from || '不限'} 至 ${filters.created_to || '不限'}` })
+  }
+  return tags
+})
+const hasFilters = computed(() => Boolean(filters.q || filters.kind || filterUserId.value || applied.value.length))
+const emptyText = computed(() => {
+  if (loadError.value) return loadError.value
+  if (hasFilters.value) return '没有符合条件的事项'
+  return state.value === 'OPEN' ? '当前没有待办事项' : '暂无已完成事项'
+})
 const transferId = computed(() => route.query.transfer)
 const transferInfo = ref(null)
 const transferLoading = ref(false)
@@ -242,22 +337,99 @@ function onRowClick(row, column) {
 }
 function onScopeChange() {
   if (scope.value !== 'all') filterUserId.value = null
-  clearSelection()
-  load()
+  applyFilters()
 }
-async function load() {
+function onStateChange() {
+  filters.due = ''
+  applyFilters()
+}
+function selectKind(kind) {
+  if (kind === filters.kind) return
+  filters.kind = kind
+  applyFilters()
+}
+function setDate(key, event) {
+  const input = event.target
+  if (!input.validity.valid) {
+    input.value = filters[key]
+    ElMessage.warning('请检查产生日期，起始日期不能晚于结束日期')
+    return
+  }
+  filters[key] = input.value
+  applyFilters()
+}
+function removeFilter(key) {
+  if (key === 'date') filters.created_from = filters.created_to = ''
+  else filters[key] = ''
+  applyFilters()
+}
+function resetFilters() {
+  Object.assign(filters, emptyFilters)
+  filterUserId.value = null
+  applyFilters()
+}
+function changePage(next) {
+  if (next === page.value) return
+  page.value = next
+  loadPage()
+}
+function applyFilters() {
+  page.value = 1
+  loadPage()
+}
+
+let searchTimer
+let loadSeq = 0
+onUnmounted(() => { clearTimeout(searchTimer); loadSeq++ })
+function search(value) {
+  // 输入等待期间也要作废旧请求和勾选，防止旧结果覆盖新条件。
+  clearTimeout(searchTimer)
+  if (!value.trim()) return applyFilters()
+  loadSeq++
+  clearSelection()
   loading.value = true
+  searchTimer = setTimeout(applyFilters, 300)
+}
+async function loadPage() {
+  clearTimeout(searchTimer)
+  const seq = ++loadSeq
+  clearSelection()
+  loading.value = true
+  loadError.value = ''
   try {
-    const params = new URLSearchParams({ state: state.value, scope: scope.value })
+    const params = new URLSearchParams({ state: state.value, scope: scope.value, page: page.value, page_size: pageSize })
     if (scope.value === 'all' && filterUserId.value) params.set('user_id', String(filterUserId.value))
-    const [list, counts] = await Promise.all([
-      api.get(`/api/todos?${params.toString()}`),
-      api.get('/api/todos/count')
-    ])
-    all.value = list
-    store.counts = counts
-    clearSelection()
-  } finally { loading.value = false }
+    for (const [key, value] of Object.entries(filters)) {
+      if (value.trim()) params.set(key, value.trim())
+    }
+    const data = await api.get(`/api/todos?${params}`, { silent: true })
+    if (seq !== loadSeq) return
+    if (Array.isArray(data)) throw new Error('当前服务尚未支持分页筛选，请更新后端后重试')
+    const lastPage = Math.max(1, Math.ceil(data.total / pageSize))
+    // 末页的最后一条已读、办结或删除后，回到仍然有数据的最后一页。
+    if (page.value > lastPage) {
+      page.value = lastPage
+      if (data.total) return loadPage()
+    }
+    rows.value = data.items
+    total.value = data.total
+    byKind.value = data.by_kind
+  } catch (error) {
+    if (seq !== loadSeq) return
+    loadError.value = error.message || '待办加载失败'
+    rows.value = []
+    total.value = 0
+    byKind.value = {}
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+// 角标只在进入、刷新或业务操作后更新，不能使用当前筛选结果。
+function load() {
+  api.get('/api/todos/count', { silent: true })
+    .then(counts => { store.counts = counts })
+    .catch(() => { /* 统计暂不可用时保留原角标。 */ })
+  return loadPage()
 }
 async function read(t) { await api.post(`/api/todos/${t.id}/read`); load() }
 async function forceClose(t) {
@@ -329,10 +501,55 @@ async function decideTransfer(accept) {
   } finally { transferBusy.value = false }
 }
 onMounted(async () => { if (inWx) wxTodoReady.value = await isWeComEnabled(api) })
-useRefresh(load)
+useRefresh(() => {
+  // 从首页重新打开同一地址时，缓存页签可能仍停在全员、已办或某一类型。
+  if (route.query.from === 'dashboard' && route.query.scope === 'mine') {
+    scope.value = 'mine'
+    filterUserId.value = null
+    state.value = 'OPEN'
+    page.value = 1
+    Object.assign(filters, emptyFilters, { kind: routeKind() })
+  }
+  return load()
+})
 </script>
 
 <style scoped>
+.todo-filters { display: block; padding: 12px 14px; }
+.todo-toolbar, .todo-scope, .todo-extra, .todo-applied, .todo-pager {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+}
+.todo-scope .todo-owner { max-width: 190px; }
+.todo-toolbar :deep(.el-radio-button__inner) { padding: 9px 13px; }
+.todo-toolbar :deep(.el-radio-button.is-active .el-radio-button__inner) { background: var(--brand); border-color: var(--brand); }
+.todo-search { flex: 1 1 230px; min-width: 0; max-width: 340px; }
+.todo-toggle { padding: 8px 10px; font-size: 13px; }
+.todo-toggle.active { color: var(--brand); border-color: #c8dcf8; background: var(--brand-soft); }
+.todo-toggle .el-icon:first-child { margin-right: 5px; }
+.todo-toggle .el-icon:last-child { margin-left: 5px; }
+.todo-toggle .up { transform: rotate(180deg); }
+.todo-toggle + .el-button { margin: 0; }
+.count-hint { margin-left: auto; font-variant-numeric: tabular-nums; }
+.count-hint b { color: var(--ink); }
+.todo-extra {
+  margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--line);
+  gap: 10px 14px; color: var(--ink2); font-size: 12px;
+}
+.todo-field { flex: 1 1 125px; min-width: 0; display: grid; gap: 5px; }
+.todo-period { flex: 2.3 1 300px; }
+.date-range { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 7px; }
+.date-range input {
+  min-width: 0; width: 100%; height: 32px; border: 1px solid var(--el-border-color);
+  border-radius: 4px; padding: 0 9px; background: white; color: var(--ink); font: inherit; font-size: 13px;
+}
+.date-range input:focus { outline: 1px solid var(--brand); outline-offset: -1px; }
+.todo-applied { margin-top: 9px; gap: 6px; }
+.todo-pager {
+  justify-content: space-between; margin: 0 0 14px; font-size: 12.5px; color: var(--ink2);
+  font-variant-numeric: tabular-nums;
+}
+.deadline { color: var(--ink2); font-size: 12px; white-space: nowrap; }
+.late { color: var(--bad); font-weight: 600; }
 .kinds { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .kchip {
   border: 1px solid var(--line); background: #fff; border-radius: 16px;
@@ -340,8 +557,24 @@ useRefresh(load)
 }
 .kchip b { margin-left: 3px; color: var(--brand); font-variant-numeric: tabular-nums; }
 .kchip:hover { border-color: #a9c8ec; }
-.kchip.on { background: var(--brand); border-color: var(--brand); color: #fff; }
-.kchip.on b { color: #fff; }
+.kchip[aria-pressed="true"] { background: var(--brand); border-color: var(--brand); color: #fff; }
+.kchip[aria-pressed="true"] b { color: #fff; }
+.todos-mobile .page-head { justify-content: flex-end; margin-bottom: 8px; }
+.todos-mobile .todo-filters { padding: 10px; }
+.todos-mobile .todo-toolbar, .todos-mobile .todo-scope, .todos-mobile .todo-extra { gap: 8px; }
+.todos-mobile .todo-scope, .todos-mobile .todo-period { flex-basis: 100%; }
+.todos-mobile .todo-owner { flex: 1 1 125px; max-width: none; }
+.todos-mobile .todo-search { flex-basis: 100%; max-width: none; order: 1; }
+.todos-mobile .todo-toolbar :deep(.el-radio-button__inner) { padding-inline: 9px; }
+.todos-mobile .todo-toggle { margin-left: auto; padding-inline: 7px; }
+.todos-mobile .date-range { gap: 4px; }
+.todos-mobile .date-range input { padding-inline: 3px; font-size: 12px; }
+.todos-mobile .kinds { gap: 6px; }
+.todos-mobile .kchip { padding: 6px 9px; }
+.todos-mobile .todo-pager { justify-content: center; }
+@media (max-width: 385px) {
+  .todos-mobile .count-hint { order: 2; margin-left: 0; }
+}
 .transfer-card { border-color: #b7d2fa; background: #f8fbff; }
 .tf-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px 14px;

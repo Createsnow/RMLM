@@ -175,6 +175,7 @@
         </template>
       </el-input>
 
+      <el-tag v-if="filter.docId" size="small" closable @close="resetFilters">待办单据</el-tag>
       <el-button v-if="hasActiveFilter" size="small" link type="primary" @click="resetFilters">重置</el-button>
     </div>
 
@@ -688,6 +689,7 @@
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { businessId } from '../todoLink'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { hasPerm } from '../store'
@@ -732,6 +734,7 @@ function filtersFromQuery(query) {
   const docType = String(query.doc_type || '').toUpperCase()
   const q = typeof query.q === 'string' ? query.q.trim() : ''
   return {
+    docId: businessId(query.doc),
     docType: VALID_TYPES.has(docType) ? docType : '',
     erpBillType: typeof query.erp_bill_type === 'string' ? query.erp_bill_type : '',
     erpStatus: '',
@@ -783,7 +786,7 @@ watch(() => route.fullPath, () => {
   const next = filtersFromQuery(route.query)
   if (Object.keys(next).some(key => filter[key] !== next[key])) {
     Object.assign(filter, next)
-    onFilterChange()
+    reloadFirstPage()
   }
 })
 
@@ -920,6 +923,7 @@ async function load() {
   loading.value = true
   try {
     const params = new URLSearchParams()
+    if (filter.docId) params.set('doc_id', filter.docId)
     if (filter.docType) params.set('doc_type', filter.docType)
     if (filter.erpBillType) params.set('erp_bill_type', filter.erpBillType)
     if (filter.erpStatus) params.set('erp_doc_status', filter.erpStatus)
@@ -941,7 +945,7 @@ async function load() {
     }
     rows.value = items
     await nextTick()
-    if (filter.exact && items.length === 1) tableRef.value?.toggleRowExpansion(rows.value[0], true)
+    if ((filter.exact || filter.docId) && items.length === 1) tableRef.value?.toggleRowExpansion(rows.value[0], true)
     tableRef.value?.doLayout?.()
   } finally {
     if (seq === loadSeq) loading.value = false
@@ -966,6 +970,11 @@ function selectDocType(code) {
 }
 
 function onFilterChange() {
+  filter.docId = null
+  reloadFirstPage()
+}
+
+function reloadFirstPage() {
   pager.page = 1
   scrollTableTop()
   load()

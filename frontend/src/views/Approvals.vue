@@ -140,8 +140,10 @@
           <span class="tab-lbl">续期 / 改归还日 <span class="tab-cnt" :class="{ active: lineReqs.length }">{{ lineReqs.length }}</span></span>
         </template>
 
+        <TodoFocus v-if="eventId && !loading" label="申请" :found="!!visibleLines.length"
+          :target="{ path: route.path, query: { tab: 'lineReqs' } }" />
         <div v-if="!mobile" class="table-card" v-loading="loading">
-          <el-table :data="lineReqs" empty-text="当前没有待审核的续期 / 改归还日申请">
+          <el-table :data="visibleLines" empty-text="当前没有待审核的续期 / 改归还日申请">
             <el-table-column label="申请类型" width="125">
               <template #default="{ row }">
                 <el-tag :type="row.etype === 'RENEW' ? 'primary' : 'warning'" size="small" effect="plain">
@@ -177,7 +179,7 @@
         </div>
 
         <div v-else v-loading="loading">
-          <div v-for="e in lineReqs" :key="e.id" class="m-card">
+          <div v-for="e in visibleLines" :key="e.id" class="m-card">
             <div class="m-card-head">
               <router-link :to="`${p}/line/${e.line_id}`" class="mono" style="font-weight: 700">{{ e.code }}</router-link>
               <el-tag :type="e.etype === 'RENEW' ? 'primary' : 'warning'" size="small">
@@ -198,7 +200,7 @@
               </div>
             </div>
           </div>
-          <el-empty v-if="!lineReqs.length" description="暂无续期 / 改归还日申请" :image-size="60" />
+          <el-empty v-if="!visibleLines.length" description="暂无续期 / 改归还日申请" :image-size="60" />
         </div>
       </el-tab-pane>
 
@@ -280,7 +282,9 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
+import TodoFocus from '../components/TodoFocus.vue'
+import { businessId } from '../todoLink'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -294,10 +298,14 @@ const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
 const p = computed(() => mobile.value ? '/m' : '')
 
-const tab = ref('reqs')
+const refreshCounts = inject('refreshTodoCounts', () => {})
+const eventId = computed(() => businessId(route.query.event))
+const tab = ref(eventId.value || route.query.tab === 'lineReqs' ? 'lineReqs' : 'reqs')
+watch(eventId, id => { if (id && route.path.endsWith('/approve')) tab.value = 'lineReqs' })
 const loading = ref(false)
 const reqs = ref([])
 const lineReqs = ref([])
+const visibleLines = computed(() => eventId.value ? lineReqs.value.filter(e => e.id === eventId.value) : lineReqs.value)
 const reviewedReqs = ref([])
 const busyReqId = ref(null)
 const busyLineId = ref(null)
@@ -327,6 +335,7 @@ async function decide(r, approve, note = '') {
   busyReqId.value = r.id
   try {
     await api.post(`/api/requisitions/${r.id}/decide`, { approve, note: note || null })
+    refreshCounts()
     ElMessage.success(approve ? '已同意' : '已驳回')
     await load()
   } finally { busyReqId.value = null }
@@ -359,6 +368,7 @@ async function decideLine(e, approve) {
   busyLineId.value = e.id
   try {
     await api.post(`/api/line-requests/${e.id}/decide`, { approve, note })
+    refreshCounts()
     ElMessage.success('已处理')
     await load()
   } finally { busyLineId.value = null }
@@ -395,7 +405,10 @@ async function doDeleteLineReq(e) {
     await load()
   } finally { busyLineId.value = null }
 }
-useRefresh(load)
+useRefresh(() => {
+  if (eventId.value) tab.value = 'lineReqs'
+  return load()
+})
 </script>
 
 <style scoped>

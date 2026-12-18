@@ -20,6 +20,7 @@ const router = useRouter()
 const pending = ref([])
 const version = ref(0)
 const focusNo = ref('')
+const focusLine = ref(null)
 const focusKey = ref(0)
 const suggestions = ref([])
 const phase = ref('loading')
@@ -97,11 +98,17 @@ function setOptions(rows, isManual) {
   dialog.value = null
 }
 
+function sourceOptions(req) {
+  const rows = recommendations(req)
+  const src = source.value
+  if (!src) return rows
+  return rows.filter(row => row.erp_doc_id === src.docId && (!src.lineId || row.erp_line_id === src.lineId))
+}
+
 watch(r, (req, previous) => {
   if (req?.id !== previous?.id) onlyLeft.value = false
   if (source.value?.id !== req?.id) source.value = null
-  const rows = req ? recommendations(req) : []
-  setOptions(source.value ? rows.filter(row => row.erp_doc_no === source.value.no) : rows, false)
+  setOptions(req ? sourceOptions(req) : [], false)
 }, { immediate: true })
 
 function toggleItem(item, checked) {
@@ -151,10 +158,11 @@ function focusReq(id) {
   nextTick(revealSelection)
 }
 
-function openUnboundDocs(keyword) {
+function openUnboundDocs(keyword, lineId = null) {
   if (!canPick.value) return
   dialog.value = null
   focusNo.value = keyword
+  focusLine.value = lineId
   focusKey.value++
 }
 
@@ -166,10 +174,10 @@ function choose(keyword = '') {
 async function fromDoc(id, doc) {
   emit('mode', 'pending')
   focusReq(id)
-  source.value = { id, no: doc.no }
+  source.value = { id, no: doc.no, docId: doc.id, lineId: doc.targetLine }
   await nextTick()
   if (r.value?.id !== id) return
-  setOptions(recommendations(r.value).filter(row => row.erp_doc_no === doc.no), false)
+  setOptions(sourceOptions(r.value), false)
   if (!locked.value && !options.value.length) choose(doc.no)
 }
 
@@ -605,13 +613,13 @@ defineExpose({ load, focusReq, openUnboundDocs })
       <el-icon :size="36"><Box /></el-icon>{{ filtered ? '没有匹配的待开单申请' : '待开单申请已全部处理' }}
       <button v-if="filtered" class="link" @click="clearFilters">清空搜索和筛选</button>
     </div>
-    <BatchBindDialog v-if="dialog" :req="dialog.req" :keyword="dialog.keyword"
+    <BatchBindDialog v-if="dialog" :req="dialog.req" :keyword="dialog.keyword" :focus-line="source?.lineId"
       :selected="selected" :ambiguous="ambiguous" @close="dialog = null"
       @apply="applySelection" @open-fetch="lookup" />
   </div>
   <UnboundDocs v-if="canPick" v-show="mode === 'unbound' && phase === 'ready'"
     :active="mode === 'unbound' && phase === 'ready'" :version="version" :pending="pending"
-    :focus-no="focusNo" :focus-key="focusKey" @focus="fromDoc" @select="emit('select')"
+    :focus-no="focusNo" :focus-line="focusLine" :focus-key="focusKey" @focus="fromDoc" @select="emit('select')"
     @open-fetch="lookup" />
 </template>
 

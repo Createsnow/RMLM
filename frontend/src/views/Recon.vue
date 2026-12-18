@@ -1,5 +1,10 @@
 <template>
-  <Reversals v-if="!canViewRecon && canViewReversals" />
+  <el-result v-if="targetUnavailable" icon="warning" title="当前账号无法查看该待办">
+    <template #extra>
+      <el-button type="primary" @click="router.push('/todos')">返回我的待办</el-button>
+    </template>
+  </el-result>
+  <Reversals v-else-if="!canViewRecon && canViewReversals" />
   <div v-else-if="canViewRecon" class="recon-page">
     <!-- 顶栏：角色感知标题 + 流程速查 + 立即对账 -->
     <header class="page-head">
@@ -56,7 +61,7 @@
       <button
         type="button"
         class="stat-item"
-        :class="{ active: tab === 'docs' && !onlyIssues && !stateFilter }"
+        :class="{ active: tab === 'docs' && recordId === null && !onlyIssues && !stateFilter }"
         @click="focusDocs({ state: '', onlyIssues: false })"
       >
         <span class="st-label">在管对账单据</span>
@@ -69,12 +74,13 @@
       <button
         type="button"
         class="stat-item"
-        :class="{ active: tab === 'docs' && onlyIssues, danger: (sum.issue_docs ?? 0) > 0 }"
-        @click="focusDocs({ state: '', onlyIssues: true })"
+        :class="{ active: tab === 'docs' && onlyIssues, danger: issueCount > 0 }"
+        @click="focusDocs({ state: showUnclosedIssues ? 'UNCLOSED' : '', onlyIssues: true })"
       >
-        <span class="st-label">核对异常单据</span>
-        <span class="st-val num" :class="sum.issue_docs ? 'bad' : 'g'">{{ sum.issue_docs ?? 0 }}</span>
-        <span class="st-note">
+        <span class="st-label">{{ showUnclosedIssues ? '未关账异常单据' : '核对异常单据' }}</span>
+        <span class="st-val num" :class="issueCount ? 'bad' : 'g'">{{ issueCount }}</span>
+        <span v-if="showUnclosedIssues" class="st-note">待对账或待财务关账</span>
+        <span v-else class="st-note">
           {{ sum.diff_rate != null ? `异常率 ${sum.diff_rate}%（目标 < ${sum.target}%）` : '源单 / 物料 / 数量核对' }}
         </span>
       </button>
@@ -146,8 +152,15 @@
           </span>
         </template>
 
-        <!-- 筛选条 -->
-        <div class="filter-bar">
+        <div v-if="recordId !== null" class="filter-bar">
+          <el-tag size="small">待办定位</el-tag>
+          <b v-if="docs.length">{{ docs[0].erp_doc_no }}</b>
+          <span v-if="docs.length">{{ docs[0].state_name }}</span>
+          <span class="grow" />
+          <el-button size="small" @click="router.replace({ path: '/recon', query: { tab: 'docs', scope } })">查看列表</el-button>
+          <el-button size="small" link type="primary" @click="router.push('/todos')">返回我的待办</el-button>
+        </div>
+        <div v-else class="filter-bar">
           <el-radio-group v-model="scope" size="small" @change="onScopeChange">
             <el-radio-button v-if="canViewAll" value="all">全部单据</el-radio-button>
             <el-radio-button value="mine">我经手的单据</el-radio-button>
@@ -158,6 +171,7 @@
 
           <el-radio-group v-model="stateFilter" size="small" @change="onFilterChange">
             <el-radio-button value="">全部流转</el-radio-button>
+            <el-radio-button value="UNCLOSED">未关账</el-radio-button>
             <el-radio-button value="PENDING">待对账</el-radio-button>
             <el-radio-button value="CONFIRMED">待财务关账</el-radio-button>
             <el-radio-button value="CLOSED">已关账</el-radio-button>
@@ -244,6 +258,7 @@
           <el-table
             ref="tableRef"
             :data="docs"
+            :row-class-name="({ row }) => row.id === recordId ? 'todo-focus' : ''"
             row-key="id"
             :expand-row-keys="expandedKeys"
             size="small"
@@ -670,16 +685,29 @@
             <span v-if="sum?.pending_reversals" class="tab-badge warn">{{ sum.pending_reversals }}</span>
           </span>
         </template>
-        <Reversals embedded :refresh-key="refreshKey" @changed="load" />
+        <Reversals embedded :refresh-key="refreshKey" @changed="afterChange" />
       </el-tab-pane>
 
       <!-- 3. 月末总关账 -->
       <el-tab-pane label="月末总关账" name="close">
+        <div v-if="focusPeriod !== null" class="filter-bar">
+          <el-tag size="small">待办定位</el-tag>
+          <b>{{ focusPeriod }}</b>
+          <span class="grow" />
+          <el-button size="small" @click="router.replace('/recon?tab=close')">查看全部月份</el-button>
+          <el-button size="small" link type="primary" @click="router.push('/todos')">返回我的待办</el-button>
+        </div>
         <div class="hint-foot" style="margin: 0 2px 10px">
           月末总关账强校验两道门禁（当月及之前累计）：① 全部在管单据已由关账复核员逐单关账、② 待复核冲销为 0；仅可关闭已结束月份，月结后该月单据与流转全面锁定。
         </div>
         <div class="table-card">
-          <el-table :data="periods" size="small" empty-text="暂无会计月份记录">
+          <el-table
+            v-loading="loadingPeriods"
+            :data="visiblePeriods"
+            :row-class-name="({ row }) => row.period === focusPeriod ? 'todo-focus' : ''"
+            size="small"
+            :empty-text="focusPeriod !== null ? '未找到待办对应的会计月份，请返回我的待办刷新' : '暂无会计月份记录'"
+          >
             <el-table-column prop="period" label="会计月份" width="115">
               <template #default="{ row }">
                 <b class="mono">{{ row.period }}</b>
@@ -758,18 +786,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <div v-if="pager.total > pager.pageSize" class="pager-bar">
-            <el-pagination
-              v-model:current-page="pager.page"
-              v-model:page-size="pager.pageSize"
-              :total="pager.total"
-              :page-sizes="[30, 50, 100, 200]"
-              layout="total, sizes, prev, pager, next"
-              size="small"
-              @current-change="onPageChange"
-              @size-change="onPageSizeChange"
-            />
-          </div>
         </div>
       </el-tab-pane>
     </el-tabs>
@@ -891,18 +907,20 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, inject, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { hasPerm } from '../store'
+import { businessId } from '../todoLink'
 import { DOC_TYPES } from '../utils'
 import { useRefresh } from '../useRefresh'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
 const router = useRouter()
+const refreshCounts = inject('refreshTodoCounts', () => {})
 
 const canViewRecon = computed(() => hasPerm('recon:view'))
 const canViewReversals = computed(() => hasPerm('reversal:view', 'recon:close'))
@@ -943,29 +961,40 @@ const CHECK_STATUS_LABELS = {
   ERP_INVALID: '金蝶未审/已作废'
 }
 
-const TABS = ['docs', 'reversals', 'close']
 function pickTab(raw) {
   if (raw === 'reversals' && canViewReversals.value) return 'reversals'
   if (raw === 'close') return 'close'
   return 'docs'
 }
 
-const tab = ref(pickTab(route.query.tab))
-watch(() => route.query.tab, v => { if (v) tab.value = pickTab(v) })
-
-const scope = ref(hasPerm('recon:view_all') ? 'all' : 'mine')
-const stateFilter = ref(typeof route.query.state === 'string' ? route.query.state : '')
-const periodFilter = ref(typeof route.query.period === 'string' ? route.query.period : '')
+// 同一页签切回时重用组件，保留该页签的入口参数，避免其他页面的 query 干扰定位。
+const entry = route.query
+const targetUnavailable = computed(() => entry.tab === 'reversals'
+  ? entry.event !== undefined && !canViewReversals.value
+  : (entry.record !== undefined || entry.period !== undefined || entry.issues === '1') && !canViewRecon.value)
+const tab = ref(pickTab(entry.tab))
+const recordId = ref(null)
+const focusPeriod = ref(null)
+const scope = ref('mine')
+const stateFilter = ref('')
+const periodFilter = ref('')
 const checkStatusFilter = ref('')
 const ownerIdFilter = ref(null)
 const onlyIssues = ref(false)
-const searchQ = ref(typeof route.query.q === 'string' ? route.query.q : '')
+const searchQ = ref('')
 
 const loading = ref(false)
 const running = ref(false)
 const sum = ref(null)
 const docs = ref([])
 const periods = ref([])
+const loadingPeriods = ref(false)
+// 月结门禁仍需校验全部历史月份，筛选仅应用于表格。
+const visiblePeriods = computed(() => focusPeriod.value === null
+  ? periods.value
+  : periods.value.filter(p => p.period === focusPeriod.value))
+const showUnclosedIssues = computed(() => onlyIssues.value && stateFilter.value === 'UNCLOSED')
+const issueCount = computed(() => (showUnclosedIssues.value ? sum.value?.unclosed_issue_docs : sum.value?.issue_docs) ?? 0)
 const refreshKey = ref(0)
 const pager = reactive({ page: 1, pageSize: 50, total: 0 })
 let docsSeq = 0
@@ -989,6 +1018,7 @@ const docsTabBadge = computed(() => {
   return canClose.value ? (sum.value.pending_close || 0) : (sum.value.pending_confirm || 0)
 })
 const emptyDocsText = computed(() => {
+  if (recordId.value !== null) return '未找到待办对应的单据或当前账号无权查看，请返回我的待办刷新'
   if (scope.value === 'unclaimed') return '公共待认领池当前为空，所有单据均已有明确经手人'
   if (scope.value === 'mine') return '当前筛选条件下暂无您经手的对账单据'
   return '当前筛选条件下暂无对账单据'
@@ -1093,6 +1123,7 @@ function clearSelection() {
 
 function focusDocs({ state, onlyIssues: oi }) {
   tab.value = 'docs'
+  recordId.value = null
   stateFilter.value = state
   onlyIssues.value = oi
   pager.page = 1
@@ -1102,10 +1133,9 @@ function focusDocs({ state, onlyIssues: oi }) {
 function jumpDocsByPeriod(period) {
   tab.value = 'docs'
   if (canViewAll.value) scope.value = 'all'
+  clearFilters()
   periodFilter.value = period
-  stateFilter.value = ''
-  onlyIssues.value = false
-  pager.page = 1
+  stateFilter.value = 'UNCLOSED'
   loadSummaryAndDocs()
 }
 
@@ -1134,7 +1164,8 @@ function onPageSizeChange() {
   loadDocs({ skipSync: true })
 }
 
-function resetFilters() {
+function clearFilters() {
+  recordId.value = null
   stateFilter.value = ''
   periodFilter.value = ''
   checkStatusFilter.value = ''
@@ -1142,6 +1173,10 @@ function resetFilters() {
   onlyIssues.value = false
   searchQ.value = ''
   pager.page = 1
+}
+
+function resetFilters() {
+  clearFilters()
   loadSummaryAndDocs()
 }
 
@@ -1150,9 +1185,11 @@ async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
   loading.value = true
   try {
     const params = new URLSearchParams()
-    if (scope.value) params.set('scope', scope.value)
+    if (recordId.value !== null) params.set('record_id', String(recordId.value))
+    else if (scope.value) params.set('scope', scope.value)
     if (periodFilter.value) params.set('period', periodFilter.value)
-    if (stateFilter.value) params.set('state', stateFilter.value)
+    if (stateFilter.value === 'UNCLOSED') params.set('unclosed', 'true')
+    else if (stateFilter.value) params.set('state', stateFilter.value)
     if (checkStatusFilter.value) params.set('check_status', checkStatusFilter.value)
     if (canViewAll.value && scope.value === 'all' && ownerIdFilter.value) params.set('owner_id', String(ownerIdFilter.value))
     if (onlyIssues.value) params.set('only_issues', 'true')
@@ -1165,8 +1202,17 @@ async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
     const res = await api.get(`/api/recon/docs?${params.toString()}`)
     if (seq !== docsSeq) return
     const items = Array.isArray(res) ? res : (res.items || [])
+    if (res.summary) sum.value = res.summary
+    if (recordId.value !== null) {
+      const target = items.find(r => r.id === recordId.value)
+      scope.value = canViewAll.value ? 'all' : (target?.is_unclaimed ? 'unclaimed' : 'mine')
+      docs.value = target ? [target] : []
+      pager.total = docs.value.length
+      expandedKeys.value = target ? [target.id] : []
+      clearSelection()
+      return
+    }
     const total = Array.isArray(res) ? items.length : Number(res.total || 0)
-    if (res && !Array.isArray(res) && res.summary) sum.value = res.summary
     pager.total = total
     if (!items.length && total > 0 && pager.page > 1) {
       pager.page = Math.max(1, Math.ceil(total / pager.pageSize))
@@ -1186,11 +1232,21 @@ async function loadSummaryAndDocs({ skipSync = true } = {}) {
 }
 
 async function load() {
-  if (!canViewRecon.value) return
+  if (!canViewRecon.value || targetUnavailable.value) return
   // 先由 docs 触发一次同步并同时带回 summary，随后 skip_sync 读取月度关账状态，避免 3 次并发全量对账
-  await loadDocs({ skipSync: false, includeSummary: true })
-  periods.value = await api.get('/api/recon/periods?skip_sync=true')
-  refreshKey.value += 1
+  loadingPeriods.value = true
+  try {
+    await loadDocs({ skipSync: false, includeSummary: true })
+    periods.value = await api.get('/api/recon/periods?skip_sync=true')
+    refreshKey.value += 1
+  } finally {
+    loadingPeriods.value = false
+  }
+}
+
+function afterChange() {
+  refreshCounts()
+  return load()
 }
 
 async function run() {
@@ -1198,7 +1254,7 @@ async function run() {
   try {
     const r = await api.post('/api/recon/run')
     ElMessage.success(`已刷新 ${r.checked} 张单据对账结果，其中 ${r.issues} 张存在异常`)
-    await load()
+    await afterChange()
   } finally {
     running.value = false
   }
@@ -1208,7 +1264,7 @@ async function claimDoc(row) {
   await api.post(`/api/recon/docs/${row.id}/claim`)
   ElMessage.success(`已认领单据 ${row.erp_doc_no}，归入「我经手的单据」`)
   if (!canViewAll.value) scope.value = 'mine'
-  await load()
+  await afterChange()
 }
 
 function openConfirm(row) {
@@ -1224,7 +1280,7 @@ async function submitConfirm() {
     await api.post(`/api/recon/docs/${confirmDlg.row.id}/confirm`, { note: confirmDlg.note || null })
     ElMessage.success(`单据 ${confirmDlg.row.erp_doc_no} 已确认对账，流转财务关账`)
     confirmDlg.open = false
-    await load()
+    await afterChange()
   } finally {
     confirmDlg.saving = false
   }
@@ -1234,7 +1290,7 @@ async function unconfirmDoc(row) {
   await ElMessageBox.confirm(`确认撤回单据 ${row.erp_doc_no} 的对账确认？`, '撤回对账确认', { type: 'warning' })
   await api.post(`/api/recon/docs/${row.id}/unconfirm`)
   ElMessage.success('已撤回对账确认')
-  await load()
+  await afterChange()
 }
 
 function openCloseSingle(row) {
@@ -1266,7 +1322,7 @@ async function submitClose() {
     }
     closeDlg.open = false
     clearSelection()
-    await load()
+    await afterChange()
   } finally {
     closeDlg.saving = false
   }
@@ -1285,7 +1341,7 @@ async function submitReopen() {
     await api.post(`/api/recon/docs/${reopenDlg.row.id}/reopen`, { note: reopenDlg.note || null })
     ElMessage.success(`单据 ${reopenDlg.row.erp_doc_no} 已退回重对`)
     reopenDlg.open = false
-    await load()
+    await afterChange()
   } finally {
     reopenDlg.saving = false
   }
@@ -1312,13 +1368,44 @@ async function closePeriod(p) {
   await ElMessageBox.confirm(`确认对 ${p} 执行月末总关账？关账后该月单据、核销与冲销将全面锁定。`, '月末总关账', { type: 'warning' })
   await api.post(`/api/recon/close/${p}`)
   ElMessage.success(`${p} 已完成月末总关账`)
-  await load()
+  await afterChange()
 }
 
-useRefresh(load)
+function openEntry() {
+  tab.value = pickTab(entry.tab)
+  scope.value = ['mine', 'unclaimed'].includes(entry.scope) ? entry.scope : (canViewAll.value ? 'all' : 'mine')
+  clearFilters()
+  clearSelection()
+  expandedKeys.value = []
+  docs.value = []
+  pager.total = 0
+  if (tab.value === 'docs' && entry.record !== undefined) {
+    // 参数缺失与参数无效分开处理，损坏的链接不能回退到列表中的其他单据。
+    recordId.value = businessId(entry.record) ?? 0
+  } else if (tab.value === 'close' && entry.period !== undefined) {
+    focusPeriod.value = typeof entry.period === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(entry.period) ? entry.period : ''
+    periods.value = []
+  } else {
+    stateFilter.value = entry.unclosed === '1' ? 'UNCLOSED' : (typeof entry.state === 'string' ? entry.state : '')
+    periodFilter.value = typeof entry.period === 'string' ? entry.period : ''
+    onlyIssues.value = entry.issues === '1'
+    searchQ.value = typeof entry.q === 'string' ? entry.q : ''
+  }
+  return load()
+}
+
+useRefresh(() => {
+  if (entry.record !== undefined || entry.event !== undefined || entry.issues === '1' ||
+      (entry.tab === 'close' && entry.period !== undefined)) return openEntry()
+  return load()
+}, openEntry)
 </script>
 
 <style scoped>
+:deep(.el-table .todo-focus > .el-table__cell) {
+  background: var(--brand-soft);
+}
+
 .guide-trigger {
   display: inline-flex;
   align-items: center;

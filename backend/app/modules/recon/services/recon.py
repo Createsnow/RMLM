@@ -1004,6 +1004,7 @@ async def _build_summary(
         "matched_docs": matched,
         "in_use_docs": in_use,
         "issue_docs": issue_docs,
+        "unclosed_issue_docs": sum(1 for r in in_scope if r.issue_count > 0 and r.state != "CLOSED"),
         "pending_confirm": pending_confirm,
         "pending_close": pending_close,
         "closed_docs": closed_docs,
@@ -1023,7 +1024,9 @@ async def list_doc_recons(
     state: str = "",
     check_status: str = "",
     owner_id: int | None = None,
+    record_id: int | None = None,
     only_issues: bool = False,
+    unclosed: bool = False,
     q: str = "",
     skip_sync: bool = False,
     page: int | None = None,
@@ -1055,11 +1058,20 @@ async def list_doc_recons(
     kw = (q or "").strip().lower()
     matched_rows: list[tuple[DocRecon, dict, set[int], bool]] = []
     for rec in recs:
+        if record_id is not None and rec.id != record_id:
+            continue
         info = computed.get(rec.erp_doc_id)
         if not info:
             continue
         handlers = _effective_handlers(rec, info)
         is_unclaimed = len(handlers) == 0
+
+        # 待办按对账记录主键定位。未指定范围时允许定位到可见的公共单，不放宽经手人范围。
+        if record_id is not None and not scope:
+            if not _can_access_doc(user, rec, handlers):
+                continue
+            if is_unclaimed and not can_all:
+                eff_scope = "unclaimed"
 
         if eff_scope == "mine":
             if user.id not in handlers:
@@ -1073,6 +1085,8 @@ async def list_doc_recons(
         if period and rec.period != period:
             continue
         if state and rec.state != state:
+            continue
+        if unclosed and rec.state == "CLOSED":
             continue
         if check_status and rec.check_status != check_status:
             continue
@@ -1167,7 +1181,7 @@ async def list_doc_recons(
     if paginated:
         res: dict = {"items": out, "total": total, "page": page_num, "page_size": size}
         if include_summary:
-            res["summary"] = await _build_summary(db, user, recs, computed, period=period, scope=scope)
+            res["summary"] = await _build_summary(db, user, recs, computed, period=period, scope=eff_scope)
         return res
     return out
 

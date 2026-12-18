@@ -17,7 +17,13 @@
     </div>
 
     <div class="filter-bar">
-      <el-radio-group v-model="status" size="small" @change="load">
+      <template v-if="eventId !== null">
+        <el-tag size="small">待办定位</el-tag>
+        <b v-if="rows.length">待复核冲销 #{{ eventId }}</b>
+        <el-button size="small" @click="router.replace('/recon?tab=reversals')">查看列表</el-button>
+        <el-button size="small" link type="primary" @click="router.push('/todos')">返回我的待办</el-button>
+      </template>
+      <el-radio-group v-else v-model="status" size="small" @change="load">
         <el-radio-button value="PENDING">待复核</el-radio-button>
         <el-radio-button value="EFFECTIVE">已生效</el-radio-button>
         <el-radio-button value="REJECTED">已驳回</el-radio-button>
@@ -30,7 +36,12 @@
     </div>
 
     <div class="table-card" v-loading="loading">
-      <el-table :data="rows" size="small" empty-text="当前状态下暂无冲销记录">
+      <el-table
+        :data="rows"
+        :row-class-name="({ row }) => row.id === eventId ? 'todo-focus' : ''"
+        size="small"
+        :empty-text="eventId !== null ? '该冲销已处理或当前不可见，请返回我的待办刷新' : '当前状态下暂无冲销记录'"
+      >
         <el-table-column label="冲销单号" width="92" align="center">
           <template #default="{ row }"><span class="mono">#{{ row.id }}</span></template>
         </el-table-column>
@@ -83,11 +94,12 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { deleteReversal } from '../apis/requisitions'
 import { hasPerm, isAdmin } from '../store'
+import { businessId } from '../todoLink'
 import { useRefresh } from '../useRefresh'
 
 const props = defineProps({
@@ -96,6 +108,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['changed'])
 const router = useRouter()
+const entry = useRoute().query
 
 const ETYPE_NAMES = {
   CONSUME: '耗用 / 损耗',
@@ -108,15 +121,22 @@ const loading = ref(false)
 const busyId = ref(null)
 const rows = ref([])
 const status = ref('PENDING')
+const eventId = ref(null)
+let loadSeq = 0
 const canReview = computed(() => status.value === 'PENDING' && hasPerm('recon:close'))
 
 watch(() => props.refreshKey, () => { load() })
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    rows.value = await api.get(`/api/reversals?status=${status.value}`)
-  } finally { loading.value = false }
+    const items = await api.get(`/api/reversals?status=${status.value}`)
+    if (seq !== loadSeq) return
+    rows.value = eventId.value === null ? items : items.filter(row => row.id === eventId.value)
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
 }
 
 async function decide(row, approve) {
@@ -147,10 +167,21 @@ async function removeReversal(row) {
   } finally { busyId.value = null }
 }
 
-useRefresh(load)
+useRefresh(() => {
+  if (entry.tab === 'reversals' && entry.event !== undefined) {
+    eventId.value = businessId(entry.event) ?? 0
+    status.value = 'PENDING'
+    rows.value = []
+  }
+  return load()
+})
 </script>
 
 <style scoped>
+:deep(.el-table .todo-focus > .el-table__cell) {
+  background: var(--brand-soft);
+}
+
 .rev-guide {
   display: flex;
   align-items: center;

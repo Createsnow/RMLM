@@ -7,8 +7,9 @@
       </div>
     </div>
 
+    <TodoFocus v-if="userId && loaded" label="团队成员" :found="!!visibleRows.length" :target="{ path: '/team' }" />
     <div class="table-card">
-      <el-table :data="rows" empty-text="当前暂无直属或逐级下属">
+      <el-table :data="visibleRows" empty-text="当前暂无直属或逐级下属">
         <el-table-column prop="name" label="姓名" width="120">
           <template #default="{ row }"><b>{{ row.name }}</b></template>
         </el-table-column>
@@ -124,8 +125,10 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, inject, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import TodoFocus from '../components/TodoFocus.vue'
+import { businessId } from '../todoLink'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { adminBypassesSod, hasPerm, store } from '../store'
@@ -133,18 +136,26 @@ import { REQ_STATUS } from '../utils'
 import { useRefresh } from '../useRefresh'
 
 const router = useRouter()
+const refreshCounts = inject('refreshTodoCounts', () => {})
 const rows = ref([])
+const userId = businessId(useRoute().query.user)
+const loaded = ref(false)
+const visibleRows = computed(() => userId ? rows.value.filter(row => row.id === userId) : rows.value)
 const clearDlg = ref(false)
 const clearData = ref(null)
 
 const nameOf = id => id === store.user.id ? store.user.name : (rows.value.find(r => r.id === id)?.name || '')
 
-async function load() { rows.value = (await api.get('/api/org/team')).subordinates }
+async function load() {
+  rows.value = (await api.get('/api/org/team')).subordinates
+  loaded.value = true
+}
 
 async function unfreeze(u) {
   await ElMessageBox.confirm(`确认 ${u.name} 的超期物料已处理或已约定处理方案，解冻其新领用权限？`)
   await api.post(`/api/users/${u.id}/unfreeze`)
   ElMessage.success('已解冻')
+  refreshCounts()
   load()
 }
 

@@ -51,9 +51,18 @@ onDeactivated(() => { confirming.value = [] })
 
 function focus(doc) {
   checked.value.clear()
+  confirming.value = []
   includeHistory.value = doc.history_source_only
   query.value = doc.no
   expanded.value = doc.id
+}
+
+function reset() {
+  checked.value.clear()
+  confirming.value = []
+  query.value = ''
+  includeHistory.value = false
+  expanded.value = shown.value[0]?.id
 }
 
 function allocated(line) {
@@ -90,7 +99,7 @@ async function receive() {
     submitting.value = false
   }
 }
-defineExpose({ focus })
+defineExpose({ focus, reset })
 </script>
 
 <template>

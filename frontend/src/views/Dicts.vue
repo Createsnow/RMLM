@@ -66,8 +66,10 @@
             <span v-if="pendingChanges" class="tab-badge">{{ pendingChanges }}</span>
           </span>
         </template>
+        <TodoFocus v-if="changeId && loaded" label="字典变更" :found="!!visibleChanges.length"
+          :target="{ path: '/dicts', query: { tab: 'changes' } }" />
         <div class="table-card">
-          <el-table :data="changes" size="small" empty-text="暂无字典变更记录">
+          <el-table :data="visibleChanges" size="small" empty-text="暂无字典变更记录">
             <el-table-column label="所属字典" width="150">
               <template #default="{ row }">{{ NAMES[row.dict_type] || row.dict_type }}</template>
             </el-table-column>
@@ -160,7 +162,10 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, inject, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import TodoFocus from '../components/TodoFocus.vue'
+import { businessId } from '../todoLink'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { hasPerm, store } from '../store'
@@ -178,9 +183,14 @@ const NAMES = {
   DOC_TYPE: 'ERP 单据类型'
 }
 
-const tab = ref('catalog')
+const route = useRoute()
+const changeId = businessId(route.query.change)
+const tab = ref(changeId || route.query.tab === 'changes' ? 'changes' : 'catalog')
+const refreshCounts = inject('refreshTodoCounts', () => {})
+const loaded = ref(false)
 const activeDict = ref('DEST')
 const changes = ref([])
+const visibleChanges = computed(() => changeId ? changes.value.filter(c => c.id === changeId) : changes.value)
 const rules = ref([])
 const dlg = ref(false)
 const f = reactive({ dict_type: 'LOSS_REASON', action: 'ADD', code: '', name: '', meaning: '', reason: '' })
@@ -205,11 +215,20 @@ async function load() {
     activeDict.value = categories.value[0].key
   }
   changes.value = chgList
+  loaded.value = true
   rules.value = rulesRes.rules
 }
 async function submit() { await api.post('/api/dict-changes', f); ElMessage.success('已提交'); dlg.value = false; load() }
-async function decide(row, approve) { await api.post(`/api/dict-changes/${row.id}/decide?approve=${approve}`); ElMessage.success('已处理'); load() }
-useRefresh(load)
+async function decide(row, approve) {
+  await api.post(`/api/dict-changes/${row.id}/decide?approve=${approve}`)
+  ElMessage.success('已处理')
+  refreshCounts()
+  await load()
+}
+useRefresh(() => {
+  if (changeId) tab.value = 'changes'
+  return load()
+})
 </script>
 
 <style scoped>

@@ -88,11 +88,12 @@
     </section>
 
     <!-- 3 紧凑多列 KPI 指标卡 -->
-    <section v-if="d" class="kpi-grid" :class="{ 'cols-6': kpiCards.length === 6 }">
-      <a v-for="k in kpiCards" :key="k.key" class="kpi-card" :class="[k.tone, { link: !!k.path }]"
+    <section v-if="d" class="kpi-grid" :class="`cols-${kpiCards.length}`">
+      <a v-for="k in kpiCards" :key="k.key" class="kpi-card" :class="[k.value ? k.tone : '', { link: !!k.path }]"
         :href="k.path || undefined" @click.prevent="k.path && go(k.path)">
-        <div class="kv">{{ fmtInt(k.value) }}</div>
-        <div class="kl">{{ k.label }}</div>
+        <div class="kl">{{ k.label }} <el-icon v-if="k.path"><ArrowRight /></el-icon></div>
+        <div class="kv">{{ k.value == null ? '—' : fmtInt(k.value) }} <small>{{ k.unit }}</small></div>
+        <div class="kh">{{ k.value != null ? k.hint : loading ? '加载中…' : '暂不可用，请刷新' }}</div>
       </a>
     </section>
 
@@ -269,15 +270,15 @@
         <div class="panel-head compact">
           <span class="panel-title-sm">
             待我处理
-            <span v-if="openTodos.length" class="cnt-pill">{{ openTodos.length }}</span>
+            <span v-if="todoCount" class="cnt-pill">{{ todoCount }}</span>
           </span>
-          <a class="more-link" href="/todos" @click.prevent="go('/todos')">
+          <a class="more-link" :href="dashboardTodoPath()" @click.prevent="go(dashboardTodoPath())">
             全部待办 <el-icon :size="13"><ArrowRight /></el-icon>
           </a>
         </div>
         <div v-if="groups.length" class="chips">
           <button v-for="g in groups" :key="g.kind" type="button" class="chip" :class="{ note: g.notice }"
-            @click="go(`/todos?kind=${g.kind}`)">
+            @click="go(dashboardTodoPath(g.kind))">
             {{ TODO_KINDS[g.kind] || g.kind }}<b>{{ g.n }}</b>
           </button>
         </div>
@@ -370,7 +371,8 @@ import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
 import { t } from '../i18n'
-import { store } from '../store'
+import { hasPerm, store } from '../store'
+import { dashboardMetrics, dashboardTodoPath } from '../dashboardMetrics'
 import { STATUS_TYPE, TODO_KINDS, dictName, fmtMoney, todoLink } from '../utils'
 import { badgeOf, canOpen, flowSteps, isOps, quickEntries, visibleModules } from '../nav'
 import { findTab } from '../tabs'
@@ -414,27 +416,22 @@ function go(path) {
   router.push(path.includes('?') ? path : (findTab(path)?.fullPath ?? path))
 }
 
-// ---------------- 紧凑 KPI 卡片（ops 8 张 / 普通成员 6 张，网格始终对称）
+// ---------------- 看板与作业页共用汇总口径，侧栏仍按个人待办计数
 
-const kpiCards = computed(() => {
-  if (!d.value) return []
-  const c = d.value.counts
-  const list = [
-    { key: 'todos', label: '待我处理', value: openTodos.value.length, path: '/todos', tone: openTodos.value.length ? 'primary' : '' },
-    { key: 'active', label: '在制结存', value: c.active, path: '/ledger?status=active', tone: '' },
-    { key: 'to_sign', label: '待签收', value: c.to_sign, path: '/ledger?status=S0', tone: c.to_sign ? 'primary' : '' },
-    { key: 'overdue', label: '超期未结案', value: c.overdue, path: '/ledger?status=S5', tone: c.overdue ? 'danger' : '' },
-    { key: 'doc_pending', label: '待补单据', value: c.doc_pending, path: '/ledger?status=S6', tone: c.doc_pending ? 'warn' : '' }
-  ]
-  if (ops.value) {
-    list.push(
-      { key: 'scrap', label: '待退库核销', value: c.scrap_pending, path: can('/returns') ? '/returns?view=pending' : '', tone: c.scrap_pending ? 'warn' : '' },
-      { key: 'recon', label: '对账异常', value: c.recon_open, path: can('/recon') ? '/recon' : '', tone: c.recon_open ? 'danger' : '' }
-    )
-  }
-  list.push({ key: 'lines', label: '累计领用行', value: c.lines, path: '/ledger', tone: '' })
-  return list
+const disposal = ref(null)
+const recon = ref(null)
+const canReturn = computed(() => ops.value && can('/returns'))
+// 待办明细有条数上限，首页总数沿用侧栏的个人待办统计。
+const todoCount = computed(() => store.counts?.tasks != null ? badgeOf({ kinds: 'ALL' }) : todos.value.length)
+const reconScope = computed(() => {
+  if (!ops.value || !can('/recon') || !hasPerm('recon:view')) return ''
+  return hasPerm('recon:view_all') ? 'all' : 'mine'
 })
+const kpiCards = computed(() => d.value ? dashboardMetrics({
+  counts: d.value.counts, todoCount: todoCount.value, ops: ops.value,
+  canReturn: canReturn.value, reconScope: reconScope.value,
+  disposal: disposal.value, recon: recon.value
+}) : [])
 
 // ---------------- 排行卡片数据与联动
 
@@ -505,14 +502,30 @@ function openTodo(item) {
   if (link) go(link)
 }
 
+let refreshId = 0
+
+async function loadSummary(target, url, id) {
+  target.value = null
+  if (!url) return
+  const data = await api.get(url, { silent: true }).catch(() => null)
+  if (id === refreshId) target.value = data
+}
+
 async function fetchAll() {
+  const id = ++refreshId
   loading.value = true
   try {
+    // 附加汇总并行只读加载，单项不可用时保留看板和其他卡片，不能误报为 0。
+    const summaries = Promise.all([
+      loadSummary(disposal, canReturn.value && '/api/disposal/summary', id),
+      loadSummary(recon, reconScope.value && `/api/recon/summary?scope=${reconScope.value}&skip_sync=true`, id)
+    ])
     const [dash, list, counts] = await Promise.all([
       api.get(`/api/reports/dashboard?period=${encodeURIComponent(period.value)}`),
       api.get('/api/todos?state=OPEN'),
       api.get('/api/todos/count', { silent: true }).catch(() => null)
     ])
+    if (id !== refreshId) return
     d.value = dash
     todos.value = list
     todosLoaded.value = true
@@ -520,8 +533,9 @@ async function fetchAll() {
     if (selectedProjectId.value && !dash.ranking?.projects?.some(p => p.project_id === selectedProjectId.value)) {
       selectedProjectId.value = null
     }
+    await summaries
   } finally {
-    loading.value = false
+    if (id === refreshId) loading.value = false
   }
 }
 
@@ -597,14 +611,17 @@ useRefresh(fetchAll)
 .hf-node.mine .hf-who { color: rgba(219, 234, 254, .88); }
 
 /* 3 紧凑多列 KPI 指标卡 */
-.kpi-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 12px; }
+.kpi-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; }
 .kpi-grid.cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-.kpi-card { display: flex; flex-direction: column; justify-content: center; background: #fff; border: 1px solid var(--line);
-  border-radius: 10px; padding: 14px 16px; color: inherit; transition: border-color .15s, box-shadow .15s, transform .15s; }
+.kpi-grid.cols-9 { grid-template-columns: repeat(9, minmax(0, 1fr)); }
+.kpi-card { display: flex; flex-direction: column; gap: 5px; background: #fff; border: 1px solid var(--line);
+  border-radius: 10px; padding: 12px; color: inherit; transition: border-color .15s, box-shadow .15s, transform .15s; }
 .kpi-card.link { cursor: pointer; }
 .kpi-card.link:hover { border-color: #b5cef2; box-shadow: 0 3px 12px rgba(27, 101, 212, .08); transform: translateY(-1px); }
-.kv { font-size: 23px; font-weight: 700; color: #142338; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.kl { font-size: 12px; color: var(--ink2); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kl { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #142338; }
+.kl .el-icon { color: var(--ink2); }
+.kv { font-size: 23px; font-weight: 700; color: var(--brand); line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.kv small, .kh { font-size: 12px; color: var(--ink2); font-weight: 400; }
 .kpi-card.primary .kv { color: var(--brand); }
 .kpi-card.danger .kv { color: #d93025; }
 .kpi-card.warn .kv { color: #d97706; }
@@ -744,19 +761,28 @@ useRefresh(fetchAll)
 .pop-roles { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .pop-desc { font-size: 12.5px; line-height: 1.65; color: var(--ink2); }
 
+@media (min-width: 1421px) and (max-width: 1540px) {
+  .kpi-grid.cols-9 .kpi-card { padding-inline: 8px; }
+  .kpi-grid.cols-9 .kl .el-icon { font-size: 11px; }
+}
 @media (max-width: 1420px) {
   .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .kpi-grid.cols-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-grid.cols-9 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .kpi-grid.cols-9 .kpi-card:nth-child(n+7) { grid-column: span 2; }
 }
 @media (max-width: 1260px) {
   .hero-flow { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 14px; }
   .hf-item:nth-child(4n)::after { display: none; }
 }
 @media (max-width: 1140px) {
+  .kpi-grid.cols-9 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-grid.cols-9 .kpi-card:nth-child(n+7) { grid-column: auto; }
   .rank-split, .bottom-grid, .ops-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 760px) {
-  .kpi-grid, .kpi-grid.cols-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-grid, .kpi-grid.cols-6, .kpi-grid.cols-9 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-grid.cols-9 .kpi-card:last-child { grid-column: span 2; }
   .hero-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hf-item:nth-child(4n)::after { display: block; }
   .hf-item:nth-child(2n)::after { display: none; }

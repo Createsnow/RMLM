@@ -123,6 +123,8 @@ async def docs_summary(
 async def list_docs(
     doc_type: str = "",
     doc_types: str = "",
+    doc_id: int | None = None,
+    line_id: int | None = None,
     erp_bill_type: str = "",
     q: str = "",
     exact_no: str = "",
@@ -147,6 +149,8 @@ async def list_docs(
     if not (has_perm(user, "erp:view") or has_perm(user, "recon:view") or has_perm(user, "disposal:view")):
         require_perm(user, "erp:view")
     stmt = select(ErpDoc).options(noload(ErpDoc.lines))
+    if doc_id is not None:
+        stmt = stmt.where(ErpDoc.id == doc_id)
     not_cancelled = or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B")
     approved_expr = and_(ErpDoc.erp_doc_status == "C", not_cancelled)
     if exclude_cancelled:
@@ -195,6 +199,12 @@ async def list_docs(
             raise BizError(f"结束日期格式不正确：{date_to}，应为 YYYY-MM-DD") from None
     bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
     biz_filter = (biz_state or "").strip().upper()
+    if line_id is not None:
+        # 同单另有未绑行时，不能将已绑定的目标分录引向其它分录。
+        target = select(ErpLine.doc_id).where(ErpLine.id == line_id)
+        if unbound_only or biz_filter == "UNBOUND":
+            target = target.where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
+        stmt = stmt.where(ErpDoc.id.in_(target))
     if unbound_only:
         has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
         stmt = stmt.where(ErpDoc.id.in_(has_unbound))

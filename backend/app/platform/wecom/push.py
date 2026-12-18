@@ -102,16 +102,34 @@ def is_wecom_request() -> bool:
 
 def link_of(t: Todo) -> str:
     base = settings.public_url
-    if t.kind == "APPROVE" and t.ref_type == "req" and t.ref_id:
-        path = f"/m/req/{t.ref_id}"
+    # 单条业务卡片沿用站内待办的对象主键；汇总卡片仍使用推送设置指定的入口。
+    event_paths = {
+        "LINE_APPROVE": "/m/approve?event=",
+        "TRANSFER_CONFIRM": "/m/todos?transfer=",
+        "TRANSFER_ASSIGN": "/ledger?ext=1&event=",
+        "REVERSAL_REVIEW": "/recon?tab=reversals&event=",
+        "RETURN_DOC": "/returns?view=pending&event=",
+    }
+    paths = {
+        "event": event_paths.get(t.kind),
+        "dictchange": "/dicts?change=",
+        "docrecon": "/recon?tab=docs&record=",
+        "erpdoc": "/erp?doc=",
+        "erpline": "/issue?view=unbound&line=",
+        "user": "/team?user=",
+        "req": "/issue?req=" if t.kind == "ISSUE" else "/m/req/",
+        "line": "/m/line/",
+    }
+    prefix = paths.get(t.ref_type)
+    if prefix and t.ref_id and t.ref_id > 0:
+        path = f"{prefix}{t.ref_id}"
+    elif t.ref_type == "period" and t.ref_id:
+        year, month = divmod(t.ref_id, 100)
+        path = "/recon?tab=close"
+        if 1000 <= year <= 9999 and 1 <= month <= 12:
+            path += f"&period={year}-{month:02d}"
     elif t.kind in ("APPROVE", "LINE_APPROVE"):
         path = "/m/approve"
-    elif t.kind == "TRANSFER_CONFIRM" and t.ref_type == "event" and t.ref_id:
-        path = f"/m/todos?transfer={t.ref_id}"
-    elif t.ref_type == "req" and t.ref_id:
-        path = f"/m/req/{t.ref_id}"
-    elif t.ref_type == "line" and t.ref_id:
-        path = f"/m/line/{t.ref_id}"
     else:
         path = "/m/todos"
     return base + path

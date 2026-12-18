@@ -9,7 +9,8 @@ const props = defineProps({
   req: { type: Object, required: true },
   selected: Array,
   ambiguous: Set,
-  keyword: String
+  keyword: String,
+  focusLine: Number
 })
 const emit = defineEmits(['close', 'apply', 'open-fetch'])
 const visible = ref(true)
@@ -45,7 +46,7 @@ watch([search, page, retry], ([keyword, num], previous, onCleanup) => {
     try {
       const result = await listErpDocs({
         doc_types: 'LL,AB', unbound_only: true, material_codes: [...byCode.value.keys()],
-        q: keyword, page: num, page_size: size
+        q: keyword, page: num, page_size: size, line_id: props.focusLine
       })
       if (stale) return
       docs.value = result.items
@@ -67,7 +68,8 @@ watch([search, page, retry], ([keyword, num], previous, onCleanup) => {
 
 const documents = computed(() => {
   const list = docs.value.map(doc => {
-    const lines = availableLines(doc).filter(line => byCode.value.has(line.material_code))
+    const lines = availableLines(doc).filter(line => byCode.value.has(line.material_code)
+      && (!props.focusLine || line.id === props.focusLine))
     return { ...doc, lines, matched: references(doc, props.req) }
   })
   return list.sort((a, b) => Number(b.matched) - Number(a.matched))
@@ -103,7 +105,8 @@ function selectDoc(doc) {
   <el-dialog v-model="visible" append-to-body width="min(760px, 94vw)" top="7vh"
     title="选择出库单与物料行"
     :close-on-click-modal="false" @closed="emit('close')">
-    <el-input v-model="search" clearable prefix-icon="Search" placeholder="搜索单号、备注、项目或物料" />
+    <p v-if="focusLine">仅显示待办对应的出库行，其他行可从未绑出库单中另行配对。</p>
+    <el-input v-else v-model="search" clearable prefix-icon="Search" placeholder="搜索单号、备注、项目或物料" />
     <div class="pool" v-loading="loading">
       <div v-if="failed" class="empty">
         出库单加载失败 <el-button link type="primary" @click="retry++">重新加载</el-button>
