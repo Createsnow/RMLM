@@ -1,7 +1,7 @@
 <template>
   <el-drawer
     v-model="open"
-    :size="640"
+    size="min(640px, 100%)"
     :with-header="false"
     destroy-on-close
     append-to-body
@@ -17,16 +17,18 @@
             <el-tag v-for="fl in detail.flags" :key="fl" size="small" type="warning" effect="plain">{{ fl }}</el-tag>
           </div>
           <div class="ld-code-row">
-            <span class="mono">{{ detail.code }}</span>
-            <el-button link class="copy-ic-btn" title="复制物料码" @click="doCopy(detail.code, '物料码')">
-              <el-icon><CopyDocument /></el-icon>
-            </el-button>
-            <span class="dot">·</span>
-            <span class="mono muted">{{ detail.material_code }}</span>
-            <template v-if="detail.spec">
-              <span class="dot">·</span>
-              <span class="muted ld-spec" :title="detail.spec">{{ detail.spec }}</span>
-            </template>
+            <span v-for="field in codeFields" :key="field.label" class="inline-copy">
+              <span class="muted">{{ field.label }}</span>
+              <span class="mono" :title="field.value">{{ field.value || '—' }}</span>
+              <el-button
+                v-if="field.value" link class="copy-ic-btn"
+                :title="'复制' + field.label" :aria-label="'复制' + field.label"
+                @click="doCopy(field.value, field.label)"
+              >
+                <el-icon><CopyDocument /></el-icon>
+              </el-button>
+            </span>
+            <span v-if="detail.spec" class="muted ld-spec" :title="detail.spec">{{ detail.spec }}</span>
           </div>
         </div>
         <div class="ld-head-ops">
@@ -239,6 +241,7 @@ import { deleteLedgerLine, formatCascadeHint } from '../../apis/requisitions'
 import { hasPerm, store } from '../../store'
 import { STATUS_TYPE, copyText, dictName, fmtMoney } from '../../utils'
 import { describeLineFlow, eventStatusLabel, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
+import { ledgerCodeLabel } from '../../ledgerGroups'
 import BalanceBar from '../BalanceBar.vue'
 import LineOps from '../LineOps.vue'
 import PhotoPicker from '../PhotoPicker.vue'
@@ -268,6 +271,10 @@ const cEvent = ref(null)
 const savingConclusion = ref(false)
 const cf = reactive({ text: '', photos: [] })
 
+const codeFields = computed(() => detail.value ? [
+  { label: '物料编码', value: detail.value.material_code },
+  { label: ledgerCodeLabel(detail.value), value: detail.value.code }
+] : [])
 const flow = computed(() => (detail.value ? describeLineFlow(detail.value, store.user, hasPerm) : { steps: [], urgency: 'normal' }))
 const dueInfo = computed(() => fmtDueCountdown(detail.value))
 const recentEvents = computed(() => [...(detail.value?.events || [])].reverse().slice(0, 5))
@@ -451,19 +458,27 @@ async function deleteLine() {
 }
 .ld-head-main { min-width: 0; flex: 1; }
 .ld-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.ld-name { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink); line-height: 1.3; }
+.ld-name { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink); line-height: 1.3; overflow-wrap: anywhere; }
 .ld-code-row {
   margin-top: 4px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 4px 12px;
   font-size: 12.5px;
   color: var(--ink);
   min-width: 0;
 }
+.ld-code-row .inline-copy { max-width: 100%; }
+.ld-code-row .inline-copy .muted { white-space: nowrap; }
+.ld-code-row .mono { overflow-wrap: anywhere; }
+.ld-code-row .inline-copy:first-child .mono { font-weight: 600; }
 .ld-spec { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dot { color: var(--ink3); margin: 0 2px; }
 .ld-head-ops { display: flex; align-items: center; gap: 6px; flex: none; }
+@media (max-width: 580px) {
+  .ld-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .ld-head-ops { justify-content: flex-end; }
+}
 
 .ld-body {
   flex: 1;

@@ -108,7 +108,7 @@
         <el-input
           v-model="q"
           size="small"
-          placeholder="搜物料码 / 名称 / 规格 / 项目 / 单号"
+          placeholder="物料编码 / 行码 / 名称 / 规格 / 项目 / 单号"
           clearable
           class="search-inp"
         >
@@ -256,9 +256,10 @@
       </div>
       <div v-show="extExpanded" class="ext-table-box">
         <el-table :data="visibleTransfers" size="small">
-          <el-table-column label="物料码" width="135">
+          <el-table-column label="物料编码 / 行码" width="175">
             <template #default="{ row }">
-              <router-link :to="`/line/${row.line.id}`" class="mono">{{ row.line.code }}</router-link>
+              <LedgerCode :row="row.line" material />
+              <LedgerCode :row="row.line" />
             </template>
           </el-table-column>
           <el-table-column label="物料名称" min-width="150" show-overflow-tooltip>
@@ -292,248 +293,88 @@
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemoveLines">批量删除所选领用行</el-button>
     </div>
 
-    <!-- 3. 极净单行高扫数据表（44px 黄金行高，零长句与彩虹按钮噪音） -->
-    <div class="ls-table-wrap" v-loading="loading">
-      <el-table
-        ref="tableRef"
-        :data="pagedRows"
-        row-key="id"
-        height="100%"
-        :row-class-name="rowClassName"
-        class="ledger-table"
-        style="width: 100%; cursor: pointer"
-        @row-click="onTableRowClick"
-        @selection-change="onSelectionChange"
+    <div class="layout-bar">
+      <div class="scope-seg" role="group" aria-label="台账布局">
+        <button type="button" class="seg-btn" :class="{ on: grouped }" :aria-pressed="grouped" @click="grouped = true">
+          <el-icon><Files /></el-icon>按申请分组
+        </button>
+        <button type="button" class="seg-btn" :class="{ on: !grouped }" :aria-pressed="!grouped" @click="grouped = false">
+          <el-icon><List /></el-icon>逐行明细
+        </button>
+      </div>
+      <span class="num">
+        <template v-if="grouped">{{ groups.length }} 组 · </template>{{ filteredRows.length }} 条领用行
+      </span>
+      <el-button v-if="grouped && pagedGroups.length" type="primary" size="small" link @click="toggleAll">
+        {{ allExpanded ? '全部收起' : '全部展开' }}{{ totalPages > 1 ? '（本页）' : '' }}
+      </el-button>
+    </div>
+
+    <div ref="tableWrap" v-loading="loading" class="ls-table-wrap" :class="{ grouped }">
+      <div v-if="!filteredRows.length && !loading" class="empty-box">
+        <div class="empty-ic">
+          <el-icon :size="20"><Box /></el-icon>
+        </div>
+        <div class="empty-title">{{ emptyHint.title }}</div>
+        <div class="empty-sub">{{ emptyHint.sub }}</div>
+        <div class="empty-acts">
+          <el-button v-if="hasActiveLocalFilter" size="small" @click="resetLocalFilters">清空筛选条件</el-button>
+          <el-button
+            v-if="scope === 'mine' && !hasActiveLocalFilter && counts.all === 0"
+            size="small"
+            type="primary"
+            plain
+            @click="switchScope('visible')"
+          >切换查看「可见范围」</el-button>
+          <el-button
+            v-else-if="stage !== 'all' && counts.all > 0"
+            size="small"
+            plain
+            @click="selectStage('all')"
+          >查看全部台账 ({{ counts.all }})</el-button>
+          <el-button
+            v-if="!hasActiveLocalFilter"
+            size="small"
+            type="primary"
+            @click="router.push('/apply')"
+          >新建申请</el-button>
+        </div>
+      </div>
+      <LedgerReqGroups
+        v-else-if="grouped" :groups="pagedGroups" :expanded-keys="expandedKeys"
+        @toggle="toggleGroup"
       >
-        <el-table-column v-if="isAdmin()" type="selection" width="40" />
-
-        <template #empty>
-          <div class="empty-box">
-            <div class="empty-ic">
-              <el-icon :size="20"><Box /></el-icon>
-            </div>
-            <div class="empty-title">{{ emptyHint.title }}</div>
-            <div class="empty-sub">{{ emptyHint.sub }}</div>
-            <div class="empty-acts">
-              <el-button v-if="hasActiveLocalFilter" size="small" @click="resetLocalFilters">清空筛选条件</el-button>
-              <el-button
-                v-if="scope === 'mine' && !hasActiveLocalFilter && counts.all === 0"
-                size="small"
-                type="primary"
-                plain
-                @click="switchScope('visible')"
-              >切换查看「可见范围」</el-button>
-              <el-button
-                v-else-if="stage !== 'all' && counts.all > 0"
-                size="small"
-                plain
-                @click="selectStage('all')"
-              >查看全部台账 ({{ counts.all }})</el-button>
-              <el-button
-                v-if="!hasActiveLocalFilter"
-                size="small"
-                type="primary"
-                @click="router.push('/apply')"
-              >新建申请</el-button>
-            </div>
-          </div>
+        <template #default="{ rows }">
+          <LedgerLineTable
+            v-model:selected-ids="selectedIds" :rows="rows" grouped
+            :tracking-signatures="trackingSignatures" @open="openDrawer" @action="runRowAction"
+          />
         </template>
-
-        <!-- 列 1：物料码 -->
-        <el-table-column label="物料码" width="144">
-          <template #default="{ row }">
-            <div class="code-cell">
-              <router-link :to="`/line/${row.id}`" class="mono code-link" @click.stop>{{ row.code }}</router-link>
-              <button
-                type="button"
-                class="copy-mini"
-                title="复制物料码"
-                @click.stop="copyCode(row.code)"
-              >
-                <el-icon :size="12"><CopyDocument /></el-icon>
-              </button>
-            </div>
-          </template>
-        </el-table-column>
-
-        <!-- 列 2：物料名称与规格（严格单行，悬停看全称/编码/规格） -->
-        <el-table-column label="物料名称与规格" min-width="240">
-          <template #default="{ row }">
-            <div
-              class="mat-line"
-              :title="[row.material, row.material_code, row.spec].filter(Boolean).join(' · ')"
-            >
-              <span class="mat-name">{{ row.material }}</span>
-              <span v-if="row.locked" class="micro-tag danger">锁定</span>
-              <span v-if="row.long_cycle" class="micro-tag">长周期</span>
-              <span v-if="row.level === 2" class="micro-tag">子行</span>
-              <span v-if="row.spec || row.material_code" class="mat-spec">
-                {{ row.spec || row.material_code }}
-              </span>
-            </div>
-          </template>
-        </el-table-column>
-
-        <!-- 待签收按申请和出库单追溯，其他阶段按项目和期限跟进。 -->
-        <el-table-column :label="trackingSignatures ? '申请号' : '项目'" :width="trackingSignatures ? 166 : 142" show-overflow-tooltip>
-          <template #default="{ row }">
-            <template v-if="trackingSignatures">
-              <router-link v-if="row.requisition_id" :to="`/req/${row.requisition_id}`" class="mono" @click.stop>
-                {{ row.requisition_no }}
-              </router-link>
-              <span v-else class="muted">—</span>
-            </template>
-            <span
-              v-else
-              class="mono proj-txt"
-              :title="[row.project, row.project_name, row.customer_code ? `客户 ${row.customer_code}` : '', row.erp_doc_no].filter(Boolean).join(' · ')"
-            >{{ row.project || '—' }}</span>
-          </template>
-        </el-table-column>
-
-        <!-- 列 4：持有人 -->
-        <el-table-column label="持有人" width="104" show-overflow-tooltip>
-          <template #default="{ row }">
-            <span class="holder-txt" :title="row.location ? `${row.holder} · ${row.location}` : row.holder">
-              {{ row.holder || '—' }}
-            </span>
-          </template>
-        </el-table-column>
-
-        <!-- 列 5：结存 / 初始（右对齐等宽数字，悬停展示完整去向构成） -->
-        <el-table-column :label="trackingSignatures ? '领用数量' : '结存 / 初始'" :width="trackingSignatures ? 96 : 132" align="right">
-          <template #default="{ row }">
-            <span v-if="trackingSignatures" class="num">{{ row.qty }} {{ row.unit }}</span>
-            <el-tooltip v-else placement="top" :show-after="160">
-              <template #content>
-                <div class="bal-tip-content">
-                  <div>初始领用：{{ row.qty }} {{ row.unit }}</div>
-                  <div>正常耗用：{{ row.consumed }} {{ row.unit }}</div>
-                  <div>损耗：{{ row.loss }} {{ row.unit }}</div>
-                  <div v-if="+(row.split_out || 0)">拆出：{{ row.split_out }} {{ row.unit }}</div>
-                  <div>退库：{{ row.returned }} {{ row.unit }}<template v-if="+(row.return_pending || 0)">（待挂单 {{ row.return_pending }}）</template></div>
-                  <div>报废：{{ row.scrapped }} {{ row.unit }}<template v-if="+(row.scrap_pending || 0)">（待挂单 {{ row.scrap_pending }}）</template></div>
-                  <div class="bal-tip-foot">当前结存：{{ row.balance }} {{ row.unit }}（¥{{ fmtMoney(row.balance_amount) }}）</div>
-                </div>
-              </template>
-              <span class="qty-inline num">
-                <b :class="{ zero: +row.balance <= 0 }">{{ row.balance }}</b>
-                <span class="qty-dim"> / {{ row.qty }} {{ row.unit }}</span>
-              </span>
-            </el-tooltip>
-          </template>
-        </el-table-column>
-
-        <!-- 列 6：到期（单行极简日期与超期/临期色标） -->
-        <el-table-column :label="trackingSignatures ? '出库单 / 行号' : '到期'" :width="trackingSignatures ? 162 : 118" show-overflow-tooltip>
-          <template #default="{ row }">
-            <template v-if="trackingSignatures">
-              <router-link v-if="row.erp_doc_no && hasPerm('erp:view')" class="mono" :to="{ path: '/erp', query: { q: row.erp_doc_no, exact: '1' } }" @click.stop>{{ row.erp_doc_no }}</router-link>
-              <span v-else class="mono">{{ row.erp_doc_no || '—' }}</span>
-              <span v-if="row.erp_line_no" class="muted"> #{{ row.erp_line_no }}</span>
-            </template>
-            <span
-              v-else
-              class="due-inline num"
-              :class="`due-${row._dueBrief.tone}`"
-              :title="row.due_date ? `预计归还日：${row.due_date}` : '未设置预计归还日'"
-            >{{ row._dueBrief.text }}</span>
-          </template>
-        </el-table-column>
-
-        <!-- 列 7：状态（极简圆点状态，悬停提示责任人与下一步指引） -->
-        <el-table-column label="状态" width="118">
-          <template #default="{ row }">
-            <el-tooltip placement="top" :show-after="160">
-              <template #content>
-                <div class="st-tip">
-                  <div class="st-tip-owner">{{ row._flow.ownerLabel }}</div>
-                  <div>{{ row._flow.shortNext }}</div>
-                </div>
-              </template>
-              <span class="status-dot-cell" :class="`st-${row._dotStatus.tone}`">
-                <i class="st-dot" />
-                <span class="st-lbl">{{ row._dotStatus.label }}</span>
-              </span>
-            </el-tooltip>
-          </template>
-        </el-table-column>
-
-        <!-- 列 8：清爽文字链主操作 + 更多操作菜单 -->
-        <el-table-column label="操作" width="114" fixed="right" align="right">
-          <template #default="{ row }">
-            <div class="op-cell" @click.stop>
-              <router-link
-                v-if="trackingSignatures && row.requisition_id && (!row._flow.primaryAction || row._flow.primaryAction.key === 'unbind')"
-                class="op-link op-primary"
-                :to="`/req/${row.requisition_id}`"
-              >绑定明细</router-link>
-              <button
-                v-else-if="row._flow.primaryAction"
-                type="button"
-                class="op-link"
-                :class="`op-${row._flow.primaryAction.type || 'primary'}`"
-                @click="runRowAction(row, row._flow.primaryAction.key, row._flow.primaryAction)"
-              >{{ row._flow.primaryAction.label }}</button>
-              <button
-                v-else
-                type="button"
-                class="op-link op-muted"
-                @click="openDrawer(row)"
-              >查看</button>
-
-              <el-dropdown trigger="click" placement="bottom-end" @command="cmd => runRowAction(row, cmd)">
-                <button type="button" class="more-ic-btn" title="更多操作" aria-label="更多操作">
-                  <el-icon :size="14"><MoreFilled /></el-icon>
-                </button>
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item command="drawer">速览与流水</el-dropdown-item>
-                    <el-dropdown-item command="full_detail">打开完整详情页</el-dropdown-item>
-                    <template v-for="grp in buildActionGroups(row)" :key="grp.key">
-                      <el-dropdown-item
-                        v-for="(it, idx) in grp.items"
-                        :key="it.key"
-                        :command="it.key"
-                        :divided="idx === 0"
-                        :class="{ 'danger-item': it.btnType === 'danger' }"
-                      >{{ it.label }}</el-dropdown-item>
-                    </template>
-                    <el-dropdown-item
-                      v-if="row.actions?.delete"
-                      command="delete"
-                      divided
-                      class="danger-item"
-                    >删除领用行</el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
+      </LedgerReqGroups>
+      <LedgerLineTable
+        v-else v-model:selected-ids="selectedIds" :rows="pagedRows"
+        :tracking-signatures="trackingSignatures" @open="openDrawer" @action="runRowAction"
+      />
     </div>
 
     <!-- 4. 极薄底部状态与分页条 -->
     <footer class="ls-foot">
       <div class="foot-stat num">
-        共 <b>{{ filteredRows.length }}</b> 条
+        共 <b>{{ filteredRows.length }}</b> 行
         <template v-if="filteredBalanceAmount > 0">
           <span class="foot-sep">·</span>
-          结存总额 <b>¥{{ fmtMoney(filteredBalanceAmount) }}</b>
+          结存总额<template v-if="hasUnsigned">（含待签收）</template> <b>¥{{ fmtMoney(filteredBalanceAmount) }}</b>
         </template>
       </div>
       <div class="foot-right">
-        <el-pagination
-          v-if="filteredRows.length > pageSize"
-          v-model:current-page="page"
-          v-model:page-size="pageSize"
-          :total="filteredRows.length"
-          :page-sizes="[20, 50, 100]"
-          size="small"
-          layout="sizes, prev, pager, next"
-          background
-        />
+        <template v-if="pageTotal > 20">
+          <el-select v-model="pageSize" size="small" aria-label="每页数量" style="width: 106px">
+            <el-option v-for="size in [20, 50, 100]" :key="size" :value="size"
+              :label="`${size} ${grouped ? '组' : '行'}/页`" />
+          </el-select>
+          <el-pagination v-model:current-page="page" :page-size="pageSize" :total="pageTotal"
+            size="small" layout="prev, pager, next" background />
+        </template>
         <span v-else class="foot-hint">点击任意行打开右侧详情与完整操作</span>
       </div>
     </footer>
@@ -569,11 +410,14 @@ import { businessId } from '../todoLink'
 import {
   IN_USE_SUBFILTERS,
   SCENARIO_CHEATSHEET,
-  buildActionGroups,
   compareLedgerRows,
   describeLineFlow,
   stageKeyOf
 } from '../ledgerFlow'
+import { groupLedgerRows, isLedgerDueSoon, ledgerGroupPage, matchesLedgerSearch } from '../ledgerGroups'
+import LedgerCode from '../components/ledger/LedgerCode.vue'
+import LedgerLineTable from '../components/ledger/LedgerLineTable.vue'
+import LedgerReqGroups from '../components/ledger/LedgerReqGroups.vue'
 import LineOps from '../components/LineOps.vue'
 import LineQuickDrawer from '../components/ledger/LineQuickDrawer.vue'
 import RemoteSelect from '../components/RemoteSelect.vue'
@@ -602,6 +446,8 @@ const q = ref('')
 const sortBy = ref('priority') // priority | due | amount
 const filterPopOpen = ref(false)
 
+const grouped = ref(true)
+const tableWrap = ref(null)
 const page = ref(1)
 const pageSize = ref(50)
 
@@ -614,8 +460,7 @@ const { unbindLine } = useIssueUnbind(load, () => { drawerOpen.value = false })
 // Inline LineOps state
 const opTarget = ref(null)
 const inlineOps = ref(null)
-const tableRef = ref(null)
-const selectedLines = ref([])
+const selectedIds = ref(new Set())
 const batchDeleting = ref(false)
 
 const canDispose = computed(() => hasPerm('disposal:allocate') || hasPerm('disposal:view'))
@@ -809,7 +654,7 @@ const filteredRows = computed(() => {
   if (subStatus.value === 'in_use') {
     list = list.filter(r => r._stage === 'in_use')
   } else if (subStatus.value === 'due_soon') {
-    list = list.filter(r => !['S5', 'S6', 'S7', 'VOID'].includes(r.status) && typeof r.days_to_due === 'number' && r.days_to_due >= 0 && r.days_to_due <= 7)
+    list = list.filter(isLedgerDueSoon)
   } else if (subStatus.value && subStatus.value !== 'S6') {
     list = list.filter(r => r.status === subStatus.value)
   }
@@ -821,13 +666,8 @@ const filteredRows = computed(() => {
     list = list.filter(r => r.holder === holderFilter.value)
   }
 
-  const kw = q.value.trim().toLowerCase()
-  if (kw) {
-    list = list.filter(r =>
-      [r.code, r.material_code, r.material, r.spec, r.project, r.project_name, r.customer_code, r.holder, r.requisition_no, r.erp_doc_no, r.location]
-        .some(v => String(v || '').toLowerCase().includes(kw))
-    )
-  }
+  const kw = q.value.trim()
+  if (kw) list = list.filter(r => matchesLedgerSearch(r, kw))
 
   const sorted = [...list]
   if (sortBy.value === 'due') {
@@ -849,13 +689,62 @@ const pagedRows = computed(() => {
   return filteredRows.value.slice(start, start + pageSize.value)
 })
 
+// 只在已授权且筛选命中的领用行内分组，保留排序后首行对应的组序。
+const groups = computed(() => groupLedgerRows(filteredRows.value))
+const pagedGroups = computed(() => ledgerGroupPage(groups.value, page.value, pageSize.value))
+const pageTotal = computed(() => grouped.value ? groups.value.length : filteredRows.value.length)
+const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
+const expandedOverride = ref(null)
+const expandedKeys = computed(() => {
+  if (expandedOverride.value) return expandedOverride.value
+  // 日常浏览与“我的申请”一致。按关键词或状态定位时，直接显示命中的行。
+  const focused = q.value.trim() || stage.value !== 'all' || subStatus.value ||
+    projectFilter.value || holderFilter.value || onlyMineAction.value
+  const visible = focused ? pagedGroups.value : pagedGroups.value.slice(0, 1)
+  return new Set(visible.map(group => group.key))
+})
+const allExpanded = computed(() => pagedGroups.value.every(group => expandedKeys.value.has(group.key)))
+
+function toggleGroup(key) {
+  const next = new Set(expandedKeys.value)
+  if (next.has(key)) {
+    next.delete(key)
+    // 收起后不留下看不见的批删目标。
+    const group = pagedGroups.value.find(g => g.key === key)
+    for (const row of group.rows) selectedIds.value.delete(row.id)
+  } else {
+    next.add(key)
+  }
+  expandedOverride.value = next
+}
+
+function toggleAll() {
+  if (allExpanded.value) clearSelection()
+  expandedOverride.value = new Set(allExpanded.value ? [] : pagedGroups.value.map(g => g.key))
+}
+
+const selectedLines = computed(() => {
+  if (!selectedIds.value.size) return []
+  const rows = grouped.value ? pagedGroups.value.flatMap(g => g.rows) : pagedRows.value
+  return rows.filter(row => selectedIds.value.has(row.id) && row.actions?.delete)
+})
+const hasUnsigned = computed(() => filteredRows.value.some(row => row.status === 'S0'))
 const filteredBalanceAmount = computed(() =>
   filteredRows.value.reduce((sum, r) => sum + (Number(r.balance_amount) || 0), 0)
 )
 
-watch([stage, scope, subStatus, onlyMineAction, projectFilter, holderFilter, q, sortBy, pageSize], () => {
+watch(totalPages, count => { if (page.value > count) page.value = count })
+watch([stage, scope, subStatus, onlyMineAction, projectFilter, holderFilter, q, sortBy, pageSize, grouped], () => {
   page.value = 1
+  resetPageState()
 })
+watch(page, resetPageState)
+
+function resetPageState() {
+  clearSelection()
+  expandedOverride.value = null
+  tableWrap.value?.scrollTo(0, 0)
+}
 
 const emptyHint = computed(() => {
   if (hasActiveLocalFilter.value) {
@@ -871,12 +760,6 @@ const emptyHint = computed(() => {
   }
   return map[stage.value] || { title: '暂无符合条件的领用台账', sub: '提交领料申请并经审核配单后将生成领用台账' }
 })
-
-function rowClassName({ row }) {
-  if (row.locked || row.status === 'S5') return 'row-critical'
-  if (row._flow.needsMyAction) return 'row-mine'
-  return ''
-}
 
 function selectStage(key) {
   if (key === 'S6') {
@@ -911,32 +794,13 @@ function resetLocalFilters() {
   filterPopOpen.value = false
 }
 
-async function copyCode(code) {
-  try {
-    await navigator.clipboard.writeText(code)
-    ElMessage.success(`已复制物料码 ${code}`)
-  } catch {
-    ElMessage.info(code)
-  }
-}
-
 watch(
   () => route.query.ext,
   v => { if (v === '1') extExpanded.value = true }
 )
 
 function clearSelection() {
-  tableRef.value?.clearSelection()
-  selectedLines.value = []
-}
-
-function onSelectionChange(list) {
-  selectedLines.value = list || []
-}
-
-function onTableRowClick(row, column) {
-  if (column?.type === 'selection') return
-  openDrawer(row)
+  selectedIds.value.clear()
 }
 
 function closeDeletedLineTabs(ids) {
@@ -946,17 +810,24 @@ function closeDeletedLineTabs(ids) {
   }
 }
 
+// 快速切换范围时，先发出的响应不能覆盖当前范围的分组和统计。
+let loadSeq = 0
+let loadedScope
 async function load() {
+  const seq = ++loadSeq
+  if (scope.value !== loadedScope) rawRows.value = []
   loading.value = true
   try {
     const extPromise = hasPerm('transfer:assign') ? api.get('/api/transfers/external').catch(() => []) : Promise.resolve([])
     const [lines, extRows] = await Promise.all([api.get(`/api/lines?scope=${scope.value}`), extPromise])
+    if (seq !== loadSeq) return
+    loadedScope = scope.value
     rawRows.value = lines || []
     extTransfers.value = extRows || []
     clearSelection()
     if (route.query.ext === '1' && extTransfers.value.length) extExpanded.value = true
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -1094,8 +965,9 @@ useRefresh(load)
 .ls-head {
   flex: none;
   min-height: 48px;
-  padding: 0 18px;
+  padding: 6px 18px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -1170,7 +1042,7 @@ useRefresh(load)
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .ghost-btn {
   display: inline-flex;
@@ -1265,7 +1137,7 @@ useRefresh(load)
   flex-shrink: 0;
 }
 .search-inp {
-  width: 224px;
+  width: 278px;
 }
 .filter-btn {
   display: inline-flex;
@@ -1394,236 +1266,22 @@ useRefresh(load)
 }
 .batch-strip .grow { flex: 1; }
 
-/* 3. 极净单行数据表 */
-.ls-table-wrap {
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-.ledger-table {
-  --el-table-header-bg-color: #fafbfc;
-  --el-table-header-text-color: #6b7280;
-  --el-table-row-hover-bg-color: #f8fafd;
-  --el-table-border-color: #f1f3f6;
-}
-.ledger-table :deep(th.el-table__cell) {
-  padding: 8px 0;
-  font-size: 12px;
-  font-weight: 500;
-}
-.ledger-table :deep(td.el-table__cell) {
-  padding: 9px 0;
-}
-.ledger-table :deep(.el-table__inner-wrapper::before) {
-  display: none;
-}
-.ledger-table :deep(.row-critical td) {
-  background: #fffbfb;
-}
-.ledger-table :deep(.row-mine td:first-child) {
-  box-shadow: inset 2px 0 0 var(--brand);
-}
-.ledger-table :deep(.row-critical td:first-child) {
-  box-shadow: inset 2px 0 0 #dc2626;
-}
-
-.code-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.code-link {
-  color: #374151;
-  font-size: 12.5px;
-  font-weight: 500;
-  text-decoration: none;
-}
-.code-link:hover {
-  color: var(--brand);
-  text-decoration: underline;
-}
-.copy-mini {
-  border: 0;
-  background: none;
-  padding: 2px;
-  color: #9ca3af;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  opacity: 0;
-  transition: opacity .12s, color .12s;
-}
-.ledger-table :deep(tr:hover) .copy-mini { opacity: 1; }
-.copy-mini:hover { color: var(--brand); }
-
-.mat-line {
+.layout-bar {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  white-space: nowrap;
-}
-.mat-name {
-  font-size: 13px;
-  font-weight: 500;
-  color: #111827;
-  flex-shrink: 0;
-  max-width: 60%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.mat-spec {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 14px;
   font-size: 12px;
-  color: #9ca3af;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--ink2);
 }
-.micro-tag {
-  flex: none;
-  font-size: 11px;
-  line-height: 18px;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: #f3f4f6;
-  color: #4b5563;
-}
-.micro-tag.danger {
-  background: #fee2e2;
-  color: #b91c1c;
-  font-weight: 600;
-}
-
-.proj-txt {
-  font-size: 12.5px;
-  color: #4b5563;
-}
-.holder-txt {
-  font-size: 12.5px;
-  color: #374151;
-}
-
-.qty-inline {
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-.qty-inline b {
-  font-weight: 600;
-  color: #111827;
-}
-.qty-inline b.zero {
-  color: #9ca3af;
-  font-weight: 500;
-}
-.qty-dim {
-  color: #9ca3af;
-  font-size: 12px;
-}
-
-.bal-tip-content {
-  line-height: 1.65;
-  font-size: 12px;
-}
-.bal-tip-foot {
-  margin-top: 4px;
-  padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, .15);
-  font-weight: 600;
-}
-
-.due-inline {
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-.due-danger { color: #dc2626; font-weight: 600; }
-.due-warning { color: #b45309; font-weight: 500; }
-.due-normal { color: #6b7280; }
-.due-muted { color: #9ca3af; }
-
-/* 业界标准圆点状态 */
-.status-dot-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.st-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
-}
-.st-primary { color: #1e40af; }
-.st-primary .st-dot { background: #1b65d4; }
-.st-warning { color: #92400e; }
-.st-warning .st-dot { background: #d97706; }
-.st-orange { color: #9a3412; }
-.st-orange .st-dot { background: #ea580c; }
-.st-danger { color: #b91c1c; }
-.st-danger .st-dot { background: #dc2626; }
-.st-indigo { color: #4338ca; }
-.st-indigo .st-dot { background: #6366f1; }
-.st-success { color: #166534; }
-.st-success .st-dot { background: #16a34a; }
-.st-muted { color: #6b7280; }
-.st-muted .st-dot { background: #9ca3af; }
-
-.st-tip {
-  max-width: 260px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-.st-tip-owner {
-  font-weight: 600;
-  margin-bottom: 2px;
-}
-
-/* 清爽文字链操作列 */
-.op-cell {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.op-link {
-  border: 0;
-  background: none;
-  padding: 2px 4px;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.op-link:hover { text-decoration: underline; }
-.op-primary { color: var(--brand); }
-.op-danger { color: #dc2626; }
-.op-warning { color: #b45309; }
-.op-default,
-.op-muted { color: #6b7280; }
-.op-default:hover,
-.op-muted:hover { color: #111827; }
-
-.more-ic-btn {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #9ca3af;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  transition: background .12s, color .12s;
-}
-.more-ic-btn:hover {
-  background: #f3f4f6;
-  color: #374151;
-}
+.layout-bar .seg-btn { display: inline-flex; gap: 5px; align-items: center; }
+.layout-bar .seg-btn.on { color: var(--brand); }
+.layout-bar .el-button { margin-left: auto; }
+.ls-table-wrap { flex: 1; min-height: 0; overflow: auto; }
+.ls-table-wrap.grouped { padding: 0 14px 12px; }
+.foot-right { display: flex; align-items: center; gap: 8px; }
 
 /* 智能空态 */
 .empty-box {
@@ -1746,9 +1404,6 @@ useRefresh(load)
 
 @media (max-width: 960px) {
   .ls-head, .ls-bar, .ls-foot { padding-left: 12px; padding-right: 12px; }
-  .search-inp { width: 175px; }
+  .search-inp { width: 250px; }
 }
-</style>
-<style>
-.danger-item { color: #c0392b !important; }
 </style>
