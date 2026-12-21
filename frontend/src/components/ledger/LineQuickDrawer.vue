@@ -53,7 +53,15 @@
 
         <!-- 当前环节指引 + 按场景分组操作 -->
         <section class="ld-sec-plain">
+          <div v-if="flow.isProxy" class="proxy-note">
+            <strong>代录提醒</strong>
+            <span v-if="detail.pending_transfer">如果代录使用或损耗，系统会通知当前持有人 {{ detail.holder }}。</span>
+            <span v-else>您正在为 {{ detail.holder }} 办理，登记后将通知持有人。</span>
+          </div>
           <LineActionGuide :line="detail" :flow="flow" compact @action="handleAction" />
+          <el-button v-if="canPrintLocked" class="locked-print" size="small" @click="handleAction('labels')">
+            <el-icon><Printer /></el-icon>打印标签
+          </el-button>
         </section>
 
         <!-- 特殊挂起提示（转交指派/撤回、延期审核中、D02 待补结论、金蝶下游退废单） -->
@@ -240,7 +248,7 @@ import { api } from '../../api'
 import { deleteLedgerLine, formatCascadeHint } from '../../apis/requisitions'
 import { hasPerm, store } from '../../store'
 import { STATUS_TYPE, copyText, dictName, fmtMoney } from '../../utils'
-import { describeLineFlow, eventStatusLabel, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
+import { buildActionGroups, describeLineFlow, eventStatusLabel, fmtDueCountdown, pendingRequestSummary } from '../../ledgerFlow'
 import { ledgerCodeLabel } from '../../ledgerGroups'
 import BalanceBar from '../BalanceBar.vue'
 import LineOps from '../LineOps.vue'
@@ -254,7 +262,7 @@ const props = defineProps({
   lineId: { type: Number, default: null },
   initialLine: { type: Object, default: null }
 })
-const emit = defineEmits(['update:modelValue', 'updated', 'unbind'])
+const emit = defineEmits(['update:modelValue', 'updated', 'deleted', 'unbind'])
 
 const router = useRouter()
 const open = computed({
@@ -275,7 +283,23 @@ const codeFields = computed(() => detail.value ? [
   { label: '物料编码', value: detail.value.material_code },
   { label: ledgerCodeLabel(detail.value), value: detail.value.code }
 ] : [])
-const flow = computed(() => (detail.value ? describeLineFlow(detail.value, store.user, hasPerm) : { steps: [], urgency: 'normal' }))
+const transferRecipient = computed(() => {
+  const transfer = detail.value?.pending_transfer
+  return transfer?.to_user_id === store.user?.id ? '您' : transfer?.to_user || '受让人'
+})
+const flow = computed(() => {
+  const line = detail.value
+  if (!line) return { steps: [], urgency: 'normal' }
+  const result = describeLineFlow(line, store.user, hasPerm)
+  if (result.primaryAction?.key === 'accept_transfer' && line.pending_transfer.to_user_id !== store.user?.id) {
+    result.detailGuide = `当前持有人「${line.holder}」已发起转交（原因：${line.pending_transfer.reason || '—'}）。您正在代受让人确认，接收后${transferRecipient.value}将成为持有人并承接后续归还责任。`
+  }
+  return result
+})
+// 锁定行不展示整组流转操作，单独保留原来允许的标签打印。
+const canPrintLocked = computed(() => detail.value?.locked &&
+  buildActionGroups(detail.value).some(group => group.items.some(item => item.key === 'labels'))
+)
 const dueInfo = computed(() => fmtDueCountdown(detail.value))
 const recentEvents = computed(() => [...(detail.value?.events || [])].reverse().slice(0, 5))
 const firstPendingLabEvent = computed(() => {
@@ -290,23 +314,20 @@ const hasSpecialAlerts = computed(() => Boolean(
   (+(detail.value?.erp_downstream_unallocated || 0) > 0 && +detail.value?.balance > 0)
 ))
 
-async function fetchDetail(id) {
-  if (!id) return
-  loading.value = true
-  try {
-    detail.value = await api.get(`/api/lines/${id}`)
-  } finally {
-    loading.value = false
-  }
-}
-
 watch(
   () => [props.modelValue, props.lineId],
-  ([visible, id]) => {
-    if (visible && id) {
-      detail.value = props.initialLine ? { ...props.initialLine } : null
-      assignTo.value = null
-      fetchDetail(id)
+  async ([visible, id], _, onCleanup) => {
+    if (!visible || !id) return
+    let stale = false
+    onCleanup(() => { stale = true })
+    detail.value = props.initialLine?.id === id ? { ...props.initialLine } : null
+    assignTo.value = null
+    loading.value = true
+    try {
+      const line = await api.get(`/api/lines/${id}`)
+      if (!stale) detail.value = line
+    } finally {
+      if (!stale) loading.value = false
     }
   },
   { immediate: true }
@@ -348,9 +369,13 @@ async function handleAction(key, act) {
   ops.value?.open(key)
 }
 
-function onOpDone(res, kind) {
-  detail.value = res
+function updateLine(res) {
+  if (open.value && props.lineId === res.id) detail.value = res
   emit('updated', res)
+}
+
+function onOpDone(res, kind) {
+  updateLine(res)
   if (kind === 'sign' && res.result?.lines) {
     ElMessageBox.alert(`扫了 ${res.result.lines.length} 个仓储条码，已分成 ${res.result.lines.length} 条领用行：${res.result.lines.map(x => `${x.code}（${x.qty}）`).join('、')}`, '签收完成')
   }
@@ -364,22 +389,42 @@ function onOpDone(res, kind) {
 }
 
 async function decideTransfer(accept) {
-  detail.value = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/decide?accept=${accept}`)
-  ElMessage.success(accept ? (detail.value.holder_id === store.user?.id ? '已接收，您现在是持有人' : `已确认接收，持有人变更为 ${detail.value.holder}`) : '已拒绝')
-  emit('updated', detail.value)
+  const line = detail.value
+  if (!line?.pending_transfer) return
+  if (accept) {
+    try {
+      await ElMessageBox.confirm(
+        `确认接收来自 ${line.holder} 的物料「${line.material}」（结存 ${line.balance} ${line.unit}）？接收后${transferRecipient.value}将成为持有人并承接后续归还期限。`,
+        '确认接收转交',
+        { confirmButtonText: '确认接收', cancelButtonText: '取消', type: 'info' }
+      )
+    } catch { return }
+    if (!open.value || detail.value !== line) return
+  }
+  const res = await api.post(`/api/transfers/${line.pending_transfer.id}/decide?accept=${accept}`)
+  ElMessage.success(accept ? (res.holder_id === store.user?.id ? '已接收，您现在是持有人' : `已确认接收，持有人变更为 ${res.holder}`) : '已拒绝')
+  updateLine(res)
 }
 
 async function assignTransfer() {
-  detail.value = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/assign?to_user_id=${assignTo.value}`)
-  assignTo.value = null
+  const res = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/assign?to_user_id=${assignTo.value}`)
+  if (props.lineId === res.id) assignTo.value = null
   ElMessage.success('已指派，等待受让人确认')
-  emit('updated', detail.value)
+  updateLine(res)
 }
 
 async function cancelTransfer() {
-  detail.value = await api.post(`/api/transfers/${detail.value.pending_transfer.id}/cancel`)
+  const line = detail.value
+  if (!line?.pending_transfer) return
+  try {
+    await ElMessageBox.confirm(`确认撤回物料 ${line.code} 的待确认转交？`, '撤回转交', {
+      type: 'warning', confirmButtonText: '确认撤回', cancelButtonText: '取消'
+    })
+  } catch { return }
+  if (!open.value || detail.value !== line) return
+  const res = await api.post(`/api/transfers/${line.pending_transfer.id}/cancel`)
   ElMessage.success('已撤回转交')
-  emit('updated', detail.value)
+  updateLine(res)
 }
 
 function openConclusion(e) {
@@ -392,20 +437,21 @@ function openConclusion(e) {
 async function submitConclusion() {
   savingConclusion.value = true
   try {
-    detail.value = await api.post(`/api/events/${cEvent.value.id}/conclusion`, { text: cf.text, photos: cf.photos })
+    const res = await api.post(`/api/events/${cEvent.value.id}/conclusion`, { text: cf.text, photos: cf.photos })
     cdlg.value = false
     ElMessage.success('已回填实验结论')
-    emit('updated', detail.value)
+    updateLine(res)
   } finally {
     savingConclusion.value = false
   }
 }
 
 async function unlockLine() {
+  const line = detail.value
   let reason = ''
   try {
     const res = await ElMessageBox.prompt(
-      `确认解锁领用行 ${detail.value.code}？解锁前系统会校验结存已恢复在正常范围内。`,
+      `确认解锁领用行 ${line.code}？解锁前系统会校验结存已恢复在正常范围内。`,
       '管理员解锁',
       {
         confirmButtonText: '确认解锁',
@@ -415,9 +461,10 @@ async function unlockLine() {
     )
     reason = res.value
   } catch { return }
-  detail.value = await api.post(`/api/lines/${detail.value.id}/unlock`, { reason })
-  ElMessage.success(`已解锁 ${detail.value.code}`)
-  emit('updated', detail.value)
+  if (!open.value || detail.value !== line) return
+  const updated = await api.post(`/api/lines/${line.id}/unlock`, { reason })
+  ElMessage.success(`已解锁 ${line.code}`)
+  updateLine(updated)
 }
 
 async function deleteLine() {
@@ -432,10 +479,11 @@ async function deleteLine() {
       { type: 'warning', confirmButtonText: '确认删除' }
     )
   } catch { return }
+  if (!open.value || detail.value !== cur) return
   const res = await deleteLedgerLine(cur.id)
   ElMessage.success(`已删除领用行 ${cur.code}${formatCascadeHint(res)}`)
-  open.value = false
-  emit('updated', null)
+  if (props.lineId === cur.id) open.value = false
+  emit('deleted', cur)
 }
 </script>
 
@@ -498,6 +546,22 @@ async function deleteLine() {
 .ld-sec-plain {
   padding: 0;
 }
+.proxy-note {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border: 1px solid #f6e1b9;
+  border-radius: 8px;
+  background: #fff8e6;
+  color: #92400e;
+  font-size: 13px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+.proxy-note strong { flex: none; }
+.locked-print { margin-top: 8px; }
+.locked-print .el-icon { margin-right: 3px; }
 .ld-alerts {
   display: flex;
   flex-direction: column;

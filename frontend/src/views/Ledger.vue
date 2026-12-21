@@ -305,6 +305,9 @@
       <span class="num">
         <template v-if="grouped">{{ groups.length }} 组 · </template>{{ filteredRows.length }} 条领用行
       </span>
+      <span v-if="filteredRows.length" class="open-hint">
+        <el-icon><ArrowRight /></el-icon>点物料行查看详情与办理
+      </span>
       <el-button v-if="grouped && pagedGroups.length" type="primary" size="small" link @click="toggleAll">
         {{ allExpanded ? '全部收起' : '全部展开' }}{{ totalPages > 1 ? '（本页）' : '' }}
       </el-button>
@@ -347,13 +350,13 @@
         <template #default="{ rows }">
           <LedgerLineTable
             v-model:selected-ids="selectedIds" :rows="rows" grouped
-            :tracking-signatures="trackingSignatures" @open="openDrawer" @action="runRowAction"
+            :tracking-signatures="trackingSignatures" @open="openDrawer"
           />
         </template>
       </LedgerReqGroups>
       <LedgerLineTable
         v-else v-model:selected-ids="selectedIds" :rows="pagedRows"
-        :tracking-signatures="trackingSignatures" @open="openDrawer" @action="runRowAction"
+        :tracking-signatures="trackingSignatures" @open="openDrawer"
       />
     </div>
 
@@ -375,30 +378,28 @@
           <el-pagination v-model:current-page="page" :page-size="pageSize" :total="pageTotal"
             size="small" layout="prev, pager, next" background />
         </template>
-        <span v-else class="foot-hint">点击任意行打开右侧详情与完整操作</span>
+        <span v-else-if="pageTotal" class="foot-hint">完整流水与照片可在抽屉内点击「完整详情」查看</span>
       </div>
     </footer>
 
     <!-- 右侧速览与快速办理抽屉 -->
     <LineQuickDrawer
       v-model="drawerOpen"
-      :line-id="drawerLineId"
+      :line-id="drawerInitialLine?.id"
       :initial-line="drawerInitialLine"
-      @updated="onDrawerUpdated"
+      @updated="load"
+      @deleted="onDrawerDeleted"
       @unbind="unbindLine"
     />
-
-    <!-- 列表页直接发起登记操作弹窗（不离开当前筛选与位置） -->
-    <LineOps v-if="opTarget" ref="inlineOps" :line="opTarget" @done="onInlineOpDone" />
   </div>
 </template>
 
 <script setup>
-import { computed, inject, nextTick, reactive, ref, watch } from 'vue'
+import { computed, inject, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import { batchDeleteLedgerLines, deleteLedgerLine, formatCascadeHint } from '../apis/requisitions'
+import { batchDeleteLedgerLines, formatCascadeHint } from '../apis/requisitions'
 import { useIssueUnbind } from '../useIssueUnbind'
 import { hasActiveBalance } from '../dashboardMetrics'
 import { hasPerm, isAdmin, store } from '../store'
@@ -418,7 +419,6 @@ import { groupLedgerRows, isLedgerDueSoon, ledgerGroupPage, matchesLedgerSearch 
 import LedgerCode from '../components/ledger/LedgerCode.vue'
 import LedgerLineTable from '../components/ledger/LedgerLineTable.vue'
 import LedgerReqGroups from '../components/ledger/LedgerReqGroups.vue'
-import LineOps from '../components/LineOps.vue'
 import LineQuickDrawer from '../components/ledger/LineQuickDrawer.vue'
 import RemoteSelect from '../components/RemoteSelect.vue'
 
@@ -453,13 +453,9 @@ const pageSize = ref(50)
 
 // Quick drawer state
 const drawerOpen = ref(false)
-const drawerLineId = ref(null)
 const drawerInitialLine = ref(null)
 const { unbindLine } = useIssueUnbind(load, () => { drawerOpen.value = false })
 
-// Inline LineOps state
-const opTarget = ref(null)
-const inlineOps = ref(null)
 const selectedIds = ref(new Set())
 const batchDeleting = ref(false)
 
@@ -804,8 +800,8 @@ function clearSelection() {
 }
 
 function closeDeletedLineTabs(ids) {
-  const detailTab = findTab('/line/:id')
-  if (detailTab && ids.some(id => detailTab.fullPath === `/line/${id}`)) {
+  const detailPath = findTab('/line/:id')?.fullPath.split('?')[0]
+  if (ids.some(id => detailPath === `/line/${id}`)) {
     closeTab('/line/:id', '')
   }
 }
@@ -841,81 +837,12 @@ async function doAssignExternal(row) {
 
 function openDrawer(row) {
   drawerInitialLine.value = row
-  drawerLineId.value = row.id
   drawerOpen.value = true
 }
 
-function onDrawerUpdated() {
-  load()
-}
-
-async function runRowAction(row, key, act) {
-  if (key === 'drawer' || key === 'detail' || key === 'conclusion' || key === 'unlock') {
-    return openDrawer(row)
-  }
-  if (key === 'full_detail') {
-    return router.push(`/line/${row.id}`)
-  }
-  if (key === 'labels') {
-    return router.push(`/labels?ids=${row.id}`)
-  }
-  if (key === 'go_dispose') {
-    return router.push(act?.route || '/returns?view=pending')
-  }
-  if (key === 'accept_transfer' && row.pending_transfer) {
-    try {
-      await ElMessageBox.confirm(
-        `确认接收来自 ${row.holder} 的物料「${row.material}」（结存 ${row.balance} ${row.unit}）？接收后您将成为持有人并承接后续归还期限。`,
-        '确认接收转交',
-        { confirmButtonText: '确认接收', type: 'info' }
-      )
-    } catch { return }
-    await api.post(`/api/transfers/${row.pending_transfer.id}/decide?accept=true`)
-    ElMessage.success('已确认接收转交')
-    return load()
-  }
-  if (key === 'cancel_transfer' && row.pending_transfer) {
-    try {
-      await ElMessageBox.confirm(`确认撤回物料 ${row.code} 的待确认转交？`, '撤回转交', { type: 'warning' })
-    } catch { return }
-    await api.post(`/api/transfers/${row.pending_transfer.id}/cancel`)
-    ElMessage.success('已撤回转交')
-    return load()
-  }
-  if (key === 'unbind') return unbindLine(row)
-  if (key === 'delete') {
-    return deleteSingleLine(row)
-  }
-  opTarget.value = row
-  await nextTick()
-  inlineOps.value?.open(key)
-}
-
-function onInlineOpDone(res, kind) {
-  load()
-  if (kind === 'sign' && res.result?.lines) {
-    ElMessageBox.alert(`扫了 ${res.result.lines.length} 个仓储条码，已分成 ${res.result.lines.length} 条领用行：${res.result.lines.map(x => `${x.code}（${x.qty}）`).join('、')}`, '签收完成')
-  }
-  if (kind === 'split' && res.result) {
-    ElMessageBox.confirm(`已生成新码：${res.result.children.join('、')}${res.result.remainder_code ? '，余量新码 ' + res.result.remainder_code : ''}。请打印新标签贴在对应实物上，原标签撕下作废。`, '拆分完成', { confirmButtonText: '打印标签' })
-      .then(() => router.push(`/labels?codes=${[...res.result.children, res.result.remainder_code].filter(Boolean).join(',')}`)).catch(() => {})
-  }
-}
-
-async function deleteSingleLine(row) {
-  const docHint = row.erp_doc_no ? `（关联金蝶单据：${row.erp_doc_no} #${row.erp_line_no || ''}）` : ''
-  try {
-    await ElMessageBox.confirm(
-      `确认作为系统管理员强制删除领用行「${row.code}」（${row.material}，状态：${row.status_name}）${docHint}？删除后将级联清理其拆分子行、全部流转事件、物料码、退库分摊与关联待办且无法恢复！金蝶只读单据镜像将保留并释放原绑定与分摊、自动刷新对账（若关联单据已逐单关账或所在月份已关账，请再次确认风险）。`,
-      '强制删除领用台账行',
-      { type: 'warning', confirmButtonText: '确认删除' }
-    )
-  } catch { return }
-  const res = await deleteLedgerLine(row.id)
-  if (drawerOpen.value && drawerLineId.value === row.id) drawerOpen.value = false
-  closeDeletedLineTabs([row.id])
-  ElMessage.success(`已删除领用行 ${row.code}${formatCascadeHint(res)}`)
-  await load()
+function onDrawerDeleted(row) {
+  closeDeletedLineTabs([row.id, ...(row.children || []).map(child => child.id)])
+  return load()
 }
 
 async function batchRemoveLines() {
@@ -932,8 +859,12 @@ async function batchRemoveLines() {
   try {
     const ids = targets.map(r => r.id)
     const res = await batchDeleteLedgerLines(ids)
-    if (drawerOpen.value && ids.includes(drawerLineId.value)) drawerOpen.value = false
-    closeDeletedLineTabs(ids)
+    const deleted = new Set(ids)
+    for (const row of rawRows.value) {
+      if (deleted.has(row.parent_id)) deleted.add(row.id)
+    }
+    if (deleted.has(drawerInitialLine.value?.id)) drawerOpen.value = false
+    closeDeletedLineTabs([...deleted])
     ElMessage.success(`已删除 ${res.deleted_lines} 条领用行${formatCascadeHint(res)}`)
     clearSelection()
     await load()
@@ -1279,6 +1210,14 @@ useRefresh(load)
 .layout-bar .seg-btn { display: inline-flex; gap: 5px; align-items: center; }
 .layout-bar .seg-btn.on { color: var(--brand); }
 .layout-bar .el-button { margin-left: auto; }
+.open-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+  color: #436789;
+}
 .ls-table-wrap { flex: 1; min-height: 0; overflow: auto; }
 .ls-table-wrap.grouped { padding: 0 14px 12px; }
 .foot-right { display: flex; align-items: center; gap: 8px; }

@@ -1,6 +1,5 @@
 <script setup>
 import { computed } from 'vue'
-import { buildActionGroups } from '../../ledgerFlow'
 import { hasPerm, isAdmin } from '../../store'
 import { fmtMoney } from '../../utils'
 import LedgerCode from './LedgerCode.vue'
@@ -10,7 +9,7 @@ const props = defineProps({
   grouped: Boolean,
   trackingSignatures: Boolean
 })
-const emit = defineEmits(['open', 'action'])
+const emit = defineEmits(['open'])
 const selectedIds = defineModel('selectedIds', { type: Set, required: true })
 const selectable = computed(() => props.rows.filter(row => row.actions?.delete))
 const selectedCount = computed(() => selectable.value.filter(row => selectedIds.value.has(row.id)).length)
@@ -45,7 +44,6 @@ function rowClassName(row) {
           <th class="quantity">{{ trackingSignatures ? '领用数量' : '结存 / 初始' }}</th>
           <th class="due">{{ trackingSignatures ? '出库单 / 行号' : '到期' }}</th>
           <th class="status">状态</th>
-          <th class="ops">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -54,7 +52,7 @@ function rowClassName(row) {
             <input v-model="selectedIds" type="checkbox" :value="row.id" :disabled="!row.actions?.delete"
               :aria-label="'选择领用行 ' + row.code">
           </td>
-          <td><LedgerCode :row="row" material /></td>
+          <td><LedgerCode :row="row" material open-in-drawer /></td>
           <td :title="[row.material, row.spec].filter(Boolean).join(' · ')">
             <div class="mat-line">
               <span class="mat-name">{{ row.material }}</span>
@@ -68,6 +66,7 @@ function rowClassName(row) {
             <template v-if="trackingSignatures">
               <router-link v-if="row.requisition_id" :to="`/req/${row.requisition_id}`" class="mono req-link" :title="row.requisition_no" @click.stop>
                 {{ row.requisition_no }}
+                <span v-if="!row._flow.primaryAction || row._flow.primaryAction.key === 'unbind'" class="binding-link">绑定明细</span>
               </router-link>
               <span v-else class="muted">—</span>
             </template>
@@ -76,7 +75,7 @@ function rowClassName(row) {
               class="mono proj-txt"
               :title="[row.project, row.project_name, row.customer_code ? `客户 ${row.customer_code}` : '', row.erp_doc_no].filter(Boolean).join(' · ')"
             >{{ row.project || '—' }}</span>
-            <LedgerCode :row="row" />
+            <LedgerCode :row="row" open-in-drawer />
           </td>
           <td>
             <span class="holder-txt" :title="[row.holder, row.location].filter(Boolean).join(' · ')">
@@ -117,66 +116,23 @@ function rowClassName(row) {
             >{{ row._dueBrief.text }}</span>
           </td>
           <td>
-            <el-tooltip placement="top" :show-after="160">
-              <template #content>
-                <div class="st-tip">
-                  <div class="st-tip-owner">{{ row._flow.ownerLabel }}</div>
-                  <div>{{ row._flow.shortNext }}</div>
-                </div>
-              </template>
-              <span class="status-dot-cell" :class="`st-${row._dotStatus.tone}`">
-                <i class="st-dot" />
-                <span class="st-lbl">{{ row._dotStatus.label }}</span>
-              </span>
-            </el-tooltip>
-          </td>
-          <td class="ops">
-            <div class="op-cell" @click.stop>
-              <router-link
-                v-if="trackingSignatures && row.requisition_id && (!row._flow.primaryAction || row._flow.primaryAction.key === 'unbind')"
-                class="op-link op-primary"
-                :to="`/req/${row.requisition_id}`"
-              >绑定明细</router-link>
-              <button
-                v-else-if="row._flow.primaryAction"
-                type="button"
-                class="op-link"
-                :class="`op-${row._flow.primaryAction.type || 'primary'}`"
-                @click="emit('action', row, row._flow.primaryAction.key, row._flow.primaryAction)"
-              >{{ row._flow.primaryAction.label }}</button>
-              <button
-                v-else
-                type="button"
-                class="op-link op-muted"
-                @click="emit('open', row)"
-              >查看</button>
-
-              <el-dropdown trigger="click" placement="bottom-end" @command="cmd => emit('action', row, cmd)">
-                <button type="button" class="more-ic-btn" title="更多操作" aria-label="更多操作">
-                  <el-icon :size="14"><MoreFilled /></el-icon>
-                </button>
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item command="drawer">速览与流水</el-dropdown-item>
-                    <el-dropdown-item command="full_detail">打开完整详情页</el-dropdown-item>
-                    <template v-for="grp in buildActionGroups(row)" :key="grp.key">
-                      <el-dropdown-item
-                        v-for="(it, idx) in grp.items"
-                        :key="it.key"
-                        :command="it.key"
-                        :divided="idx === 0"
-                        :class="{ 'danger-item': it.btnType === 'danger' }"
-                      >{{ it.label }}</el-dropdown-item>
-                    </template>
-                    <el-dropdown-item
-                      v-if="row.actions?.delete"
-                      command="delete"
-                      divided
-                      class="danger-item"
-                    >删除领用行</el-dropdown-item>
-                  </el-dropdown-menu>
+            <div class="status-cell">
+              <el-tooltip placement="top" :show-after="160">
+                <template #content>
+                  <div class="st-tip">
+                    <div class="st-tip-owner">{{ row._flow.ownerLabel }}</div>
+                    <div>{{ row._flow.shortNext }}</div>
+                  </div>
                 </template>
-              </el-dropdown>
+                <span class="status-dot-cell" :class="`st-${row._dotStatus.tone}`">
+                  <i class="st-dot" />
+                  <span class="st-lbl">{{ row._dotStatus.label }}</span>
+                </span>
+              </el-tooltip>
+              <button type="button" class="open-row" title="查看并办理" aria-haspopup="dialog"
+                :aria-label="`查看并办理 ${row.material} ${row.code}`" @click.stop="emit('open', row)">
+                <el-icon :size="14"><ArrowRight /></el-icon>
+              </button>
             </div>
           </td>
         </tr>
@@ -189,7 +145,7 @@ function rowClassName(row) {
 .table-scroll { container-type: inline-size; }
 .table-scroll.grouped { overflow-x: auto; }
 .ledger-table {
-  width: 100%; min-width: 842px; table-layout: fixed; border-spacing: 0;
+  width: 100%; min-width: 775px; table-layout: fixed; border-spacing: 0;
   text-align: left; font-size: 12.5px; color: var(--ink); line-height: 1.45;
 }
 th, td {
@@ -220,10 +176,8 @@ td { background: var(--row-bg); height: 44px; }
 .signing .quantity { width: 98px; }
 .due { width: 112px; }
 .signing .due { width: 166px; }
-.status { width: 112px; }
-.ops { position: sticky; right: 0; width: 118px; text-align: right; padding-left: 0; }
-td.ops { z-index: 1; }
-th.ops { z-index: 3; }
+.status { width: 146px; }
+.binding-link { display: block; font-size: 11px; }
 .req-link, .proj-txt { display: block; text-overflow: ellipsis; overflow: hidden; }
 .mat-line { display: flex; align-items: center; gap: 5px; }
 .mat-name, .mat-spec { overflow: hidden; text-overflow: ellipsis; }
@@ -234,8 +188,8 @@ th.ops { z-index: 3; }
   .holder { width: 72px; }
   .signing .tracking { width: 145px; }
   .signing .due { width: 140px; }
-  .status, .due { width: 105px; }
-  .ops { width: 110px; }
+  .due { width: 105px; }
+  .status { width: 134px; }
 }
 @container (max-width: 965px) {
   .grouped .ledger-table:not(.admin) :is(th, td):first-child { padding-left: 12px; }
@@ -248,13 +202,7 @@ th.ops { z-index: 3; }
   .signing .quantity { width: 77px; }
   .due { width: 99px; }
   .signing .due { width: 122px; }
-  .status { width: 96px; }
-  .ops { width: 100px; padding-right: 4px; }
-  .ops .op-link { padding-inline: 1px; font-size: 12px; }
-  .ops .op-cell { gap: 1px; }
-}
-@container (max-width: 841px) {
-  .ops { right: auto; }
+  .status { width: 124px; }
 }
 .micro-tag {
   flex: none;
@@ -357,51 +305,11 @@ th.ops { z-index: 3; }
   margin-bottom: 2px;
 }
 
-/* 清爽文字链操作列 */
-.op-cell {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+.status-cell { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.open-row {
+  display: inline-grid; place-items: center; flex: none;
+  width: 24px; height: 24px; padding: 0; border: none; border-radius: 4px;
+  background: transparent; color: #7087a3; cursor: pointer;
 }
-.op-link {
-  border: 0;
-  background: none;
-  padding: 2px 4px;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.op-link:hover { text-decoration: underline; }
-.op-primary { color: var(--brand); }
-.op-danger { color: #dc2626; }
-.op-warning { color: #b45309; }
-.op-default,
-.op-muted { color: #6b7280; }
-.op-default:hover,
-.op-muted:hover { color: #111827; }
-
-.more-ic-btn {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #9ca3af;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  transition: background .12s, color .12s;
-}
-.more-ic-btn:hover {
-  background: #f3f4f6;
-  color: #374151;
-}
-</style>
-
-<style>
-.danger-item { color: #c0392b !important; }
+tr:hover .open-row, .open-row:focus-visible { color: var(--brand); background: #dfeeff; }
 </style>
