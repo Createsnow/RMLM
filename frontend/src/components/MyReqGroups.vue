@@ -115,45 +115,42 @@ function selectRow(row, checked) {
         </div>
       </header>
 
-      <template v-if="expanded.has(row.id)">
-        <div class="items-scroll">
-          <table :aria-label="row.no + ' 物料明细'">
-            <thead>
-              <tr>
-                <th class="index">序号</th>
-                <th class="code">物料编码</th>
-                <th class="material">物料名称</th>
-                <th>规格型号</th>
-                <th class="unit">单位</th>
-                <th class="qty">申请数量</th>
-                <th class="qty">已开数量</th>
-                <th class="qty">待开数量</th>
-                <th class="state">开单状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(it, index) in row.items" :key="it.id">
-                <td class="index">{{ index + 1 }}</td>
-                <td class="mono code">{{ it.material_code }}</td>
-                <td>{{ it.material }}</td>
-                <td class="spec">{{ it.spec || '—' }}</td>
-                <td class="unit">{{ it.unit }}</td>
-                <td class="qty"><b>{{ it.qty }}</b></td>
-                <td class="qty">{{ it.issued_qty ?? 0 }}</td>
-                <td class="qty" :class="{ pending: row.status === 'APPROVED' && +it.remaining_qty > 0 }">
-                  {{ row.status === 'APPROVED' ? (it.remaining_qty ?? '—') : '—' }}
-                </td>
-                <td class="state">
-                  <el-tag v-if="it.issue_done" type="success" size="small">已开齐</el-tag>
-                  <el-tag v-else-if="+it.issued_qty > 0" type="warning" size="small">部分已开</el-tag>
-                  <el-tag v-else type="info" size="small">未开单</el-tag>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="remark"><span>备注</span>{{ row.remark || '—' }}</div>
-      </template>
+      <div v-if="expanded.has(row.id)" class="items-scroll">
+        <table :aria-label="row.no + ' 物料明细'">
+          <thead>
+            <tr>
+              <th class="index">序号</th>
+              <th class="code">物料编码</th>
+              <th class="material">物料名称</th>
+              <th>规格型号</th>
+              <th class="unit">单位</th>
+              <th class="qty">申请数量</th>
+              <th class="qty">已开数量</th>
+              <th class="qty">待开数量</th>
+              <th class="state">开单状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(it, index) in row.items" :key="it.id">
+              <td class="index">{{ index + 1 }}</td>
+              <td class="mono code">{{ it.material_code }}</td>
+              <td>{{ it.material }}</td>
+              <td class="spec">{{ it.spec || '—' }}</td>
+              <td class="unit">{{ it.unit }}</td>
+              <td class="qty"><b>{{ it.qty }}</b></td>
+              <td class="qty">{{ it.issued_qty ?? 0 }}</td>
+              <td class="qty" :class="{ pending: row.status === 'APPROVED' && +it.remaining_qty > 0 }">
+                {{ row.status === 'APPROVED' ? (it.remaining_qty ?? '—') : '—' }}
+              </td>
+              <td class="state">
+                <el-tag v-if="it.issue_done" type="success" size="small">已开齐</el-tag>
+                <el-tag v-else-if="+it.issued_qty > 0" type="warning" size="small">部分已开</el-tag>
+                <el-tag v-else type="info" size="small">未开单</el-tag>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
     <el-empty v-if="!loading && !rows.length" description="暂无领料申请" :image-size="60" />
   </div>
@@ -171,13 +168,14 @@ function selectRow(row, checked) {
 input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--brand); cursor: pointer; }
 input:disabled { cursor: not-allowed; }
 .req-group {
+  --head-gap: 8px;
   overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--surface); overflow-wrap: anywhere;
 }
 .req-group + .req-group { margin-top: 10px; }
 .req-group.selected { border-color: var(--brand); }
 .req-head {
-  display: grid; grid-template-columns: 22px 14px minmax(0, 1fr); gap: 4px 8px;
+  display: grid; grid-template-columns: 22px 14px minmax(0, 1fr); gap: 4px var(--head-gap);
   align-items: center; padding: 8px 15px 7px 8px; cursor: pointer;
 }
 .open .req-head { background: #f4f7fb; }
@@ -208,29 +206,33 @@ input:disabled { cursor: not-allowed; }
 .req-group :deep(.el-tag--warning) { color: var(--warn); }
 .req-group :deep(.el-tag--info) { color: var(--ink2); }
 .req-group :deep(.el-tag--danger) { color: var(--bad); }
-.items-scroll { overflow-x: auto; }
+.items-scroll {
+  /* 跳过组头左内边距、展开按钮和勾选框，与申请号共用左边线。 */
+  margin-inline-start: calc(8px + 22px + 14px + 2 * var(--head-gap));
+  overflow-x: auto;
+}
 table { border-collapse: collapse; table-layout: fixed; width: 100%; min-width: 680px; }
 th, td { padding: 5px 10px; text-align: left; border-top: 1px solid var(--line); }
 th { font-size: 12px; height: 32px; color: #53667f; font-weight: 600; white-space: nowrap; }
 td { height: 39px; }
 tbody tr:hover { background: var(--surface-sub); }
-.index { width: 46px; text-align: center; color: var(--ink2); font-size: 12px; }
+.index { width: 38px; padding-left: 0; color: var(--ink2); font-size: 12px; }
 .code { width: 14%; color: #53667f; }
 .material { width: 16%; }
 .spec { color: var(--ink2); font-size: 12.5px; }
 .unit { width: 6%; text-align: center; }
 .qty { width: 10%; text-align: right; font-variant-numeric: tabular-nums; }
 .state { width: 12%; text-align: center; }
-.remark { display: flex; gap: 12px; padding: 7px 16px; border-top: 1px solid var(--line); font-size: 12px; color: #53667f; }
-.remark span { flex-shrink: 0; color: var(--ink2); }
 @container (max-width: 960px) {
-  .req-head { padding-right: 10px; column-gap: 6px; }
+  .req-group { --head-gap: 6px; }
+  .req-head { padding-right: 10px; }
   .selection { padding-left: 37px; }
   .req-no { font-size: 15px; }
   .meta, .progress, .identity { column-gap: 6px; }
   .meta span + span { padding-left: 6px; }
   .progress > * + *::before { margin-right: 6px; }
+  table { min-width: 650px; }
   th, td { padding: 4px 6px; }
-  .index { width: 38px; }
+  .index { width: 32px; }
 }
 </style>
