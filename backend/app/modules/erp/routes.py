@@ -23,6 +23,7 @@ from ...platform.queries import (
     downstream_docs_by_ll_lines,
     list_period_closes,
     live_alloc_by_erp_line,
+    managed_recon_doc_ids,
 )
 from ..ledger import api as ledger_api
 from ..recon import api as recon_api
@@ -137,6 +138,7 @@ async def list_docs(
     date_to: str = "",
     unbound_only: bool = False,
     exclude_cancelled: bool = False,
+    exclude_closed: bool = False,
     material_codes: str = "",
     biz_state: str = "",
     src_scope: str = "",
@@ -155,6 +157,12 @@ async def list_docs(
     approved_expr = and_(ErpDoc.erp_doc_status == "C", not_cancelled)
     if exclude_cancelled:
         stmt = stmt.where(not_cancelled)
+    closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
+    if exclude_closed:
+        # 只在配单列表分页前排除已关账月份，金蝶单据查询仍可追溯历史。
+        for month in closed_periods:
+            y, mo = map(int, month.split("-"))
+            stmt = stmt.where(~ErpDoc.doc_date.between(date(y, mo, 1), date(y, mo, calendar.monthrange(y, mo)[1])))
     if doc_type:
         stmt = stmt.where(ErpDoc.doc_type == doc_type)
     elif doc_types:
@@ -247,10 +255,10 @@ async def list_docs(
         stmt = stmt.where(ErpDoc.doc_type == "TL", approved_expr, ErpDoc.received.is_(False))
     elif biz_filter == "RECON_CLOSED":
         closed_ids = select(DocRecon.erp_doc_id).where(DocRecon.state == "CLOSED")
-        stmt = stmt.where(ErpDoc.id.in_(closed_ids))
+        stmt = stmt.where(ErpDoc.id.in_(managed_recon_doc_ids()), ErpDoc.id.in_(closed_ids))
     elif biz_filter == "HAS_DIFF":
         issue_ids = select(DocRecon.erp_doc_id).where(DocRecon.issue_count > 0, DocRecon.state != "CLOSED")
-        stmt = stmt.where(ErpDoc.id.in_(issue_ids))
+        stmt = stmt.where(ErpDoc.id.in_(managed_recon_doc_ids()), ErpDoc.id.in_(issue_ids))
     if exact_no.strip():
         stmt = stmt.where(ErpDoc.no == exact_no.strip())
     elif no_contains.strip():
@@ -356,17 +364,17 @@ async def list_docs(
         ).all():
             if elid is not None:
                 bound_lines[int(elid)].append({"id": lid, "code": code, "requisition_id": req_id})
-    closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
-
     uid_set = {d.received_by for d in docs if d.received_by}
     user_names = (
         dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
         if uid_set else {}
     )
-    doc_ids = [d.id for d in docs]
+    managed_ids = set(await db.scalars(
+        managed_recon_doc_ids().where(ErpLine.doc_id.in_(ll_docs))
+    )) if ll_docs else set()
     recon_by_doc = (
-        {r.erp_doc_id: r for r in (await db.scalars(select(DocRecon).where(DocRecon.erp_doc_id.in_(doc_ids)))).all()}
-        if doc_ids else {}
+        {r.erp_doc_id: r for r in (await db.scalars(select(DocRecon).where(DocRecon.erp_doc_id.in_(managed_ids)))).all()}
+        if managed_ids else {}
     )
     items = [
         await erp_doc_out(
@@ -374,6 +382,7 @@ async def list_docs(
             d,
             user_names=user_names,
             recon_by_doc=recon_by_doc,
+            recon_in_scope=d.id in managed_ids,
             doc_lines_override=lines_map.get(d.id, []),
             source_scope=scopes.get(d.id),
             downstream_by_line=downstream_map,

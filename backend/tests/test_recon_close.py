@@ -2,15 +2,14 @@
 import asyncio
 from datetime import datetime
 
-from sqlalchemy import select
-
 from app import db as dbmod
 from app.core import clock
 from app.core.security import hash_password
-from app.db.models import ErpDoc, ErpLine, Material, User
+from app.db.models import User
 
 from .conftest import PW
-from .helpers import close_all_recon_docs, erp_doc, issue, make_req
+from .helpers import close_all_recon_docs, erp_doc, issue
+from .recon_helpers import make_pool_doc, partial_issue
 
 
 def _todos(org, who, kind):
@@ -31,24 +30,9 @@ def test_keeper_scope_isolation_and_unclaimed_pool(org, ref):
     ln1 = issue(org, ref, who="a1", approver="lead_a", keeper="keeper", qty=10)
     ln2 = issue(org, ref, who="b1", approver="lead_b", keeper="keeper2", qty=6)
 
-    # 模拟一张由金蝶同步拉取、尚未绑定且无人工经手人的出库单（落入公共待认领池）
-    async def _seed_synced_unclaimed() -> str:
-        async with dbmod.SessionLocal() as db:
-            mat = await db.scalar(select(Material).where(Material.code == "M-CABLE"))
-            doc = ErpDoc(
-                no="QTCK-SYNC-POOL-1",
-                doc_type="LL",
-                doc_date=clock.today(),
-                source="API",
-                erp_doc_status="C",
-                erp_cancel_status="A",
-            )
-            doc.lines.append(ErpLine(line_no=1, material_id=mat.id, qty=4))
-            db.add(doc)
-            await db.commit()
-            return doc.no
-
-    pool_no = asyncio.run(_seed_synced_unclaimed())
+    # 只有已绑定申请、缺经手人的单据才会进入公共池。
+    pool_no = make_pool_doc(org, ref)["no"]
+    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}])
 
     # keeper 默认仅见自己经手的单据，看不到 keeper2 的单据和公共池单据
     k1_mine = org.ok(org.get("keeper", "/api/recon/docs"))
@@ -158,13 +142,16 @@ def test_doc_to_doc_source_material_and_three_way_checks(org, ref):
 def test_confirm_finance_autonomous_close_reopen_and_monthly_close(org, ref):
     """领料对账员确认对账 → 关账复核员自主逐单/批量关账（不硬拦合理差异）→ 退回重对 → 月末总关账硬锁。"""
     ln_ok = issue(org, ref, qty=5)
-    # 制造一张未绑定的异常单据（领料对账员手工录入）
-    ll_err = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}])
+    ll_err = partial_issue(org, ref)
 
     # 1. 领料对账员不能关账；可确认对账并流转给财务
     fin_docs = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
     rec_ok = fin_docs[ln_ok["_doc"]["no"]]
     rec_err = fin_docs[ll_err["no"]]
+    assert rec_err["check_status"] == "UNBOUND" and rec_err["issue_count"] == 1
+    assert {m["material_code"]: m["status"] for m in rec_err["materials"]} == {
+        "M-CABLE": "IN_USE", "M-MPO": "UNBOUND",
+    }
 
     assert org.post("keeper", f"/api/recon/docs/{rec_ok['id']}/close").status_code == 403
     assert any(t["kind"] == "RECON_CONFIRM" and t["ref_id"] == rec_err["id"] for t in _todos(org, "keeper", "RECON_CONFIRM"))

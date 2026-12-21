@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 
-from sqlalchemy import and_, delete, insert, or_, select, update
+from sqlalchemy import and_, case, delete, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import clock
@@ -309,6 +309,46 @@ async def close_todos(
         return
     await db.execute(update(Todo).where(Todo.id.in_(ids)).values(state="DONE", done_at=clock.now()))
     await emit_todos_closed(db, ids)
+
+
+_TODO_SCAN_SIZE = 10000
+
+
+async def close_todos_bulk(
+    db: AsyncSession, ref_type: str, ref_ids: list[int], kinds: tuple[str, ...] | None = None,
+) -> None:
+    """批量办结移出范围的待办，取消未发推送，保留办结记录和企微原生待办销项。"""
+    now = clock.now()
+    ids = list(dict.fromkeys(ref_ids))
+    # todo 没有 ref_id 索引。按主键递增分页取 ID，避免每写 500 条都从头扫描历史通知。
+    for start in range(0, len(ids), _TODO_SCAN_SIZE):
+        stmt = select(Todo.id).where(
+            Todo.ref_type == ref_type, Todo.ref_id.in_(ids[start:start + _TODO_SCAN_SIZE]), Todo.state == "OPEN",
+        )
+        if kinds is not None:
+            match = Todo.kind.in_(kinds)
+            # 二级沿用原 kind，三级转为 NOTICE。同一单据上的普通通知仍需供本人阅读。
+            if (ref_type == "docrecon" and "RECON_CONFIRM" in kinds) or (
+                ref_type == "erpline" and "ERP_UNBOUND" in kinds
+            ):
+                match = or_(match, and_(Todo.kind == "NOTICE", Todo.title.startswith("【三级挂账】")))
+            stmt = stmt.where(match)
+        last_id = 0
+        while True:
+            page = stmt.where(Todo.id > last_id).order_by(Todo.id).limit(_TODO_SCAN_SIZE)
+            todo_ids = list(await db.scalars(page))
+            for offset in range(0, len(todo_ids), 500):
+                batch = todo_ids[offset:offset + 500]
+                await db.execute(
+                    update(Todo).where(Todo.id.in_(batch), Todo.state == "OPEN").values(
+                        state="DONE", done_at=now,
+                        push_state=case((Todo.push_state.in_(("PENDING", "WAIT")), None), else_=Todo.push_state),
+                    )
+                )
+                await emit_todos_closed(db, batch)
+            if len(todo_ids) < _TODO_SCAN_SIZE:
+                break
+            last_id = todo_ids[-1]
 
 
 async def close_todo(db: AsyncSession, t: Todo, done_at: datetime | None = None) -> None:

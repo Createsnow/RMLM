@@ -12,7 +12,8 @@ from app.db.models import DocRecon, Todo, User
 from app.modules.ops.services import jobs
 from app.platform import wecom
 
-from .helpers import erp_doc, make_req
+from .helpers import make_req
+from .recon_helpers import partial_issue
 
 
 class FakeCardWeCom:
@@ -72,7 +73,7 @@ def test_default_disabled_keeps_todos_and_other_wecom_pushes(org, ref, wx_card):
     assert st["config"]["mode"] == "digest"
 
     # 制造单据对账异常并确认对账：站内 RECON_CONFIRM / RECON_CLOSE 待办照常生成，默认关闭时不推企微卡
-    ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
+    ll = partial_issue(org, ref, qty=5)
     org.ok(org.post("keeper", "/api/recon/run"))
     rec = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == ll["no"])
     assert any(t["kind"] == "RECON_CONFIRM" and t["ref_id"] == rec["id"] for t in org.ok(org.get("keeper", "/api/todos")))
@@ -147,7 +148,7 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
 
     # 周一 22:00（允许时段外）产生单据异常：进入 WAIT，不立刻发卡
     clock.set_now(datetime(2026, 11, 2, 22, 0, 0))
-    ll1 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
+    ll1 = partial_issue(org, ref, qty=5)
 
     async def _check_wait() -> None:
         async with dbmod.SessionLocal() as db:
@@ -193,7 +194,7 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
 
     # 2. 时段外顺延但入窗前已被确认且禁用了 resolve 场景：入窗后自动放弃
     clock.set_now(datetime(2026, 11, 3, 21, 0, 0))
-    ll2 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}])
+    ll2 = partial_issue(org, ref, qty=3)
     rec2 = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == ll2["no"])
     org.ok(org.post("keeper", f"/api/recon/docs/{rec2['id']}/confirm"))
     org.ok(org.put("admin", "/api/recon/card-push/settings", {
@@ -213,7 +214,7 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
     wx_card.sent.clear()
 
     # 3. 异常类型过滤：只允许 QTY_MISMATCH，新产生 UNBOUND 不进入推送队列
-    ll_skip = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}])
+    ll_skip = partial_issue(org, ref, qty=4)
     rec_skip = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == ll_skip["no"])
 
     async def _check_skip() -> None:
@@ -240,7 +241,7 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
         "diff_kinds": ["UNBOUND", "QTY_MISMATCH"],
     }))
     clock.set_now(datetime(2026, 11, 4, 20, 0, 0))
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
+    partial_issue(org, ref, qty=6)
     clock.set_now(datetime(2026, 11, 5, 10, 0, 0))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert not [c for c in wx_card.sent if "/recon" in c[3]]
@@ -252,7 +253,7 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
     pol_cfg["realtime_todos"]["auto_native_todo_popup"] = True
     org.ok(org.put("admin", "/api/wecom/card-policy", {"recon": st_pol["recon"]["config"], "policy": pol_cfg}))
     org.ok(org.put("admin", "/api/recon/card-push/settings", {"enabled": False}))
-    ll3 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 2}])
+    ll3 = partial_issue(org, ref, qty=2)
     rec3 = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == ll3["no"])
     wx_h = {**org._h("keeper"), "User-Agent": "Mozilla/5.0 wxwork/5.0.9"}
     resp = org.c.post(f"/api/recon/docs/{rec3['id']}/confirm", headers=wx_h)
@@ -290,7 +291,7 @@ def test_realtime_custom_recipients_cc_and_antispam_fold(org, ref, wx_card):
     }))
 
     for i in range(5):
-        erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": i + 1}])
+        partial_issue(org, ref, qty=i + 1)
 
     async def _push_batch() -> dict:
         async with dbmod.SessionLocal() as db:
@@ -336,9 +337,9 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
 
     # 制造 3 张未绑定单据（归属 keeper），其中 1 张确认对账变为待财务关账
     clock.set_now(datetime(2026, 11, 2, 8, 30, 0))
-    d1 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 7}])
+    d1 = partial_issue(org, ref, qty=5)
+    partial_issue(org, ref, qty=6)
+    partial_issue(org, ref, qty=7)
     docs = org.ok(org.get("fin", "/api/recon/docs"))
     first = next(d for d in docs if d["erp_doc_no"] == d1["no"])
     org.ok(org.post("keeper", f"/api/recon/docs/{first['id']}/confirm"))
@@ -380,7 +381,7 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     assert wx_card.sent == []
 
     # 新增 1 张单据后，09:20 同一槽位不重发；14:05 自动发出
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 9}])
+    partial_issue(org, ref, qty=9)
     clock.set_now(datetime(2026, 11, 2, 9, 20, 0))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert wx_card.sent == []
@@ -472,15 +473,25 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
         "diff_kinds": ["UNBOUND"],
     }))
 
+    req = make_req(org, ref, qty=12)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
+
     async def _insert_doc() -> None:
         async with dbmod.SessionLocal() as db:
             from app.db.models import ErpDoc, ErpLine, Material
+            from app.modules.erp.services.erp import bind
 
             mat = await db.scalar(select(Material).where(Material.code == "M-CABLE"))
+            other = await db.scalar(select(Material).where(Material.code == "M-MPO"))
             doc = ErpDoc(no="QTCK-TICK-ORDER", doc_type="LL", doc_date=datetime(2026, 11, 11).date(),
                          erp_doc_status="C", erp_cancel_status="A")
             doc.lines.append(ErpLine(line_no=1, material_id=mat.id, qty=12))
+            doc.lines.append(ErpLine(line_no=2, material_id=other.id, qty=1))
             db.add(doc)
+            await db.flush()
+            keeper = await db.scalar(select(User).where(User.username == "keeper"))
+            await bind(db, keeper, req["items"][0]["id"], doc.lines[0].id)
             await db.commit()
 
     asyncio.run(_insert_doc())

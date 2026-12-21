@@ -140,7 +140,7 @@ async def periods(skip_sync: bool = False, user: User = Depends(current_user), d
     if not skip_sync:
         await recon.run(db)
     rows = await list_period_closes(db)
-    all_recs = list((await db.scalars(select(DocRecon))).all())
+    all_recs = list((await db.scalars(recon.managed_records())).all())
     by_period: dict[str, list[DocRecon]] = {}
     for r in all_recs:
         by_period.setdefault(r.period, []).append(r)

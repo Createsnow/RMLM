@@ -3,7 +3,7 @@ from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import func, or_, select, true
+from sqlalchemy import Select, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
@@ -11,6 +11,22 @@ from ..db.models import DocAlloc, ErpDoc, ErpLine, Event, HistoryLine, LedgerLin
 from .common import D, kv_get, kv_list, kv_set, period_of, qs
 
 PERIOD_CLOSE_PREFIX = "period_close:"
+
+
+def managed_recon_doc_ids() -> Select:
+    """正式对账主单必须有真实申请和有效一级领用行，部分绑定也按整单纳入。
+
+    审批及接单在配单时校验。已绑定后不能因金蝶撤审、作废或改量而漏掉异常。
+    退库单随主单核对，历史快照自身不能证明单据仍然在管。
+    """
+    return (
+        select(ErpLine.doc_id)
+        .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+        .join(LedgerLine, LedgerLine.erp_line_id == ErpLine.id)
+        .join(Requisition, Requisition.id == LedgerLine.requisition_id)
+        .where(ErpDoc.doc_type.in_(("LL", "AB")), LedgerLine.level == 1, LedgerLine.voided.is_(False))
+        .distinct()
+    )
 
 
 async def period_closed(db: AsyncSession, d: date | datetime) -> bool:

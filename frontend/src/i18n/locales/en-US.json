@@ -27,6 +27,8 @@
   "dash.quickEntries": "Quick Entries",
   "dash.rankingTitle": "Project Requisition & Flow Ranking",
   "dash.todayOps": "Today's Operations",
+  "erp.outsideRecon": "Outside recon",
+  "erp.reconScope": "All synced documents are shown here. Once any issue line is linked to a requisition, the whole issue and related returns enter reconciliation.",
   "menu.approve.desc": "Approve requests and renewals",
   "menu.approve.name": "Approvals",
   "menu.audit.desc": "Full trace of write operations",
@@ -45,7 +47,7 @@
   "menu.ledger.name": "Material Ledger",
   "menu.master.desc": "Projects, materials, locations, and boxes",
   "menu.master.name": "Master Records",
-  "menu.recon.desc": "Doc-to-doc reconciliation, finance closing, and reversals",
+  "menu.recon.desc": "Reconcile issues linked to requisitions and related returns, close periods and review reversals",
   "menu.recon.name": "Recon & Closing",
   "menu.reconPush.desc": "WeCom notification and todo push policy",
   "menu.reconPush.name": "WeCom Push",
@@ -76,5 +78,11 @@
   "mod.work.desc": "Daily tasks and quick entries",
   "mod.work.title": "Workspace",
   "personal.delegates": "Approval Delegates",
-  "personal.password": "Change Password"
+  "personal.password": "Change Password",
+  "recon.findReturns": "View returns",
+  "recon.findUnbound": "Issues with unlinked lines",
+  "recon.monthCloseHelp": "Only completed months can be closed. Close all issues in scope and resolve pending reversals for that month and earlier months. Wholly unlinked issues and unrelated returns do not block closing.",
+  "recon.scope": "Linking one issue line to a requisition brings the entire issue and related returns into reconciliation.",
+  "recon.scopeGuide": "Creating a requisition or entering its number in a note does not start reconciliation. After a partial link, review the remaining lines too. Wholly unlinked issues and unrelated returns remain in Kingdee Docs and do not count as exceptions or block month-end closing.",
+  "recon.unclaimedHelp": "The shared queue lists issues linked to requisitions with no assigned handler. Claim an issue to review it under your documents."
 }

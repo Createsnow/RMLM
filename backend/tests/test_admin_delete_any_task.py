@@ -96,21 +96,23 @@ def test_admin_cascade_delete_full_lifecycle_requisition_even_after_close(org, r
             assert await db.get(ErpDoc, ll_id) is not None
             assert await db.get(ErpDoc, tl_id) is not None
             assert await db.get(ErpLine, ll_line_id) is not None
-            # 对账快照已刷新为 UNBOUND（不再残留旧绑定状态）
+            # 保留原月结的确认和关账记录，退出正式清单。
             rec_after = await db.scalar(select(DocRecon).where(DocRecon.erp_doc_id == ll_id))
-            assert rec_after is not None and rec_after.check_status == "UNBOUND"
+            assert rec_after is not None and rec_after.check_status == "MATCHED"
+            assert rec_after.state == "CLOSED" and rec_after.close_note == "单据关账"
 
     asyncio.run(_verify_db())
+    assert org.ok(org.get("fin", "/api/recon/docs")) == []
 
-    # 释放后的金蝶出库单行可重新绑定给新申请
+    # 管理员删除申请不会重新打开已月结的月份，不能让新申请沿用旧关账结论。
     req_new = make_req(org, ref, who="a1", items=[{"material_id": ref.material("M-CABLE"), "qty": 10}])
     org.ok(org.post("lead_a", f"/api/requisitions/{req_new['id']}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{req_new['id']}/issue-claim"))
-    rebound = org.ok(org.post("keeper", "/api/erp/bind", {
+    rebound = org.post("keeper", "/api/erp/bind", {
         "req_item_id": req_new["items"][0]["id"],
         "erp_line_id": ll_line_id,
-    }))
-    assert rebound["erp_doc_no"] == ll["no"]
+    })
+    assert rebound.status_code == 400 and "已关账" in rebound.json()["detail"]
 
 
 def test_admin_delete_single_and_batch_ledger_lines(org, ref):

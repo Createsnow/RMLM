@@ -8,7 +8,9 @@ from ...api.serial import s
 from ...db.models import DocRecon, ErpDoc, ErpLine, LedgerLine, Material, User
 from ...platform.common import D, period_of
 from ...platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
-from ...platform.queries import doc_source_scopes, downstream_docs_by_ll_lines, live_alloc_by_erp_line, period_closed
+from ...platform.queries import (
+    doc_source_scopes, downstream_docs_by_ll_lines, live_alloc_by_erp_line, managed_recon_doc_ids, period_closed,
+)
 from ..recon import api as recon_api
 
 
@@ -18,6 +20,7 @@ async def erp_doc_out(
     *,
     user_names: dict[int, str] | None = None,
     recon_by_doc: dict[int, DocRecon] | None = None,
+    recon_in_scope: bool | None = None,
     doc_lines_override: list[ErpLine] | None = None,
     source_scope: dict | None = None,
     downstream_by_line: dict[int, list[dict]] | None = None,
@@ -122,7 +125,13 @@ async def erp_doc_out(
         return u.name if u else None
 
     received_by_name = await uname(doc.received_by)
-    if recon_by_doc is not None:
+    if recon_in_scope is None:
+        recon_in_scope = doc.doc_type in ("LL", "AB") and (
+            await db.scalar(managed_recon_doc_ids().where(ErpLine.doc_id == doc.id))
+        ) is not None
+    if not recon_in_scope:
+        rec = None
+    elif recon_by_doc is not None:
         rec = recon_by_doc.get(doc.id)
     else:
         rec = await db.scalar(select(DocRecon).where(DocRecon.erp_doc_id == doc.id))
@@ -134,6 +143,7 @@ async def erp_doc_out(
         "period": doc_period,
         "period_closed": is_closed,
         "open_diff_count": open_diff_cnt,
+        "recon_in_scope": recon_in_scope,
         "recon_state": rec.state if rec else None,
         "recon_state_name": recon_api.STATE_NAMES.get(rec.state, rec.state) if rec else None,
         "recon_check_status": rec.check_status if rec else None,

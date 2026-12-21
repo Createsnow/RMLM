@@ -28,6 +28,7 @@ from ....db.models import (
 )
 from ....platform.common import D, kv_get, qs, quarter_of
 from ....platform.policies import visible_user_ids
+from ....platform.queries import managed_recon_doc_ids
 from ...ledger import api as ledger
 
 
@@ -303,10 +304,14 @@ async def dashboard(db: AsyncSession, user: User, period: str = "year") -> dict:
         Event.line_id.in_(line_ids or [0]), Event.created_at >= start_of_day,
         Event.etype.notin_(("SPLIT_IN", "REVERSAL"))))
     recon_open = await db.scalar(
-        select(func.count()).select_from(DocRecon).where(DocRecon.state != "CLOSED", DocRecon.issue_count > 0)
+        select(func.count()).select_from(DocRecon).where(
+            DocRecon.erp_doc_id.in_(managed_recon_doc_ids()), DocRecon.state != "CLOSED", DocRecon.issue_count > 0
+        )
     ) or 0
     recon_pending_close = await db.scalar(
-        select(func.count()).select_from(DocRecon).where(DocRecon.state == "CONFIRMED")
+        select(func.count()).select_from(DocRecon).where(
+            DocRecon.erp_doc_id.in_(managed_recon_doc_ids()), DocRecon.state == "CONFIRMED"
+        )
     ) or 0
     return {
         "today": today.isoformat(),
@@ -396,7 +401,7 @@ async def observe(db: AsyncSession, lines: list[LedgerLine], calcs, *, reversed_
             select(
                 func.count(),
                 func.sum(case(((DocRecon.state == "CLOSED") | (DocRecon.issue_count == 0), 1), else_=0)),
-            ).select_from(DocRecon)
+            ).select_from(DocRecon).where(DocRecon.erp_doc_id.in_(managed_recon_doc_ids()))
         )
     ).one()
     # 被冲销的报废退库不再需要退库单，不算进覆盖率分母

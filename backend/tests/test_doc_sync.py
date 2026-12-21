@@ -132,20 +132,26 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
             return (await db.scalar(select(ErpLine).where(ErpLine.id == line.erp_line_id))).qty
 
     assert asyncio.run(_line_qty()) == 0
+    rec = org.ok(org.get("fin", "/api/recon/docs?period=2026-11"))[0]
+    assert rec["erp_doc_no"] == "QTCK-0002" and rec["check_status"] == "QTY_MISMATCH"
 
 
 def test_waits_for_approval_and_claim_before_binding_existing_doc(org, ref, reader):
     pending = make_req(org, ref)
     reader.rows = [_ll("QTCK-0003", pending["no"], [{"material_code": "M-CABLE", "qty": 10}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0  # 申请还没审核
+    assert org.ok(org.get("fin", "/api/recon/docs")) == []
     org.ok(org.post("lead_a", f"/api/requisitions/{pending['id']}/decide", {"approve": True}))
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0  # 已审但未接单
     assert org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))["auto_bound"] == 0
     assert _line_of(pending["items"][0]["id"]) is None
+    assert org.ok(org.get("fin", "/api/recon/docs")) == []
     org.ok(org.post("keeper", f"/api/requisitions/{pending['id']}/issue-claim"))
     out = org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert out["auto_bound"] == 1  # 已接单后，下一次巡检自动生成
     assert _line_of(pending["items"][0]["id"]) is not None
+    recs = org.ok(org.get("fin", "/api/recon/docs?skip_sync=true"))
+    assert [(r["erp_doc_no"], r["req_nos"]) for r in recs] == [("QTCK-0003", [pending["no"]])]
 
 
 def test_auto_bind_skips_ambiguous_items(org, ref, reader):
@@ -211,17 +217,9 @@ def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, r
 
 
 def test_closed_month_change_is_not_applied(org, ref, reader):
-    reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 5}])]
-    org.ok(org.post("keeper", "/api/erp/docs/sync"))
-    async def _zero_doc():
-        async with dbmod.SessionLocal() as db:  # 让这张单据平账，好关 11 月
-            ln = await db.scalar(select(ErpLine).join(ErpDoc, ErpDoc.id == ErpLine.doc_id).where(ErpDoc.no == "QTCK-0008"))
-            ln.qty = 0
-            did = ln.doc_id
-            await db.commit()
-            return did
-
-    doc_id = asyncio.run(_zero_doc())
+    req = _claimed_req(org, ref, qty=5)
+    reader.rows = [_ll("QTCK-0008", req["no"], [{"material_code": "M-CABLE", "qty": 5}])]
+    assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 1
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     # 逐单关账前不能月末总关账
     r_unclosed = org.post("fin", "/api/recon/close/2026-11")
@@ -229,7 +227,7 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
     rec_q = next(d for d in org.ok(org.get("fin", "/api/recon/docs?period=2026-11")) if d["erp_doc_no"] == "QTCK-0008")
     org.ok(org.post("fin", f"/api/recon/docs/{rec_q['id']}/close"))
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
-    reader.rows = [_ll("QTCK-0008", "", [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
+    reader.rows = [_ll("QTCK-0008", req["no"], [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["updated"] == 0 and "已关账" in st["errors"][0]
 

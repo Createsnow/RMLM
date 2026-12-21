@@ -243,7 +243,9 @@ async function reloadManualDocs(previous) {
   const rows = previous.manual ? previous.options : []
   const numbers = [...new Set(rows.concat(previous.chooser?.chosen || []).map(row => row.erp_doc_no))]
   const docs = await Promise.all(numbers.map(no =>
-    listErpDocs({ doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, exact_no: no }).catch(() => [])
+    listErpDocs({
+      doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, exclude_closed: true, exact_no: no
+    }).catch(() => [])
   ))
   return docs.flat()
 }

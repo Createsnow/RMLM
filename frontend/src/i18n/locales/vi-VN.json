@@ -27,6 +27,8 @@
   "dash.quickEntries": "Lối tắt nhanh",
   "dash.rankingTitle": "Bảng xếp hạng Dự án & Lưu chuyển",
   "dash.todayOps": "Khối lượng tác nghiệp hôm nay",
+  "erp.outsideRecon": "Ngoài phạm vi đối soát",
+  "erp.reconScope": "Tra cứu mọi chứng từ đã đồng bộ tại đây. Khi có ít nhất một dòng liên kết với yêu cầu lĩnh vật tư, toàn bộ phiếu xuất và các phiếu trả kho liên quan được đối soát.",
   "menu.approve.desc": "Phê duyệt yêu cầu và gia hạn",
   "menu.approve.name": "Duyệt Yêu cầu",
   "menu.audit.desc": "Lưu vết toàn bộ thao tác ghi dữ liệu",
@@ -45,7 +47,7 @@
   "menu.ledger.name": "Sổ Vật tư",
   "menu.master.desc": "Dự án, vật tư, vị trí kho và thùng phế",
   "menu.master.name": "Danh mục Gốc",
-  "menu.recon.desc": "Đối soát chứng từ, khóa sổ tài chính và hủy bút toán",
+  "menu.recon.desc": "Đối soát phiếu xuất đã liên kết với yêu cầu lĩnh vật tư và phiếu trả kho liên quan, khóa sổ và duyệt bút toán đảo",
   "menu.recon.name": "Đối soát & Khóa sổ",
   "menu.reconPush.desc": "Chính sách gửi thông báo và việc cần làm WeCom",
   "menu.reconPush.name": "Đẩy WeCom",
@@ -76,5 +78,11 @@
   "mod.work.desc": "Việc cần làm hôm nay và lối tắt",
   "mod.work.title": "Bàn làm việc",
   "personal.delegates": "Ủy quyền Phê duyệt",
-  "personal.password": "Đổi mật khẩu"
+  "personal.password": "Đổi mật khẩu",
+  "recon.findReturns": "Tra cứu phiếu trả kho",
+  "recon.findUnbound": "Phiếu xuất còn dòng chưa liên kết",
+  "recon.monthCloseHelp": "Chỉ được khóa sổ tháng đã kết thúc. Phải đóng từng phiếu xuất thuộc phạm vi đối soát và xử lý hết các bút toán đảo chờ duyệt của tháng đó và các tháng trước. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan không cản trở khóa sổ.",
+  "recon.scope": "Khi ít nhất một dòng xuất kho liên kết với yêu cầu lĩnh vật tư, toàn bộ phiếu xuất và các phiếu trả kho liên quan được đối soát cùng nhau.",
+  "recon.scopeGuide": "Chỉ tạo yêu cầu hoặc ghi số yêu cầu vào ghi chú chưa đủ để bắt đầu đối soát. Khi đã liên kết một phần, cần kiểm tra cả các dòng còn lại. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan vẫn hiển thị trong Chứng từ Kingdee, không tính là sai lệch và không cản trở khóa sổ tháng.",
+  "recon.unclaimedHelp": "Danh sách chờ nhận chỉ gồm phiếu xuất đã liên kết với yêu cầu lĩnh vật tư nhưng chưa có người xử lý. Nhận phiếu để kiểm tra trong danh sách chứng từ của bạn."
 }

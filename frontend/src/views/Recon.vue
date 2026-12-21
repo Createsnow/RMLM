@@ -23,7 +23,7 @@
             <div class="rg-wrap">
               <div class="rg-head">
                 <b>单据对账、逐单关账与月末总关账三步闭环</b>
-                <span class="muted">核心核对：单对单（退库单源单 ↔ 绑定出库单）+ 单下物料编码对物料编码 + 数量三方对照（出库 / 耗用 / 退库 / 结存）</span>
+                <span class="muted">{{ $t('recon.scopeGuide') }}</span>
               </div>
               <div class="rg-list">
                 <div v-for="step in RECON_STEPS" :key="step.step" class="rg-item">
@@ -37,12 +37,11 @@
             </div>
           </el-popover>
         </div>
-        <span class="sub">
-          <template v-if="canViewAll">
-            查看全部单据的时间链、单对单源单关联、物料编码与数量对照，逐单决定是否关账；当月单据全部关账后执行月末总关账
-          </template>
-          <template v-else>
-            查看本人经手的出库与退库单，核对退库单（其他入库单）源单号、物料编码及数量是否与绑定的其他出库单一致，确认后流转关账复核员关账
+        <span class="sub scope-info">
+          <span>{{ $t('recon.scope') }}</span>
+          <template v-if="hasPerm('erp:view')">
+            <router-link :to="{ path: '/erp', query: { biz_state: 'UNBOUND' } }">{{ $t('recon.findUnbound') }}</router-link>
+            <router-link :to="{ path: '/erp', query: { doc_type: 'TL' } }">{{ $t('recon.findReturns') }}</router-link>
           </template>
         </span>
       </div>
@@ -250,7 +249,7 @@
           :closable="false"
           show-icon
           style="margin-bottom: 10px"
-          title="公共待认领池：收录系统按备注自动绑定或尚无人工经手记录的单据；领料对账员点击「认领」后归入本人名下对账。"
+          :title="$t('recon.unclaimedHelp')"
         />
 
         <!-- 单据主表，收起主单时一并释放其退库单展开状态 -->
@@ -474,7 +473,7 @@
           <el-button size="small" link type="primary" @click="router.push('/todos')">返回我的待办</el-button>
         </div>
         <div class="hint-foot" style="margin: 0 2px 10px">
-          月末总关账强校验两道门禁（当月及之前累计）：① 全部在管单据已由关账复核员逐单关账、② 待复核冲销为 0；仅可关闭已结束月份，月结后该月单据与流转全面锁定。
+          {{ $t('recon.monthCloseHelp') }}
         </div>
         <div class="table-card">
           <el-table
@@ -749,19 +748,19 @@ const RECON_STEPS = [
     step: '步骤 ①',
     tone: 'primary',
     title: '领料对账员核对本人经手单据并确认',
-    desc: '领料对账员仅查看自己处理的出库/退库单（自动绑定单可从公共待认领池认领），重点核对：① 其他入库单（退库单）源单是否对得上绑定的其他出库单；② 单下物料编码、数量是否与出库单及中台耗用/退库一致。核对完成后点击「确认对账」。'
+    desc: '领料对账员查看本人经手的出库单，也可从公共待认领池认领。核对退库单源单号、物料编码、出库量、耗用量、退库量及结存后，点击「确认对账」。'
   },
   {
     step: '步骤 ②',
     tone: 'warn',
     title: '关账复核员审阅全量对账明细并决定关账',
-    desc: '关账复核员（财务）查看全部单据的时间链、单对单源单关系、单下物料编码对物料编码及数量对数量明细，自主决定逐单或批量「关账」，或「退回重对」。'
+    desc: '关账复核员查看全部在管出库单的时间记录、关联退库单和物料明细，核实差异后可逐单或批量「关账」，也可「退回重对」。'
   },
   {
     step: '步骤 ③',
     tone: 'ok',
     title: '冲销复核与月末总关账',
-    desc: '如有误登，可在物料详情的「单据溯源」中打开对应领用台账，在「事件流水」发起冲销。其他具有关账复核权限的人员可在「冲销复核」中通过或驳回。当月及之前全部单据已逐单关账且没有待复核冲销时，方可执行「月末总关账」。关账后当月单据与流转全面锁定。'
+    desc: '如有误登，可在物料详情的「单据溯源」中打开对应领用台账，在「事件流水」发起冲销。其他具有关账复核权限的人员可在「冲销复核」中通过或驳回。当月及之前全部在管出库单已逐单关账且没有待复核冲销时，方可执行「月末总关账」。'
   }
 ]
 
@@ -1223,6 +1222,9 @@ useRefresh(() => {
   cursor: pointer;
 }
 .guide-trigger:hover { background: #e1eeff; }
+.scope-info { display: flex; flex-wrap: wrap; gap: 3px 12px; }
+.scope-info a { color: var(--brand); }
+.scope-info a:hover { text-decoration: underline; }
 
 .rg-wrap { display: flex; flex-direction: column; gap: 10px; }
 .rg-head { display: flex; flex-direction: column; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line-soft); }

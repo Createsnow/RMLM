@@ -46,7 +46,8 @@ watch([search, page, retry], ([keyword, num], previous, onCleanup) => {
   const timer = setTimeout(async () => {
     try {
       const result = await listErpDocs({
-        doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, material_codes: [...byCode.value.keys()],
+        doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, exclude_closed: true,
+        material_codes: [...byCode.value.keys()],
         q: keyword, page: num, page_size: size, line_id: props.focusLine
       })
       if (stale) return

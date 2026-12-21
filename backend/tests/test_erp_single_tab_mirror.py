@@ -77,8 +77,9 @@ def test_erp_docs_single_tab_summary_biz_state_and_material_search(org, ref):
     # 历史源单退库单（免核销，不计入 UNALLOC，但可待收实物）
     tl_hist = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1, "src_bill_no": "QTCK-HIST-001"}])
 
-    # 运行对账，产生未绑出库单与未核销退库单对账异常
-    org.ok(org.post("keeper", "/api/recon/run"))
+    # 只核对已绑定主单上的未核销退库。未绑出库依旧可查、可配单。
+    stats = org.ok(org.post("keeper", "/api/recon/run"))
+    assert stats["checked"] == stats["issues"] == 1
 
     # 1. summary 返回 LL / AB / TL 精确计数
     sm = org.ok(org.get("keeper", "/api/erp/docs/summary"))
@@ -95,7 +96,12 @@ def test_erp_docs_single_tab_summary_biz_state_and_material_search(org, ref):
     assert by_no[ll_unbound["no"]]["bound_line_count"] == 0
     assert by_no[tl_open["no"]]["unallocated_qty"] == "3"
     assert by_no[tl_open["no"]]["allocated_qty"] == "0"
-    assert by_no[ll_unbound["no"]]["recon_check_status"] == "UNBOUND"
+    assert by_no[ll_bound_no]["recon_in_scope"] is True
+    assert by_no[ll_bound_no]["recon_check_status"] == "UNALLOCATED"
+    for no in (ll_unbound["no"], tl_open["no"], tl_recv["no"], tl_hist["no"]):
+        assert by_no[no]["recon_in_scope"] is False
+        assert by_no[no]["recon_check_status"] is None
+        assert by_no[no]["open_diff_count"] == 0
 
     # 3. 关键词搜索支持物料编码与物料名称
     by_mat_code = org.ok(org.get("keeper", "/api/erp/docs?q=M-MPO&page=1&page_size=50"))
@@ -115,5 +121,5 @@ def test_erp_docs_single_tab_summary_biz_state_and_material_search(org, ref):
     assert {d["no"] for d in pending_recv["items"]} == {tl_open["no"], tl_hist["no"]}
 
     has_diff = org.ok(org.get("keeper", "/api/erp/docs?biz_state=HAS_DIFF&page=1&page_size=50"))
-    assert ll_unbound["no"] in {d["no"] for d in has_diff["items"]}
-    assert ll_bound_no in {d["no"] for d in has_diff["items"]}
+    assert has_diff["total"] == 1
+    assert {d["no"] for d in has_diff["items"]} == {ll_bound_no}

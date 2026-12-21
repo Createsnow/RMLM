@@ -197,17 +197,17 @@ def test_return_many_to_many_and_recon(org, ref):
 def test_close_requires_balanced_books(org, ref):
     req = make_req(org, ref)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])  # ERP 有单、中台无明细
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
+    assert org.ok(org.get("fin", "/api/recon/docs?period=2026-11")) == []
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
+    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     assert org.post("keeper", "/api/recon/close/2026-11").status_code == 403  # 仅财务
     r = org.post("fin", "/api/recon/close/2026-11")
     assert r.status_code == 400 and "未逐单关账" in r.json()["detail"]
     recons = org.ok(org.get("fin", "/api/recon/docs?period=2026-11"))
-    assert recons[0]["check_status"] == "UNBOUND"
-    # 补绑后，关账复核员逐单关账后允许月度总关账
-    docs = org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL"))
-    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": docs[0]["lines"][0]["id"]}))
+    assert len(recons) == 1 and recons[0]["check_status"] == "IN_USE"
+    # 已绑定且无核对异常，仍要先逐单关账。
     close_all_recon_docs(org, period="2026-11")
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
     # 已关账月份不能再录单

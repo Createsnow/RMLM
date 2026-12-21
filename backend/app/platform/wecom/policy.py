@@ -774,7 +774,7 @@ async def send_managed_realtime_todos(
 
     eligible: list[tuple[Todo, str, bool]] = []
     for t in todos:
-        if not t.is_notice and t.state != "OPEN":
+        if t.state != "OPEN" and (not t.is_notice or (t.ref_type == "erpline" and t.title.startswith("【三级挂账】"))):
             t.push_state = None
             continue
         _, subkey, is_esc = classify_todo(t)

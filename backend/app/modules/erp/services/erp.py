@@ -20,11 +20,12 @@ from ....core import clock
 from ....core.config import settings
 from ....core.errors import BizError
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, Project, ReqItem, Requisition, User
-from ....platform.common import D, add_todo, close_todos, dict_codes, notify, purge_todos
+from ....platform.common import D, add_todo, close_todos, dict_codes, notify, period_of, purge_todos
 from ....platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
 from ....platform.policies import is_admin, require_perm
-from ....platform.queries import issued_qty, period_closed
+from ....platform.queries import issued_qty, list_period_closes, period_closed
 from ...ledger import api as ledger_api
+from ...recon import api as recon_api
 from ...requisition import api as reqsvc
 
 DOC_TYPES = {"LL", "AB", "TL"}
@@ -218,7 +219,10 @@ async def suggestions(db: AsyncSession) -> list[dict]:
     )
     doc_nos_map: list[tuple[ErpDoc, list[str]]] = []
     all_req_nos: set[str] = set()
+    closed = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
     for doc in docs:
+        if period_of(doc.doc_date) in closed:
+            continue
         nos = REQ_NO.findall(doc.remark or "")
         if nos:
             doc_nos_map.append((doc, nos))
@@ -383,7 +387,10 @@ async def auto_bind(db: AsyncSession) -> int:
         )
     ).all()
     n = 0
+    closed = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
     for ln, doc in rows:
+        if period_of(doc.doc_date) in closed:
+            continue
         nos = REQ_NO.findall(doc.remark or "")
         if not nos:
             continue
@@ -450,6 +457,8 @@ async def _bind(db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine) 
         raise BizError("只能绑定领料出库单 / A 转 B 单")
     if doc.erp_cancel_status == "B":
         raise BizError(f"金蝶单据 {doc.no} 已作废，不能绑定")
+    if await period_closed(db, doc.doc_date):
+        raise BizError(f"金蝶单据 {doc.no} 所在月份 {doc.doc_date:%Y-%m} 已关账，不能新增出库绑定")
     if D(erp.qty) <= 0:
         raise BizError("该 ERP 单据行数量为 0（可能已在金蝶删除），不能绑定")
     if erp.material_id != item.material_id:
@@ -477,6 +486,7 @@ async def _bind(db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine) 
         raise BizError(f"单据行数量 {D(erp.qty)} 超过申请剩余可开数量 {rest}{pct}：请在金蝶核对开单数量，"
                        f"或由申请人补提申请")
     line = await ledger_api.create_line(db, op, req, item, qty=erp.qty, erp_line=erp)
+    await recon_api.on_line_bound(db, doc.id, line.id, op)
     await close_todos(db, "erpline", erp.id)
     await reqsvc.close_issue_if_done(db, req)
     src_note = "系统自动绑定" if op is None else "手工绑定"

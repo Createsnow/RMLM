@@ -100,7 +100,9 @@ def test_admin_full_workflow_with_independent_reversal_review(api):
         "lines": [{"material_code": "M-SOLO", "qty": 5}],
     }))
     api.ok(api.post("solo_admin", "/api/recon/run"))
-    rec = next(d for d in api.ok(api.get("solo_admin", "/api/recon/docs")) if d["erp_doc_no"] == ll_extra["no"])
+    docs = api.ok(api.get("solo_admin", "/api/recon/docs"))
+    assert all(d["erp_doc_no"] != ll_extra["no"] for d in docs)
+    rec = next(d for d in docs if d["erp_doc_no"] == ll["no"])
     api.ok(api.post("solo_admin", f"/api/recon/docs/{rec['id']}/confirm", {"note": "单账号核对确认"}))
     res_close = api.ok(api.post("solo_admin", f"/api/recon/docs/{rec['id']}/close", {"note": "单账号财务关账"}))
     assert res_close["state"] == "CLOSED"
@@ -220,7 +222,7 @@ def test_non_admin_restrictions_unchanged(org, ref):
     assert org.post("keeper", "/api/recon/close/2026-10").status_code == 403
     assert org.post("vp", "/api/recon/close/2026-10").status_code == 403
 
-    ll = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
+    ll = issue(org, ref, qty=5, sign=False)["_doc"]
     rec = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == ll["no"])
     assert org.post("keeper", f"/api/recon/docs/{rec['id']}/close").status_code == 403
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 5}])

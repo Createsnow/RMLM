@@ -6,11 +6,11 @@ import inspect
 import logging
 from datetime import datetime, time, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
-from ....db.models import ErpDoc, ErpLine, LedgerLine, Project, Requisition, Todo, User
+from ....db.models import LedgerLine, Project, Requisition, Todo, User
 from ....platform import wecom
 from ....platform.common import (
     add_todo,
@@ -56,6 +56,7 @@ STEPS = {
     "recon": "每日对账", "material_sync": "金蝶物料同步", "contact_sync": "企微通讯录同步", "lab": "D02 实验结论预警",
     "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "weekly": "报废批次", "quarterly": "季度任务",
     "monthly": "关账提醒",
+    "retire_recon": "关闭未纳入正式对账的历史待办", "retire_unbound": "清理失效的漏绑提醒",
 }
 
 
@@ -116,27 +117,11 @@ async def _approvals(db: AsyncSession) -> dict:
 
 
 async def _unbound(db: AsyncSession) -> int:
-    """ERP 有单无明细：金蝶已审核且未作废的领料单超 24 小时未绑定则提醒补登。"""
-    cutoff = clock.now() - timedelta(hours=24)
+    """仅对有业务线索、已审核且未作废、超过 24 小时仍未配单的出库行提醒补登。"""
     keepers = await users_with_role(db, "KEEPER")
     if not keepers:
         return 0
-    bound_erp = select(LedgerLine.erp_line_id).where(LedgerLine.erp_line_id.is_not(None))
-    rows = (
-        await db.execute(
-            select(ErpLine.id, ErpLine.line_no, ErpDoc.no)
-            .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
-            .where(
-                ErpDoc.doc_type.in_(("LL", "AB")),
-                ErpDoc.source != "API_REF",
-                ErpDoc.erp_doc_status == "C",
-                or_(ErpDoc.erp_cancel_status.is_(None), ErpDoc.erp_cancel_status != "B"),
-                ErpDoc.created_at < cutoff,
-                ErpLine.qty > 0,
-                ErpLine.id.not_in(bound_erp),
-            )
-        )
-    ).all()
+    rows = await todo_sweep.unbound_alert_rows(db)
     if not rows:
         return 0
     open_pairs = {
@@ -253,11 +238,18 @@ async def _lock_abnormal(db: AsyncSession) -> int:
 
 async def quarter_hour(db: AsyncSession, *, run_recon_card: bool = True) -> dict:
     stats: dict = {
+        # 先取消旧范围的待办及待发卡片，避免升级后第一次巡检先补发再销项。
+        "retire_recon": await _step(db, "retire_recon", recon.retire_unmanaged_todos),
+        "retire_unbound": await _step(db, "retire_unbound", todo_sweep.sweep_unbound, True),
         "push": await _step(db, "push", wecom.retry_pending),
         # 拉金蝶单据；按申请号自动生成领用行（含申请晚于单据审核通过的情况）
         "doc_sync": await _step(db, "doc_sync", erp.quarter_sync),
         "auto_bound": await _step(db, "auto_bound", erp.auto_bind),
     }
+    # 定时同步内部也会尝试配单。任一路径新建了绑定，就在本轮推送前刷新正式范围。
+    sync = stats["doc_sync"] or {}
+    if sync.get("auto_bound") or (isinstance(stats["auto_bound"], int) and stats["auto_bound"] > 0):
+        stats["recon"] = await _step(db, "recon", recon.run)
     appr = await _step(db, "approve", _approvals)
     stats.update(appr if "error" not in appr else {"remind": appr, "escalate": appr})
     stats["unbound"] = await _step(db, "unbound", _unbound)

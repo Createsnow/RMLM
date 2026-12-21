@@ -1,28 +1,12 @@
 """待办定位沿用对账可见范围，首页异常数与筛选结果一致。"""
-import asyncio
-
-from sqlalchemy import select
-
-from app import db as dbmod
-from app.core import clock
-from app.db.models import ErpDoc, ErpLine, Material
-
-from .helpers import erp_doc
+from .helpers import issue
+from .recon_helpers import make_pool_doc, partial_issue
 
 
-def test_recon_record_focus_respects_scope_and_pagination(org):
-    async def seed_pool_doc():
-        async with dbmod.SessionLocal() as db:
-            mat_id = await db.scalar(select(Material.id).where(Material.code == "M-CABLE"))
-            doc = ErpDoc(no="LL-POOL", doc_type="LL", doc_date=clock.today(), source="API",
-                         erp_doc_status="C", erp_cancel_status="A")
-            doc.lines.append(ErpLine(line_no=1, material_id=mat_id, qty=4))
-            db.add(doc)
-            await db.commit()
-
-    asyncio.run(seed_pool_doc())
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}])
-    erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 2}])
+def test_recon_record_focus_respects_scope_and_pagination(org, ref):
+    make_pool_doc(org, ref)
+    issue(org, ref, qty=3, sign=False)
+    issue(org, ref, qty=2, sign=False)
     mine = org.ok(org.get("keeper", "/api/recon/docs"))
     assert len(mine) == 2
     url = "/api/recon/docs?page=1&page_size=1&include_summary=true&record_id="
@@ -43,9 +27,9 @@ def test_recon_record_focus_respects_scope_and_pagination(org):
     assert org.ok(org.get("fin", link))["items"][0]["id"] == pool["id"]
 
 
-def test_unclosed_issues_match_summary_and_preserve_historical_filter(org):
+def test_unclosed_issues_match_summary_and_preserve_historical_filter(org, ref):
     for who in ("keeper", "keeper", "admin"):
-        erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 3}], who=who)
+        partial_issue(org, ref, keeper=who)
     first, second = org.ok(org.get("keeper", "/api/recon/docs?only_issues=true"))
     org.ok(org.post("fin", f"/api/recon/docs/{first['id']}/close"))
     url = "/api/recon/docs?page=1&page_size=1&only_issues=true&include_summary=true"

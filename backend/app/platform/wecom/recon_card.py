@@ -25,6 +25,7 @@ from ...core.errors import BizError
 from ...db.models import DocRecon, SysSetting, Todo, User
 from ..common import JobState, get_job, put_job, users_with_role
 from ..policies import ROLES
+from ..queries import managed_recon_doc_ids
 from .client import WeComClient, make_client
 from .constants import MAX_TRIES, WeComError
 
@@ -535,8 +536,10 @@ async def todo_matches_config(db: AsyncSession, cfg: dict, t: Todo) -> bool:
     if not allowed_kinds:
         return False
     if t.ref_type in ("docrecon", "diff") and t.ref_id:
-        rec = await db.get(DocRecon, t.ref_id)
-        if rec is not None and rec.issue_count > 0 and rec.check_status not in allowed_kinds:
+        rec = await db.scalar(select(DocRecon).where(
+            DocRecon.id == t.ref_id, DocRecon.erp_doc_id.in_(managed_recon_doc_ids())
+        ))
+        if rec is None or (rec.issue_count > 0 and rec.check_status not in allowed_kinds):
             return False
     return True
 
@@ -667,7 +670,7 @@ async def send_realtime_todos(
 
     eligible: list[Todo] = []
     for t in todos:
-        if not t.is_notice and t.state != "OPEN":
+        if t.state != "OPEN" and (not t.is_notice or t.title.startswith("【三级挂账】")):
             t.push_state = None
             continue
         if not await todo_matches_config(db, cfg, t):
@@ -850,7 +853,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         (
             await db.scalars(
                 select(DocRecon)
-                .where(DocRecon.state != "CLOSED")
+                .where(DocRecon.state != "CLOSED", DocRecon.erp_doc_id.in_(managed_recon_doc_ids()))
                 .order_by(DocRecon.id.desc())
             )
         ).all()
@@ -866,11 +869,11 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
 
     rec_by_id = {r.id: r for r in open_recons}
     escalate_todos: list[Todo] = []
-    if scenes.get("escalate"):
+    if scenes.get("escalate") and rec_by_id:
         for t in (
             await db.scalars(
                 select(Todo)
-                .where(Todo.ref_type.in_(("docrecon", "diff")), Todo.state == "OPEN")
+                .where(Todo.ref_type.in_(("docrecon", "diff")), Todo.state == "OPEN", Todo.ref_id.in_(rec_by_id))
                 .order_by(Todo.id.desc())
             )
         ).all():
@@ -1233,14 +1236,21 @@ async def status(db: AsyncSession) -> dict:
 
     wait_count = sum(
         1
-        for t in (await db.scalars(select(Todo).where(Todo.push_state == "WAIT"))).all()
+        for t in (await db.scalars(select(Todo).where(
+            Todo.push_state == "WAIT",
+            Todo.ref_id.in_(select(DocRecon.id).where(DocRecon.erp_doc_id.in_(managed_recon_doc_ids()))),
+        ))).all()
         if is_recon_diff_todo(t)
     )
     open_claim = await db.scalar(
-        select(func.count()).select_from(DocRecon).where(DocRecon.state == "PENDING", DocRecon.issue_count > 0)
+        select(func.count()).select_from(DocRecon).where(
+            DocRecon.erp_doc_id.in_(managed_recon_doc_ids()), DocRecon.state == "PENDING", DocRecon.issue_count > 0
+        )
     ) or 0
     open_resolve = await db.scalar(
-        select(func.count()).select_from(DocRecon).where(DocRecon.state == "CONFIRMED")
+        select(func.count()).select_from(DocRecon).where(
+            DocRecon.erp_doc_id.in_(managed_recon_doc_ids()), DocRecon.state == "CONFIRMED"
+        )
     ) or 0
 
     updated_by_name = None

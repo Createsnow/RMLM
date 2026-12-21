@@ -346,12 +346,12 @@ class DocAlloc(Base):
 
 # ---------------------------------------------------------------- 对账与关账
 class DocRecon(Base):
-    """单据级对账与关账记录（以在管其他出库单为主锚点，孤立退库单兜底）。"""
+    """有有效申请绑定的出库单整单对账。保留退出范围的旧快照供追溯。"""
     __tablename__ = "doc_recon"
     id: Mapped[int] = mapped_column(primary_key=True)
     erp_doc_id: Mapped[int] = mapped_column(Integer, unique=True)  # 主单据 erp_doc.id
     erp_doc_no: Mapped[str] = mapped_column(String(64), index=True)
-    doc_type: Mapped[str] = mapped_column(String(8))  # LL / AB / TL（孤立退库单）
+    doc_type: Mapped[str] = mapped_column(String(8))  # LL / AB，TL 仅见于旧快照
     period: Mapped[str] = mapped_column(String(7), index=True)
     owner_id: Mapped[int | None] = mapped_column(Integer, index=True)  # 经手/认领的领料对账员 users.id
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime)

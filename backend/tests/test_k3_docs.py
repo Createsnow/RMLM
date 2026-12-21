@@ -356,7 +356,7 @@ def test_k3_reader_fetch_materials_by_codes_with_cross_org_fallback_and_doc_back
 def test_bind_non_cancelled_recon_and_doc_closing_workflow(org, ref):
     """端到端校验新口径：
     1. 拉取不限状态，完整落库展示 FDocumentStatus/FCancelStatus/FBillTypeID.FName/FModifyDate；
-    2. 已接单申请可绑定未审核但未作废的出库单，作废单不能新增绑定；未审核/作废对账均为 ERP_INVALID；
+    2. 已接单申请可绑定未审核但未作废的出库单，作废单不能新增绑定。已绑定后未审或作废仍提示 ERP_INVALID。
     3. 金蝶审核（C 未作废）后即可签收，接单人确认对账，关账复核员逐单关账，后续同步不覆盖关账状态。
     """
     from app import db as dbmod
@@ -410,7 +410,19 @@ def test_bind_non_cancelled_recon_and_doc_closing_workflow(org, ref):
     org.ok(org.post("fin", "/api/recon/run"))
     fin_recons = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
     assert fin_recons["QTCK-NEW-A"]["check_status"] == "ERP_INVALID"
-    assert fin_recons["QTCK-NEW-CAN"]["check_status"] == "ERP_INVALID"
+    assert "QTCK-NEW-CAN" not in fin_recons
+    assert d_can["recon_in_scope"] is False and d_can["open_diff_count"] == 0
+
+    # 若另一张单先成功绑定再被金蝶作废，已有领用记录必须保留异常。
+    for cancel, modified in (("A", "08:10"), ("B", "08:20")):
+        reader_void = _reader({"STK_MisDelivery": [
+            _out("QTCK-BOUND-CAN", 1, "M-MPO", 5.0, cancel=cancel, note=req2["no"],
+                 modified=f"2026-11-02T{modified}:00", entry_id=8102),
+        ]}, seen)
+        result = asyncio.run(_sync_r(reader_void))
+        assert result["auto_bound"] == int(cancel == "A")
+    after_void = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
+    assert after_void["QTCK-BOUND-CAN"]["check_status"] == "ERP_INVALID"
 
     # 2. 金蝶将 QTCK-NEW-A 审核为 C（未作废）：可签收、对账结论转为 IN_USE
     reader2 = _reader({"STK_MisDelivery": [
@@ -507,6 +519,7 @@ def test_doc_batch_close_import_and_month_close_gate(org, ref):
     # 月末总关账强校验：11 月若留有 10 月未逐单关账的单据必须拦截；全部逐单关账后允许月结
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     all_recons = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
+    assert set(all_recons) == {"QTCK-NOV-01", "QTCK-OCT-01"}
     nov_ids = [r["id"] for no, r in all_recons.items() if r["period"] == "2026-11"]
     assert org.post("keeper", "/api/recon/docs/close-batch", {"ids": nov_ids}).status_code == 403
     org.ok(org.post("fin", "/api/recon/docs/close-batch", {"ids": nov_ids}))
@@ -716,9 +729,9 @@ def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
 def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, ref, monkeypatch):
     """端到端校验源单绑定、超出时间范围的历史源单按单自动补拉与动态同步闭环：
     1. 超出同步时间窗口的历史源领料单（QTCK-OLD-05，5 月）在拉取退废单时按单号自动补拉进本地（source='API_REF'），
-       既支持双向穿透查看与历史台账总量核对，又不产生旧月份 LL_UNBOUND / BF_MISMATCH 虚假差异、不阻断月末关账、不进出库待绑队列；
+       既支持双向穿透查看与历史台账总量核对，又不产生旧月份虚假差异、不阻断月末关账，仍可按需配单；
     2. 窗口内领料单（QTCK-CUR-01）对应的报废入库单标记 MANAGED，对账差异自动关联领用行与持有人，且领用台账详情可反向穿透该退废单；
-    3. 后续若放宽同步起始日期并重新同步（或绑定领用行），API_REF 历史源单动态晋升为 API / MANAGED，原退废单随之动态纳入对账池。
+    3. 放宽同步起始日期后，API_REF 历史源单可晋升为 API，只有实际绑定领用行后才进入正式对账。
     """
     import io
     from openpyxl import Workbook
@@ -792,7 +805,7 @@ def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, 
     st = asyncio.run(_run_sync())
     assert (st["out_created"], st["ref_out_created"], st["in_created"], st["auto_bound"]) == (1, 1, 2, 1)
 
-    # 3. 验证超窗口历史源单 QTCK-OLD-05 已按单号自动补拉入库（source='API_REF'），且不污染出库待绑队列
+    # 3. 验证超窗口历史源单 QTCK-OLD-05 已按单号自动补拉入库（source='API_REF'）
     issue_docs = {d["no"]: d for d in org.ok(org.get("keeper", "/api/erp/docs?doc_types=LL,AB"))}
     assert set(issue_docs) == {"QTCK-CUR-01", "QTCK-OLD-05"}
     old_doc = issue_docs["QTCK-OLD-05"]
@@ -857,7 +870,7 @@ def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, 
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
 
     # 9. 动态晋升验证：将同步起始日期放宽至 2026-05-01 并重新全量同步，
-    #    QTCK-OLD-05 动态由 API_REF 晋升为 API，QTRK-HIST-01 立即动态翻转为 MANAGED 并进入对账池
+    #    QTCK-OLD-05 由 API_REF 晋升为 API，退库源单可追溯，未绑定时仍不参与正式对账。
     monkeypatch.setattr(settings, "k3_sync_start_date", "2026-05-01")
     st2 = asyncio.run(_run_sync(full=True))
     assert st2["out_updated"] == 1
@@ -868,7 +881,18 @@ def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, 
     assert dispose_after["QTRK-HIST-01"]["src_scope"] == "MANAGED"
     assert dispose_after["QTRK-HIST-01"]["history_source_only"] is False
     recons_after = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
-    assert "QTCK-OLD-05" in recons_after and recons_after["QTCK-OLD-05"]["in_docs"][0]["doc_no"] == "QTRK-HIST-01"
+    assert set(recons_after) == {"QTCK-CUR-01"}
+    assert issue_after["QTCK-OLD-05"]["recon_in_scope"] is False
+
+    req_old = make_req(org, ref, qty=30)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_old['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req_old['id']}/issue-claim"))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req_old["items"][0]["id"], "erp_line_id": old_doc["lines"][0]["id"],
+    }))
+    bound = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
+    assert bound["QTCK-OLD-05"]["in_docs"][0]["doc_no"] == "QTRK-HIST-01"
+    assert bound["QTCK-OLD-05"]["check_status"] == "UNALLOCATED"
 
 
 def test_fetch_one_auto_syncs_missing_out_of_window_source_ll_bill(org, ref, monkeypatch):
@@ -961,6 +985,12 @@ def test_closed_month_allows_link_metadata_backfill_only(org, ref):
     doc = org.ok(org.post("keeper", "/api/erp/docs", {
         "no": "QTCK-CLOSED-META", "doc_type": "LL", "doc_date": "2026-11-05",
         "lines": [{"material_code": "M-CABLE", "qty": 5}],
+    }))
+    req = make_req(org, ref, qty=5)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
     }))
     # 关账复核员逐单关账后，执行 11 月月结
     rec_meta = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == "QTCK-CLOSED-META")

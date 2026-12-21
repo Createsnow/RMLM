@@ -4,9 +4,7 @@
     <header class="page-head">
       <div class="head-title">
         <h2>金蝶单据</h2>
-        <span class="sub">
-          金蝶其他出库单与入库单只读底账；配单与退库核销请在「出入库作业」，对账与关账请在「对账关账」
-        </span>
+        <span class="sub">{{ $t('erp.reconScope') }}</span>
       </div>
 
       <div class="head-actions">
@@ -418,6 +416,9 @@
                     :type="(row.bound_line_count || 0) > 0 ? 'warning' : 'info'"
                     effect="plain"
                   >已绑 {{ row.bound_line_count || 0 }}/{{ row.lines.length }}</el-tag>
+                  <el-tag v-if="row.recon_in_scope === false" type="info" size="small" effect="plain">
+                    {{ $t('erp.outsideRecon') }}
+                  </el-tag>
                 </template>
 
                 <template v-else-if="row.doc_type === 'TL'">
@@ -713,8 +714,8 @@ const ALL_BIZ_STATES = [
   { value: 'UNBOUND', label: '未绑完出库单', types: ['LL', 'AB'] },
   { value: 'UNALLOC', label: '待核销退库单', types: ['TL'] },
   { value: 'PENDING_RECEIVE', label: '待确认实物', types: ['TL'] },
-  { value: 'RECON_CLOSED', label: '对账已关账', types: ['LL', 'AB', 'TL'] },
-  { value: 'HAS_DIFF', label: '对账有异常', types: ['LL', 'AB', 'TL'] }
+  { value: 'RECON_CLOSED', label: '对账已关账', types: ['LL', 'AB'] },
+  { value: 'HAS_DIFF', label: '对账有异常', types: ['LL', 'AB'] }
 ]
 const VALID_TYPES = new Set(['', 'LL', 'AB', 'TL'])
 
@@ -865,7 +866,7 @@ function canEditStatus(row) {
   return hasPerm('erp:manage') && row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed
 }
 function rowAction(row) {
-  if (['LL', 'AB'].includes(row.doc_type) && hasPerm('issue:view') &&
+  if (['LL', 'AB'].includes(row.doc_type) && !row.period_closed && hasPerm('issue:view') &&
       row.erp_cancel_status !== 'B' && row.lines.some(line => !line.bound_line && Number(line.qty) > 0)) {
     return { label: '去配单', type: 'primary', run: () => goWorkIssue(row) }
   }

@@ -270,9 +270,49 @@
     "vi-VN": "Đối soát & Khóa sổ"
   },
   "menu.recon.desc": {
-    "zh-CN": "单据对账（单对单/物料/数量）、财务关账与冲销复核",
-    "en-US": "Doc-to-doc reconciliation, finance closing, and reversals",
-    "vi-VN": "Đối soát chứng từ, khóa sổ tài chính và hủy bút toán"
+    "zh-CN": "核对已绑定申请的出库单及关联退库单，办理关账与冲销复核",
+    "en-US": "Reconcile issues linked to requisitions and related returns, close periods and review reversals",
+    "vi-VN": "Đối soát phiếu xuất đã liên kết với yêu cầu lĩnh vật tư và phiếu trả kho liên quan, khóa sổ và duyệt bút toán đảo"
+  },
+  "erp.reconScope": {
+    "zh-CN": "这里可查全部同步单据。出库单整单未绑定时不参与对账，部分绑定后核对整单。退库单随关联出库单核对。",
+    "en-US": "All synced documents are shown here. Once any issue line is linked to a requisition, the whole issue and related returns enter reconciliation.",
+    "vi-VN": "Tra cứu mọi chứng từ đã đồng bộ tại đây. Khi có ít nhất một dòng liên kết với yêu cầu lĩnh vật tư, toàn bộ phiếu xuất và các phiếu trả kho liên quan được đối soát."
+  },
+  "erp.outsideRecon": {
+    "zh-CN": "未纳入对账",
+    "en-US": "Outside recon",
+    "vi-VN": "Ngoài phạm vi đối soát"
+  },
+  "recon.scope": {
+    "zh-CN": "出库单至少一行绑定领料申请后，整单与关联退库单一起核对。",
+    "en-US": "Linking one issue line to a requisition brings the entire issue and related returns into reconciliation.",
+    "vi-VN": "Khi ít nhất một dòng xuất kho liên kết với yêu cầu lĩnh vật tư, toàn bộ phiếu xuất và các phiếu trả kho liên quan được đối soát cùng nhau."
+  },
+  "recon.findUnbound": {
+    "zh-CN": "查未绑完出库单",
+    "en-US": "Issues with unlinked lines",
+    "vi-VN": "Phiếu xuất còn dòng chưa liên kết"
+  },
+  "recon.findReturns": {
+    "zh-CN": "查退库单",
+    "en-US": "View returns",
+    "vi-VN": "Tra cứu phiếu trả kho"
+  },
+  "recon.scopeGuide": {
+    "zh-CN": "仅创建申请或在备注填写申请号不会启动对账。部分绑定后，剩余未绑行也要核对。整单未绑定的出库单和未关联的退库单可在「金蝶单据」查询，不计入对账异常，也不阻止月结。",
+    "en-US": "Creating a requisition or entering its number in a note does not start reconciliation. After a partial link, review the remaining lines too. Wholly unlinked issues and unrelated returns remain in Kingdee Docs and do not count as exceptions or block month-end closing.",
+    "vi-VN": "Chỉ tạo yêu cầu hoặc ghi số yêu cầu vào ghi chú chưa đủ để bắt đầu đối soát. Khi đã liên kết một phần, cần kiểm tra cả các dòng còn lại. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan vẫn hiển thị trong Chứng từ Kingdee, không tính là sai lệch và không cản trở khóa sổ tháng."
+  },
+  "recon.unclaimedHelp": {
+    "zh-CN": "公共待认领池只显示已绑定领料申请且没有经手人的出库单。点击「认领」后，可在「我经手的单据」中核对。",
+    "en-US": "The shared queue lists issues linked to requisitions with no assigned handler. Claim an issue to review it under your documents.",
+    "vi-VN": "Danh sách chờ nhận chỉ gồm phiếu xuất đã liên kết với yêu cầu lĩnh vật tư nhưng chưa có người xử lý. Nhận phiếu để kiểm tra trong danh sách chứng từ của bạn."
+  },
+  "recon.monthCloseHelp": {
+    "zh-CN": "仅可结算已结束的月份。当月及之前的在管出库单须全部逐单关账，待复核冲销须为零。整单未绑定的出库单和未关联的退库单不影响月结。",
+    "en-US": "Only completed months can be closed. Close all issues in scope and resolve pending reversals for that month and earlier months. Wholly unlinked issues and unrelated returns do not block closing.",
+    "vi-VN": "Chỉ được khóa sổ tháng đã kết thúc. Phải đóng từng phiếu xuất thuộc phạm vi đối soát và xử lý hết các bút toán đảo chờ duyệt của tháng đó và các tháng trước. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan không cản trở khóa sổ."
   },
   "menu.reports.name": {
     "zh-CN": "统计报表",

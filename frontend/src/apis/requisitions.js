@@ -71,6 +71,7 @@ export const listErpDocs = ({
   biz_state = '',
   unbound_only = false,
   exclude_cancelled = false,
+  exclude_closed = false,
   q = '',
   exact_no = '',
   no_contains = '',
@@ -91,6 +92,7 @@ export const listErpDocs = ({
   if (no_contains) params.set('no_contains', no_contains)
   if (unbound_only) params.set('unbound_only', 'true')
   if (exclude_cancelled) params.set('exclude_cancelled', 'true')
+  if (exclude_closed) params.set('exclude_closed', 'true')
   if (q && String(q).trim()) params.set('q', String(q).trim())
   const codes = Array.isArray(material_codes)
     ? material_codes.map(c => String(c || '').trim()).filter(Boolean).join(',')

@@ -56,7 +56,8 @@ function load(num = 1, delay = 0) {
   request.value = {
     delay,
     params: {
-      doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, erp_approved: approved.value,
+      doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, exclude_closed: true,
+      erp_approved: approved.value,
       line_id: targetLine.value,
       ...(exactNo ? { exact_no: exactNo } : { q: search.value.trim() }), page: num, page_size: size
     }
