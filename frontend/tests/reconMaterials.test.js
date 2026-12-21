@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildReturnGroups, canExpandDoc, unlinkedMaterials, materialKey, materialLocation, checkTagType, linkTagType
+  buildReturnGroups, canExpandDoc, unlinkedMaterials, materialKey, materialLocation, checkTagType, linkTagType,
+  relatedReturns, materialAction
 } from '../src/utils/reconMaterials.js'
 
 test('主出库单只在有关联退库单时可展开，未退库物料仍可从汇总查看', () => {
@@ -92,6 +93,38 @@ test('物料详情用对账记录定位主单，范围和行号分别定位退�
   })
   assert.deepEqual(materialLocation(42, 'all', { ...item, ref: null }).query, { scope: 'all', material: 'm11' })
   assert.deepEqual(materialLocation(42, 'unlinked').query, { scope: 'unlinked' })
+})
+
+test('物料弹窗按当前分录定位，同一物料跨单、同单多行和缺失单头均保留原记录', () => {
+  const in_docs = [{ doc_id: 8 }, { doc_id: 5 }]
+  const material = { in_refs: [
+    { doc_id: 5, line_no: 1, qty: '11' },
+    { doc_id: '8', line_no: 2, qty: '5' },
+    { doc_id: 8, line_no: 1, qty: '3' },
+    { doc_id: 77, line_no: 1, qty: '2' }
+  ] }
+  const row = { in_docs, materials: [material] }
+  const clicked = buildReturnGroups(row)[0].lines[1]
+  const records = relatedReturns(row, clicked.material)
+  assert.deepEqual(records.map(r => r.doc), [in_docs[1], in_docs[0], in_docs[0], undefined])
+  assert.equal(records[1].ref, clicked.ref)
+  assert.equal(records[1].ref.qty, '5')
+  assert.deepEqual(relatedReturns(null, null), [])
+})
+
+test('物料弹窗和整单页按同一权限提供处理入口，孤立退库单核销定位到本单', () => {
+  const doc = { doc_type: 'LL', erp_doc_no: 'LL8' }
+  const orphan = { doc_type: 'TL', erp_doc_id: 9 }
+  const can = perm => p => p === perm
+  const mat = { status: 'UNALLOCATED', ledger_line_ids: [1] }
+  assert.equal(materialAction(doc, mat, () => false), null)
+  assert.deepEqual(materialAction(doc, mat, can('disposal:view')).to, { path: '/returns', query: { view: 'pending' } })
+  assert.deepEqual(materialAction(orphan, mat, can('disposal:view')).to, { path: '/returns', query: { doc: 9 } })
+  assert.deepEqual(materialAction(doc, { status: 'UNBOUND' }, can('issue:view')).to,
+    { path: '/issue', query: { view: 'unbound', q: 'LL8' } })
+  assert.deepEqual(materialAction(doc, { status: 'ERP_INVALID' }, can('erp:view')).to,
+    { path: '/erp', query: { q: 'LL8' } })
+  assert.equal(materialAction(doc, { ...mat, status: 'MATCHED' }, () => true), null)
 })
 
 test('物料核对与单对单核对使用各自的状态值和原有标签颜色', () => {

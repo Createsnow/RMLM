@@ -271,7 +271,8 @@
 
             <el-table-column type="expand" width="32">
               <template #default="{ row }">
-                <ReconDocExpansion v-if="expandableIds.has(row.id)" :key="row.id" :row="row" />
+                <ReconDocExpansion v-if="expandableIds.has(row.id)" :key="row.id" :row="row"
+                  @open-material="materialDetail = $event" />
               </template>
             </el-table-column>
 
@@ -565,6 +566,9 @@
       </el-tab-pane>
     </el-tabs>
 
+    <ReconMaterialDialog v-if="materialDetail" :row="materialDetail.row" :doc="materialDetail.doc"
+      :line="materialDetail.line" @closed="closeMaterialDetail" />
+
     <el-dialog v-model="timeDlg.open" title="时间记录与备注" width="540px" class="recon-time-dialog"
       destroy-on-close @closed="timeDlg.row = null">
       <template v-if="timeDlg.row">
@@ -717,7 +721,7 @@
 </template>
 
 <script setup>
-import { computed, inject, nextTick, reactive, ref } from 'vue'
+import { computed, inject, nextTick, reactive, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
@@ -727,6 +731,7 @@ import { businessId } from '../todoLink'
 import { DOC_TYPES } from '../utils'
 import { useRefresh } from '../useRefresh'
 import ReconDocExpansion from '../components/recon/ReconDocExpansion.vue'
+import ReconMaterialDialog from '../components/recon/ReconMaterialDialog.vue'
 import { canExpandDoc, checkTagType, linkTagType, materialLocation } from '../utils/reconMaterials'
 import Reversals from './Reversals.vue'
 
@@ -815,6 +820,7 @@ const tableRef = ref(null)
 const expandedKeys = ref([])
 const selectedDocs = ref([])
 
+const materialDetail = shallowRef(null)
 const timeDlg = reactive({ open: false, row: null })
 const confirmDlg = reactive({ open: false, row: null, note: '', saving: false })
 const closeDlg = reactive({ open: false, rows: [], note: '', saving: false })
@@ -837,6 +843,12 @@ const emptyDocsText = computed(() => {
   if (scope.value === 'mine') return '当前筛选条件下暂无您经手的对账单据'
   return '当前筛选条件下暂无对账单据'
 })
+
+function closeMaterialDetail() {
+  const trigger = materialDetail.value?.trigger
+  materialDetail.value = null
+  if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+}
 
 function openTimes(row) {
   timeDlg.row = row
@@ -1170,10 +1182,11 @@ function openEntry() {
   return load()
 }
 
-// 从物料详情返回时沿用当前筛选、展开行与滚动位置，仍按原规则刷新单据及可操作状态。
+// 从整单物料页返回时沿用当前筛选、展开行与滚动位置，仍按原规则刷新单据及可操作状态。
 const pageEl = ref(null)
 let returnScroll = null
 onBeforeRouteLeave(to => {
+  materialDetail.value = null
   timeDlg.open = false
   if (to.name === 'recon-materials') returnScroll = pageEl.value?.parentElement?.scrollTop ?? 0
 })

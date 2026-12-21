@@ -62,6 +62,33 @@ export function materialLocation(recordId, scope, item) {
   return { name: 'recon-materials', params: { id: recordId }, query }
 }
 
+export const qtyColumns = [
+  ['out_qty', '出库量'], ['consumed_qty', '中台耗用'], ['reg_return_qty', '登记退库'],
+  ['in_qty', '退库单合计'], ['out_minus_in', '出库−退库'], ['balance_qty', '中台结存']
+]
+
+export function relatedReturns(row, material) {
+  const byId = indexByDocId(row?.in_docs || [])
+  return (material?.in_refs || []).map(ref => ({ ref, doc: byId.get(businessId(ref.doc_id)) }))
+}
+
+export const erpLink = q => ({ path: '/erp', query: { q } })
+
+export function materialAction(doc, mat, hasPerm) {
+  if (!mat || !doc) return null
+  if (mat.status === 'UNBOUND' && hasPerm('issue:view')) {
+    return { label: '去出库配单', to: { path: '/issue', query: { view: 'unbound', q: doc.erp_doc_no } } }
+  }
+  if (['RETURN_NO_DOC', 'UNALLOCATED'].includes(mat.status) && hasPerm('disposal:view')) {
+    const query = doc.doc_type === 'TL' && doc.erp_doc_id ? { doc: doc.erp_doc_id } : { view: 'pending' }
+    return { label: '去退库核销', to: { path: '/returns', query } }
+  }
+  if ((mat.status === 'ERP_INVALID' || !mat.ledger_line_ids?.length) && hasPerm('erp:view')) {
+    return { label: '查金蝶单', to: erpLink(doc.erp_doc_no) }
+  }
+  return null
+}
+
 export function checkTagType(st) {
   if (st === 'MATCHED') return 'success'
   if (st === 'IN_USE') return 'primary'

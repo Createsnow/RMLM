@@ -157,34 +157,7 @@
         </section>
         <section class="md-block">
           <div class="focus-head"><h3>单据溯源</h3></div>
-          <dl class="source-info">
-            <dt>出库单</dt>
-            <dd>
-              <span v-if="orphan">无对应出库单</span>
-              <router-link v-else-if="hasPerm('erp:view')" :to="erpLink(row.erp_doc_no)">{{ row.erp_doc_no }} ↗</router-link>
-              <span v-else>{{ row.erp_doc_no }}</span>
-            </dd>
-            <template v-if="row.req_nos.length">
-              <dt>领料申请</dt>
-              <dd>
-                <template v-for="(no, i) in row.req_nos" :key="no">
-                  <router-link v-if="row.req_ids[i]" :to="'/req/' + row.req_ids[i]">{{ no }} ↗</router-link>
-                  <span v-else>{{ no }}</span>
-                </template>
-              </dd>
-            </template>
-            <template v-if="focused.ledger_line_ids.length">
-              <dt>领用台账</dt>
-              <dd>
-                <router-link v-for="(id, i) in focused.ledger_line_ids" :key="id" :to="'/line/' + id">
-                  {{ focused.ledger_codes?.[i] || '领用行 #' + id }} ↗
-                </router-link>
-              </dd>
-            </template>
-            <dt>项目</dt><dd>{{ row.projects.join('、') || '—' }}</dd>
-            <dt>领用人</dt><dd>{{ row.applicants.join('、') || '—' }}</dd>
-            <dt>领料对账员</dt><dd>{{ row.handlers.join('、') || '待认领' }}</dd>
-          </dl>
+          <ReconMaterialTrace class="source-info" :row="row" :material="focused" />
         </section>
       </div>
     </template>
@@ -198,8 +171,10 @@ import { api } from '../api'
 import { hasPerm } from '../store'
 import { findTab } from '../tabs'
 import { businessId } from '../todoLink'
+import ReconMaterialTrace from '../components/recon/ReconMaterialTrace.vue'
 import {
-  buildReturnGroups, checkTagType, linkTagType, materialKey, materialLocation, unlinkedMaterials
+  buildReturnGroups, checkTagType, erpLink, linkTagType, materialAction, materialKey,
+  materialLocation, qtyColumns, relatedReturns, unlinkedMaterials
 } from '../utils/reconMaterials'
 
 const route = useRoute()
@@ -254,14 +229,8 @@ const active = computed(() => {
     (item.ref ? String(item.ref.line_no) === line : line === undefined))
 })
 const focused = computed(() => active.value?.material)
-const related = computed(() => {
-  const byId = new Map(groups.value.map(d => [d.doc_id, d]))
-  return (focused.value?.in_refs || []).map(ref => ({ ref, doc: byId.get(ref.doc_id) }))
-})
-const qtyColumns = [
-  ['out_qty', '出库量'], ['consumed_qty', '中台耗用'], ['reg_return_qty', '登记退库'],
-  ['in_qty', '退库单合计'], ['out_minus_in', '出库−退库'], ['balance_qty', '中台结存']
-]
+const related = computed(() => relatedReturns(row.value, focused.value))
+const action = computed(() => materialAction(row.value, focused.value, hasPerm))
 
 const pickList = ref(null)
 watch(items, () => {
@@ -275,24 +244,6 @@ watch(items, () => {
 function pick(scope, item) {
   router.replace(materialLocation(recordId.value, scope, item))
 }
-
-const erpLink = q => ({ path: '/erp', query: { q } })
-const action = computed(() => {
-  const mat = focused.value
-  const doc = row.value
-  if (!mat || !doc) return null
-  if (mat.status === 'UNBOUND' && hasPerm('issue:view')) {
-    return { label: '去出库配单', to: { path: '/issue', query: { view: 'unbound', q: doc.erp_doc_no } } }
-  }
-  if (['RETURN_NO_DOC', 'UNALLOCATED'].includes(mat.status) && hasPerm('disposal:view')) {
-    const query = orphan.value && doc.erp_doc_id ? { doc: doc.erp_doc_id } : { view: 'pending' }
-    return { label: '去退库核销', to: { path: '/returns', query } }
-  }
-  if ((mat.status === 'ERP_INVALID' || !mat.ledger_line_ids.length) && hasPerm('erp:view')) {
-    return { label: '查金蝶单', to: erpLink(doc.erp_doc_no) }
-  }
-  return null
-})
 </script>
 
 <style scoped>
@@ -334,7 +285,6 @@ const action = computed(() => {
 .md-table th, .md-table td.num, .md-table td code { white-space: nowrap; }
 .md-table td { min-width: 62px; }
 .md-table td.md-dim { min-width: 100px; max-width: 280px; }
-.source-info dd { display: grid; gap: 6px; }
 button { cursor: pointer; font-family: inherit; }
 .md-dim { color: #62758d; }
 .pick-table tbody tr { cursor: pointer; }
@@ -352,9 +302,7 @@ button { cursor: pointer; font-family: inherit; }
 .no-ref, .orphan-alert { padding: 16px 18px; color: #5b6b80; border-top: 1px solid #edf1f8; }
 .orphan-alert { color: #9e3b30; background: #fff5f1; }
 .md-bottom { display: grid; grid-template-columns: minmax(0,2.1fr) minmax(280px,1fr); gap: 14px; align-items: stretch; }
-.source-info { display: grid; grid-template-columns: 100px minmax(0, 1fr); border-top: 1px solid #eff2f8; margin: 0; padding: 14px 18px 18px; gap: 10px; }
-.source-info dt, .source-info dd { margin: 0; line-height: 1.35; }
-.source-info dt { color: #61748c; }
+.source-info { grid-template-columns: 100px minmax(0, 1fr); border-top: 1px solid #eff2f8; padding: 14px 18px 18px; gap: 10px; }
 
 @container (max-width: 1050px) {
   .md-bottom { grid-template-columns: 1fr; }

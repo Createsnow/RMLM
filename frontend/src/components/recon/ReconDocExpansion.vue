@@ -13,15 +13,16 @@
         <span class="measure pending" :class="{ warn: +doc.unallocated_qty > 0 }">待核销 <b>{{ doc.unallocated_qty }}</b></span>
       </button>
       <template v-if="orphan || expanded.has(doc.doc_id)">
-        <router-link v-for="line in doc.lines" :key="line.ref.line_no" class="child-row material-row"
-          :to="materialLocation(row.id, doc.doc_id, line)" :title="'查看物料详情 · ' + line.material.material_code">
+        <button v-for="line in doc.lines" :key="line.ref.line_no" type="button" class="child-row material-row"
+          aria-haspopup="dialog" :title="'查看物料详情 · ' + line.material.material_code"
+          @click="emit('open-material', { row, doc, line, trigger: $event.currentTarget })">
           <span class="material-identity">
             <code>{{ line.material.material_code }}</code>
             <span>{{ line.material.material_name }}</span>
           </span>
           <span class="measure returned">退库 <b>{{ line.ref.qty }} {{ line.material.unit }}</b></span>
           <span class="measure">已核销 <b>{{ line.ref.allocated_qty ?? '—' }} {{ line.material.unit }}</b></span>
-        </router-link>
+        </button>
       </template>
     </template>
   </div>
@@ -29,9 +30,10 @@
 
 <script setup>
 import { computed, reactive } from 'vue'
-import { buildReturnGroups, materialLocation } from '../../utils/reconMaterials'
+import { buildReturnGroups } from '../../utils/reconMaterials'
 
 const props = defineProps({ row: { type: Object, required: true } })
+const emit = defineEmits(['open-material'])
 const orphan = computed(() => props.row.doc_type === 'TL')
 const groups = computed(() => buildReturnGroups(props.row))
 const expanded = reactive(new Set())
