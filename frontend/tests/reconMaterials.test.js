@@ -1,0 +1,87 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  buildReturnGroups, unlinkedMaterials, materialKey, materialLocation, checkTagType, linkTagType
+} from '../src/utils/reconMaterials.js'
+
+test('按退库单原序分组，同一物料的多次退库逐条列示，按数值行号排序并保留原物料下标', () => {
+  const in_docs = Object.freeze([{ doc_id: 8 }, { doc_id: 5 }, { doc_id: 2 }].map(Object.freeze))
+  const first = { doc_id: 8, line_no: 10 }
+  const second = { doc_id: 5, line_no: 1 }
+  const third = { doc_id: 8, line_no: 2 }
+  const cable = { material_id: 11, in_out_doc: true, in_refs: Object.freeze([first, second, third]) }
+  const plug = { material_id: 12, in_out_doc: true, in_refs: [{ doc_id: 8, line_no: 3 }] }
+  const row = { in_docs, materials: Object.freeze([cable, plug]) }
+  const groups = buildReturnGroups(row)
+  assert.deepEqual(groups.map(g => g.doc_id), [8, 5, 2])
+  assert.deepEqual(groups[0].lines, [
+    { material: cable, ref: third, index: 0 },
+    { material: plug, ref: plug.in_refs[0], index: 1 },
+    { material: cable, ref: first, index: 0 }
+  ])
+  assert.deepEqual(groups[1].lines, [{ material: cable, ref: second, index: 0 }])
+  assert.deepEqual(groups[2].lines, [])
+  assert.deepEqual(unlinkedMaterials(row), [])
+  assert.equal(materialKey(cable, 0), materialKey({ ...cable, in_refs: [] }, 2))
+})
+
+test('跨单分摊使用后端提供的计入量、原行量、核销和待核销原值，不对小数做减法', () => {
+  const doc = { doc_id: 7, qty: '0.501', allocated_qty: '0.3', unallocated_qty: '0.051' }
+  const ref = { doc_id: 7, line_no: 1, qty: '0.301', doc_line_qty: '0.301', allocated_qty: '0.1', src_matched: true }
+  const cross = { doc_id: 7, line_no: 2, qty: '0.2', doc_line_qty: '1.5', allocated_qty: '0.2', src_matched: false }
+  const material = { material_id: 1, in_refs: [ref, cross], in_qty: '0.501', balance_qty: '4.999' }
+  const [group] = buildReturnGroups({ in_docs: [doc], materials: [material] })
+  assert.deepEqual(group, { ...doc, lines: [{ material, ref, index: 0 }, { material, ref: cross, index: 0 }] })
+  assert.equal(group.lines[1].ref, cross)
+  assert.equal(group.lines[0].material, material)
+})
+
+test('孤立退库单同编码多行分别定位，排序或重新加载不改变定位键', () => {
+  const materials = [9, 2].map(line_no => ({
+    material_id: 31, material_code: 'M-CABLE', in_out_doc: false, in_refs: [{ doc_id: 21, line_no }]
+  }))
+  const row = { doc_type: 'TL', in_docs: [{ doc_id: 21 }], materials }
+  const [group] = buildReturnGroups(row)
+  assert.deepEqual(group.lines.map(l => l.index), [1, 0])
+  assert.deepEqual(unlinkedMaterials(row), [])
+  const keys = materials.map(materialKey)
+  assert.notEqual(keys[0], keys[1])
+  assert.equal(materialKey({ ...materials[0] }, 1), keys[0])
+  assert.equal(typeof keys[0], 'string')
+})
+
+test('未关联和引用失效的物料仍按原序展示，有有效引用的物料不重复列入', () => {
+  const missing = { doc_id: 77, doc_no: 'TL8', line_no: 1 }
+  const materials = [
+    { material_id: 22, in_refs: [] },
+    { material_id: 23, in_refs: [missing, { doc_id: '8', line_no: 3 }] },
+    { material_id: 24, in_refs: [missing] },
+    { material_id: 25 }
+  ]
+  const row = { materials, in_docs: [{ doc_id: 8, doc_no: 'TL8' }] }
+  assert.deepEqual(buildReturnGroups(row)[0].lines.map(l => l.index), [1])
+  assert.deepEqual(unlinkedMaterials(row), [0, 2, 3].map(index => ({ material: materials[index], index })))
+  assert.deepEqual(unlinkedMaterials({ materials }), materials.map((material, index) => ({ material, index })))
+  assert.deepEqual(buildReturnGroups({ materials }), [])
+  assert.deepEqual(unlinkedMaterials(null), [])
+  assert.deepEqual(buildReturnGroups(null), [])
+})
+
+test('物料详情用对账记录定位主单，范围和行号分别定位退库单及物料，切换汇总后清除退库行', () => {
+  const item = { material: { material_id: 11, in_out_doc: true }, ref: { doc_id: 7, line_no: 3 }, index: 0 }
+  assert.deepEqual(materialLocation(42, 7, item), {
+    name: 'recon-materials', params: { id: 42 }, query: { scope: '7', material: 'm11', line: '3' }
+  })
+  assert.deepEqual(materialLocation(42, 'all', { ...item, ref: null }).query, { scope: 'all', material: 'm11' })
+  assert.deepEqual(materialLocation(42, 'unlinked').query, { scope: 'unlinked' })
+})
+
+test('物料核对与单对单核对使用各自的状态值和原有标签颜色', () => {
+  assert.equal(checkTagType('MATCHED'), 'success')
+  assert.equal(checkTagType('IN_USE'), 'primary')
+  for (const status of ['UNBOUND', 'RETURN_NO_DOC', 'UNALLOCATED']) assert.equal(checkTagType(status), 'warning')
+  assert.equal(checkTagType('QTY_MISMATCH'), 'danger')
+  assert.equal(linkTagType('MATCH'), 'success')
+  assert.equal(linkTagType('UNALLOCATED'), 'warning')
+  assert.equal(linkTagType('SRC_MISSING'), 'danger')
+})

@@ -5,7 +5,7 @@
     </template>
   </el-result>
   <Reversals v-else-if="!canViewRecon && canViewReversals" />
-  <div v-else-if="canViewRecon" class="recon-page">
+  <div v-else-if="canViewRecon" ref="pageEl" class="recon-page">
     <!-- 顶栏：角色感知标题 + 流程速查 + 立即对账 -->
     <header class="page-head">
       <div class="head-title">
@@ -253,8 +253,8 @@
           title="公共待认领池：收录系统按备注自动绑定或尚无人工经手记录的单据；领料对账员点击「认领」后归入本人名下对账。"
         />
 
-        <!-- 单据主表（支持展开查看完整时间链、单对单、物料编码对物料编码、数量对数量） -->
-        <div class="table-card" v-loading="loading">
+        <!-- 单据主表，收起主单时一并释放其退库单展开状态 -->
+        <div class="table-card docs-table" v-loading="loading">
           <el-table
             ref="tableRef"
             :data="docs"
@@ -264,268 +264,34 @@
             size="small"
             :empty-text="emptyDocsText"
             @expand-change="onExpandChange"
+            @row-click="onDocClick"
             @selection-change="onSelectionChange"
           >
             <el-table-column v-if="canClose" type="selection" width="40" :selectable="r => r.can_close" />
 
-            <!-- 展开明细：时间链 + 单对单 + 物料编码与数量三方对照 -->
-            <el-table-column type="expand" width="38">
+            <el-table-column type="expand" width="32">
               <template #default="{ row }">
-                <div class="exp-wrap">
-                  <!-- 基础上下文条 -->
-                  <div class="exp-meta">
-                    <span v-if="row.req_nos?.length">
-                      <b>领料申请：</b>
-                      <template v-for="(rno, idx) in row.req_nos" :key="rno">
-                        <router-link :to="`/req/${row.req_ids[idx]}`" class="mono">{{ rno }}</router-link>
-                        <span v-if="idx < row.req_nos.length - 1">、</span>
-                      </template>
-                    </span>
-                    <span v-if="row.projects?.length"><b>项目：</b><span class="mono">{{ row.projects.join('、') }}</span></span>
-                    <span v-if="row.applicants?.length"><b>领用人：</b>{{ row.applicants.join('、') }}</span>
-                    <span v-if="row.holders?.length"><b>当前持有人：</b>{{ row.holders.join('、') }}</span>
-                    <span v-if="row.handlers?.length"><b>经手领料对账员：</b>{{ row.handlers.join('、') }}</span>
-                    <span v-if="row.remark" class="muted"><b>单据备注：</b>{{ row.remark }}</span>
-                  </div>
-
-                  <!-- A. 完整时间信息链 -->
-                  <div class="exp-sec">
-                    <div class="exp-sec-head">
-                      <span class="sec-badge">时间信息</span>
-                      <span class="muted">全链路关键节点时间留痕</span>
-                    </div>
-                    <div class="time-grid">
-                      <div v-for="node in timeNodesOf(row)" :key="node.label" class="time-cell" :class="{ filled: !!node.val }">
-                        <span class="tc-lbl">{{ node.label }}</span>
-                        <span class="tc-val num">{{ node.val || '—' }}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <!-- B. 单对单（其他入库单源单 vs 绑定的其他出库单） -->
-                  <div class="exp-sec">
-                    <div class="exp-sec-head">
-                      <span class="sec-badge">单对单核对</span>
-                      <span class="muted">核对其他入库单（退库单）的源单号是否与本其他出库单一致</span>
-                      <span class="grow" />
-                      <el-tag :type="row.src_ok ? 'success' : 'danger'" size="small" effect="plain">
-                        {{ row.src_ok ? '源单关系一致' : '存在源单异常' }}
-                      </el-tag>
-                    </div>
-                    <div v-if="row.in_docs?.length" class="sub-table-wrap">
-                      <el-table :data="row.in_docs" size="small" border>
-                        <el-table-column label="绑定主出库单" width="165">
-                          <template #default>
-                            <span v-if="row.doc_type !== 'TL'" class="mono">{{ row.erp_doc_no }}</span>
-                            <el-tag v-else size="small" type="danger" effect="plain">无对应出库单</el-tag>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="退库单（其他入库单）" width="175">
-                          <template #default="{ row: ind }">
-                            <el-button
-                              v-if="hasPerm('erp:view')"
-                              size="small"
-                              link
-                              type="primary"
-                              class="mono"
-                              style="padding: 0; height: auto"
-                              @click="router.push({ path: '/erp', query: { q: ind.doc_no } })"
-                            >{{ ind.doc_no }}</el-button>
-                            <span v-else class="mono">{{ ind.doc_no }}</span>
-                          </template>
-                        </el-table-column>
-                        <el-table-column prop="doc_date" label="退库单日期" width="102" />
-                        <el-table-column label="金蝶状态" width="94">
-                          <template #default="{ row: ind }">
-                            <el-tag :type="ind.erp_approved ? 'success' : 'danger'" size="small" effect="plain">
-                              {{ ind.erp_approved ? '已审核' : (ind.erp_doc_status_name || '未审核') }}
-                            </el-tag>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="退库单源单号" min-width="165">
-                          <template #default="{ row: ind }">
-                            <template v-if="ind.src_bill_nos?.length">
-                              <span
-                                v-for="sn in ind.src_bill_nos"
-                                :key="sn"
-                                class="mono src-pill"
-                                :class="{ ok: sn === row.erp_doc_no && row.doc_type !== 'TL', bad: sn !== row.erp_doc_no || row.doc_type === 'TL' }"
-                              >{{ sn }}</span>
-                            </template>
-                            <span v-else class="bad-txt">未填源单号</span>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="单对单结论" width="120">
-                          <template #default="{ row: ind }">
-                            <el-tag :type="linkTagType(ind.link_status)" size="small" effect="plain">
-                              {{ ind.link_status_name }}
-                            </el-tag>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="退库量 / 已核销 / 待核销" width="160" align="right">
-                          <template #default="{ row: ind }">
-                            <span class="num">
-                              <b>{{ ind.qty }}</b> / {{ ind.allocated_qty }} /
-                              <b :style="{ color: +ind.unallocated_qty > 0 ? '#b46a00' : '#1c7f47' }">{{ ind.unallocated_qty }}</b>
-                            </span>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="核销人 / 时间" min-width="160">
-                          <template #default="{ row: ind }">
-                            <span v-if="ind.allocated_at" class="muted num">{{ ind.allocated_by || '—' }} · {{ fmtShortTime(ind.allocated_at) }}</span>
-                            <span v-else class="muted">尚未核销</span>
-                          </template>
-                        </el-table-column>
-                      </el-table>
-                    </div>
-                    <div v-else class="exp-empty-line">
-                      本出库单暂无关联退库单（若物料已全额耗用或仍在研发使用中属正常；若中台已登记退库/报废则须尽快匹配退库单）。
-                    </div>
-                  </div>
-
-                  <!-- C. 单下物料编码对物料编码、数量对数量（三方对照） -->
-                  <div class="exp-sec">
-                    <div class="exp-sec-head">
-                      <span class="sec-badge">物料编码与数量对照</span>
-                      <span class="muted">逐物料比对：出库单量 vs 中台已耗用 vs 中台登记退库（良品+报废）vs 退库单入库量 vs 结存</span>
-                      <span class="grow" />
-                      <div class="tag-group">
-                        <el-tag :type="row.mat_ok ? 'success' : 'danger'" size="small" effect="plain">
-                          物料编码：{{ row.mat_ok ? '一致' : '有不符' }}
-                        </el-tag>
-                        <el-tag :type="row.qty_ok ? 'success' : 'danger'" size="small" effect="plain">
-                          数量核对：{{ row.qty_ok ? '已对平' : '有差异' }}
-                        </el-tag>
-                      </div>
-                    </div>
-                    <div class="sub-table-wrap">
-                      <el-table :data="row.materials" size="small" border>
-                        <el-table-column label="物料编码" width="140">
-                          <template #default="{ row: m }">
-                            <div class="cell-stack">
-                              <span class="mono" :class="{ 'bad-txt': !m.in_out_doc }">{{ m.material_code }}</span>
-                              <el-tag v-if="!m.in_out_doc" size="small" type="danger" effect="dark" style="width: fit-content">不在出库单内</el-tag>
-                            </div>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="物料名称 / 规格" min-width="155" show-overflow-tooltip>
-                          <template #default="{ row: m }">
-                            <div class="cell-stack">
-                              <span>{{ m.material_name }}</span>
-                              <span v-if="m.spec" class="cell-sub">{{ m.spec }}</span>
-                            </div>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="出库量" width="92" align="right">
-                          <template #default="{ row: m }">
-                            <div class="cell-stack" style="align-items: flex-end">
-                              <b class="num">{{ m.out_qty }} {{ m.unit }}</b>
-                              <span v-if="m.out_line_nos?.length" class="cell-sub mono">行 {{ m.out_line_nos.map(n => `#${n}`).join(',') }}</span>
-                            </div>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="中台已耗用" width="104" align="right">
-                          <template #default="{ row: m }">
-                            <div class="cell-stack" style="align-items: flex-end">
-                              <span class="num">{{ m.consumed_qty }} {{ m.unit }}</span>
-                              <span v-if="+m.loss_qty > 0" class="cell-sub">含损耗 {{ m.loss_qty }}</span>
-                            </div>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="中台登记退库" width="122" align="right">
-                          <template #default="{ row: m }">
-                            <div class="cell-stack" style="align-items: flex-end">
-                              <span class="num">{{ m.reg_return_qty }} {{ m.unit }}</span>
-                              <span v-if="+m.reg_return_qty > 0" class="cell-sub">
-                                <template v-if="+m.reg_good_return_qty > 0">良 {{ m.reg_good_return_qty }}</template>
-                                <template v-if="+m.reg_good_return_qty > 0 && +m.reg_scrap_return_qty > 0"> · </template>
-                                <template v-if="+m.reg_scrap_return_qty > 0">废 {{ m.reg_scrap_return_qty }}</template>
-                              </span>
-                            </div>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="退库单量（对应单号）" min-width="180">
-                          <template #default="{ row: m }">
-                            <div class="cell-stack">
-                              <b class="num" :style="{ color: +m.in_qty > +m.out_qty ? '#c0392b' : '' }">{{ m.in_qty }} {{ m.unit }}</b>
-                              <div v-if="m.in_refs?.length" class="ref-list">
-                                <span
-                                  v-for="rf in m.in_refs"
-                                  :key="`${rf.doc_id}-${rf.line_no}`"
-                                  class="ref-chip mono"
-                                  :class="{ bad: !rf.src_matched || !rf.erp_approved }"
-                                  :title="rf.src_bill_no ? `源单号：${rf.src_bill_no}` : '未填源单号'"
-                                >
-                                  {{ rf.doc_no }}#{{ rf.line_no }} ({{ rf.qty }})
-                                </span>
-                              </div>
-                            </div>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="出库 − 退库" width="96" align="right">
-                          <template #default="{ row: m }">
-                            <span class="num" :style="{ color: +m.out_minus_in < 0 ? '#c0392b' : '' }">{{ m.out_minus_in }}</span>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="中台结存" width="88" align="right">
-                          <template #default="{ row: m }">
-                            <b class="num" :style="{ color: +m.balance_qty > 0 ? 'var(--brand)' : '#1c7f47' }">{{ m.balance_qty }}</b>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="核对结论" width="132">
-                          <template #default="{ row: m }">
-                            <el-tag :type="checkTagType(m.status)" size="small" :effect="m.status === 'MATCHED' ? 'light' : 'plain'">
-                              {{ m.status_name }}
-                            </el-tag>
-                          </template>
-                        </el-table-column>
-                        <el-table-column label="去向处理" width="106" align="center">
-                          <template #default="{ row: m }">
-                            <el-button
-                              v-if="matFixAction(row, m)"
-                              size="small"
-                              link
-                              type="primary"
-                              @click="goMatFix(row, m)"
-                            >{{ matFixAction(row, m).label }}</el-button>
-                            <span v-else class="muted">—</span>
-                          </template>
-                        </el-table-column>
-                      </el-table>
-                    </div>
-                  </div>
-
-                  <!-- D. 确认与关账意见留痕 -->
-                  <div v-if="row.confirm_note || row.close_note" class="exp-notes">
-                    <span v-if="row.confirm_note">
-                      <b>对账说明（{{ row.confirmed_by || '领料对账员' }}）：</b>{{ row.confirm_note }}
-                    </span>
-                    <span v-if="row.close_note">
-                      <b>关账/退回备注（{{ row.closed_by || '关账复核员' }}）：</b>{{ row.close_note }}
-                    </span>
-                  </div>
-                </div>
+                <ReconDocExpansion :key="row.id" :row="row" />
               </template>
             </el-table-column>
 
-            <el-table-column prop="period" label="账期" width="78">
+            <el-table-column prop="period" label="账期" width="62">
               <template #default="{ row }"><span class="mono">{{ row.period }}</span></template>
             </el-table-column>
 
-            <el-table-column label="其他出库单（主单）" min-width="185">
+            <el-table-column label="其他出库单（主单）" min-width="169">
               <template #default="{ row }">
                 <div class="cell-stack">
                   <div class="doc-head-line">
                     <el-button
-                      v-if="hasPerm('erp:view')"
                       size="small"
                       link
                       type="primary"
                       class="mono"
                       style="padding: 0; height: auto; font-weight: 700"
-                      @click="router.push({ path: '/erp', query: { q: row.erp_doc_no } })"
+                      :aria-expanded="expandedKeys.includes(row.id)"
+                      @click.stop="toggleRowExpand(row)"
                     >{{ row.erp_doc_no }}</el-button>
-                    <b v-else class="mono">{{ row.erp_doc_no }}</b>
                     <el-tag size="small" effect="plain" :type="row.doc_type === 'TL' ? 'danger' : row.doc_type === 'AB' ? 'info' : 'primary'">
                       {{ row.doc_type === 'TL' ? '孤立退库单' : (DOC_TYPES[row.doc_type] || row.doc_type) }}
                     </el-tag>
@@ -541,7 +307,7 @@
               </template>
             </el-table-column>
 
-            <el-table-column label="关联退库单（单对单）" min-width="215">
+            <el-table-column label="关联退库单（单对单）" min-width="177">
               <template #default="{ row }">
                 <div v-if="row.in_docs?.length" class="indoc-list">
                   <div v-for="ind in row.in_docs" :key="ind.doc_id" class="indoc-item">
@@ -553,7 +319,7 @@
               </template>
             </el-table-column>
 
-            <el-table-column label="物料与数量汇总" min-width="210">
+            <el-table-column label="物料与数量汇总" min-width="148">
               <template #default="{ row }">
                 <div class="cell-stack">
                   <span class="num">
@@ -567,7 +333,7 @@
               </template>
             </el-table-column>
 
-            <el-table-column label="时间信息" width="155">
+            <el-table-column label="时间信息" width="116">
               <template #default="{ row }">
                 <div class="cell-stack num">
                   <span>出库：{{ row.times.out_doc_date || '—' }}</span>
@@ -579,14 +345,14 @@
               </template>
             </el-table-column>
 
-            <el-table-column label="领料对账员" width="110">
+            <el-table-column label="领料对账员" width="76">
               <template #default="{ row }">
                 <span v-if="row.handlers?.length">{{ row.handlers.join('、') }}</span>
                 <el-tag v-else size="small" type="warning" effect="plain">待认领</el-tag>
               </template>
             </el-table-column>
 
-            <el-table-column label="核对结论" width="150">
+            <el-table-column label="核对结论" width="108">
               <template #default="{ row }">
                 <div class="cell-stack">
                   <el-tag :type="checkTagType(row.check_status)" size="small" :effect="row.check_status === 'MATCHED' ? 'light' : 'plain'">
@@ -601,7 +367,7 @@
               </template>
             </el-table-column>
 
-            <el-table-column label="关账流转" width="118">
+            <el-table-column label="关账流转" width="87">
               <template #default="{ row }">
                 <div class="cell-stack">
                   <el-tag v-if="row.state === 'CLOSED'" type="success" size="small">已关账</el-tag>
@@ -614,10 +380,10 @@
               </template>
             </el-table-column>
 
-            <el-table-column label="操作" width="210" fixed="right">
+            <el-table-column label="操作" width="152" fixed="right">
               <template #default="{ row }">
-                <div class="op-row">
-                  <el-button size="small" link type="primary" @click="toggleRowExpand(row)">
+                <div class="op-row" @click.stop>
+                  <el-button size="small" link type="primary" :aria-expanded="expandedKeys.includes(row.id)" @click="toggleRowExpand(row)">
                     {{ expandedKeys.includes(row.id) ? '收起' : '明细' }}
                   </el-button>
 
@@ -907,8 +673,8 @@
 </template>
 
 <script setup>
-import { computed, inject, reactive, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, inject, nextTick, reactive, ref } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import RemoteSelect from '../components/RemoteSelect.vue'
@@ -916,6 +682,8 @@ import { hasPerm } from '../store'
 import { businessId } from '../todoLink'
 import { DOC_TYPES } from '../utils'
 import { useRefresh } from '../useRefresh'
+import ReconDocExpansion from '../components/recon/ReconDocExpansion.vue'
+import { checkTagType, linkTagType } from '../utils/reconMaterials'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
@@ -944,7 +712,7 @@ const RECON_STEPS = [
     step: '步骤 ③',
     tone: 'ok',
     title: '冲销复核与月末总关账',
-    desc: '如有误登，可在「物料详情 → 事件流水」发起冲销。其他具有关账复核权限的人员可在「冲销复核」中通过或驳回。当月及之前全部单据已逐单关账且没有待复核冲销时，方可执行「月末总关账」。关账后当月单据与流转全面锁定。'
+    desc: '如有误登，可在物料详情的「单据溯源」中打开对应领用台账，在「事件流水」发起冲销。其他具有关账复核权限的人员可在「冲销复核」中通过或驳回。当月及之前全部单据已逐单关账且没有待复核冲销时，方可执行「月末总关账」。关账后当月单据与流转全面锁定。'
   }
 ]
 
@@ -1024,71 +792,10 @@ const emptyDocsText = computed(() => {
   return '当前筛选条件下暂无对账单据'
 })
 
-function fmtShortTime(v) {
-  return v ? String(v).slice(0, 16) : '—'
-}
-
-function checkTagType(st) {
-  if (st === 'MATCHED') return 'success'
-  if (st === 'IN_USE') return 'primary'
-  if (st === 'UNBOUND' || st === 'RETURN_NO_DOC' || st === 'UNALLOCATED') return 'warning'
-  return 'danger'
-}
-
-function linkTagType(st) {
-  if (st === 'MATCH') return 'success'
-  if (st === 'UNALLOCATED') return 'warning'
-  return 'danger'
-}
-
-function timeNodesOf(row) {
-  const t = row.times || {}
-  return [
-    { label: '提交申请', val: fmtShortTime(t.req_created_at) !== '—' ? fmtShortTime(t.req_created_at) : null },
-    { label: '审核通过', val: fmtShortTime(t.req_approved_at) !== '—' ? fmtShortTime(t.req_approved_at) : null },
-    { label: '出库单日期', val: t.out_doc_date || null },
-    { label: '出库绑定', val: fmtShortTime(t.bound_at) !== '—' ? fmtShortTime(t.bound_at) : null },
-    { label: '使用人签收', val: fmtShortTime(t.signed_at) !== '—' ? fmtShortTime(t.signed_at) : null },
-    { label: '退库登记', val: fmtShortTime(t.return_event_at) !== '—' ? fmtShortTime(t.return_event_at) : null },
-    { label: '退库单日期', val: t.in_doc_dates?.length ? t.in_doc_dates.join(' / ') : null },
-    { label: '退库核销', val: fmtShortTime(t.allocated_at) !== '—' ? fmtShortTime(t.allocated_at) : null },
-    { label: '确认对账', val: fmtShortTime(t.confirmed_at) !== '—' ? fmtShortTime(t.confirmed_at) : null },
-    { label: '财务关账', val: fmtShortTime(t.closed_at) !== '—' ? fmtShortTime(t.closed_at) : null }
-  ]
-}
-
-function matFixAction(doc, mat) {
-  if (mat.status === 'UNBOUND' && hasPerm('issue:view')) {
-    return { label: '去出库配单 ›', kind: 'issue' }
-  }
-  if ((mat.status === 'RETURN_NO_DOC' || mat.status === 'UNALLOCATED') && hasPerm('disposal:view')) {
-    return { label: '去退库核销 ›', kind: 'return' }
-  }
-  if (mat.status === 'ERP_INVALID' && hasPerm('erp:view')) {
-    return { label: '查金蝶单 ›', kind: 'erp' }
-  }
-  if (mat.ledger_line_ids?.length) {
-    return { label: '物料详情 ›', kind: 'line', lineId: mat.ledger_line_ids[0] }
-  }
-  if (hasPerm('erp:view')) {
-    return { label: '查金蝶单 ›', kind: 'erp' }
-  }
-  return null
-}
-
-function goMatFix(doc, mat) {
-  const act = matFixAction(doc, mat)
-  if (!act) return
-  if (act.kind === 'issue') {
-    router.push({ path: '/issue', query: { view: 'unbound', q: doc.erp_doc_no } })
-  } else if (act.kind === 'return') {
-    const query = doc.doc_type === 'TL' && doc.erp_doc_id ? { doc: doc.erp_doc_id } : { view: 'pending' }
-    router.push({ path: '/returns', query })
-  } else if (act.kind === 'line' && act.lineId) {
-    router.push(`/line/${act.lineId}`)
-  } else if (act.kind === 'erp') {
-    router.push({ path: '/erp', query: { q: doc.erp_doc_no } })
-  }
+function onDocClick(row, column, event) {
+  if (column?.type === 'expand' || column?.type === 'selection') return
+  if (event.target.closest('button, a, input, label, .el-table__expand-icon') || window.getSelection()?.toString()) return
+  toggleRowExpand(row)
 }
 
 function onExpandChange(_row, expandedRows) {
@@ -1394,7 +1101,20 @@ function openEntry() {
   return load()
 }
 
+// 从物料详情返回时沿用当前筛选、展开行与滚动位置，仍按原规则刷新单据及可操作状态。
+const pageEl = ref(null)
+let returnScroll = null
+onBeforeRouteLeave(to => {
+  if (to.name === 'recon-materials') returnScroll = pageEl.value?.parentElement?.scrollTop ?? 0
+})
+
 useRefresh(() => {
+  if (returnScroll !== null) {
+    const top = returnScroll
+    returnScroll = null
+    nextTick(() => pageEl.value?.parentElement?.scrollTo({ top }))
+    return load()
+  }
   if (entry.record !== undefined || entry.event !== undefined || entry.issues === '1' ||
       (entry.tab === 'close' && entry.period !== undefined)) return openEntry()
   return load()
@@ -1492,119 +1212,42 @@ useRefresh(() => {
   font-size: 13px;
 }
 
-.doc-head-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.doc-head-line { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .indoc-list { display: flex; flex-direction: column; gap: 4px; }
-.indoc-item { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.tri-dots { display: inline-flex; gap: 5px; margin-top: 3px; }
+.indoc-item { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.tri-dots { display: inline-flex; gap: 4px; margin-top: 3px; }
 .tdot {
   font-size: 11px;
-  padding: 0 5px;
+  padding: 0 3px;
+  white-space: nowrap;
   border-radius: 4px;
   font-weight: 600;
 }
 .tdot.ok { background: #e8f7ee; color: #1c7f47; }
 .tdot.bad { background: #fdecea; color: #c0392b; }
-.op-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.op-row { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.op-row :deep(.el-button + .el-button) { margin-left: 0; }
 
-/* 展开详情区 */
-.exp-wrap {
-  padding: 12px 16px 14px;
-  background: #f8fafd;
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+/* 主表横向滚动时，展开内容始终适配当前可视宽度。 */
+.docs-table { container-type: inline-size; }
+.docs-table :deep(.el-table__row) { cursor: pointer; }
+.docs-table :deep(.el-table__expanded-cell) { padding: 0 !important; }
+.docs-table :deep(.el-table .cell) { padding-inline: 5px; }
+.docs-table :deep(.el-tag) {
+  max-width: 100%;
+  height: auto;
+  min-height: 20px;
+  padding-inline: 4px;
+  white-space: normal;
+  line-height: 1.4;
 }
-.exp-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  font-size: 12.5px;
-  color: var(--ink2);
-  padding-bottom: 8px;
-  border-bottom: 1px dashed var(--line);
-}
-.exp-meta b { color: var(--ink); font-weight: 600; }
-.exp-sec { display: flex; flex-direction: column; gap: 6px; }
-.exp-sec-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-.sec-badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 5px;
-  background: #e8f1ff;
-  color: var(--brand);
-  font-weight: 700;
-  font-size: 12px;
-}
-.sub-table-wrap { background: #fff; border-radius: 6px; overflow: hidden; }
-.exp-empty-line {
-  padding: 8px 12px;
-  background: #fff;
-  border: 1px dashed var(--line);
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--ink2);
-}
-
-.time-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
-}
-.time-cell {
-  background: #fff;
-  border: 1px solid var(--line-soft);
-  border-radius: 6px;
-  padding: 6px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.time-cell.filled { border-color: #d6e4f7; }
-.tc-lbl { font-size: 11px; color: var(--ink3); }
-.tc-val { font-size: 12px; color: var(--ink); font-weight: 600; }
-.time-cell:not(.filled) .tc-val { color: var(--ink3); font-weight: 400; }
-
-.src-pill {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 4px;
-  margin-right: 4px;
-  font-size: 12px;
-}
-.src-pill.ok { background: #e8f7ee; color: #1c7f47; }
-.src-pill.bad { background: #fdecea; color: #c0392b; font-weight: 600; }
-.bad-txt { color: #c0392b; font-weight: 600; }
-
-.ref-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-.ref-chip {
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: #eef4fc;
-  color: #24579b;
-}
-.ref-chip.bad { background: #fdecea; color: #c0392b; }
-
-.exp-notes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  padding: 8px 12px;
-  background: #fff;
-  border-left: 3px solid var(--brand);
-  border-radius: 4px;
-  font-size: 12.5px;
-  color: var(--ink2);
-}
-.exp-notes b { color: var(--ink); }
+.docs-table :deep(.el-tag__content) { overflow-wrap: anywhere; }
+.docs-table .doc-head-line :deep(.el-button) { white-space: normal; overflow-wrap: anywhere; }
+.docs-table .indoc-item .mono { overflow-wrap: anywhere; }
 
 .dlg-doc-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .pager-bar { display: flex; justify-content: flex-end; padding: 10px 14px; border-top: 1px solid var(--line-soft); background: #fff; }
 
-@media (max-width: 1100px) {
-  .time-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
 @media (max-width: 960px) {
   .stat-bar { flex-wrap: wrap; }
   .stat-item { flex: 1 1 48%; border-bottom: 1px solid var(--line-soft); }

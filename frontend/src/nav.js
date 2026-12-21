@@ -20,6 +20,7 @@ const MENU_OF = {
   '/req/:id': '/reqs',
   '/apply': '/reqs',
   '/line/:id': '/ledger',
+  '/recon/materials/:id': '/recon',
   '/reversals': '/recon',
   '/dispose': '/returns',
   '/scrap': '/returns'

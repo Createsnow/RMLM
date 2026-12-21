@@ -40,6 +40,10 @@ const routes = [
       { path: 'scrap', redirect: legacyWarehouseLocation },
       { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据', fixedLayout: true } },
       { path: 'recon', component: v('Recon'), meta: { title: '对账关账' } },
+      {
+        path: 'recon/materials/:id', name: 'recon-materials', component: v('ReconMaterials'),
+        meta: { title: '物料详情（对账）', reuseOnQuery: true }
+      },
       { path: 'reversals', redirect: '/recon?tab=reversals' },
       { path: 'reports', component: v('Reports'), meta: { title: '统计报表' } },
       { path: 'master', component: v('Master'), meta: { title: '主档资料' } },
