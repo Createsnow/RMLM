@@ -23,6 +23,14 @@ export function buildReturnGroups(row) {
   return groups
 }
 
+// 主出库单的下一层是退库单，孤立退库单的下一层直接是物料行。
+export function canExpandDoc(row) {
+  if (!row?.in_docs?.length) return false
+  if (row.doc_type !== 'TL') return true
+  const byId = indexByDocId(row.in_docs)
+  return !!row.materials?.some(m => m.in_refs?.some(ref => byId.has(businessId(ref?.doc_id))))
+}
+
 export function unlinkedMaterials(row) {
   const byId = indexByDocId(row?.in_docs || [])
   return (row?.materials || [])

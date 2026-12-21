@@ -1,8 +1,26 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildReturnGroups, unlinkedMaterials, materialKey, materialLocation, checkTagType, linkTagType
+  buildReturnGroups, canExpandDoc, unlinkedMaterials, materialKey, materialLocation, checkTagType, linkTagType
 } from '../src/utils/reconMaterials.js'
+
+test('主出库单只在有关联退库单时可展开，未退库物料仍可从汇总查看', () => {
+  const materials = [{ material_id: 12, in_refs: [] }]
+  for (const doc_type of ['LL', 'AB']) {
+    const row = { id: 1, doc_type, materials, in_docs: [] }
+    assert.equal(canExpandDoc(row), false)
+    assert.equal(unlinkedMaterials(row).length, 1)
+    assert.equal(canExpandDoc({ ...row, in_docs: [{ doc_id: 7 }] }), true)
+  }
+  assert.equal(canExpandDoc(null), false)
+})
+
+test('孤立退库单展开直接显示物料，空行或无效引用不产生空白展开区', () => {
+  const row = { doc_type: 'TL', in_docs: [{ doc_id: 8 }] }
+  assert.equal(canExpandDoc(row), false)
+  assert.equal(canExpandDoc({ ...row, materials: [{ in_refs: [{ doc_id: 7 }] }] }), false)
+  assert.equal(canExpandDoc({ ...row, materials: [{ in_refs: [{ doc_id: 8, line_no: 0 }] }] }), true)
+})
 
 test('按退库单原序分组，同一物料的多次退库逐条列示，按数值行号排序并保留原物料下标', () => {
   const in_docs = Object.freeze([{ doc_id: 8 }, { doc_id: 5 }, { doc_id: 2 }].map(Object.freeze))
