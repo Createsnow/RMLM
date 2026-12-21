@@ -1,26 +1,34 @@
 <template>
   <div class="recon-expand" :class="{ orphan }" @click.stop>
     <template v-for="doc in groups" :key="doc.doc_id">
-      <button v-if="!orphan" type="button" class="child-row return-row"
-        :disabled="!doc.lines.length" :aria-expanded="doc.lines.length ? expanded.has(doc.doc_id) : undefined"
-        @click="toggle(doc)">
-        <span class="doc-identity">
-          <el-icon v-if="doc.lines.length" class="row-caret" :size="14"><ArrowRight /></el-icon>
-          <span>退库单</span><code>{{ doc.doc_no }}</code>
-        </span>
-        <span class="measure returned">退库 <b>{{ doc.qty }}</b></span>
+      <div v-if="!orphan" class="child-row return-row" :class="{ expandable: doc.lines.length }"
+        @click="onReturnClick(doc)">
+        <div class="return-identity">
+          <button v-if="doc.lines.length" type="button" class="return-toggle"
+            :aria-expanded="expanded.has(doc.doc_id)"
+            :aria-label="(expanded.has(doc.doc_id) ? '收起' : '展开') + '退库单 ' + doc.doc_no"
+            @click.stop="toggle(doc)">
+            <el-icon :size="14"><ArrowDown v-if="expanded.has(doc.doc_id)" /><ArrowRight v-else /></el-icon>
+          </button>
+          <span>退库单</span>
+          <router-link v-if="hasPerm('erp:view')" class="mono" title="查看退库原单"
+            :to="erpLink(doc.doc_no)" @click.stop>{{ doc.doc_no }}</router-link>
+          <span v-else class="mono">{{ doc.doc_no }}</span>
+          <el-tag size="small" :type="linkTagType(doc.link_status)" effect="plain">{{ doc.link_status_name }}</el-tag>
+        </div>
+        <span class="measure">退库 <b>{{ doc.qty }}</b></span>
         <span class="measure">已核销 <b>{{ doc.allocated_qty }}</b></span>
-        <span class="measure pending" :class="{ warn: +doc.unallocated_qty > 0 }">待核销 <b>{{ doc.unallocated_qty }}</b></span>
-      </button>
+        <span class="measure" :class="{ warn: +doc.unallocated_qty > 0 }">待核销 <b>{{ doc.unallocated_qty }}</b></span>
+      </div>
       <template v-if="orphan || expanded.has(doc.doc_id)">
         <button v-for="line in doc.lines" :key="line.ref.line_no" type="button" class="child-row material-row"
           aria-haspopup="dialog" :title="'查看物料详情 · ' + line.material.material_code"
           @click="emit('open-material', { row, doc, line, trigger: $event.currentTarget })">
           <span class="material-identity">
-            <code>{{ line.material.material_code }}</code>
+            <span class="mono">{{ line.material.material_code }}</span>
             <span>{{ line.material.material_name }}</span>
           </span>
-          <span class="measure returned">退库 <b>{{ line.ref.qty }} {{ line.material.unit }}</b></span>
+          <span class="measure">退库 <b>{{ line.ref.qty }} {{ line.material.unit }}</b></span>
           <span class="measure">已核销 <b>{{ line.ref.allocated_qty ?? '—' }} {{ line.material.unit }}</b></span>
         </button>
       </template>
@@ -30,13 +38,18 @@
 
 <script setup>
 import { computed, reactive } from 'vue'
-import { buildReturnGroups } from '../../utils/reconMaterials'
+import { hasPerm } from '../../store'
+import { buildReturnGroups, erpLink, linkTagType } from '../../utils/reconMaterials'
 
 const props = defineProps({ row: { type: Object, required: true } })
 const emit = defineEmits(['open-material'])
 const orphan = computed(() => props.row.doc_type === 'TL')
 const groups = computed(() => buildReturnGroups(props.row))
 const expanded = reactive(new Set())
+
+function onReturnClick(doc) {
+  if (doc.lines.length && !window.getSelection()?.toString()) toggle(doc)
+}
 
 function toggle(doc) {
   if (expanded.has(doc.doc_id)) expanded.delete(doc.doc_id)
@@ -46,97 +59,101 @@ function toggle(doc) {
 
 <style scoped>
 .recon-expand {
-  position: sticky;
-  left: 0;
-  width: min(100%, 100cqi);
-  color: #243955;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
+  margin-left: var(--doc-indent);
+  color: #53667f;
+  font-size: 12.5px;
 }
 
 /* 两层行使用相同的数量列，物料行只缩进编码和名称。 */
 .child-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(120px, 19%));
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(96px, 15%));
   align-items: center;
+  gap: 5px 12px;
   width: 100%;
-  min-height: 42px;
-  padding: 8px max(24px, 4cqi) 8px 46px;
+  min-height: 39px;
+  padding: 7px 20px 7px 0;
   font: inherit;
   text-align: left;
   color: inherit;
-  background: #f4f8fe;
+  background: var(--surface);
   border: 0;
+  border-top: 1px solid var(--line);
+}
+.return-row.expandable, .material-row { cursor: pointer; }
+.return-row.expandable:hover, .material-row:hover { background: #f4f7fb; }
+button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.return-identity { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.return-identity .mono { font-size: 14px; font-weight: 600; }
+.return-identity :deep(.el-tag--success) { color: var(--ok); }
+.return-identity :deep(.el-tag--warning) { color: var(--warn); }
+.return-identity :deep(.el-tag--danger) { color: var(--bad); }
+.return-toggle {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 24px;
+  border: 0;
+  padding: 0;
+  color: var(--ink2);
+  background: none;
   cursor: pointer;
 }
-.child-row + .child-row { border-top: 1px solid #e3ebf6; }
-.child-row:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
-.return-row:disabled { cursor: default; }
-.return-row:enabled:hover, .return-row[aria-expanded="true"] { background: #ebf4ff; }
-.doc-identity { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.doc-identity > span { color: #4b6180; white-space: nowrap; }
-code { font-family: Consolas, Menlo, monospace; }
-.doc-identity code { color: #1d4c85; font-size: 14px; font-weight: 600; }
-.row-caret { flex: none; color: var(--brand); transition: transform .15s; }
-.return-row[aria-expanded="true"] .row-caret { transform: rotate(90deg); }
-.return-row[aria-expanded="true"] code { color: var(--brand); }
+.return-toggle:hover { color: var(--brand); }
 .measure {
-  display: grid;
-  grid-template-columns: auto minmax(44px, 36%);
-  justify-content: end;
-  align-items: baseline;
-  gap: 10px;
-  color: var(--ink2);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  text-align: right;
   font-size: 12px;
 }
-.returned { grid-template-columns: auto minmax(44px, 50%); }
-.pending { grid-template-columns: auto minmax(32px, 12%); }
-.measure b { color: #1b324e; font-size: 13.5px; font-weight: 500; }
+.measure b { min-width: 46px; color: var(--ink); font-size: 13px; font-weight: 500; }
 .return-row .measure b { font-weight: 600; }
 .measure.warn b { color: var(--warn); }
-.material-row { min-height: 37px; color: #233b55; background: var(--surface); }
-.material-row:hover { background: var(--surface-sub); text-decoration: none; }
-.material-row:hover code { text-decoration: underline; }
+.material-row { position: relative; min-height: 35px; padding-block: 6px; }
+.material-row:hover .mono { text-decoration: underline; }
 .material-identity {
-  position: relative;
   display: grid;
-  grid-template-columns: minmax(102px, 35%) minmax(0, 1fr);
+  grid-template-columns: minmax(95px, 42%) minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
-  padding-left: 96px;
+  gap: 8px;
+  padding-left: 34px;
+  color: var(--ink);
 }
-.material-identity code { color: var(--brand); }
-.material-identity::before {
+.material-identity .mono { color: var(--brand); }
+.recon-expand:not(.orphan) .material-row::before {
   content: '';
   position: absolute;
-  left: 79px;
-  top: -9px;
-  bottom: -9px;
+  left: 11px;
+  top: -1px;
+  bottom: 0;
   width: 1px;
-  background: #d7e5f7;
+  background: var(--line);
 }
-.orphan .material-identity { padding-left: 25px; }
-.orphan .material-identity::before { display: none; }
+.orphan .material-identity { padding-left: 0; }
 
-@container (max-width: 960px) {
-  .child-row { padding-inline: 26px; grid-template-columns: minmax(0, 1fr) repeat(3, minmax(96px, 16%)); }
-  .material-identity { padding-left: 78px; grid-template-columns: minmax(72px, 37%) minmax(0, 1fr); }
-  .material-identity::before { left: 64px; }
+@container (max-width: 850px) {
+  .child-row { grid-template-columns: minmax(0, 1fr) repeat(3, minmax(82px, 16%)); column-gap: 6px; padding-right: 12px; }
+  .measure { gap: 4px; }
+  .measure b { min-width: 34px; }
 }
-@container (max-width: 675px) {
-  .child-row { padding: 8px 16px; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-  .doc-identity, .material-identity { grid-column: 1 / -1; }
-  .material-identity { padding-left: 25px; grid-template-columns: minmax(80px, 36%) minmax(0, 1fr); }
-  .material-identity::before { display: none; }
-  .measure { display: flex; flex-wrap: wrap; justify-content: flex-start; padding-left: 25px; gap: 6px; }
+@container (max-width: 660px) {
+  .recon-expand { margin-left: 12px; }
+  .child-row { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 8px 8px 8px 0; }
+  .return-identity, .material-identity { grid-column: 1 / -1; }
+  .measure { justify-content: flex-start; padding-left: 8px; text-align: left; }
+  .recon-expand:not(.orphan) .material-identity + .measure { padding-left: 22px; }
+  .measure b { min-width: 0; }
 }
-@container (max-width: 435px) {
-  .child-row { padding: 9px 10px 9px 8px; gap: 4px; }
-  .measure { padding-left: 10px; font-size: 11.5px; gap: 4px; }
-  .measure b { font-size: 12px; }
-  .doc-identity { gap: 6px; }
-  .material-identity, .orphan .material-identity { padding-left: 15px; }
+@container (max-width: 470px) {
+  .return-identity { column-gap: 5px; }
+  .return-identity .mono { font-size: 13px; }
+  .material-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .material-identity { padding-left: 22px; }
+}
+@media (pointer: coarse) {
+  .child-row { min-height: 44px; }
 }
 </style>

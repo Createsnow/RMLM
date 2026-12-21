@@ -229,19 +229,6 @@
           <span class="count-hint">共 <b>{{ pager.total }}</b> 张单据</span>
         </div>
 
-        <!-- 财务批量关账操作条 -->
-        <div v-if="canClose && selectedDocs.length" class="batch-bar">
-          <span>已勾选 <b>{{ selectedDocs.length }}</b> 张待关账单据</span>
-          <span v-if="selectedIssueCount" class="muted" style="color: #c0392b">
-            （其中 {{ selectedIssueCount }} 张存在核对异常，可由关账复核员自主决定是否关账）
-          </span>
-          <span class="grow" />
-          <el-button size="small" @click="clearSelection">取消勾选</el-button>
-          <el-button size="small" type="primary" @click="openBatchClose">
-            批量关账（{{ selectedDocs.length }} 张）
-          </el-button>
-        </div>
-
         <!-- 公共待认领池提示 -->
         <el-alert
           v-if="scope === 'unclaimed'"
@@ -252,149 +239,111 @@
           :title="$t('recon.unclaimedHelp')"
         />
 
-        <!-- 单据主表，收起主单时一并释放其退库单展开状态 -->
-        <div class="table-card docs-table" v-loading="loading">
-          <el-table
-            ref="tableRef"
-            :data="docs"
-            :row-class-name="docRowClass"
-            row-key="id"
-            :expand-row-keys="expandedKeys"
-            size="small"
-            :empty-text="emptyDocsText"
-            @expand-change="onExpandChange"
-            @row-click="onDocClick"
-            @selection-change="onSelectionChange"
+        <!-- 按对账记录分组。勾选只针对本页可关账的主单，不随明细收起而清除。 -->
+        <div v-loading="loading" class="docs-table" :class="{ selectable: canClose }">
+          <label v-if="canClose && docs.length" class="doc-selection">
+            <input
+              type="checkbox"
+              :disabled="loading || !selectableDocs.length"
+              :checked="allSelected"
+              :indeterminate="!!selectedDocs.length && !allSelected"
+              @change="selectAll($event.target.checked)"
+            >
+            全选本页可关账单据
+          </label>
+          <div v-if="canClose && selectedDocs.length" class="batch-bar" aria-live="polite">
+            <span>已勾选 <b>{{ selectedDocs.length }}</b> 张可关账单据</span>
+            <span v-if="selectedIssueCount" class="muted" style="color: var(--bad)">
+              （其中 {{ selectedIssueCount }} 张存在核对异常，可由关账复核员自主决定是否关账）
+            </span>
+            <span class="grow" />
+            <el-button size="small" @click="clearSelection">取消勾选</el-button>
+            <el-button size="small" type="primary" @click="openBatchClose">
+              批量关账（{{ selectedDocs.length }} 张）
+            </el-button>
+          </div>
+
+          <section
+            v-for="row in docs" :key="row.id" class="doc-group" :aria-label="row.erp_doc_no"
+            :class="{
+              'can-expand': expandableIds.has(row.id), 'todo-focus': row.id === recordId,
+              open: expandedIds.has(row.id), selected: selectedIds.has(row.id)
+            }"
           >
-            <el-table-column v-if="canClose" type="selection" width="40" :selectable="r => r.can_close" />
+            <header class="doc-head" @click="onDocClick(row, $event)">
+              <button
+                v-if="expandableIds.has(row.id)" type="button" class="doc-toggle"
+                :aria-expanded="expandedIds.has(row.id)"
+                :aria-label="(expandedIds.has(row.id) ? '收起 ' : '展开 ') + row.erp_doc_no"
+                @click.stop="toggleRowExpand(row)"
+              >
+                <el-icon :size="14"><ArrowDown v-if="expandedIds.has(row.id)" /><ArrowRight v-else /></el-icon>
+              </button>
+              <input
+                v-if="canClose" v-model="selectedIds" type="checkbox" :value="row.id"
+                :aria-label="'选择 ' + row.erp_doc_no" :disabled="loading || !row.can_close" @click.stop
+              >
 
-            <el-table-column type="expand" width="32">
-              <template #default="{ row }">
-                <ReconDocExpansion v-if="expandableIds.has(row.id)" :key="row.id" :row="row"
-                  @open-material="materialDetail = $event" />
-              </template>
-            </el-table-column>
-
-            <el-table-column prop="period" label="账期" width="62">
-              <template #default="{ row }"><span class="mono">{{ row.period }}</span></template>
-            </el-table-column>
-
-            <el-table-column label="其他出库单（主单）" min-width="169">
-              <template #default="{ row }">
-                <div class="cell-stack">
-                  <div class="doc-head-line">
-                    <el-button
-                      v-if="expandableIds.has(row.id)"
-                      size="small"
-                      link
-                      type="primary"
-                      class="mono"
-                      style="padding: 0; height: auto; font-weight: 700"
-                      :aria-expanded="expandedKeys.includes(row.id)"
-                      @click.stop="toggleRowExpand(row)"
-                    >{{ row.erp_doc_no }}</el-button>
-                    <b v-else class="mono">{{ row.erp_doc_no }}</b>
-                    <el-tag size="small" effect="plain" :type="row.doc_type === 'TL' ? 'danger' : row.doc_type === 'AB' ? 'info' : 'primary'">
-                      {{ row.doc_type === 'TL' ? '孤立退库单' : (DOC_TYPES[row.doc_type] || row.doc_type) }}
-                    </el-tag>
-                    <el-tag v-if="!row.erp_approved" size="small" type="danger" effect="dark">未审/作废</el-tag>
-                  </div>
-                  <span class="cell-sub">
-                    <span v-if="row.projects?.length" class="mono">{{ row.projects.join('、') }}</span>
-                    <template v-if="row.projects?.length && row.applicants?.length"> · </template>
-                    <span v-if="row.applicants?.length">{{ row.applicants.join('、') }}</span>
-                    <span v-if="!row.projects?.length && !row.applicants?.length" class="muted">{{ row.erp_bill_type || '—' }}</span>
-                  </span>
-                </div>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="关联退库单（单对单）" min-width="177">
-              <template #default="{ row }">
-                <div v-if="row.in_docs?.length" class="indoc-list">
-                  <div v-for="ind in row.in_docs" :key="ind.doc_id" class="indoc-item">
-                    <router-link v-if="hasPerm('erp:view')" class="mono" title="查看退库原单"
-                      :to="{ path: '/erp', query: { q: ind.doc_no } }" @click.stop>{{ ind.doc_no }}</router-link>
-                    <span v-else class="mono">{{ ind.doc_no }}</span>
-                    <el-tag size="small" :type="linkTagType(ind.link_status)" effect="plain">{{ ind.link_status_name }}</el-tag>
-                  </div>
-                </div>
-                <span v-else class="muted">无关联退库单</span>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="物料与数量汇总" min-width="148">
-              <template #default="{ row }">
-                <div class="cell-stack">
-                  <span class="num">
-                    <router-link class="material-count" title="查看全部物料"
-                      :to="materialLocation(row.id, row.doc_type === 'TL' ? row.erp_doc_id : 'all')" @click.stop>
-                      <b>{{ row.material_count }}</b> {{ row.doc_type === 'TL' ? '行' : '种' }}
-                    </router-link> · 出 <b>{{ row.totals.out_qty }}</b> / 退 <b>{{ row.totals.in_qty }}</b>
-                  </span>
-                  <span class="cell-sub num">
-                    耗 {{ row.totals.consumed_qty }} · 登退 {{ row.totals.reg_return_qty }} · 结存
-                    <b :style="{ color: +row.totals.balance_qty > 0 ? 'var(--brand)' : '#1c7f47' }">{{ row.totals.balance_qty }}</b>
-                  </span>
-                </div>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="时间信息" width="116">
-              <template #default="{ row }">
-                <button type="button" class="cell-stack num time-link" title="查看时间记录与备注"
-                  :aria-label="row.erp_doc_no + ' 时间记录与备注'" @click.stop="openTimes(row)">
-                  <span v-if="row.doc_type !== 'TL'">出库：{{ row.times.out_doc_date || '—' }}</span>
-                  <span v-if="row.times.latest_in_doc_date || row.doc_type === 'TL'" class="cell-sub">退库：{{ row.times.latest_in_doc_date || row.doc_date || '—' }}</span>
-                  <span v-else-if="row.times.bound_at" class="cell-sub">绑定：{{ row.times.bound_at.slice(0, 10) }}</span>
-                  <span v-if="row.closed_at" class="cell-sub" style="color: #1c7f47">关账：{{ row.closed_at.slice(0, 10) }}</span>
-                  <span v-else-if="row.confirmed_at" class="cell-sub" style="color: var(--brand)">确认：{{ row.confirmed_at.slice(0, 10) }}</span>
-                </button>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="领料对账员" width="76">
-              <template #default="{ row }">
-                <span v-if="row.handlers?.length">{{ row.handlers.join('、') }}</span>
-                <el-tag v-else size="small" type="warning" effect="plain">待认领</el-tag>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="核对结论" width="108">
-              <template #default="{ row }">
-                <div class="cell-stack">
+              <div class="doc-line">
+                <div class="doc-identity">
+                  <button
+                    v-if="expandableIds.has(row.id)" type="button" class="mono doc-no"
+                    :aria-expanded="expandedIds.has(row.id)" @click.stop="toggleRowExpand(row)"
+                  >{{ row.erp_doc_no }}</button>
+                  <b v-else class="mono doc-no">{{ row.erp_doc_no }}</b>
+                  <el-tag size="small" effect="plain" :type="row.doc_type === 'TL' ? 'danger' : row.doc_type === 'AB' ? 'info' : 'primary'">
+                    {{ row.doc_type === 'TL' ? '孤立退库单' : (DOC_TYPES[row.doc_type] || row.doc_type) }}
+                  </el-tag>
+                  <el-tag v-if="!row.erp_approved" size="small" type="danger" effect="dark">未审/作废</el-tag>
                   <el-tag :type="checkTagType(row.check_status)" size="small" :effect="row.check_status === 'MATCHED' ? 'light' : 'plain'">
                     {{ row.check_status_name }}
                   </el-tag>
-                  <div class="tri-dots">
-                    <span class="tdot" :class="row.src_ok ? 'ok' : 'bad'">源{{ row.src_ok ? '✓' : '✗' }}</span>
-                    <span class="tdot" :class="row.mat_ok ? 'ok' : 'bad'">料{{ row.mat_ok ? '✓' : '✗' }}</span>
-                    <span class="tdot" :class="row.qty_ok ? 'ok' : 'bad'">量{{ row.qty_ok ? '✓' : '✗' }}</span>
-                  </div>
-                </div>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="关账流转" width="87">
-              <template #default="{ row }">
-                <div class="cell-stack">
                   <el-tag v-if="row.state === 'CLOSED'" type="success" size="small">已关账</el-tag>
                   <el-tag v-else-if="row.state === 'CONFIRMED'" type="warning" size="small">待财务关账</el-tag>
                   <el-tag v-else type="info" size="small" effect="plain">待对账</el-tag>
-                  <span v-if="row.state === 'CLOSED' && row.closed_by" class="cell-sub">{{ row.closed_by }}</span>
-                  <span v-else-if="row.state === 'CONFIRMED' && row.confirmed_by" class="cell-sub">{{ row.confirmed_by }} 已对</span>
-                  <span v-else-if="row.period_closed" class="cell-sub">月度已锁</span>
+                  <el-tag v-if="row.period_closed" type="info" size="small" effect="plain">月度已锁</el-tag>
+                  <div class="tri-dots" title="源单、物料、数量核对结果">
+                    <span class="tdot" :class="row.src_ok ? 'ok' : 'bad'">源 {{ row.src_ok ? '✓' : '✗' }}</span>
+                    <span class="tdot" :class="row.mat_ok ? 'ok' : 'bad'">料 {{ row.mat_ok ? '✓' : '✗' }}</span>
+                    <span class="tdot" :class="row.qty_ok ? 'ok' : 'bad'">量 {{ row.qty_ok ? '✓' : '✗' }}</span>
+                  </div>
                 </div>
-              </template>
-            </el-table-column>
+                <div class="doc-totals">
+                  <router-link class="material-count" title="查看全部物料"
+                    :to="materialLocation(row.id, row.doc_type === 'TL' ? row.erp_doc_id : 'all')" @click.stop>
+                    {{ row.material_count }} {{ row.doc_type === 'TL' ? '行' : '种' }}物料
+                  </router-link>
+                  <span>出库 <b>{{ row.totals.out_qty }}</b></span>
+                  <span>退库 <b>{{ row.totals.in_qty }}</b></span>
+                  <span>耗用 <b>{{ row.totals.consumed_qty }}</b></span>
+                  <span>登记退库 <b>{{ row.totals.reg_return_qty }}</b></span>
+                  <span>结存 <b :style="{ color: +row.totals.balance_qty > 0 ? 'var(--brand)' : 'var(--ok)' }">{{ row.totals.balance_qty }}</b></span>
+                </div>
+              </div>
 
-            <el-table-column label="操作" width="152" fixed="right">
-              <template #default="{ row }">
+              <div class="doc-line">
+                <div class="doc-meta">
+                  <span>账期 <b>{{ row.period }}</b></span>
+                  <span v-if="row.projects?.length">项目 <b class="mono">{{ row.projects.join('、') }}</b></span>
+                  <span v-if="row.applicants?.length">领用人 <b>{{ row.applicants.join('、') }}</b></span>
+                  <span v-if="!row.projects?.length && !row.applicants?.length">{{ row.erp_bill_type || '—' }}</span>
+                  <span v-if="row.handlers?.length">对账员 <b>{{ row.handlers.join('、') }}</b></span>
+                  <el-tag v-else size="small" type="warning" effect="plain">待认领</el-tag>
+                  <button type="button" class="time-link" title="查看时间记录与备注"
+                    :aria-label="row.erp_doc_no + ' 时间记录与备注'" @click.stop="openTimes(row)">
+                    <span v-if="row.doc_type !== 'TL'">出库 {{ row.times.out_doc_date || '—' }}</span>
+                    <span v-if="row.times.latest_in_doc_date || row.doc_type === 'TL'">退库 {{ row.times.latest_in_doc_date || row.doc_date || '—' }}</span>
+                    <span v-else-if="row.times.bound_at">绑定 {{ row.times.bound_at.slice(0, 10) }}</span>
+                    <span v-if="row.closed_at || row.closed_by">{{ row.closed_by }} {{ row.closed_at?.slice(0, 10) }} 关账</span>
+                    <span v-else-if="row.confirmed_at || row.confirmed_by">{{ row.confirmed_by }} {{ row.confirmed_at?.slice(0, 10) }} 已对</span>
+                  </button>
+                </div>
                 <div class="op-row" @click.stop>
                   <el-button v-if="expandableIds.has(row.id)" size="small" link type="primary"
-                    :aria-expanded="expandedKeys.includes(row.id)" @click="toggleRowExpand(row)">
-                    {{ expandedKeys.includes(row.id) ? '收起' : '明细' }}
+                    :aria-expanded="expandedIds.has(row.id)" @click="toggleRowExpand(row)">
+                    {{ expandedIds.has(row.id) ? '收起' : '明细' }}
                   </el-button>
+                  <span v-else-if="!row.in_docs?.length" class="muted">无关联退库单</span>
 
                   <!-- 领料对账员动作 -->
                   <el-button
@@ -434,9 +383,23 @@
                     @click="openReopen(row)"
                   >{{ row.state === 'CLOSED' ? '撤销关账' : '退回重对' }}</el-button>
                 </div>
-              </template>
-            </el-table-column>
-          </el-table>
+              </div>
+
+              <!-- 展开后由退库单行展示原单链接和核对结论，避免同一张单重复列示。 -->
+              <div v-if="row.in_docs?.length && (!expandedIds.has(row.id) || row.doc_type === 'TL')" class="indoc-list">
+                关联退库单
+                <span v-for="ind in row.in_docs" :key="ind.doc_id" class="indoc-item">
+                  <router-link v-if="hasPerm('erp:view')" class="mono" title="查看退库原单"
+                    :to="erpLink(ind.doc_no)" @click.stop>{{ ind.doc_no }}</router-link>
+                  <span v-else class="mono">{{ ind.doc_no }}</span>
+                  <el-tag size="small" :type="linkTagType(ind.link_status)" effect="plain">{{ ind.link_status_name }}</el-tag>
+                </span>
+              </div>
+            </header>
+
+            <ReconDocExpansion v-if="expandedIds.has(row.id)" :row="row" @open-material="materialDetail = $event" />
+          </section>
+          <el-empty v-if="!loading && !docs.length" :description="emptyDocsText" :image-size="60" />
           <div v-if="pager.total > pager.pageSize" class="pager-bar">
             <el-pagination
               v-model:current-page="pager.page"
@@ -731,7 +694,7 @@ import { DOC_TYPES } from '../utils'
 import { useRefresh } from '../useRefresh'
 import ReconDocExpansion from '../components/recon/ReconDocExpansion.vue'
 import ReconMaterialDialog from '../components/recon/ReconMaterialDialog.vue'
-import { canExpandDoc, checkTagType, linkTagType, materialLocation } from '../utils/reconMaterials'
+import { canExpandDoc, checkTagType, erpLink, linkTagType, materialLocation } from '../utils/reconMaterials'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
@@ -815,9 +778,8 @@ const refreshKey = ref(0)
 const pager = reactive({ page: 1, pageSize: 50, total: 0 })
 let docsSeq = 0
 
-const tableRef = ref(null)
-const expandedKeys = ref([])
-const selectedDocs = ref([])
+const expandedIds = ref(new Set())
+const selectedIds = ref(new Set())
 
 const materialDetail = shallowRef(null)
 const timeDlg = reactive({ open: false, row: null })
@@ -829,7 +791,10 @@ const hasFilters = computed(() =>
   Boolean(stateFilter.value || periodFilter.value || checkStatusFilter.value || ownerIdFilter.value || onlyIssues.value || searchQ.value.trim())
 )
 const expandableIds = computed(() => new Set(docs.value.filter(canExpandDoc).map(row => row.id)))
-const allExpanded = computed(() => expandableIds.value.size > 0 && expandedKeys.value.length === expandableIds.value.size)
+const allExpanded = computed(() => expandableIds.value.size > 0 && expandedIds.value.size === expandableIds.value.size)
+const selectableDocs = computed(() => canClose.value ? docs.value.filter(row => row.can_close) : [])
+const selectedDocs = computed(() => selectableDocs.value.filter(row => selectedIds.value.has(row.id)))
+const allSelected = computed(() => selectableDocs.value.length > 0 && selectedDocs.value.length === selectableDocs.value.length)
 const selectedIssueCount = computed(() => selectedDocs.value.filter(r => r.issue_count > 0).length)
 const closeDlgHasWarn = computed(() => closeDlg.rows.some(r => r.issue_count > 0 || r.state !== 'CONFIRMED'))
 const docsTabBadge = computed(() => {
@@ -871,42 +836,27 @@ const timeNodes = computed(() => {
   ]
 })
 
-function docRowClass({ row }) {
-  const focus = row.id === recordId.value ? 'todo-focus' : ''
-  return expandableIds.value.has(row.id) ? `can-expand ${focus}` : focus
-}
-
-function onDocClick(row, column, event) {
-  if (column?.type === 'expand' || column?.type === 'selection') return
-  if (event.target.closest('button, a, input, label, .el-table__expand-icon') || window.getSelection()?.toString()) return
+function onDocClick(row, event) {
+  if (event.target.closest('button, a, input, label') || window.getSelection()?.toString()) return
   toggleRowExpand(row)
-}
-
-function onExpandChange(_row, expandedRows) {
-  expandedKeys.value = expandedRows.map(r => r.id).filter(id => expandableIds.value.has(id))
 }
 
 function toggleRowExpand(row) {
   if (!expandableIds.value.has(row.id)) return
-  const idx = expandedKeys.value.indexOf(row.id)
-  if (idx >= 0) {
-    expandedKeys.value = expandedKeys.value.filter(id => id !== row.id)
-  } else {
-    expandedKeys.value = [...expandedKeys.value, row.id]
-  }
+  if (expandedIds.value.has(row.id)) expandedIds.value.delete(row.id)
+  else expandedIds.value.add(row.id)
 }
 
 function toggleExpandAll() {
-  expandedKeys.value = allExpanded.value ? [] : [...expandableIds.value]
+  expandedIds.value = allExpanded.value ? new Set() : new Set(expandableIds.value)
 }
 
-function onSelectionChange(list) {
-  selectedDocs.value = list
+function selectAll(checked) {
+  selectedIds.value = new Set(checked ? selectableDocs.value.map(row => row.id) : [])
 }
 
 function clearSelection() {
-  tableRef.value?.clearSelection?.()
-  selectedDocs.value = []
+  selectedIds.value.clear()
 }
 
 function focusDocs({ state, onlyIssues: oi }) {
@@ -996,7 +946,7 @@ async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
       scope.value = canViewAll.value ? 'all' : (target?.is_unclaimed ? 'unclaimed' : 'mine')
       docs.value = target ? [target] : []
       pager.total = docs.value.length
-      expandedKeys.value = [...expandableIds.value]
+      expandedIds.value = new Set(expandableIds.value)
       clearSelection()
       return
     }
@@ -1007,8 +957,8 @@ async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
       return await loadDocs({ skipSync: true, includeSummary })
     }
     docs.value = items
-    expandedKeys.value = expandedKeys.value.filter(id => expandableIds.value.has(id))
-    selectedDocs.value = []
+    expandedIds.value = new Set([...expandedIds.value].filter(id => expandableIds.value.has(id)))
+    clearSelection()
   } finally {
     if (seq === docsSeq) loading.value = false
   }
@@ -1163,7 +1113,7 @@ function openEntry() {
   scope.value = ['mine', 'unclaimed'].includes(entry.scope) ? entry.scope : (canViewAll.value ? 'all' : 'mine')
   clearFilters()
   clearSelection()
-  expandedKeys.value = []
+  expandedIds.value.clear()
   docs.value = []
   pager.total = 0
   if (tab.value === 'docs' && entry.record !== undefined) {
@@ -1297,50 +1247,118 @@ useRefresh(() => {
   font-size: 13px;
 }
 
-.doc-head-line { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.indoc-list { display: flex; flex-direction: column; gap: 4px; }
-.indoc-item { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.tri-dots { display: inline-flex; gap: 4px; margin-top: 3px; }
-.tdot {
-  font-size: 11px;
-  padding: 0 3px;
-  white-space: nowrap;
-  border-radius: 4px;
-  font-weight: 600;
+.docs-table {
+  container-type: inline-size;
+  min-height: 120px;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
 }
-.tdot.ok { background: #e8f7ee; color: #1c7f47; }
-.tdot.bad { background: #fdecea; color: #c0392b; }
-.op-row { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.op-row :deep(.el-button + .el-button) { margin-left: 0; }
-
-/* 主表横向滚动时，展开内容始终适配当前可视宽度。 */
-.docs-table { container-type: inline-size; }
-.docs-table :deep(.el-table__row.can-expand) { cursor: pointer; }
-.docs-table :deep(.el-table__row:not(.can-expand) .el-table__expand-icon) { display: none; }
-.docs-table :deep(.el-table__expanded-cell) { padding: 0 !important; }
-.docs-table :deep(.el-table .cell) { padding-inline: 5px; }
-.docs-table :deep(.el-tag) {
-  max-width: 100%;
-  height: auto;
-  min-height: 20px;
-  padding-inline: 4px;
-  white-space: normal;
-  line-height: 1.4;
+.docs-table.selectable { margin-top: -8px; }
+.doc-selection, .doc-line, .doc-identity, .doc-totals, .doc-meta, .time-link, .op-row, .indoc-list, .indoc-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
 }
-.docs-table :deep(.el-tag__content) { overflow-wrap: anywhere; }
-.docs-table .doc-head-line :deep(.el-button) { white-space: normal; overflow-wrap: anywhere; }
-.docs-table .indoc-item .mono, .doc-head-line .mono { overflow-wrap: anywhere; }
-.time-link {
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  font: inherit;
-  text-align: left;
+.doc-selection {
+  width: fit-content;
+  min-height: 34px;
+  padding: 5px 10px 8px 39px;
+  gap: 8px;
+  color: var(--ink2);
+  font-size: 12px;
   cursor: pointer;
 }
-.time-link > :first-child { color: var(--brand); }
-.time-link:hover > :first-child { text-decoration: underline; }
+.docs-table input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+.docs-table input:disabled { cursor: not-allowed; }
+.doc-group {
+  --doc-gap: 8px;
+  /* 明细起点与单号对齐，只有财务视图才有勾选列。 */
+  --doc-indent: calc(8px + 22px + var(--doc-gap));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.selectable .doc-group { --doc-indent: calc(8px + 22px + 14px + 2 * var(--doc-gap)); }
+.doc-group + .doc-group { margin-top: 10px; }
+.doc-group.selected, .doc-group.todo-focus { border-color: var(--brand); }
+.doc-head {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px var(--doc-gap);
+  padding: 8px 14px 8px 8px;
+}
+.selectable .doc-head { grid-template-columns: 22px 14px minmax(0, 1fr); }
+.docs-table .doc-head input { grid-area: 1 / 2; align-self: start; margin-top: 5px; }
+.can-expand .doc-head { cursor: pointer; }
+.open .doc-head { background: #f4f7fb; }
+.selected .doc-head, .todo-focus .doc-head, .can-expand .doc-head:hover { background: var(--brand-soft); }
+.doc-toggle, button.doc-no, .time-link {
+  border: none;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+}
+.doc-toggle { grid-area: 1 / 1; align-self: start; display: grid; place-items: center; height: 24px; color: var(--ink2); }
+.doc-no { color: var(--ink); font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
+.doc-toggle:hover, button.doc-no:hover { color: var(--brand); }
+.doc-line, .indoc-list { grid-column: -2 / -1; }
+.doc-line { justify-content: space-between; min-height: 23px; }
+.doc-head :deep(.el-tag--success) { color: var(--ok); }
+.doc-head :deep(.el-tag--warning), .op-row :deep(.el-button--warning) { color: var(--warn); }
+.doc-head :deep(.el-tag--info) { color: var(--ink2); }
+.doc-head :deep(.el-tag--danger:not(.el-tag--dark)) { color: var(--bad); }
+.tri-dots { display: inline-flex; gap: 4px; }
+.tdot { font-size: 11.5px; padding: 1px 4px; white-space: nowrap; border-radius: 4px; font-weight: 500; }
+.tdot.ok { background: #e8f7ee; color: var(--ok); }
+.tdot.bad { background: #fdecea; color: var(--bad); }
+.doc-totals, .doc-meta, .indoc-list { color: #53667f; font-size: 12.5px; }
+.doc-totals b, .doc-meta b { font-weight: 500; color: var(--ink); }
+.material-count { font-weight: 600; }
+.doc-meta, .indoc-list { font-size: 12px; }
+.doc-meta > span + span, .time-link { padding-left: 10px; border-left: 1px solid var(--line); }
+.time-link { color: var(--brand); font: inherit; }
+.time-link:hover { text-decoration: underline; }
+.op-row { margin-left: auto; }
+.op-row :deep(.el-button + .el-button) { margin-left: 0; }
+.op-row :deep(.el-button.is-link) { padding: 0; font-size: 12.5px; }
+.indoc-item { column-gap: 7px; margin-right: 8px; }
+.indoc-item .mono { font-size: 13px; }
+@container (max-width: 1010px) {
+  .doc-group { --doc-gap: 6px; }
+  .doc-head { padding-right: 10px; }
+  .doc-selection { padding-left: 37px; }
+  .doc-no { font-size: 15px; }
+  .doc-identity, .doc-line, .doc-totals, .doc-meta, .op-row { column-gap: 7px; }
+  .doc-meta > span + span, .time-link { padding-left: 7px; }
+}
+@container (max-width: 850px) {
+  .doc-totals { width: 100%; }
+  .doc-meta { flex: 1 1 350px; }
+  .time-link { flex-basis: 100%; border: none; padding: 0; }
+  .op-row { align-self: end; }
+}
+@container (max-width: 660px) {
+  .doc-line + .doc-line, .indoc-list { grid-column: 1 / -1; padding-left: 4px; }
+  .doc-meta > span + span { border: none; padding: 0; }
+}
+@container (max-width: 470px) {
+  .doc-line:first-of-type { display: contents; }
+  .doc-identity { grid-column: -2 / -1; }
+  .doc-totals { grid-column: 1 / -1; padding-left: 4px; }
+}
+
 :deep(.recon-time-dialog) { max-width: calc(100vw - 28px); }
 .time-records {
   display: grid;
@@ -1357,7 +1375,8 @@ useRefresh(() => {
 .time-records dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
 
 .dlg-doc-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.pager-bar { display: flex; justify-content: flex-end; padding: 10px 14px; border-top: 1px solid var(--line-soft); background: #fff; }
+.pager-bar { display: flex; justify-content: flex-end; padding: 10px 0; }
+.pager-bar :deep(.el-pagination) { flex-wrap: wrap; row-gap: 6px; }
 
 @media (max-width: 960px) {
   .stat-bar { flex-wrap: wrap; }
