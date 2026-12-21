@@ -16,13 +16,13 @@
       </div>
     </div>
 
-    <el-tabs v-model="scope" class="page-tabs" @tab-change="onScopeChange">
+    <el-tabs v-model="scope" class="page-tabs" @tab-change="load">
       <el-tab-pane label="我的申请" name="mine" />
       <el-tab-pane label="可见范围" name="all" />
     </el-tabs>
 
     <div class="filter-bar">
-      <el-radio-group v-model="status" size="small" @change="onStatusChange">
+      <el-radio-group v-model="status" size="small">
         <el-radio-button value="">全部 ({{ counts.all }})</el-radio-button>
         <el-radio-button value="PENDING">待审核 ({{ counts.PENDING }})</el-radio-button>
         <el-radio-button value="APPROVED">已通过 ({{ counts.APPROVED }})</el-radio-button>
@@ -44,15 +44,30 @@
       </el-input>
     </div>
 
-    <div v-if="!mobile && selectedReqs.length" class="batch-bar">
+    <div v-if="!mobile && scope === 'all' && selectedReqs.length" class="batch-bar">
       <span>已选择 <b>{{ selectedReqs.length }}</b> 条可删除申请</span>
       <span class="grow" />
       <el-button size="small" @click="clearSelection">取消选择</el-button>
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemove">批量删除所选申请</el-button>
     </div>
 
-    <!-- PC 表格视图 -->
-    <div v-if="!mobile" class="table-card">
+    <!-- 仅电脑端「我的申请」按整单分组，操作和可见范围共用。 -->
+    <MyReqGroups
+      v-if="!mobile && scope === 'mine'"
+      v-model="selectedReqs"
+      :rows="filteredRows"
+      :loading="loading"
+      :batch-deleting="batchDeleting"
+      @detail="openDetail"
+      @batch-remove="batchRemove"
+    >
+      <template #actions="{ row }">
+        <ReqListActions :row="row" v-on="rowActions" />
+      </template>
+    </MyReqGroups>
+
+    <!-- 电脑端「可见范围」 -->
+    <div v-else-if="!mobile" class="table-card">
       <el-table
         ref="tableRef"
         v-loading="loading"
@@ -180,18 +195,7 @@
 
         <el-table-column label="操作" width="215" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" link type="primary" @click.stop="openDetail(row)">详情</el-button>
-            <el-button
-              v-if="hasPerm('issue:view') && row.status === 'APPROVED' && !row.issue_done"
-              size="small" link type="primary"
-              @click.stop="router.push({ path: '/issue', query: { req: row.id } })"
-            >去配单</el-button>
-            <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="openEdit(row)">
-              {{ row.status === 'PENDING' ? '修改' : '重提' }}
-            </el-button>
-            <el-button size="small" link @click.stop="copyRow(row)">复制</el-button>
-            <el-button v-if="row.can_cancel" size="small" link type="warning" @click.stop="doCancel(row)">撤回</el-button>
-            <el-button v-if="row.can_delete" size="small" link type="danger" @click.stop="doDelete(row)">删除</el-button>
+            <ReqListActions :row="row" v-on="rowActions" />
           </template>
         </el-table-column>
       </el-table>
@@ -254,7 +258,9 @@ import {
   listRequisitions
 } from '../apis/requisitions'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
-import { hasPerm, isAdmin } from '../store'
+import MyReqGroups from '../components/MyReqGroups.vue'
+import ReqListActions from '../components/ReqListActions.vue'
+import { isAdmin } from '../store'
 import { closeTab, findTab } from '../tabs'
 import { useRefresh } from '../useRefresh'
 import { REQ_STATUS, dictName } from '../utils'
@@ -278,6 +284,7 @@ const selectedReqs = ref([])
 const batchDeleting = ref(false)
 const editOpen = ref(false)
 const editingReq = ref(null)
+const rowActions = { detail: openDetail, copy: copyRow, edit: openEdit, cancel: doCancel, delete: doDelete }
 
 watch(() => route.path, (path, previous) => {
   if (path !== '/reqs' || previous !== '/issue' || !route.query.scope) return
@@ -311,18 +318,26 @@ function closeDeletedDetailTabs(ids) {
   }
 }
 
+// 两个范围共用数据源，快速切换时只接收最后一次请求的结果。
+let loadId = 0
 async function load() {
+  const id = ++loadId
   loading.value = true
   try {
-    rows.value = await listRequisitions({ scope: scope.value, q: q.value })
+    const result = await listRequisitions({ scope: scope.value, q: q.value })
+    if (id !== loadId) return
+    rows.value = result
     clearSelection()
   } finally {
-    loading.value = false
+    if (id === loadId) loading.value = false
   }
 }
 
-function onScopeChange() { clearSelection(); load() }
-function onStatusChange() { clearSelection() }
+// 页签点击和从出库配单返回都可能改变范围，不能沿用原范围的勾选或单据。
+watch([scope, status], ([nextScope], [previousScope]) => {
+  clearSelection()
+  if (!mobile.value && nextScope !== previousScope) rows.value = []
+})
 function onRowClick(row, column) {
   if (column?.type === 'selection' || column?.type === 'expand') return
   openDetail(row)
