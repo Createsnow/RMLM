@@ -58,7 +58,7 @@
             <span v-if="detail.pending_transfer">如果代录使用或损耗，系统会通知当前持有人 {{ detail.holder }}。</span>
             <span v-else>您正在为 {{ detail.holder }} 办理，登记后将通知持有人。</span>
           </div>
-          <LineActionGuide :line="detail" :flow="flow" compact @action="handleAction" />
+          <LineActionGuide :line="detail" :flow="flow" compact ledger-drawer @action="handleAction" />
           <el-button v-if="canPrintLocked" class="locked-print" size="small" @click="handleAction('labels')">
             <el-icon><Printer /></el-icon>打印标签
           </el-button>
@@ -105,7 +105,7 @@
             v-if="+(detail.erp_downstream_unallocated || 0) > 0 && +detail.balance > 0"
             type="warning"
             :closable="false"
-            :title="`金蝶已存在已审核的关联退库单（待核销 ${detail.erp_downstream_unallocated} ${detail.unit}），若实物已退仓或报废退库请及时登记退库 / 报废`"
+            :title="`金蝶已存在已审核的关联退库单（待核销 ${detail.erp_downstream_unallocated} ${detail.unit}），若实物已交仓，请及时登记「良品退库」或「报废退仓」。`"
           />
         </section>
 
@@ -290,7 +290,7 @@ const transferRecipient = computed(() => {
 const flow = computed(() => {
   const line = detail.value
   if (!line) return { steps: [], urgency: 'normal' }
-  const result = describeLineFlow(line, store.user, hasPerm)
+  const result = describeLineFlow(line, store.user, hasPerm, { ledgerDrawer: true })
   if (result.primaryAction?.key === 'accept_transfer' && line.pending_transfer.to_user_id !== store.user?.id) {
     result.detailGuide = `当前持有人「${line.holder}」已发起转交（原因：${line.pending_transfer.reason || '—'}）。您正在代受让人确认，接收后${transferRecipient.value}将成为持有人并承接后续归还责任。`
   }
@@ -366,7 +366,7 @@ async function handleAction(key, act) {
     if (firstPendingLabEvent.value) return openConclusion(firstPendingLabEvent.value)
     return openFull()
   }
-  ops.value?.open(key)
+  ops.value?.open(act?.kind || key, act)
 }
 
 function updateLine(res) {

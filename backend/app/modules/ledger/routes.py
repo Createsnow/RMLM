@@ -15,7 +15,7 @@ from ...platform.hooks import emit_line_changed, emit_reversal_decided
 from ...platform.policies import active_delegates, can_view_line, has_perm, is_admin, require_perm
 from ...schemas import DecideIn
 from .serializers import line_out, lines_out
-from .services import ledger, lineops, scan as scansvc
+from .services import batch_destination, ledger, lineops, scan as scansvc
 
 router = APIRouter(prefix="/api")
 
@@ -249,6 +249,16 @@ async def batch_sign(body: BatchSignIn, user: User = Depends(current_user), db: 
     lines = await lineops.batch_sign(db, body.line_ids, user, await check_photos(db, body.photos, user), body.codes, note=body.note)
     await db.flush()
     return {"signed": len(lines), "lines": [{"id": l.id, "code": l.code, "qty": s(l.qty)} for l in lines]}
+
+
+@router.post("/lines/batch-destination")
+async def register_batch_destination(
+    body: batch_destination.BatchDestinationIn,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await batch_destination.register(db, user, body)
+    return {"processed": len(body.items)}
 
 
 @router.get("/wms/barcodes/{code}")

@@ -275,6 +275,15 @@ async def consume(db: AsyncSession, line: LedgerLine, op: User, qty, dest: str |
                         location_id=loc_id, extra=extra)
 
 
+def pending_lab_ids(events: list[Event]) -> list[int]:
+    """从同一份事件快照推导待填实验，供台账展示和批量去向复核共用。"""
+    concluded = {(e.extra or {}).get("for") for e in events if e.etype == "CONCLUSION"}
+    return [
+        e.id for e in ledger.effective(events)
+        if e.etype == "CONSUME" and e.dest == "D02" and not e.is_loss and e.id not in concluded
+    ]
+
+
 async def lab_pending(db: AsyncSession, line_ids: list[int] | None = None) -> list[Event]:
     """D02 可靠性实验耗用里还没回填结论的事件。"""
     q = select(Event).where(Event.etype == "CONSUME", Event.dest == "D02", Event.is_loss.is_(False),
@@ -406,12 +415,15 @@ def _place_text(text: str | None) -> str:
     return t
 
 
-async def out_dest(db: AsyncSession, line: LedgerLine) -> str | None:
+async def out_dest(db: AsyncSession, line: LedgerLine, events: list[Event] | None = None) -> str | None:
     """行当前处于"外出"（委外加工 / 展会·出差）时返回去向编码，否则 None。"""
     if not line.location_text:
         return None
-    last = await db.scalar(select(Event).where(Event.line_id == line.id, Event.etype == "HOLD", Event.status == "EFFECTIVE")
-                           .order_by(Event.id.desc()).limit(1))
+    if events is not None:
+        last = next((e for e in reversed(events) if e.etype == "HOLD" and e.status == "EFFECTIVE"), None)
+    else:
+        last = await db.scalar(select(Event).where(Event.line_id == line.id, Event.etype == "HOLD", Event.status == "EFFECTIVE")
+                               .order_by(Event.id.desc()).limit(1))
     return last.dest if last is not None and last.dest in OUT_DESTS else None
 
 
@@ -452,7 +464,7 @@ async def move(db: AsyncSession, line: LedgerLine, op: User, location_id: int | 
         loc = await _location(db, location_id)
         line.location_id, line.location_text = loc.id, None
         return await _event(db, line, "MOVE", op, proxy, location_id=loc.id, note=note, photos=photos or None)
-    od = await out_dest(db, line)
+    od = await out_dest(db, line, c.events)
     if od is None:
         raise BizError("暂存位置请从库位码中选择；自定义临时位置只用于委外加工、展会 / 出差")
     place = _place_text(location_text)

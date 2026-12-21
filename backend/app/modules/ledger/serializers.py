@@ -72,7 +72,7 @@ async def line_out(
         flags.append("外部·待认领")
     out = None
     if line.location_text and st == "S3":
-        out = await lineops.out_dest(db, line)
+        out = await lineops.out_dest(db, line, c.events)
         if out:
             flags.append("外出·" + {"D08": "委外加工", "D09": "展会 / 出差"}.get(out, out))
     pending_transfer = next((e for e in c.events if e.etype == "TRANSFER_REQ" and e.status == "PENDING"), None)
@@ -106,12 +106,7 @@ async def line_out(
         if pending_req_ev
         else None
     )
-    concluded = {(e.extra or {}).get("for") for e in c.events if e.etype == "CONCLUSION"}
-    lab_pending_ids = [
-        e.id
-        for e in ledger.effective(c.events)
-        if e.etype == "CONSUME" and e.dest == "D02" and not e.is_loss and e.id not in concluded
-    ]
+    lab_pending_ids = lineops.pending_lab_ids(c.events)
     can = _can_operate_holder(db, viewer, holder) and not line.locked and not line.voided
     active = line.signed and c.balance > 0
     actions_out = {

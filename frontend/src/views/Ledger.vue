@@ -38,7 +38,7 @@
               <div class="fg-step"><b>4. 已结案</b><span>归零单齐闭环</span></div>
             </div>
             <div class="fg-list">
-              <div v-for="item in SCENARIO_CHEATSHEET" :key="item.when" class="fg-row">
+              <div v-for="item in LEDGER_SCENARIOS" :key="item.when" class="fg-row">
                 <div class="fg-when">{{ item.when }}</div>
                 <div class="fg-act"><el-tag size="small" effect="plain">{{ item.action }}</el-tag></div>
                 <div class="fg-detail">{{ item.detail }}</div>
@@ -285,12 +285,20 @@
       </div>
     </section>
 
-    <!-- 管理员批量操作内嵌条 -->
-    <div v-if="isAdmin() && selectedLines.length" class="batch-strip">
-      <span>已选择 <b class="num">{{ selectedLines.length }}</b> 条领用台账行</span>
+    <div v-if="selectedLines.length" class="batch-strip">
+      <span>已选 <b class="num">{{ selectedLines.length }}</b> 行</span>
+      <span v-if="batch.error" class="batch-warning" role="status">{{ batch.error }}</span>
+      <template v-else>
+        <span class="batch-state">{{ selectedLines[0]._dotStatus.label }}</span>
+        <span v-if="proxyCount" class="batch-warning">含 {{ proxyCount }} 行代录</span>
+      </template>
       <span class="grow" />
-      <el-button size="small" @click="clearSelection">取消选择</el-button>
-      <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemoveLines">批量删除所选领用行</el-button>
+      <el-button text size="small" :disabled="batchDeleting" @click="clearSelection">取消选择</el-button>
+      <el-button type="primary" :disabled="!!batch.error || batchDeleting || loading" @click="batchOpen = true">批量去向处理</el-button>
+      <template v-if="canBatchDelete">
+        <el-divider direction="vertical" />
+        <el-button type="danger" plain :disabled="loading" :loading="batchDeleting" @click="batchRemoveLines">批量删除</el-button>
+      </template>
     </div>
 
     <div class="layout-bar">
@@ -382,6 +390,12 @@
       </div>
     </footer>
 
+    <BatchDestinationDrawer
+      v-if="batchOpen && !batch.error"
+      :rows="selectedLines" :actions="batch.actions"
+      @close="batchOpen = false" @done="onBatchDone"
+    />
+
     <!-- 右侧速览与快速办理抽屉 -->
     <LineQuickDrawer
       v-model="drawerOpen"
@@ -410,12 +424,14 @@ import TodoFocus from '../components/TodoFocus.vue'
 import { businessId } from '../todoLink'
 import {
   IN_USE_SUBFILTERS,
-  SCENARIO_CHEATSHEET,
+  LEDGER_SCENARIOS,
   compareLedgerRows,
   describeLineFlow,
   stageKeyOf
 } from '../ledgerFlow'
 import { groupLedgerRows, isLedgerDueSoon, ledgerGroupPage, matchesLedgerSearch } from '../ledgerGroups'
+import { batchOptions } from '../ledgerBatch'
+import BatchDestinationDrawer from '../components/ledger/BatchDestinationDrawer.vue'
 import LedgerCode from '../components/ledger/LedgerCode.vue'
 import LedgerLineTable from '../components/ledger/LedgerLineTable.vue'
 import LedgerReqGroups from '../components/ledger/LedgerReqGroups.vue'
@@ -457,6 +473,7 @@ const drawerInitialLine = ref(null)
 const { unbindLine } = useIssueUnbind(load, () => { drawerOpen.value = false })
 
 const selectedIds = ref(new Set())
+const batchOpen = ref(false)
 const batchDeleting = ref(false)
 
 const canDispose = computed(() => hasPerm('disposal:allocate') || hasPerm('disposal:view'))
@@ -705,7 +722,7 @@ function toggleGroup(key) {
   const next = new Set(expandedKeys.value)
   if (next.has(key)) {
     next.delete(key)
-    // 收起后不留下看不见的批删目标。
+    // 收起后不留下看不见的批量操作目标。
     const group = pagedGroups.value.find(g => g.key === key)
     for (const row of group.rows) selectedIds.value.delete(row.id)
   } else {
@@ -722,8 +739,12 @@ function toggleAll() {
 const selectedLines = computed(() => {
   if (!selectedIds.value.size) return []
   const rows = grouped.value ? pagedGroups.value.flatMap(g => g.rows) : pagedRows.value
-  return rows.filter(row => selectedIds.value.has(row.id) && row.actions?.delete)
+  return rows.filter(row => selectedIds.value.has(row.id))
 })
+const batch = computed(() => batchOptions(selectedLines.value))
+const proxyCount = computed(() => selectedLines.value.filter(row => row.holder_id !== store.user?.id).length)
+const canBatchDelete = computed(() => isAdmin() && selectedLines.value.length > 0 &&
+  selectedLines.value.every(row => row.actions?.delete))
 const hasUnsigned = computed(() => filteredRows.value.some(row => row.status === 'S0'))
 const filteredBalanceAmount = computed(() =>
   filteredRows.value.reduce((sum, r) => sum + (Number(r.balance_amount) || 0), 0)
@@ -796,7 +817,14 @@ watch(
 )
 
 function clearSelection() {
+  batchOpen.value = false
   selectedIds.value.clear()
+}
+
+function onBatchDone() {
+  clearSelection()
+  refreshCounts()
+  return load()
 }
 
 function closeDeletedLineTabs(ids) {
@@ -846,8 +874,8 @@ function onDrawerDeleted(row) {
 }
 
 async function batchRemoveLines() {
-  const targets = selectedLines.value.filter(r => r.actions?.delete)
-  if (!targets.length) return
+  if (!canBatchDelete.value || batchDeleting.value) return
+  const targets = selectedLines.value
   try {
     await ElMessageBox.confirm(
       `确认作为系统管理员强制批量删除已勾选的 ${targets.length} 条领用台账行？删除后将级联清理其拆分子行、全部流转事件、物料码、退库分摊与关联待办，保留金蝶只读单据镜像并释放原绑定与分摊、自动刷新对账（若含已逐单关账或已月末关账单据请谨慎确认）。删除后无法恢复！`,
@@ -1187,14 +1215,20 @@ useRefresh(load)
 .batch-strip {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-  padding: 7px 18px;
+  padding: 9px 16px;
   background: #f0f6ff;
   border-bottom: 1px solid #cfe0fb;
-  font-size: 12.5px;
-  color: #111827;
+  font-size: 14px;
+  color: var(--ink);
 }
+.batch-strip b { color: var(--brand); }
+.batch-strip .el-button + .el-button { margin-left: 0; }
+.batch-strip .el-divider { margin: 0 4px; height: 22px; }
+.batch-warning { color: #95550a; font-size: 13px; }
+.batch-state { font-size: 12px; background: #e2eeff; color: #155db0; padding: 4px 9px; border-radius: 5px; }
 .batch-strip .grow { flex: 1; }
 
 .layout-bar {
@@ -1306,7 +1340,7 @@ useRefresh(load)
 }
 
 /* 流程速查浮层 */
-.fg-wrap { display: flex; flex-direction: column; gap: 10px; }
+.fg-wrap { display: flex; flex-direction: column; gap: 10px; max-height: 72vh; overflow-y: auto; }
 .fg-head { display: flex; flex-direction: column; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
 .fg-head b { font-size: 14px; color: #111827; }
 .fg-steps {

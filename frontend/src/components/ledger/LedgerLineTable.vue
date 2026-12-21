@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
-import { hasPerm, isAdmin } from '../../store'
+import { hasPerm } from '../../store'
+import { canSelectLine } from '../../ledgerBatch'
 import { fmtMoney } from '../../utils'
 import LedgerCode from './LedgerCode.vue'
 
@@ -11,7 +12,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['open'])
 const selectedIds = defineModel('selectedIds', { type: Set, required: true })
-const selectable = computed(() => props.rows.filter(row => row.actions?.delete))
+const selectable = computed(() => props.rows.filter(canSelectLine))
 const selectedCount = computed(() => selectable.value.filter(row => selectedIds.value.has(row.id)).length)
 
 function selectPage(checked) {
@@ -27,12 +28,12 @@ function rowClassName(row) {
 
 <template>
   <div class="table-scroll" :class="{ grouped }">
-    <table class="ledger-table" :class="{ signing: trackingSignatures, admin: isAdmin() }"
+    <table class="ledger-table" :class="{ signing: trackingSignatures }"
       :aria-label="grouped ? (rows[0]?.requisition_no || '未关联申请') + ' 领用明细' : '领用明细'">
       <thead>
         <tr>
-          <th v-if="isAdmin()" class="selection">
-            <input v-if="!grouped" type="checkbox" aria-label="全选本页可删除领用行"
+          <th class="selection">
+            <input v-if="!grouped" type="checkbox" aria-label="全选本页可选领用行"
               :checked="!!selectable.length && selectedCount === selectable.length"
               :indeterminate="selectedCount > 0 && selectedCount < selectable.length"
               :disabled="!selectable.length" @change="selectPage($event.target.checked)">
@@ -47,9 +48,9 @@ function rowClassName(row) {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="row.id" :class="rowClassName(row)" @click="emit('open', row)">
-          <td v-if="isAdmin()" class="selection" @click.stop>
-            <input v-model="selectedIds" type="checkbox" :value="row.id" :disabled="!row.actions?.delete"
+        <tr v-for="row in rows" :key="row.id" :class="[rowClassName(row), { selected: selectedIds.has(row.id) }]" @click="emit('open', row)">
+          <td class="selection" @click.stop>
+            <input v-model="selectedIds" type="checkbox" :value="row.id" :disabled="!canSelectLine(row)"
               :aria-label="'选择领用行 ' + row.code">
           </td>
           <td><LedgerCode :row="row" material open-in-drawer /></td>
@@ -157,10 +158,9 @@ th {
   background: var(--surface-sub); border-color: var(--line);
 }
 .grouped th { background: var(--surface); }
-.grouped .ledger-table:not(.admin) :is(th, td):first-child { padding-left: 35px; }
 tbody tr { cursor: pointer; --row-bg: var(--surface); }
 tbody tr.row-critical { --row-bg: #fffbfb; }
-tbody tr:hover { --row-bg: var(--brand-soft); }
+tbody tr.selected, tbody tr:hover { --row-bg: var(--brand-soft); }
 td { background: var(--row-bg); height: 44px; }
 .grouped tbody tr:last-child td { border-bottom: none; }
 .row-mine td:first-child { box-shadow: inset 2px 0 var(--brand); }
@@ -192,7 +192,6 @@ td { background: var(--row-bg); height: 44px; }
   .status { width: 134px; }
 }
 @container (max-width: 965px) {
-  .grouped .ledger-table:not(.admin) :is(th, td):first-child { padding-left: 12px; }
   .selection { width: 31px; }
   .material-code { width: 108px; }
   .tracking { width: 114px; }

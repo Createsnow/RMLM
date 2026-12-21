@@ -1,5 +1,12 @@
 <template>
-  <div class="pp">
+  <div v-if="compact" class="pp compact">
+    <input ref="input" type="file" accept="image/*" capture="environment" multiple @change="onPick" :disabled="busy" />
+    <el-button link :loading="busy" :type="list.length ? 'success' : 'primary'"
+      :aria-label="label" @click="input.click()">
+      {{ busy ? '上传中' : list.length ? `已附 ${list.length} 张` : '＋ 添加' }}
+    </el-button>
+  </div>
+  <div v-else class="pp">
     <div v-for="p in list" :key="p.id" class="thumb">
       <img :src="p.url" />
     </div>
@@ -17,6 +24,9 @@ import { ref } from 'vue'
 import { api } from '../api'
 
 const model = defineModel({ type: Array, default: () => [] })
+const props = defineProps({ compact: Boolean, label: String })
+const emit = defineEmits(['busy'])
+const input = ref(null)
 const list = ref([])
 const busy = ref(false)
 
@@ -24,20 +34,24 @@ async function onPick(e) {
   const files = [...e.target.files]
   e.target.value = ''
   busy.value = true
+  emit('busy', true)
   try {
     for (const f of files) {
       const r = await api.upload('/api/photos', f)
-      list.value.push({ id: r.id, url: URL.createObjectURL(f) })
+      list.value.push({ id: r.id, url: props.compact ? null : URL.createObjectURL(f) })
       model.value = [...model.value, r.id]
     }
   } finally {
     busy.value = false
+    emit('busy', false)
   }
 }
 </script>
 
 <style scoped>
 .pp { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.compact input { display: none; }
+.compact .el-button { font-size: 13px; }
 .thumb, .add { width: 72px; height: 72px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
 .thumb img { width: 100%; height: 100%; object-fit: cover; }
 .add { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; cursor: pointer;

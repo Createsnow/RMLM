@@ -1,5 +1,5 @@
 <template>
-  <el-dialog v-model="visible" :title="titles[kind]" :width="mobile ? '94%' : '520px'" destroy-on-close append-to-body>
+  <el-dialog v-model="visible" :title="scrapAction?.label || titles[kind]" :width="mobile ? '94%' : '520px'" destroy-on-close append-to-body>
     <div class="head">
       <div class="head-line">
         <b>{{ line.material }}</b>
@@ -127,17 +127,19 @@
       </template>
 
       <template v-if="kind === 'scrap'">
-        <el-form-item label="报废方式" required>
+        <el-form-item v-if="!scrapAction" label="报废方式" required>
           <el-radio-group v-model="f.mode">
             <el-radio-button value="RESIDUE">残料（用完后剩余）</el-radio-button>
             <el-radio-button value="WHOLE">报废退库（整件）</el-radio-button>
           </el-radio-group>
         </el-form-item>
-        <template v-if="f.mode === 'RESIDUE'">
-          <el-alert type="info" :closable="false" :title="`将按损耗（L2 残料无法回收）清零 ${line.balance} ${line.unit}，直接结案、不开退库单`" />
+        <template v-if="scrapMode === 'RESIDUE'">
+          <el-alert v-if="scrapAction" type="warning" :closable="false"
+            :title="`将全部剩余的 ${line.balance} ${line.unit} 记为残料损耗（L2）。请确认这些残料均无法回收。`" />
+          <el-alert v-else type="info" :closable="false" :title="`将按损耗（L2 残料无法回收）清零 ${line.balance} ${line.unit}，直接结案、不开退库单`" />
         </template>
         <template v-else>
-          <el-form-item label="报废退库数量" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
+          <el-form-item :label="scrapAction ? '报废退仓数量' : '报废退库数量'" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
           <el-form-item label="报废原因" required>
             <el-select v-model="f.reason" style="width: 100%">
               <el-option v-for="d in dictOptions('SCRAP_REASON')" :key="d.code" :value="d.code" :label="d.name" />
@@ -148,7 +150,8 @@
               <el-option v-for="b in boxes" :key="b.id" :value="b.code" :label="`${b.code} ${b.name}`" />
             </el-select>
           </el-form-item>
-          <div class="muted">退库与报废在金蝶统一开具「退库单（其他入库单）」，登记后直接进入退库核销队列，由领料对账员核销退库单结案。</div>
+          <div v-if="scrapAction" class="muted">请将报废实物交回仓库，领料对账员会在金蝶开具退库单（其他入库单）并办理核销。</div>
+          <div v-else class="muted">退库与报废在金蝶统一开具「退库单（其他入库单）」，登记后直接进入退库核销队列，由领料对账员核销退库单结案。</div>
         </template>
       </template>
 
@@ -198,6 +201,9 @@ const locations = ref([])
 const boxes = ref([])
 const stations = ref([])
 const f = reactive({})
+// 台账抽屉固定报废方式。完整详情和移动端仍使用原表单中的单选项。
+const scrapAction = ref(null)
+const scrapMode = computed(() => scrapAction.value?.scrapMode ?? f.mode)
 const USE_DESTS = ['D01', 'D02', 'D03', 'D10']
 const titles = { sign: '签收', consume: '使用登记', split: '拆分换码', hold: 'WIP 暂存', out: '外出（委外加工 / 展会 / 出差）', move: '更新位置', transfer: '转交他人',
   return: '良品退库', scrap: '报废退库 / 残料', qconfirm: '季度在用确认', renew: '长周期续期', due_change: '申请改归还日' }
@@ -219,7 +225,10 @@ const outcomeHint = computed(() => {
   if (k === 'move') return '效果：仅更新存放位置，不扣结存。'
   if (k === 'transfer') return '效果：对方确认接收后持有人与超期责任同步转移；确认前原持有人仍担责。'
   if (k === 'return') return '效果：立即扣减结存；结存归零后进入「待退库核销」，由领料对账员匹配金蝶退库单（其他入库单）结案。'
-  if (k === 'scrap') return f.mode === 'RESIDUE'
+  if (scrapAction.value) return scrapMode.value === 'RESIDUE'
+    ? '本次无需退仓或开单。结存归零且没有待核销退库单时，系统会自动结案。'
+    : '按实际退仓数量扣减结存，并生成退库核销待办。'
+  if (k === 'scrap') return scrapMode.value === 'RESIDUE'
     ? '效果：按残料损耗（L2）一次性清零结存，直接结案，无需开退库单。'
     : '效果：扣减结存并标记为「报废退库」，由领料对账员统一匹配金蝶退库单（其他入库单）核销结案。'
   if (k === 'qconfirm') return '效果：完成本季度在用确认，保留长周期管控规则并通知直属上级。'
@@ -239,6 +248,7 @@ async function addCode(code) {
 
 async function open(k, preset = {}) {
   kind.value = k
+  scrapAction.value = k === 'scrap' && preset.scrapMode ? preset : null
   Object.keys(f).forEach(key => delete f[key])
   Object.assign(f, { qty: +props.line.balance, dest: 'D01', is_loss: false, loss_reason: null, note: '', photos: [],
     pieces: [0], loss_qty: 0, location_id: null, to_user_id: null, reason: '', mode: 'RESIDUE', box: null, months: 6, new_date: null,
@@ -247,7 +257,7 @@ async function open(k, preset = {}) {
   if (k === 'consume') f.qty = 0
   visible.value = true
   if (k === 'hold' || k === 'move') locations.value = (await api.get('/api/locations')).filter(l => l.kind !== 'SCRAP_BOX')
-  if (k === 'scrap') boxes.value = await api.get('/api/locations?kind=SCRAP_BOX')
+  if (k === 'scrap' && scrapAction.value?.scrapMode !== 'RESIDUE') boxes.value = await api.get('/api/locations?kind=SCRAP_BOX')
   if (k === 'consume') stations.value = await api.get('/api/locations?kind=STATION')
 }
 
@@ -264,7 +274,7 @@ async function submit() {
       : { location_id: f.location_id, note: f.note, photos: f.photos }],
     transfer: () => ['transfer', f.external ? { external_name: f.external_name, reason: f.reason } : { to_user_id: f.to_user_id, reason: f.reason }],
     return: () => ['return', { qty: f.qty, note: f.note, photos: f.photos }],
-    scrap: () => ['scrap', { mode: f.mode, qty: f.qty, reason: f.reason, box: f.box, note: f.note, photos: f.photos }],
+    scrap: () => ['scrap', { mode: scrapMode.value, qty: f.qty, reason: f.reason, box: f.box, note: f.note, photos: f.photos }],
     qconfirm: () => ['qconfirm', { note: f.note, photos: f.photos }],
     renew: () => ['renew', { months: f.months, reason: f.reason }],
     due_change: () => ['due-change', { new_date: f.new_date, reason: f.reason }]

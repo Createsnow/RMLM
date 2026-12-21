@@ -59,7 +59,8 @@
 
     <!-- 未签收时静默告知解锁条件 -->
     <div v-else-if="line.status === 'S0' && !line.locked" class="locked-note">
-      签收完成后自动解锁：使用 / 损耗、拆分换码、WIP 暂存 / 外出、转交、退库、报废与延期申请。
+      <template v-if="ledgerDrawer">签收后可登记使用 / 损耗、良品退库、报废退仓或残料清零，也可办理拆分、暂存、外出、转交与延期。</template>
+      <template v-else>签收完成后自动解锁：使用 / 损耗、拆分换码、WIP 暂存 / 外出、转交、退库、报废与延期申请。</template>
     </div>
   </div>
 </template>
@@ -71,7 +72,8 @@ import { buildActionGroups } from '../../ledgerFlow'
 const props = defineProps({
   line: { type: Object, required: true },
   flow: { type: Object, required: true },
-  compact: Boolean
+  compact: Boolean,
+  ledgerDrawer: Boolean
 })
 
 defineEmits(['action'])
@@ -119,7 +121,7 @@ const bannerActions = computed(() => {
 const bannerActionKeys = computed(() => new Set(bannerActions.value.map(a => a.key)))
 
 const actionGroups = computed(() =>
-  buildActionGroups(props.line)
+  buildActionGroups(props.line, { ledgerDrawer: props.ledgerDrawer })
     .map(g => ({ ...g, items: g.items.filter(it => !bannerActionKeys.value.has(it.key)) }))
     .filter(g => g.items.length > 0 || (g.key === 'flow_hold' && props.line.status === 'S5' && props.line.actions?.consume))
 )

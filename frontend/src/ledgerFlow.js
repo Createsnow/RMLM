@@ -90,15 +90,27 @@ export const IN_USE_SUBFILTERS = [
   { key: 'due_soon', label: '7 日内到期' }
 ]
 
-export const SCENARIO_CHEATSHEET = [
+const sharedScenarios = [
   { when: '刚拿到实物（S0 待签收）', action: '本人签收', detail: '使用人本人拍照留证（接仓储须扫实物条码），不允许代签；签收后开启在制流转。' },
   { when: '研发用掉了 / 送实验 / 送样', action: '使用 / 损耗', detail: '扣减结存并拍照：D01 填出货单、D02 须 30 天内回填实验结论、D03 选产线工位、D10 写收样方；损耗选 L1–L5。' },
   { when: '一盘 / 一件要拆成多份', action: '拆分换码', detail: '拆出 + 损耗 + 余量 = 当前结存；原码失效，子份与余量均换新码并打印新标签。' },
   { when: '暂时不用但后续还要用', action: 'WIP 暂存 / 外出', detail: '不扣结存仅记位置；暂存选固定库位（超 30 天进周报），委外 / 展会 / 出差用「外出」；超期行禁止暂存或外出。' },
   { when: '实物交给同事继续使用', action: '转交他人', detail: '对方确认接收后持有人与超期责任同步转移；通讯录外人员由领料对账员先指派账号。' },
-  { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单）结案。' },
+]
+const returnScenario = { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单）结案。' }
+const extendScenario = { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '提交直属上级审核通过后延长归还日；长周期物料每季度初须做「季度在用确认」。' }
+
+export const SCENARIO_CHEATSHEET = [
+  ...sharedScenarios, returnScenario,
   { when: '用完残料 或 实物判废', action: '报废退库', detail: '残料按损耗 L2 直接清零结案；整件报废拍照后实物交仓，由领料对账员在「出入库作业 → 退库核销」统一匹配金蝶退库单（其他入库单）核销。' },
-  { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '提交直属上级审核通过后延长归还日；长周期物料每季度初须做「季度在用确认」。' }
+  extendScenario
+]
+export const LEDGER_SCENARIOS = [
+  { when: '多行办理同一去向', action: '批量去向处理', detail: '勾选至少两行状态相同的物料，选择共同去向，逐行核对数量和照片后提交。' },
+  ...sharedScenarios, { ...returnScenario, action: '良品退库' },
+  { when: '整件实物判废', action: '报废退仓', detail: '填写退仓数量、选择原因并拍照，交回仓库后由领料对账员核销。' },
+  { when: '用完后残料无法回收', action: '残料清零', detail: '在单行弹窗中拍照确认，全部余量按 L2 损耗清零，无需退仓。' },
+  extendScenario
 ]
 
 export function stageKeyOf(line) {
@@ -233,7 +245,7 @@ export function buildLifecycleSteps(line) {
 /**
  * 构建按业务场景分组的操作面板（消除 12 个平铺按钮的困惑）
  */
-export function buildActionGroups(line) {
+export function buildActionGroups(line, { ledgerDrawer = false } = {}) {
   const a = line?.actions || {}
   const groups = []
 
@@ -250,13 +262,23 @@ export function buildActionGroups(line) {
   if (a.return) {
     consumeClose.push({
       key: 'return',
-      label: '退库',
+      label: ledgerDrawer ? '良品退库' : '退库',
       hint: '余料仍可用退回仓库',
       btnType: 'success',
       plain: true
     })
   }
-  if (a.scrap) {
+  if (a.scrap && ledgerDrawer) {
+    // 共用报废权限和接口，抽屉的两个入口各自固定一种处理方式。
+    consumeClose.push({
+      key: 'scrap_whole', kind: 'scrap', scrapMode: 'WHOLE',
+      label: '报废退仓', hint: '整件判废，拍照后交仓并等待退库核销',
+      btnType: 'danger', plain: true
+    }, {
+      key: 'scrap_residue', kind: 'scrap', scrapMode: 'RESIDUE',
+      label: '残料清零', hint: '将全部剩余结存按残料损耗（L2）清零，无需退仓'
+    })
+  } else if (a.scrap) {
     consumeClose.push({
       key: 'scrap',
       label: '报废',
@@ -268,8 +290,8 @@ export function buildActionGroups(line) {
   if (consumeClose.length) {
     groups.push({
       key: 'consume_close',
-      title: '消耗与清零',
-      subtitle: '扣减结存，用完 / 退废后走向结案',
+      title: ledgerDrawer ? '去向处理' : '消耗与清零',
+      subtitle: ledgerDrawer ? '按实际用途登记，退仓后等待核销' : '扣减结存，用完 / 退废后走向结案',
       items: consumeClose
     })
   }
@@ -334,7 +356,7 @@ export function buildActionGroups(line) {
 /**
  * 计算单条领用行的流程指引、责任归属、优先级与主操作
  */
-export function describeLineFlow(line, user, hasPermFn = () => false) {
+export function describeLineFlow(line, user, hasPermFn = () => false, { ledgerDrawer = false } = {}) {
   const a = line?.actions || {}
   const st = line?.status || ''
   const uid = user?.id
@@ -603,6 +625,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   const hasLab = labCnt > 0
   const hasPendingDoc = Boolean(pendingTxt)
   const locText = line.location || '未登记位置'
+  const returnLabel = ledgerDrawer ? '良品退库' : '退库'
 
   let shortNext = ''
   let detailTitle = ''
@@ -641,11 +664,11 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
   } else if (st === 'S3') {
     shortNext = `WIP 暂存于 ${locText} · 启用记使用，不用请退库`
     detailTitle = `物料当前 WIP 暂存于「${locText}」`
-    detailGuide = '暂存仅记录存放库位、不扣减结存（暂存超 30 天将进入周报挂账清单）。重新启用时直接点「使用 / 损耗」或「转交」，换库位点「更新位置」，确认不用请「退库」。'
+    detailGuide = `暂存仅记录存放库位、不扣减结存（暂存超 30 天将进入周报挂账清单）。重新启用时直接点「使用 / 损耗」或「转交」，换库位点「更新位置」，确认不用请「${returnLabel}」。`
   } else if (st === 'S1') {
     shortNext = '已签收未使用 · 领用后记使用 / 暂存，不用请退库'
     detailTitle = '已签收，等待登记后续去向'
-    detailGuide = '您已签收实物但尚未登记消耗。投入使用时点「使用 / 损耗」，需拆给多人点「拆分换码」，暂放库位点「WIP 暂存」，移交同事点「转交」，不用时请「退库」。'
+    detailGuide = `您已签收实物但尚未登记消耗。投入使用时点「使用 / 损耗」，需拆给多人点「拆分换码」，暂放库位点「WIP 暂存」，移交同事点「转交」，不用时请「${returnLabel}」。`
   } else if (st === 'S4') {
     shortNext = `已转交至 ${line.holder} · 继续登记耗用或退库结案`
     detailTitle = `已由转交承接 · 当前结存 ${line.balance} ${line.unit || ''}`
@@ -655,7 +678,9 @@ export function describeLineFlow(line, user, hasPermFn = () => false) {
       ? `使用中（已有 ${pendingTxt} 待挂单）· 结存用完或退 / 废后结案`
       : '使用中 · 继续登记耗用，余料退库 / 报废后结案'
     detailTitle = `使用中 · 当前剩余结存 ${line.balance} ${line.unit || ''}`
-    detailGuide = '继续按实际进展登记使用 / 损耗；全部耗用（或残料报废）清零后将自动结案，若有退库或整件报废则进入「待单据核销」由专员挂金蝶单。'
+    detailGuide = ledgerDrawer
+      ? '按实际用量登记「使用 / 损耗」。完好余料选「良品退库」，整件判废选「报废退仓」，无法回收的残料选「残料清零」。结存归零且无待核销退库单时自动结案。'
+      : '继续按实际进展登记使用 / 损耗；全部耗用（或残料报废）清零后将自动结案，若有退库或整件报废则进入「待单据核销」由专员挂金蝶单。'
   }
 
   let primaryAction = null
