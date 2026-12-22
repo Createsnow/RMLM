@@ -27,7 +27,7 @@
             <div v-if="current.doc_line_qty != null && current.doc_line_qty !== current.qty">
               <span>原单行量</span><b>{{ current.doc_line_qty }}</b> {{ material.unit }}
             </div>
-            <div><span>{{ orphan ? '退库量' : '本行退库量' }}</span><b>{{ current.qty }}</b> {{ material.unit }}</div>
+            <div><span>{{ creditedLabel }}</span><b>{{ current.qty }}</b> {{ material.unit }}</div>
             <div><span>{{ allocatedLabel }}</span><b>{{ current.allocated_qty ?? '—' }}</b> {{ material.unit }}</div>
             <div>
               <span>行源单号</span>
@@ -71,7 +71,7 @@
               <thead>
                 <tr>
                   <th>退库单号</th><th>退库行</th><th>日期</th>
-                  <th class="ld-num">退库量</th><th class="ld-num">{{ allocatedLabel }}</th><th>单据结论</th>
+                  <th class="ld-num">{{ creditedLabel }}</th><th class="ld-num">{{ allocatedLabel }}</th><th>单据结论</th>
                 </tr>
               </thead>
               <tbody>
@@ -82,7 +82,7 @@
                     <code v-else>{{ ref.doc_no }}</code>
                   </td>
                   <td>#{{ ref.line_no }}</td><td>{{ ref.doc_date || bill?.doc_date || '—' }}</td>
-                  <td class="ld-num">{{ ref.qty }} {{ material.unit }}</td>
+                  <td class="ld-num" :data-label="creditedLabel">{{ ref.qty }} {{ material.unit }}</td>
                   <td class="ld-num" :data-label="allocatedLabel">{{ ref.allocated_qty ?? '—' }} {{ material.unit }}</td>
                   <td>
                     <el-tag v-if="bill" size="small" effect="plain" :type="linkTagType(bill.link_status)">
@@ -132,6 +132,7 @@ const tab = ref('numbers')
 const material = computed(() => props.line.material)
 const current = computed(() => props.line.ref)
 const orphan = computed(() => props.row.doc_type === 'TL')
+const creditedLabel = computed(() => orphan.value ? '退库量' : '计入本单')
 const allocatedLabel = computed(() => orphan.value ? '已核销' : '核销到本单')
 const related = computed(() => relatedReturns(props.row, material.value))
 const action = computed(() => materialAction(props.row, material.value, hasPerm))
@@ -257,8 +258,7 @@ function showCurrentReturn(name) {
   .ld-table td:nth-child(2) { text-align: right; }
   .ld-table td:nth-child(3) { grid-row: 3; grid-column: 1; }
   .ld-table td:nth-child(4) { text-align: left; }
-  .ld-table td:nth-child(4)::before { content: '退库 '; color: #64748b; }
-  .ld-table td:nth-child(5)::before { content: attr(data-label) ' '; color: #64748b; }
+  .ld-table td[data-label]::before { content: attr(data-label) ' '; color: #64748b; }
   .ld-table .ld-current-row td:first-child { box-shadow: none; }
   .ld-table td:last-child { text-align: right; }
 }

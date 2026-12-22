@@ -1,0 +1,70 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { canOpenDoc, comparisonData, explainMaterial, hasComparison, isIssue, qtyDiff,
+  qtySum, quantityChecks, sourceLabel } from '../src/utils/reconCompare.js'
+
+const matched = { status: 'MATCHED', in_out_doc: true, out_line_nos: [3], in_refs: [] }
+const ref = { doc_id: 15, doc_no: 'TL15', line_no: 2, qty: '12', allocated_qty: '8', doc_line_qty: '12', src_matched: true }
+const issue = {
+  ...matched, status: 'UNALLOCATED', unit: '件', out_qty: '80', bound_qty: '80',
+  reg_return_qty: '26', allocated_qty: '26', in_qty: '30',
+  in_refs: [ref, { ...ref, doc_id: 8, doc_no: 'TL08', line_no: 1, qty: '18', allocated_qty: '18', doc_line_qty: '18' }]
+}
+
+test('按接口十进制精度展示差额，缺失或无效数量不作为零', () => {
+  assert.equal(qtyDiff('0.30', '0.100'), '0.2')
+  assert.equal(qtyDiff(0, '0.0001'), '-0.0001')
+  assert.equal(qtyDiff('45', '45.000'), '0')
+  assert.equal(qtyDiff('9007199254740993.1250', '1.125'), '9007199254740992')
+  assert.equal(qtySum(['-0.10', 0.3, 0.8]), '1')
+  assert.equal(qtySum(['0.1', 0.2]), '0.3')
+  assert.equal(qtySum(['20', undefined]), null)
+  assert.equal(qtyDiff('0', null), null)
+  assert.equal(qtyDiff('0', ''), null)
+})
+
+test('在制且无退库仍能核对，孤立退库沿用原有分录', () => {
+  const material = { ...matched, status: 'IN_USE' }
+  assert.equal(isIssue(material), false)
+  assert.equal(canOpenDoc({ doc_type: 'LL', materials: [material] }), true)
+  assert.equal(canOpenDoc({ doc_type: 'AB', materials: [material] }), true)
+  assert.equal(canOpenDoc({ doc_type: 'LL', materials: [] }), false)
+  const orphan = { doc_type: 'TL', materials: [issue], in_docs: [{ doc_id: 15 }] }
+  assert.equal(hasComparison(orphan), false)
+  assert.equal(canOpenDoc(orphan), true)
+})
+
+test('按物料筛查保留多次退库、原索引、单据完整汇总和原始行对象', () => {
+  const row = {
+    materials: [{ ...matched, in_refs: [{ ...ref, line_no: 1 }] }, issue, matched],
+    in_docs: [{ doc_id: 15, qty: '20' }, { doc_id: 8 }, { doc_id: 9 }]
+  }
+  const { groups, items } = comparisonData(row, true)
+  assert.deepEqual(items.map(item => item.index), [1])
+  assert.deepEqual(groups.map(doc => doc.doc_id), [15, 8])
+  assert.equal(groups[0].lines.length, 1)
+  assert.equal(groups[0].lines[0].ref, ref)
+  assert.equal(groups[0].lines[0].index, 1)
+  assert.equal(groups[0].qty, '20')
+  assert.equal(comparisonData(row, false).groups[0].lines.length, 2)
+  assert.equal(comparisonData({ materials: [matched] }, true).items.length, 1)
+})
+
+test('按出库与绑定、登记与核销、计入与核销分别核对，提示指向差异分录', () => {
+  assert.deepEqual(quantityChecks(issue).map(p => p.diff), ['0', '0', '4'])
+  assert.match(explainMaterial(issue), /TL15 第 2 行计入 12 件，核销 8 件，相差 4 件/)
+  assert.equal(sourceLabel(issue, ref), '对应 #3')
+  assert.equal(sourceLabel({ ...issue, out_line_nos: [3, 5] }, ref), '同料合计')
+  assert.equal(sourceLabel({ ...issue, in_out_doc: false }, ref), '无同料行')
+})
+
+test('跨单原行量 30 只计入 10，数量一致时仍保留来源异常', () => {
+  const cross = { ...ref, src_matched: false, src_bill_no: 'LL99', doc_line_qty: '30', qty: '10', allocated_qty: '10' }
+  const m = { ...issue, status: 'SRC_MISMATCH', reg_return_qty: '10', in_qty: '10', allocated_qty: '10', in_refs: [cross] }
+  assert.equal(isIssue(m), true)
+  assert.equal(sourceLabel(m, cross), '跨单分摊')
+  assert.equal(sourceLabel(m, { ...cross, src_bill_no: null }), '缺源单')
+  assert.deepEqual(quantityChecks(m).map(p => p.diff), ['0', '0', '0'])
+  assert.match(explainMaterial(m), /LL99/)
+  assert.doesNotMatch(explainMaterial(m), /相差/)
+})
