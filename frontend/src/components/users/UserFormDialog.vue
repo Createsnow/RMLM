@@ -6,7 +6,7 @@
     @update:model-value="$emit('update:modelValue', $event)"
   >
     <el-form label-width="92px">
-      <el-form-item v-if="wxConfigured && (!f.id || !f.wecom_userid)" label="从企微带入">
+      <el-form-item v-if="wxConfigured && (!f.id || !initial.wecom_userid)" label="从企微带入" :required="!!f._fromWeCom">
         <el-select
           v-model="pickWxUid"
           filterable
@@ -24,6 +24,14 @@
             :label="`${m.name}${m.emp_no ? ' · ' + m.emp_no : ''}${m.position ? ' · ' + m.position : ''}（${m.userid}）`"
           />
         </el-select>
+        <el-alert
+          v-if="empConflict"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="$t('users.wxEmployeeMismatch', empConflict)"
+          style="margin-top: 6px"
+        />
       </el-form-item>
       <el-form-item label="账号" required>
         <el-input v-model="f.username" placeholder="系统登录账号（优先填工号或拼音）" />
@@ -31,7 +39,7 @@
       <el-form-item label="姓名" required><el-input v-model="f.name" /></el-form-item>
       <el-form-item label="岗位"><el-input v-model="f.title" /></el-form-item>
       <el-form-item label="工号"><el-input v-model="f.emp_no" /></el-form-item>
-      <el-form-item label="企微账号"><el-input v-model="f.wecom_userid" placeholder="企业微信 UserID，用于免密登录和消息推送" /></el-form-item>
+      <el-form-item label="企微账号"><el-input v-model="f.wecom_userid" :readonly="!!pickWxUid" placeholder="企业微信 UserID，用于免密登录和消息推送" /></el-form-item>
       <el-form-item label="直属上级">
         <el-select v-model="f.manager_id" filterable clearable style="width: 100%">
           <el-option v-for="u in allUsers.filter(x => x.id !== f.id)" :key="u.id" :value="u.id" :label="`${u.name}（${u.username}）`" />
@@ -70,7 +78,7 @@
     <template #footer>
       <el-button v-if="f.id && f.id !== currentUserId" type="danger" plain @click="$emit('delete', { ...f })">删除</el-button>
       <el-button v-if="f.id" @click="clearance">离职检查</el-button>
-      <el-button type="primary" :loading="saving" @click="save">{{ f.id ? '保存' : '创建账号' }}</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!canSave" @click="save">{{ f.id ? '保存' : '创建账号' }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -101,6 +109,9 @@ const saving = ref(false)
 const pickWxUid = ref('')
 const pickFilter = ref('')
 const pickedLeaderHint = ref('')
+const empConflict = ref(null)
+const canSave = computed(() => !empConflict.value && (!f._fromWeCom || !!pickWxUid.value))
+let beforePick = null
 
 const defaultPwPlaceholder = computed(() => {
   const emp = (f.emp_no || '').trim()
@@ -111,7 +122,7 @@ const defaultPwPlaceholder = computed(() => {
 const filteredPickMembers = computed(() => {
   const kw = pickFilter.value.trim().toLowerCase()
   return props.dirMembers.filter(m => {
-    if (m.provisioned || !isWxActive(m)) return false
+    if (m.provisioned || m.stale || !isWxActive(m)) return false
     if (!kw) return true
     const hay = [m.name, m.emp_no, m.userid, m.position].filter(Boolean).join(' ').toLowerCase()
     return hay.includes(kw)
@@ -124,11 +135,28 @@ function resetForm(init) {
   pickWxUid.value = ''
   pickFilter.value = ''
   pickedLeaderHint.value = ''
+  empConflict.value = null
+  beforePick = null
 }
 
 function applyMemberToForm(m) {
+  // 改选和清空都先还原首次点选前的资料，保留独立填写的角色、密码等。
+  if (beforePick) Object.assign(f, beforePick)
+  pickedLeaderHint.value = ''
+  empConflict.value = null
   if (!m) {
-    pickedLeaderHint.value = ''
+    pickWxUid.value = ''
+    beforePick = null
+    return
+  }
+  if (!beforePick) {
+    const fields = ['username', 'name', 'title', 'emp_no', 'wecom_userid', 'manager_id']
+    beforePick = Object.fromEntries(fields.map(key => [key, f[key]]))
+  }
+  const local = (props.initial.emp_no || '').trim()
+  const remote = (m.emp_no || '').trim()
+  if (f.id && local && remote && local !== remote) {
+    empConflict.value = { local, remote }
     return
   }
   if (!f.id) {
@@ -142,9 +170,7 @@ function applyMemberToForm(m) {
   f.wecom_userid = m.userid
   if (m.direct_leader_user_id && m.direct_leader_user_id !== f.id) {
     f.manager_id = m.direct_leader_user_id
-    pickedLeaderHint.value = ''
   } else {
-    if (!f.id) f.manager_id = null
     pickedLeaderHint.value = m.direct_leader_name || ''
   }
 }
@@ -169,15 +195,11 @@ function onPickVisible(visible) {
 }
 
 function applyWeComPick(uid) {
-  if (!uid) {
-    pickedLeaderHint.value = ''
-    return
-  }
-  const m = props.dirMembers.find(x => x.userid === uid)
-  applyMemberToForm(m)
+  applyMemberToForm(uid && props.dirMembers.find(x => x.userid === uid))
 }
 
 async function save() {
+  if (!canSave.value) return
   saving.value = true
   try {
     const body = {
@@ -189,7 +211,8 @@ async function save() {
       roles: f.roles,
       password: f.password || null,
       active: f.active,
-      wecom_userid: f.wecom_userid || null
+      wecom_userid: f.wecom_userid || null,
+      directory_userid: pickWxUid.value || null
     }
     if (f.id) await updateUser(f.id, body)
     else await createUser(body)

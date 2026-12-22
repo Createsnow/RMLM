@@ -56,7 +56,7 @@ def test_split_reversal_voids_children(org, ref):
     assert out["balance"] == "10" and all(c["voided"] for c in out["children"])
 
 
-def test_user_admin_and_import(org, ref):
+def test_user_admin(org, ref):
     u = org.ok(org.post("admin", "/api/users", {"username": "new1", "name": "新人", "manager_id": ref.user("lead_a"),
                                                "roles": ["KEEPER"], "password": "Abcdefg1!"}))
     assert set(u["roles"]) == {"KEEPER", "USER"}
@@ -64,18 +64,24 @@ def test_user_admin_and_import(org, ref):
     # 不能把下属设为自己的上级（防环）
     body = {"username": "lead_a", "name": "组长甲", "manager_id": ref.user("a1"), "roles": ["USER"]}
     assert org.c.put(f"/api/users/{ref.user('lead_a')}", json=body, headers=org._h("admin")).status_code == 400
+
+
+def test_excel_user_import_removed(org):
+    """即使管理员提交旧版有效表格，也不能新建账号或按姓名改写已有汇报关系。"""
+    path = "/api/users/import"
+    assert path not in org.c.app.openapi()["paths"]
+    before = org.ok(org.get("admin", "/api/users?include_inactive=true"))
     wb = Workbook()
     ws = wb.active
     ws.append(["序号", "岗位", "姓名", "直属上级", "账号", "角色"])
     ws.append([1, "工程经理", "导入甲", "/", "imp_a", "APPROVER"])
-    ws.append([2, "工程师", "导入乙", "导入甲", "imp_b", ""])
+    ws.append([2, "工程师", "组员甲一", "导入甲", "a1", ""])
     buf = io.BytesIO()
     wb.save(buf)
-    r = org.c.post("/api/users/import", headers=org._h("admin"),
+    r = org.c.post(path, headers=org._h("admin"),
                    files={"file": ("u.xlsx", buf.getvalue(), "application/octet-stream")})
-    assert org.ok(r)["created"] == 2
-    users = {x["username"]: x for x in org.ok(org.get("admin", "/api/users"))}
-    assert users["imp_b"]["manager_name"] == "导入甲" and "APPROVER" in users["imp_a"]["roles"]
+    assert r.status_code in (404, 405)
+    assert org.ok(org.get("admin", "/api/users?include_inactive=true")) == before
 
 
 def test_password_change(org):

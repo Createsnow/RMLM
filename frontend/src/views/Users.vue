@@ -12,41 +12,41 @@
             <el-dropdown-menu>
               <el-dropdown-item command="scope">设置同步范围（选择部门节点）…</el-dropdown-item>
               <el-dropdown-item command="depts">仅同步部门树（不拉成员）</el-dropdown-item>
-              <el-dropdown-item command="bound">仅核对已开通账号（不拉目录）</el-dropdown-item>
-              <el-dropdown-item command="force" divided>同步全部可见范围（慎用）</el-dropdown-item>
+              <el-dropdown-item command="bound">{{ $t('wx.boundOnly') }}</el-dropdown-item>
+              <el-dropdown-item v-if="wx.scope?.effective_source === 'agent_scope'" command="force" divided>同步全部可见范围（慎用）</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
         <el-button v-if="wx.configured" type="primary" plain @click="openDir">
           <el-icon><UserFilled /></el-icon>从企微开通{{ wx.unbound_count ? `（${wx.unbound_count}）` : '' }}
         </el-button>
-        <el-upload :show-file-list="false" :http-request="doImport" accept=".xlsx">
-          <el-button><el-icon><Upload /></el-icon>批量导入</el-button>
-        </el-upload>
-        <el-popover placement="bottom-end" :width="380" trigger="click">
-          <template #reference>
-            <el-button text><el-icon><QuestionFilled /></el-icon>导入模板说明</el-button>
-          </template>
-          <div style="font-size: 12.5px; line-height: 1.7">
-            <div><b>批量导入 Excel 列顺序：</b></div>
-            <div class="muted">序号 | 岗位 | 姓名 | 直属上级（姓名，顶层填 /）| 账号 | 角色（代码逗号分隔，可空）| 企微 UserID（可空）</div>
-            <div style="margin-top: 6px">初始密码默认为 <span class="mono">adt#+工号</span>（无工号则为 <span class="mono">adt#+账号</span>），请提醒本人登录后在「修改密码」中自行修改。</div>
-          </div>
-        </el-popover>
         <el-button type="primary" @click="openNew"><el-icon><Plus /></el-icon>新建账号</el-button>
       </div>
     </div>
 
     <div v-if="wx.configured" class="sync-bar">
       <el-tag size="small" type="success" effect="plain">企微已启用</el-tag>
-      <span>范围：<b>{{ wxScopeSummary }}</b></span>
+      <b class="wx-scope" :title="wxScopeSummary">{{ wxScopeSummary }}</b>
       <span class="muted">部门缓存 {{ wx.dept_count ?? 0 }}</span>
       <span class="muted">已拉成员 {{ wx.synced_dept_count ?? 0 }} 部门 / {{ wx.member_count ?? 0 }} 人</span>
       <span class="muted">待开通 <b>{{ wx.unbound_count ?? 0 }}</b> 人</span>
-      <span class="muted">{{ wx.last_run_at ? `最近同步 ${wx.last_run_at}` : '尚未同步' }}</span>
       <span class="grow" />
+      <el-button v-if="wx.candidate_user_ids?.length" size="small" type="warning" plain @click="openBindings">
+        {{ $t('wx.candidates', { n: wx.candidate_user_ids.length }) }}
+      </el-button>
+      <el-button size="small" type="primary" plain @click="openHistory">{{ $t('wx.history') }}</el-button>
       <el-button size="small" link type="primary" @click="openScopeDlg">设置同步范围</el-button>
+      <div class="wx-last">
+        <span>{{ $t('wx.directoryTime') }}　{{ wx.sync_times?.directory_at || '—' }}</span>
+        <span>{{ $t('wx.accountTime') }}　{{ wx.sync_times?.checked_at || wx.last_run_at || '—' }}</span>
+        <span v-if="wx.last_result" class="wx-counts">{{ resultText(wx.last_result) }}</span>
+      </div>
     </div>
+    <template v-if="wx.configured">
+      <el-alert v-for="note in warnings" :key="note" class="wx-notice" :title="note" type="warning" show-icon :closable="false" />
+      <WeComBindingDialog v-model="bindingDlg" :users="all" :members="dirMembers" @bound="afterUserChange(true)" />
+      <WeComSyncReport v-model="reportDlg" :status="wx" />
+    </template>
 
     <div class="filter-bar">
       <el-select v-model="roleFilter" clearable placeholder="按岗位角色筛选" style="width: 160px" @change="clearUserSelection">
@@ -100,7 +100,8 @@
             <div class="tag-group">
               <el-tag v-if="!row.active" type="info" size="small">停用</el-tag>
               <el-tag v-if="row.frozen" type="danger" size="small">冻结</el-tag>
-              <el-tag v-if="row.active && !row.frozen" type="success" effect="plain" size="small">正常</el-tag>
+              <el-tag v-if="row.active && pendingIds.has(row.id)" type="warning" size="small">{{ $t('wx.blocked') }}</el-tag>
+              <el-tag v-else-if="row.active && !row.frozen" type="success" effect="plain" size="small">正常</el-tag>
             </div>
           </template>
         </el-table-column>
@@ -159,7 +160,7 @@
       v-model="scopeDlg"
       :depts="dirDepts"
       :dept-names-fallback="wx.scope?.dept_names || {}"
-      :env-dept-ids="wx.scope?.env_dept_ids || []"
+      :fallback-scope="formatScopeSummary(wx.scope, t, true)"
       :syncing="syncing"
       :syncing-depts="syncingDepts"
       @sync-depts="syncDeptsOnly(true)"
@@ -203,13 +204,12 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, h, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   batchDeleteUsers,
   batchUpdateUserRoles,
   deleteUser,
-  importUsers,
   listAllUsers,
   listRoles,
   listUsers,
@@ -224,7 +224,10 @@ import {
 import UserFormDialog from '../components/users/UserFormDialog.vue'
 import WeComDirectoryDrawer from '../components/users/WeComDirectoryDrawer.vue'
 import WeComScopeDialog from '../components/users/WeComScopeDialog.vue'
-import { formatScopeSummary } from '../components/users/wecomTree'
+import WeComBindingDialog from '../components/users/WeComBindingDialog.vue'
+import WeComSyncReport from '../components/users/WeComSyncReport.vue'
+import { formatScopeSummary, syncSummary } from '../components/users/wecomTree'
+import { t } from '../i18n'
 import { store } from '../store'
 import { useRefresh } from '../useRefresh'
 
@@ -265,7 +268,32 @@ const dirUnboundTotal = ref(0)
 const dirLastRun = ref(null)
 const scopeDlg = ref(false)
 
-const wxScopeSummary = computed(() => formatScopeSummary(wx.value?.scope))
+const wxScopeSummary = computed(() => formatScopeSummary(wx.value?.scope, t))
+const bindingDlg = ref(false)
+const reportDlg = ref(false)
+const pendingIds = computed(() => new Set(wx.value.offboard_pending_ids || []))
+const resultText = r => syncSummary(r, t)
+const warnings = computed(() => {
+  const s = wx.value
+  const notes = []
+  if (s.admin_guard?.needs_handover) notes.push(t(s.admin_guard.active_count ? 'wx.soleAdmin' : 'wx.noAdmin'))
+  if (s.directory_stale?.reason) notes.push(t('wx.preserve', { reason: s.directory_stale.reason }))
+  const faults = Object.values(s.sync_times?.failures || {}).filter(f => f.error !== s.directory_stale?.reason)
+    .sort((a, b) => a.at.localeCompare(b.at))
+  if (faults.length) notes.push(t('wx.failed', { time: faults.at(-1).at, error: faults.at(-1).error }))
+  if (s.last_result?.unrouted) notes.push(t('wx.unrouted', { n: s.last_result.unrouted }))
+  return notes
+})
+
+async function openBindings() {
+  await Promise.all([load(), loadDir()])
+  bindingDlg.value = true
+}
+
+async function openHistory() {
+  await refreshWxStatus()
+  reportDlg.value = true
+}
 
 async function load() {
   rows.value = await listUsers({ q: q.value, includeInactive: inactive.value })
@@ -364,8 +392,7 @@ async function toggleActive(u) {
   } catch { return }
   await setUserActive(u.id, next)
   ElMessage.success(next ? '已启用' : '已停用')
-  await load()
-  if (dirLoaded.value) await loadDir()
+  await afterUserChange()
 }
 
 async function remove(u) {
@@ -422,18 +449,13 @@ async function batchRemove() {
   }
 }
 
-async function doImport({ file }) {
-  const r = await importUsers(file)
-  ElMessage.success(`新建 ${r.created} 个账号，初始密码 ${r.initial_password}`)
-  await afterUserChange()
-}
-
 async function openScopeDlg() {
   if (!dirLoaded.value || dirDepts.value.length === 0) await loadDir()
   scopeDlg.value = true
 }
 
 async function syncDeptsOnly(openScopeAfter = false) {
+  if (syncing.value || syncingDepts.value) return
   syncingDepts.value = true
   try {
     const r = await syncWeComDepts()
@@ -442,13 +464,15 @@ async function syncDeptsOnly(openScopeAfter = false) {
     } else {
       ElMessage.success(`部门树已更新：共 ${r.depts ?? 0} 个部门（未拉取成员）`)
     }
-    await refreshWxStatus()
     await loadDir()
     if (!scopeDlg.value && openScopeAfter && !r.scope_empty) {
       scopeDlg.value = true
     }
+  } catch (error) {
+    if (error.status !== 409) reportDlg.value = true
   } finally {
     syncingDepts.value = false
+    await refreshWxStatus()
   }
 }
 
@@ -478,22 +502,50 @@ async function onWxSyncCmd(cmd) {
   } else if (cmd === 'bound') {
     await syncContacts({ only_bound_users: true })
   } else if (cmd === 'force') {
-    try {
-      await ElMessageBox.confirm(
-        '将拉取企微自建应用全部可见范围内的部门与成员（不会自动建系统账号）。若公司人员较多，可能耗时较长；推荐改用「设置同步范围」仅选所需部门。确定继续吗？',
-        '同步全部可见范围',
-        { type: 'warning', confirmButtonText: '确定全量同步' }
-      )
-    } catch { return }
     await syncContacts({ force: true, reloadDirectory: true })
   }
 }
 
+async function confirmSync(options) {
+  const id = options.dept_ids?.[0]
+  const name = dirDepts.value.find(d => d.id === id)?.name || ('#' + id)
+  const scope = id
+    ? name + ' · ' + t(options.include_children ? 'wx.children' : 'wx.oneDept')
+    : (options.only_bound_users ? t('wx.noDirectory') : wxScopeSummary.value)
+  const lines = [
+    t('wx.readScope', { scope }),
+    t(id ? 'wx.checkPart' : 'wx.checkAll'),
+    t('wx.impact')
+  ]
+  if (wx.value.admin_guard?.needs_handover) {
+    lines.push(t(wx.value.admin_guard.active_count ? 'wx.soleAdmin' : 'wx.noAdmin'))
+  }
+  if (options.force) lines.push(t('wx.large'))
+  try {
+    await ElMessageBox.confirm(
+      h('div', { style: { maxHeight: '56vh', overflowY: 'auto', overflowWrap: 'anywhere' } }, lines.map((line, i) => h('div', {
+        style: { marginBottom: '8px', color: i > 1 ? 'var(--warn)' : 'var(--ink)' }
+      }, line))), t('wx.confirmScope'),
+      { confirmButtonText: t('wx.proceed'), cancelButtonText: t('wx.cancel'), type: 'warning' }
+    )
+    return true
+  } catch { return false }
+}
+
 async function syncContacts(opts = {}) {
   const options = typeof opts === 'boolean' ? { reloadDirectory: opts } : (opts || {})
+  if (syncing.value || syncingDepts.value) return
   syncing.value = true
   try {
+    await refreshWxStatus()
+    if (options.force && wx.value.scope?.effective_source !== 'agent_scope') {
+      ElMessage.warning(t('wx.scopeChanged'))
+      return
+    }
+    const revision = wx.value.scope?.revision
+    if (!await confirmSync(options)) return
     const payload = {}
+    if (!options.dept_ids?.length && !options.only_bound_users) payload.scope_revision = revision
     if (options.dept_ids?.length) payload.dept_ids = options.dept_ids
     if (options.include_children !== undefined) payload.include_children = options.include_children
     if (options.only_bound_users) payload.only_bound_users = true
@@ -511,33 +563,19 @@ async function syncContacts(opts = {}) {
       scopeDlg.value = true
       return
     }
-    if (r.scope_empty) {
-      ElMessage({
-        type: 'warning',
-        message: '企微自建应用的「可见范围」为空：请先在企微管理后台设置应用的可见部门或人员后再同步',
-        duration: 6000
-      })
-    } else {
-      const extra = [
-        r.blocked ? `${r.blocked} 人离职但名下有结存，已通知直属上级` : '',
-        r.skipped ? `${r.skipped} 人无权读取（请检查企微应用可见范围）` : ''
-      ].filter(Boolean).join('；')
-      const dirPart = r.mode === 'bound_only'
-        ? '已跳过目录拉取'
-        : `拉取 ${r.depts ?? 0} 个部门、${r.members ?? 0} 名成员（仅更新目录缓存，未自动建号）`
-      const checkPart = `核对已开通 ${r.checked ?? 0} 人（绑定 ${r.bound ?? 0}，更新 ${r.updated ?? 0}，停用 ${r.deactivated ?? 0}）`
-      const msg = `同步完成：${dirPart}；${checkPart}` + (extra ? `；${extra}` : '')
-      ElMessage({ type: r.skipped || r.blocked ? 'warning' : 'success', message: msg, duration: r.skipped || r.blocked ? 6000 : 4000 })
-    }
+    await afterUserChange(options.reloadDirectory)
+    reportDlg.value = true
+  } catch (error) {
+    // 失败时也重新读取任务状态，保留上一次成功的目录与账号摘要。
     await refreshWxStatus()
-    await load()
-    if (options.reloadDirectory || dirOpen.value || dirLoaded.value) await loadDir()
+    if (dirOpen.value || dirLoaded.value) await loadDir()
+    if (error.status !== 409) reportDlg.value = true
   } finally {
     syncing.value = false
   }
 }
 
-useRefresh(load, async () => {
+useRefresh(() => afterUserChange(), async () => {
   const [roleList] = await Promise.all([
     listRoles(),
     refreshWxStatus(),
@@ -548,6 +586,20 @@ useRefresh(load, async () => {
 </script>
 
 <style scoped>
+.wx-scope { max-width: min(40vw, 480px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wx-last {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  width: 100%;
+  gap: 6px 20px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 8px;
+  color: var(--ink2);
+  font-variant-numeric: tabular-nums;
+}
+.wx-counts { color: var(--ink); }
+.wx-notice { margin-bottom: 10px; }
 .wx-status-line {
   display: flex;
   align-items: center;

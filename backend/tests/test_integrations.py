@@ -439,7 +439,7 @@ def test_wecom_contact_sync(org, ref, wx):
 
 
 def test_wecom_whitelist_bind_no_auto_create(org, ref, wx, monkeypatch):
-    """配置白名单部门 / 标签后，同步目录缓存并对未填 UserID 的已有账号按唯一姓名自动绑定，仍绝不自动建号。"""
+    """配置白名单后同名仅作候选。确认绑定后，下次核对才按 UserID 同步资料和上级。"""
     monkeypatch.setattr(settings, "wecom_sync_depts", [2])
     monkeypatch.setattr(settings, "wecom_sync_tags", [10])
     wx.tags = {10: (["li.a1"], [])}
@@ -451,7 +451,18 @@ def test_wecom_whitelist_bind_no_auto_create(org, ref, wx, monkeypatch):
         "new.guy": _person("新同事", leader="zhang.lead", dept=2),
     }
     st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts"))
-    assert st["bound"] == 2 and st["checked"] == 2 and st["members"] == 5
+    assert st["bound"] == 0 and st["checked"] == 0 and st["members"] == 5
+    ids = org.ok(org.get("admin", "/api/admin/wecom/status"))["candidate_user_ids"]
+    assert set(ids) == {ref.user(k) for k in ("lead_a", "a1", "a2")}
+    for who, uid in (("lead_a", "zhang.lead"), ("a1", "li.a1")):
+        data = {"user_id": ref.user(who), "userid": uid, "name": wx.directory[uid]["name"],
+                "username": who, "local_emp_no": None, "member_emp_no": None}
+        url = "/api/admin/wecom/confirm-binding"
+        assert org.post("a2", url, data).status_code == 403
+        assert org.ok(org.post("admin", url, data))["userid"] == uid
+        assert org.post("admin", url, data).status_code == 409
+    st = org.ok(org.post("admin", "/api/admin/wecom/sync-contacts", {"only_bound_users": True}))
+    assert st["checked"] == 2 and st["bound"] == 0
     lead_a_id, a1_id, a2_id = ref.user("lead_a"), ref.user("a1"), ref.user("a2")
 
     async def _verify_wl() -> None:
@@ -464,6 +475,85 @@ def test_wecom_whitelist_bind_no_auto_create(org, ref, wx, monkeypatch):
             assert await db.get(WeComMember, "new.guy") is not None  # 已入目录缓存，供管理员点选开通
 
     asyncio.run(_verify_wl())
+
+
+def test_wecom_identity_conflict_partial_and_stale_confirmation(org, ref, wx):
+    """完整、局部两条路径均不得按同名写回。资料在确认前变化时，旧页面不能提交。"""
+    uid = ref.user("a1")
+    wx.scope = ([], [10, 20], [])
+    wx.depts = {d: {"id": d, "name": str(d), "parentid": 0} for d in (10, 20)}
+    wx.directory = {
+        "rd17": _person("组员甲一", dept=10, emp_no="RD017"),
+        "qa52": _person("组员甲一", dept=20, emp_no="QA052"),
+    }
+
+    async def seed():
+        async with dbmod.SessionLocal() as db:
+            u = await db.get(User, uid)
+            u.emp_no, u.roles = "RD017", "APPROVER,USER"
+            await db.commit()
+
+    asyncio.run(seed())
+    path = "/api/admin/wecom/sync-contacts"
+    for payload in ({}, {"dept_ids": [20], "include_children": False}, {"dept_ids": [10]}):
+        result = org.ok(org.post("admin", path, payload))
+        assert result["bound"] == result["checked"] == 0
+    u = next(row for row in org.ok(org.get("admin", "/api/users")) if row["id"] == uid)
+    assert u["emp_no"] == "RD017" and not u["wecom_userid"] and "APPROVER" in u["roles"]
+    confirm = "/api/admin/wecom/confirm-binding"
+    data = {"user_id": uid, "username": "a1", "name": u["name"], "local_emp_no": "RD017",
+            "member_emp_no": "QA052", "userid": "qa52"}
+    assert org.post("admin", confirm, data).status_code == 409
+    data.update(userid="rd17", member_emp_no="RD017")
+    wx.directory["rd17"] = _person("组员甲一", dept=10, emp_no="RD099")
+    org.ok(org.post("admin", path))
+    assert org.post("admin", confirm, data).status_code == 409
+    wx.directory["rd17"] = _person("组员甲一", dept=10, emp_no="RD017")
+    org.ok(org.post("admin", path))
+    assert org.ok(org.post("admin", confirm, data))["userid"] == "rd17"
+
+
+def test_wecom_manager_change_requires_verified_status(org, ref, wx):
+    """仅上级变化独立计数。未核实的上级不自动接收改派。"""
+    ids = {name: ref.user(name) for name in ("a1", "lead_a", "lead_b")}
+
+    async def seed():
+        async with dbmod.SessionLocal() as db:
+            for name in ("a1", "lead_b"):
+                (await db.get(User, ids[name])).wecom_userid = name
+            await db.commit()
+
+    asyncio.run(seed())
+    wx.directory = {"a1": _person("组员甲一", leader="lead_b", dept=10), "lead_b": _person("组长乙", dept=20)}
+    wx.depts = {10: {"id": 10, "name": "研发", "parentid": 0}}
+    wx.errors["lead_b"] = 60011
+    path = "/api/admin/wecom/sync-contacts"
+    for body in ({"dept_ids": [10]}, {"only_bound_users": True}):
+        result = org.ok(org.post("admin", path, body))
+        assert result["manager_set"] == 0 and result["changes"][0]["manager_pending"] == "组长乙"
+    wx.errors.clear()
+    result = org.ok(org.post("admin", path, {"dept_ids": [10]}))
+    assert result["manager_set"] == 1 and result["updated"] == 0 and result["checked"] == 1
+    assert result["changes"][0]["old_manager"] == "组长甲"
+    assert result["changes"][0]["new_manager"] == "组长乙"
+    assert org.ok(org.get("admin", "/api/admin/wecom/status"))["last_result"] == result
+    wx.directory["lead_b"]["direct_leader"] = ["a1"]
+    cycle = org.ok(org.post("admin", path, {"only_bound_users": True}))
+    assert cycle["manager_set"] == 0 and cycle["changes"][0]["cycle"]
+    wx.directory["a1"]["status"] = 0
+    invalid = org.ok(org.post("admin", path, {"only_bound_users": True}))
+    assert invalid["skipped"] == 1 and invalid["invalid_members"] == ["组员甲一(a1)"]
+    assert invalid["deactivated"] == 0 and invalid["manager_set"] == 0
+
+
+def test_wecom_recheck_scope_before_read(org, wx):
+    base = "/api/admin/wecom"
+    old = org.ok(org.get("admin", base + "/status"))["scope"]["revision"]
+    current = org.ok(org.put("admin", base + "/sync-scope", {"dept_ids": [10]}))
+    assert old != current["revision"]
+    result = org.post("admin", base + "/sync-contacts", {"scope_revision": old, "force": True})
+    assert result.status_code == 409 and "范围已变更" in result.text
+    assert wx.list_calls == 0
 
 
 def test_wecom_directory_sync_and_provision(org, ref, wx):
@@ -764,7 +854,7 @@ def test_wecom_list_fallbacks_on_48002(wx_client):
 
 
 def test_wecom_sync_with_app_secret_only(org, ref, wx_client, monkeypatch):
-    """只配应用 Secret：自动按应用可见范围同步目录缓存并按同名绑定，绝不给部门里的陌生人建号。"""
+    """只配应用 Secret：按应用可见范围同步目录缓存，仅维护已有绑定，绝不给部门里的陌生人建号。"""
     a1_id = ref.user("a1")
     calls = []
 
@@ -785,8 +875,8 @@ def test_wecom_sync_with_app_secret_only(org, ref, wx_client, monkeypatch):
             await cli.close()
 
     st, bound_ids, cached_depts, cached_members = asyncio.run(_run())
-    assert st["depts"] == 1 and st["members"] == 2 and st["bound"] == 1 and st["checked"] == 2
-    assert bound_ids == {"zhang", "li"}
+    assert st["depts"] == 1 and st["members"] == 2 and st["bound"] == 0 and st["checked"] == 1
+    assert bound_ids == {"li"}
     assert len(cached_depts) == 1 and cached_depts[0].name == "工艺组"
     assert cached_members["zhang"].emp_no == "NO-zhang"
     assert "agent/get" in calls and "department/list" in calls and "user/list" in calls and "user/list_id" not in calls

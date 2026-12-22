@@ -243,7 +243,7 @@ def _classify_l3_escalation(t: Todo) -> tuple[str, str]:
         return "erp_alerts", "CLOSE_REMIND"
     if ref_type == "jobstep":
         return "ops_alerts", "JOB_FAIL"
-    if ref_type in ("job", "erpsync"):
+    if ref_type in ("job", "erpsync", "wecom_sync", "material_sync"):
         return "ops_alerts", "SYNC_FAIL"
     if ref_type == "user":
         if "冻结" in title:

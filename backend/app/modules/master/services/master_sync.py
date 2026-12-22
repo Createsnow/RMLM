@@ -22,7 +22,7 @@ from ....core import clock
 from ....core.config import settings
 from ....core.errors import BizError
 from ....db.models import Material
-from ....platform.common import JobState, add_todo, get_job, put_job, users_with_role
+from ....platform.common import JobState, add_todo, close_todos_bulk, get_job, kv_set, put_job, users_with_role
 
 log = logging.getLogger("rmlm.sync")
 
@@ -278,11 +278,31 @@ async def sync_materials(
     jr.last_run_at = clock.now()
     jr.last_result = json.dumps(stats, ensure_ascii=False)
     await put_job(db, jr)
+    stamp = jr.last_run_at.isoformat(sep=" ", timespec="seconds")
+    await kv_set(db, "k3_material_attempt", {"attempt_at": stamp, "success_at": stamp})
+    await close_todos_bulk(db, "material_sync", [0], ("SYNC_FAIL",))
     log.info(
         "material sync finished: mode=%s fetched=%d created=%d updated=%d disabled=%d enabled=%d",
         stats["mode"], stats["fetched"], stats["created"], stats["updated"], stats["disabled"], stats["enabled"],
     )
     return stats
+
+
+async def record_failure(db: AsyncSession, exc: Exception) -> str:
+    """手动和定时共用失败记录。保留最近成功水位，避免将上游 URL 或响应原文写入待办。"""
+    log.error("material sync failed (%s)", type(exc).__name__)
+    if not db.in_nested_transaction():
+        await db.rollback()
+    job = await get_job(db, JOB)
+    message = "金蝶物料同步失败，请检查接口配置与运行日志"
+    await kv_set(db, "k3_material_attempt", {
+        "attempt_at": clock.now().isoformat(sep=" ", timespec="seconds"),
+        "success_at": job.last_run_at.isoformat(sep=" ", timespec="seconds") if job and job.last_run_at else None,
+        "error": message,
+    })
+    for a in await users_with_role(db, "ADMIN"):
+        await add_todo(db, a.id, "SYNC_FAIL", message, "material_sync", 0, dedupe=True)
+    return message
 
 
 async def daily_sync(db: AsyncSession) -> dict | None:
@@ -295,9 +315,4 @@ async def daily_sync(db: AsyncSession) -> dict | None:
                 return await sync_materials(db)
         return await sync_materials(db, commit_batches=True)
     except Exception as e:  # noqa: BLE001  接口失败只记录，不中断每日任务
-        log.exception("material sync failed")
-        if not db.in_nested_transaction():
-            await db.rollback()
-        for a in await users_with_role(db, "ADMIN"):
-            await add_todo(db, a.id, "SYNC_FAIL", f"金蝶物料同步失败：{str(e)[:180]}", "job", 0, dedupe=True)
-        return {"error": str(e)[:200]}
+        return {"error": await record_failure(db, e)}

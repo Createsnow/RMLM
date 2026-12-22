@@ -15,3 +15,5 @@ export const getWeComDirectory = ({ includeInactive = false } = {}) =>
   api.get(`/api/admin/wecom/directory?include_inactive=${includeInactive}`)
 
 export const provisionWeComMembers = body => api.post('/api/admin/wecom/provision', body)
+
+export const confirmWeComBinding = body => api.post('/api/admin/wecom/confirm-binding', body)

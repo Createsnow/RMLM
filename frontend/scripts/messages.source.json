@@ -428,5 +428,485 @@
     "zh-CN": "提交",
     "en-US": "Submit",
     "vi-VN": "Gửi"
+  },
+  "users.wxEmployeeMismatch": {
+    "zh-CN": "本地工号 {local} 与企微工号 {remote} 不一致，请核实身份后再绑定。",
+    "en-US": "Local employee ID {local} differs from employee ID {remote} in WeCom. Verify the employee before linking.",
+    "vi-VN": "Mã nhân viên trong hệ thống {local} khác với mã trên WeCom {remote}. Hãy xác minh trước khi liên kết."
+  },
+  "users.wxBatchResult": {
+    "zh-CN": "开通结果",
+    "en-US": "Account creation results",
+    "vi-VN": "Kết quả tạo tài khoản"
+  },
+  "users.wxBatchTotals": {
+    "zh-CN": "已开通 {created} 人，跳过 {skipped} 人",
+    "en-US": "Created {created} accounts, skipped {skipped}",
+    "vi-VN": "Đã tạo {created} tài khoản, bỏ qua {skipped}"
+  },
+  "users.wxBatchLinked": {
+    "zh-CN": "已为 {count} 名下属关联直属上级",
+    "en-US": "Assigned direct managers to {count} employees",
+    "vi-VN": "Đã liên kết quản lý trực tiếp cho {count} nhân viên"
+  },
+  "users.wxBatchClose": {
+    "zh-CN": "关闭",
+    "en-US": "Close",
+    "vi-VN": "Đóng"
+  },
+  "users.wxSkip.missing": {
+    "zh-CN": "未找到该成员，请重新同步通讯录",
+    "en-US": "Member missing. Sync the directory again.",
+    "vi-VN": "Không tìm thấy thành viên. Hãy đồng bộ lại danh bạ."
+  },
+  "users.wxSkip.out_of_scope": {
+    "zh-CN": "已移出同步范围",
+    "en-US": "Outside the sync scope",
+    "vi-VN": "Ngoài phạm vi đồng bộ"
+  },
+  "users.wxSkip.inactive": {
+    "zh-CN": "企微已停用或离职",
+    "en-US": "Disabled in WeCom or left the company",
+    "vi-VN": "Đã bị vô hiệu hóa trên WeCom hoặc đã nghỉ việc"
+  },
+  "users.wxSkip.stale": {
+    "zh-CN": "目录读取不完整，请重新同步后再试",
+    "en-US": "Incomplete directory. Sync again before retrying.",
+    "vi-VN": "Danh bạ chưa đầy đủ. Hãy đồng bộ lại rồi thử lại."
+  },
+  "users.wxSkip.bound": {
+    "zh-CN": "已绑定系统账号",
+    "en-US": "Already linked to an account",
+    "vi-VN": "Đã liên kết với tài khoản"
+  },
+  "users.wxSkip.duplicate": {
+    "zh-CN": "本次选择中重复",
+    "en-US": "Duplicate selection",
+    "vi-VN": "Đã chọn trùng"
+  },
+  "wx.bind.title": {
+    "zh-CN": "同名成员待核对",
+    "en-US": "Review matching names",
+    "vi-VN": "Đối chiếu thành viên trùng tên"
+  },
+  "wx.bind.empty": {
+    "zh-CN": "没有需要核对的同名成员",
+    "en-US": "No matching names to review",
+    "vi-VN": "Không có thành viên trùng tên cần đối chiếu"
+  },
+  "wx.bind.account": {
+    "zh-CN": "系统账号",
+    "en-US": "System account",
+    "vi-VN": "Tài khoản hệ thống"
+  },
+  "wx.bind.member": {
+    "zh-CN": "同名企微成员",
+    "en-US": "WeCom member with matching name",
+    "vi-VN": "Thành viên WeCom trùng tên"
+  },
+  "wx.bind.name": {
+    "zh-CN": "姓名",
+    "en-US": "Name",
+    "vi-VN": "Họ tên"
+  },
+  "wx.bind.employee": {
+    "zh-CN": "工号",
+    "en-US": "Employee ID",
+    "vi-VN": "Mã nhân viên"
+  },
+  "wx.bind.position": {
+    "zh-CN": "岗位",
+    "en-US": "Position",
+    "vi-VN": "Chức vụ"
+  },
+  "wx.bind.userid": {
+    "zh-CN": "企微账号",
+    "en-US": "WeCom UserID",
+    "vi-VN": "Tài khoản WeCom"
+  },
+  "wx.bind.department": {
+    "zh-CN": "部门",
+    "en-US": "Department",
+    "vi-VN": "Phòng ban"
+  },
+  "wx.bind.manager": {
+    "zh-CN": "直属上级",
+    "en-US": "Direct manager",
+    "vi-VN": "Quản lý trực tiếp"
+  },
+  "wx.bind.unbound": {
+    "zh-CN": "未绑定",
+    "en-US": "Not linked",
+    "vi-VN": "Chưa liên kết"
+  },
+  "wx.bind.conflict": {
+    "zh-CN": "工号不一致，不能绑定。原账号的登录方式、工号和角色均未变更。",
+    "en-US": "Employee IDs differ. Linking is blocked. The account’s sign-in methods, employee ID and roles are unchanged.",
+    "vi-VN": "Mã nhân viên không khớp nên không thể liên kết. Phương thức đăng nhập, mã nhân viên và vai trò của tài khoản vẫn giữ nguyên."
+  },
+  "wx.bind.match": {
+    "zh-CN": "工号一致，请继续核对部门、岗位和企微账号。",
+    "en-US": "Employee IDs match. Verify the department, position and WeCom UserID.",
+    "vi-VN": "Mã nhân viên trùng khớp. Hãy kiểm tra phòng ban, chức vụ và tài khoản WeCom."
+  },
+  "wx.bind.missing": {
+    "zh-CN": "缺少工号，请通过其他信息核实身份。",
+    "en-US": "An employee ID is missing. Verify the identity using other information.",
+    "vi-VN": "Thiếu mã nhân viên. Hãy xác minh danh tính bằng thông tin khác."
+  },
+  "wx.bind.verify": {
+    "zh-CN": "我已核实该企微成员和系统账号属于同一人",
+    "en-US": "I verified that this WeCom member and system account belong to the same person.",
+    "vi-VN": "Tôi đã xác minh thành viên WeCom và tài khoản hệ thống thuộc cùng một người."
+  },
+  "wx.bind.roles": {
+    "zh-CN": "原角色",
+    "en-US": "Current roles",
+    "vi-VN": "Vai trò hiện tại"
+  },
+  "wx.bind.impact": {
+    "zh-CN": "绑定后，该成员可通过企微登录此账号，使用原有权限并接收待办。本次只更新企微账号。",
+    "en-US": "This member will be able to sign in via WeCom, use the account’s existing permissions and receive tasks. Only the WeCom UserID will change.",
+    "vi-VN": "Thành viên sẽ có thể đăng nhập bằng WeCom, sử dụng quyền hiện có và nhận việc cần làm. Chỉ tài khoản WeCom được cập nhật."
+  },
+  "wx.bind.action": {
+    "zh-CN": "绑定所选成员",
+    "en-US": "Link selected member",
+    "vi-VN": "Liên kết thành viên đã chọn"
+  },
+  "wx.bind.confirm": {
+    "zh-CN": "确认绑定",
+    "en-US": "Confirm link",
+    "vi-VN": "Xác nhận liên kết"
+  },
+  "wx.bind.question": {
+    "zh-CN": "确定将「{name}」的企微账号「{userid}」绑定到系统账号「{username}」吗？该成员将能以此账号的角色（{roles}）登录并接收待办。",
+    "en-US": "Link {name}’s WeCom UserID “{userid}” to system account “{username}”? The member will be able to sign in with the account’s roles ({roles}) and receive tasks.",
+    "vi-VN": "Liên kết tài khoản WeCom “{userid}” của {name} với tài khoản hệ thống “{username}”? Thành viên sẽ có thể đăng nhập với vai trò của tài khoản ({roles}) và nhận việc cần làm."
+  },
+  "wx.bind.success": {
+    "zh-CN": "已将企微账号 {userid} 绑定到系统账号 {username}",
+    "en-US": "Linked WeCom UserID {userid} to account {username}",
+    "vi-VN": "Đã liên kết tài khoản WeCom {userid} với tài khoản hệ thống {username}"
+  },
+  "wx.bind.changed": {
+    "zh-CN": "候选资料已变更，请重新核对后再绑定。",
+    "en-US": "The candidate information changed. Review it again before linking.",
+    "vi-VN": "Thông tin đã thay đổi. Hãy đối chiếu lại trước khi liên kết."
+  },
+  "wx.boundOnly": {
+    "zh-CN": "仅核对已绑定账号",
+    "en-US": "Check linked accounts only",
+    "vi-VN": "Chỉ kiểm tra tài khoản đã liên kết"
+  },
+  "wx.scopeHelp": {
+    "zh-CN": "所选部门决定拉取哪些成员。保存并同步时，仍会核对所有启用且已绑定的账号。未选部门时优先使用预设部门和标签，再使用应用可见范围。",
+    "en-US": "Your selection controls directory retrieval. Sync still checks all active linked accounts. Without a selection, configured departments and tags take priority over app visibility.",
+    "vi-VN": "Phòng ban đã chọn xác định danh bạ cần lấy. Đồng bộ vẫn kiểm tra mọi tài khoản hoạt động đã liên kết. Nếu không chọn, ưu tiên phòng ban và thẻ cấu hình trước phạm vi ứng dụng."
+  },
+  "wx.candidates": {
+    "zh-CN": "身份核对（{n}）",
+    "en-US": "Review identities ({n})",
+    "vi-VN": "Xác minh danh tính ({n})"
+  },
+  "wx.history": {
+    "zh-CN": "同步记录",
+    "en-US": "Sync records",
+    "vi-VN": "Nhật ký đồng bộ"
+  },
+  "wx.directoryTime": {
+    "zh-CN": "成员目录更新",
+    "en-US": "Directory updated",
+    "vi-VN": "Cập nhật danh bạ"
+  },
+  "wx.accountTime": {
+    "zh-CN": "账号核对",
+    "en-US": "Accounts checked",
+    "vi-VN": "Kiểm tra tài khoản"
+  },
+  "wx.soleAdmin": {
+    "zh-CN": "仅有一名可用的系统管理员，且已绑定企微。请提前安排交接并验证备用管理入口，避免该账号停用后无人维护。",
+    "en-US": "The only available administrator is linked to WeCom. Arrange a handover and verify backup admin access before this account is disabled.",
+    "vi-VN": "Quản trị viên duy nhất đã liên kết với WeCom. Hãy bàn giao và kiểm tra quyền quản trị dự phòng trước khi tài khoản bị vô hiệu hóa."
+  },
+  "wx.noAdmin": {
+    "zh-CN": "暂无可用的在职管理员，请尽快安排管理交接。",
+    "en-US": "No active administrator available. Arrange a handover.",
+    "vi-VN": "Không có quản trị viên khả dụng. Vui lòng sắp xếp bàn giao."
+  },
+  "wx.preserve": {
+    "zh-CN": "{reason}。已保留上次目录，受影响的成员暂不能开通或绑定。",
+    "en-US": "{reason}. Previous directory retained. Linking and provisioning are paused for affected members.",
+    "vi-VN": "{reason}. Đã giữ lại danh bạ cũ. Tạm dừng liên kết và tạo tài khoản cho thành viên bị ảnh hưởng."
+  },
+  "wx.failed": {
+    "zh-CN": "{time}　{error}",
+    "en-US": "{time} · {error}",
+    "vi-VN": "{time} · {error}"
+  },
+  "wx.unrouted": {
+    "zh-CN": "有 {n} 人的离职清零待办暂无可用收件人，请检查上级与管理员状态。",
+    "en-US": "No recipient for {n} clearance tasks. Check managers and administrators.",
+    "vi-VN": "Có {n} việc bàn giao chưa có người nhận. Hãy kiểm tra quản lý và quản trị viên."
+  },
+  "wx.stale": {
+    "zh-CN": "待重新同步",
+    "en-US": "Resync required",
+    "vi-VN": "Cần đồng bộ lại"
+  },
+  "wx.children": {
+    "zh-CN": "含子部门",
+    "en-US": "Include subdepartments",
+    "vi-VN": "Gồm phòng ban con"
+  },
+  "wx.oneDept": {
+    "zh-CN": "仅本部门",
+    "en-US": "Selected departments only",
+    "vi-VN": "Chỉ phòng ban đã chọn"
+  },
+  "wx.defaults": {
+    "zh-CN": "预设部门 {depts} · 标签 {tags}",
+    "en-US": "Configured departments {depts} · Tags {tags}",
+    "vi-VN": "Phòng ban cấu hình {depts} · Thẻ {tags}"
+  },
+  "wx.visible": {
+    "zh-CN": "企微应用可见范围",
+    "en-US": "Visible to the WeCom app",
+    "vi-VN": "Phạm vi ứng dụng WeCom"
+  },
+  "wx.summary": {
+    "zh-CN": "核对 {checked} 人 · 资料更新 {updated} · 上级调整 {manager} · 停用 {stopped} · 待清零 {blocked} · 跳过 {skipped}",
+    "en-US": "Checked {checked} · Updated {updated} · Managers changed {manager} · Disabled {stopped} · Clearance {blocked} · Skipped {skipped}",
+    "vi-VN": "Kiểm tra {checked} · Cập nhật {updated} · Đổi quản lý {manager} · Vô hiệu hóa {stopped} · Chờ bàn giao {blocked} · Bỏ qua {skipped}"
+  },
+  "wx.noDirectory": {
+    "zh-CN": "未拉取成员目录",
+    "en-US": "Member directory not retrieved",
+    "vi-VN": "Không lấy danh bạ thành viên"
+  },
+  "wx.readScope": {
+    "zh-CN": "目录范围　{scope}",
+    "en-US": "Directory　{scope}",
+    "vi-VN": "Danh bạ　{scope}"
+  },
+  "wx.checkPart": {
+    "zh-CN": "仅核对本次返回的已绑定账号。未返回的人员不会在本次判定离职。",
+    "en-US": "Only linked accounts returned this time are checked. Missing members are not treated as departed.",
+    "vi-VN": "Chỉ kiểm tra tài khoản liên kết có trong kết quả. Người vắng mặt không bị coi là đã nghỉ việc."
+  },
+  "wx.checkAll": {
+    "zh-CN": "核对所有启用且已绑定的账号，包括所选部门以外的人员。",
+    "en-US": "Check all active linked accounts, including those outside the selected departments.",
+    "vi-VN": "Kiểm tra mọi tài khoản hoạt động đã liên kết, gồm cả người ngoài phòng ban đã chọn."
+  },
+  "wx.impact": {
+    "zh-CN": "可能更新资料、调整上级或停用符合条件的离职账号。不会自动建号或按姓名绑定。",
+    "en-US": "May update profiles, change managers or disable eligible departed accounts. No automatic creation or linking by name.",
+    "vi-VN": "Có thể cập nhật hồ sơ, thay quản lý hoặc vô hiệu hóa tài khoản đã nghỉ việc đủ điều kiện. Không tự tạo hoặc liên kết theo tên."
+  },
+  "wx.large": {
+    "zh-CN": "本次跳过大范围拦截，人数较多时可能耗时较长。",
+    "en-US": "The large-directory guard will be skipped. Retrieval may take longer.",
+    "vi-VN": "Lần này bỏ qua giới hạn danh bạ lớn. Có thể mất nhiều thời gian."
+  },
+  "wx.confirmScope": {
+    "zh-CN": "确认同步范围",
+    "en-US": "Confirm sync scope",
+    "vi-VN": "Xác nhận phạm vi đồng bộ"
+  },
+  "wx.proceed": {
+    "zh-CN": "确认同步",
+    "en-US": "Sync",
+    "vi-VN": "Đồng bộ"
+  },
+  "wx.cancel": {
+    "zh-CN": "取消",
+    "en-US": "Cancel",
+    "vi-VN": "Hủy"
+  },
+  "wx.scopeChanged": {
+    "zh-CN": "同步范围已变更，请重新选择同步方式。",
+    "en-US": "The scope changed. Select a sync mode again.",
+    "vi-VN": "Phạm vi đã thay đổi. Hãy chọn lại cách đồng bộ."
+  },
+  "wx.attempt": {
+    "zh-CN": "最近尝试",
+    "en-US": "Latest attempt",
+    "vi-VN": "Lần thử gần nhất"
+  },
+  "wx.treeTime": {
+    "zh-CN": "部门树更新",
+    "en-US": "Departments updated",
+    "vi-VN": "Cập nhật phòng ban"
+  },
+  "wx.result": {
+    "zh-CN": "最近一次账号核对",
+    "en-US": "Last account check",
+    "vi-VN": "Lần kiểm tra gần nhất"
+  },
+  "wx.mode.full": {
+    "zh-CN": "按设置同步",
+    "en-US": "Configured scope",
+    "vi-VN": "Theo cấu hình"
+  },
+  "wx.mode.partial": {
+    "zh-CN": "单部门增量",
+    "en-US": "Department refresh",
+    "vi-VN": "Cập nhật phòng ban"
+  },
+  "wx.mode.bound_only": {
+    "zh-CN": "仅核对账号",
+    "en-US": "Accounts only",
+    "vi-VN": "Chỉ tài khoản"
+  },
+  "wx.mode.depts_only": {
+    "zh-CN": "仅部门树",
+    "en-US": "Departments only",
+    "vi-VN": "Chỉ phòng ban"
+  },
+  "wx.empty": {
+    "zh-CN": "企微应用可见范围为空，未更新成员目录。",
+    "en-US": "App scope is empty. Member directory unchanged.",
+    "vi-VN": "Phạm vi ứng dụng trống. Danh bạ chưa cập nhật."
+  },
+  "wx.staleInfo": {
+    "zh-CN": "目录读取不完整，保留上次成功数据。",
+    "en-US": "Directory read incomplete. Previous snapshot retained.",
+    "vi-VN": "Danh bạ chưa đầy đủ. Đã giữ dữ liệu cũ."
+  },
+  "wx.fetched": {
+    "zh-CN": "已读取 {depts} 个部门、{members} 名成员",
+    "en-US": "Retrieved {depts} departments and {members} members",
+    "vi-VN": "Đã lấy {depts} phòng ban và {members} thành viên"
+  },
+  "wx.restored": {
+    "zh-CN": "已撤销 {n} 人的离职清零提醒",
+    "en-US": "Clearance reminders withdrawn for {n} people",
+    "vi-VN": "Đã rút nhắc nhở bàn giao của {n} người"
+  },
+  "wx.person": {
+    "zh-CN": "姓名 / 账号",
+    "en-US": "Name / account",
+    "vi-VN": "Tên / tài khoản"
+  },
+  "wx.basis": {
+    "zh-CN": "变更内容或原因",
+    "en-US": "Change or reason",
+    "vi-VN": "Thay đổi hoặc lý do"
+  },
+  "wx.outcome": {
+    "zh-CN": "处理结果",
+    "en-US": "Result",
+    "vi-VN": "Kết quả"
+  },
+  "wx.noChanges": {
+    "zh-CN": "本次没有账号变更或异常明细",
+    "en-US": "No account changes or exceptions to show",
+    "vi-VN": "Không có chi tiết thay đổi hay ngoại lệ"
+  },
+  "wx.noChecks": {
+    "zh-CN": "暂无账号核对记录",
+    "en-US": "No account checks yet",
+    "vi-VN": "Chưa có lần kiểm tra"
+  },
+  "wx.material": {
+    "zh-CN": "金蝶物料同步",
+    "en-US": "Kingdee materials",
+    "vi-VN": "Đồng bộ vật tư Kingdee"
+  },
+  "wx.success": {
+    "zh-CN": "已完成",
+    "en-US": "Completed",
+    "vi-VN": "Hoàn tất"
+  },
+  "wx.lastSuccess": {
+    "zh-CN": "上次成功",
+    "en-US": "Last success",
+    "vi-VN": "Thành công gần nhất"
+  },
+  "wx.recipient": {
+    "zh-CN": "待办收件人　{names}",
+    "en-US": "Assigned to {names}",
+    "vi-VN": "Người nhận　{names}"
+  },
+  "wx.noRecipient": {
+    "zh-CN": "暂无可用收件人",
+    "en-US": "No available recipient",
+    "vi-VN": "Chưa có người nhận"
+  },
+  "wx.blocked": {
+    "zh-CN": "离职待清零",
+    "en-US": "Pending clearance",
+    "vi-VN": "Chờ bàn giao"
+  },
+  "wx.deactivated": {
+    "zh-CN": "已停用",
+    "en-US": "Disabled",
+    "vi-VN": "Đã vô hiệu hóa"
+  },
+  "wx.recovered": {
+    "zh-CN": "已恢复在职",
+    "en-US": "Active again",
+    "vi-VN": "Đã trở lại"
+  },
+  "wx.updated": {
+    "zh-CN": "资料已更新",
+    "en-US": "Profile updated",
+    "vi-VN": "Đã cập nhật"
+  },
+  "wx.manager": {
+    "zh-CN": "已调整上级",
+    "en-US": "Manager changed",
+    "vi-VN": "Đã đổi quản lý"
+  },
+  "wx.unchanged": {
+    "zh-CN": "保留原值",
+    "en-US": "Unchanged",
+    "vi-VN": "Giữ nguyên"
+  },
+  "wx.verifyLeader": {
+    "zh-CN": "拟任上级 {name} 状态未核实或不可用",
+    "en-US": "Proposed manager {name} is unverified or unavailable",
+    "vi-VN": "Quản lý mới {name} chưa xác minh hoặc không khả dụng"
+  },
+  "wx.noAccess": {
+    "zh-CN": "企微无权读取",
+    "en-US": "No WeCom access",
+    "vi-VN": "Không có quyền đọc WeCom"
+  },
+  "wx.name": {
+    "zh-CN": "姓名",
+    "en-US": "Name",
+    "vi-VN": "Tên"
+  },
+  "wx.title": {
+    "zh-CN": "岗位",
+    "en-US": "Position",
+    "vi-VN": "Vị trí"
+  },
+  "wx.emp_no": {
+    "zh-CN": "工号",
+    "en-US": "Employee ID",
+    "vi-VN": "Mã nhân viên"
+  },
+  "wx.deptIds": {
+    "zh-CN": "部门编号 {ids}",
+    "en-US": "Department IDs {ids}",
+    "vi-VN": "Mã phòng ban {ids}"
+  },
+  "wx.invalidMember": {
+    "zh-CN": "企微身份或状态不完整",
+    "en-US": "Incomplete WeCom identity or status",
+    "vi-VN": "Thiếu thông tin định danh hoặc trạng thái WeCom"
+  },
+  "wx.managerCycle": {
+    "zh-CN": "上级调整为 {name} 会形成循环汇报关系",
+    "en-US": "Reporting to {name} would create a cycle",
+    "vi-VN": "Báo cáo cho {name} sẽ tạo vòng lặp"
+  },
+  "wx.directoryCount": {
+    "zh-CN": "目录缓存 {n} 名成员",
+    "en-US": "{n} members cached",
+    "vi-VN": "Đã lưu {n} thành viên"
   }
 }

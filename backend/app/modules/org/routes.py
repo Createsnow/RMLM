@@ -1,10 +1,7 @@
 """账号与组织模块路由：登录、岗位权限、用户管理、团队解冻、代理审核、企微通讯录管理。"""
-import asyncio
 from datetime import datetime
-import io
 
-from fastapi import APIRouter, Body, Depends, File, Request, UploadFile
-from openpyxl import load_workbook
+from fastapi import APIRouter, Body, Depends, Request
 from pydantic import BaseModel
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +28,7 @@ from ...db.models import (
     Photo,
     Requisition,
     User,
+    WeComMember,
 )
 from ...platform import wecom
 from ...platform.common import D, close_todos, delete_user_todos, kv_list, notify
@@ -50,19 +48,11 @@ from ...platform.policies import (
     validate_delegate,
 )
 from ...platform.queries import dict_changes_store, list_period_closes
+from ...platform.wecom.availability import member_stale
 from ...schemas import ActiveIn, BatchIdsIn
-from .services.provision import provision_members
+from .services.provision import provision_members, validate_directory_pick
 
 router = APIRouter(prefix="/api")
-
-
-def _parse_user_rows(raw: bytes) -> list[tuple]:
-    wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-    try:
-        ws = wb.active
-        return [r for r in ws.iter_rows(min_row=2, values_only=True) if r and len(r) > 2 and r[2]]
-    finally:
-        wb.close()
 
 
 # ------------------------------------------------------------------ 登录
@@ -173,6 +163,7 @@ class UserIn(BaseModel):
     password: str | None = None
     active: bool = True
     wecom_userid: str | None = None
+    directory_userid: str | None = None
 
 
 async def _apply_user(db: AsyncSession, u: User, body: UserIn) -> None:
@@ -195,7 +186,9 @@ async def _apply_user(db: AsyncSession, u: User, body: UserIn) -> None:
         if u.id and (body.manager_id == u.id or body.manager_id in await descendants(db, u.id)):
             raise BizError("直属上级不能是本人或其下属")
     wx = (body.wecom_userid or "").strip() or None
-    if wx and await db.scalar(select(User.id).where(User.wecom_userid == wx, User.id != (u.id or 0))):
+    if body.directory_userid is not None:
+        await validate_directory_pick(db, u, body.directory_userid, wx, body.emp_no, body.manager_id)
+    if wx and await db.scalar(select(User.id).where(User.wecom_userid == wx, User.id != (u.id or 0)).with_for_update()):
         raise BizError(f"企业微信账号 {wx} 已绑定到其他账号")
     u.username = username
     u.name, u.title, u.emp_no, u.manager_id = name, body.title, body.emp_no, body.manager_id
@@ -418,40 +411,6 @@ async def unfreeze(uid: int, user: User = Depends(current_user), db: AsyncSessio
     return await user_out(u, db)
 
 
-@router.post("/users/import")
-async def import_users(file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    require_perm(user, "sys:users")
-    rows = await asyncio.to_thread(_parse_user_rows, await file.read())
-    created = 0
-    by_name = {u.name: u for u in (await db.scalars(select(User))).all()}
-    for r in rows:
-        name = str(r[2]).strip()
-        if name in by_name:
-            continue
-        username = str(r[4]).strip() if len(r) > 4 and r[4] else name
-        role_codes = {x.strip() for x in str(r[5]).split(",")} if len(r) > 5 and r[5] else set()
-        wx = str(r[6]).strip() if len(r) > 6 and r[6] else None
-        if wx and await db.scalar(select(User.id).where(User.wecom_userid == wx)):
-            wx = None
-        u = User(
-            username=username, name=name, title=str(r[1] or ""),
-            password_hash=await hash_password_async(default_initial_password(None, fallback=username)),
-            roles=",".join(sorted((role_codes & set(ROLES)) | {"USER"})), wecom_userid=wx,
-        )
-        db.add(u)
-        by_name[name] = u
-        created += 1
-    await db.flush()
-    for r in rows:
-        mgr = str(r[3] or "").strip()
-        if mgr and mgr != "/" and mgr in by_name:
-            u = by_name[str(r[2]).strip()]
-            m = by_name[mgr]
-            if m.id != u.id and m.id not in await descendants(db, u.id):
-                u.manager_id = m.id
-    return {"created": created, "initial_password": "adt#+工号/账号"}
-
-
 async def _attach_team_stats(db: AsyncSession, users: list[User], out: list[dict]) -> list[dict]:
     if not users:
         return out
@@ -588,6 +547,37 @@ async def end_delegate(did: int, user: User = Depends(current_user), db: AsyncSe
 
 
 # ------------------------------------------------------------------ 企微通讯录与点选开通
+class ConfirmBindingIn(BaseModel):
+    user_id: int
+    userid: str
+    name: str
+    username: str
+    local_emp_no: str | None
+    member_emp_no: str | None
+
+
+@router.post("/admin/wecom/confirm-binding")
+async def confirm_binding(body: ConfirmBindingIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    """只绑定此次明确核对的两条记录，不把旧表单上的其他账号资料写回。"""
+    require_perm(user, "sys:users")
+    member = await db.get(WeComMember, body.userid, with_for_update=True, populate_existing=True)
+    if (not member or member.userid != body.userid or not member.in_scope
+            or member.status not in wecom.ACTIVE_STATUSES or await member_stale(db, member)):
+        raise BizError("企微成员不在可绑定范围，请刷新通讯录后再核对", 409)
+    account = await db.get(User, body.user_id, with_for_update=True, populate_existing=True)
+    if (not account or not account.active or account.wecom_userid or account.username != body.username
+            or account.name != body.name or member.name != body.name
+            or account.emp_no != body.local_emp_no or member.emp_no != body.member_emp_no):
+        raise BizError("人员资料或绑定关系已变更，请刷新后重新核对", 409)
+    if account.emp_no and member.emp_no and account.emp_no.strip() != member.emp_no.strip():
+        raise BizError("工号不一致，请先核实并更正资料", 409)
+    if await db.scalar(select(User.id).where(User.wecom_userid == member.userid).with_for_update()):
+        raise BizError("该企微成员已绑定其他账号，请刷新后重新核对", 409)
+    account.wecom_userid = member.userid
+    await db.flush()
+    return {"user_id": account.id, "userid": member.userid}
+
+
 @router.get("/admin/wecom/status")
 async def wecom_status(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
@@ -614,13 +604,13 @@ async def wecom_set_sync_scope(body: WeComSyncScopeIn, user: User = Depends(curr
 @router.post("/admin/wecom/sync-depts")
 async def wecom_sync_depts(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:users")
-    try:
-        return await wecom.sync_depts(db)
-    except wecom.WeComError as e:
-        raise BizError(str(e), 502)
+    # 结束只读鉴权事务。MySQL 的同步快照必须在取得命名锁后才建立。
+    await db.rollback()
+    return await wecom.sync_depts(db)
 
 
 class WeComSyncIn(BaseModel):
+    scope_revision: str | None = None
     dept_ids: list[int] | None = None
     include_children: bool | None = None
     only_bound_users: bool = False
@@ -634,16 +624,15 @@ async def wecom_sync_contacts(
     db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:users")
-    try:
-        return await wecom.run_sync(
-            db,
-            dept_ids=body.dept_ids if body else None,
-            include_children=body.include_children if body else None,
-            only_bound_users=body.only_bound_users if body else False,
-            force=body.force if body else False,
-        )
-    except wecom.WeComError as e:
-        raise BizError(str(e), 502)
+    await db.rollback()  # 同部门树入口，避免复用取锁前的鉴权快照。
+    return await wecom.run_sync(
+        db,
+        dept_ids=body.dept_ids if body else None,
+        include_children=body.include_children if body else None,
+        only_bound_users=body.only_bound_users if body else False,
+        force=body.force if body else False,
+        scope_revision=body.scope_revision if body else None,
+    )
 
 
 @router.get("/admin/wecom/directory")

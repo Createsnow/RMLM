@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 
 @asynccontextmanager
@@ -17,14 +17,18 @@ async def try_mysql_lock(db: AsyncSession, name: str, timeout: int = 0) -> Async
     if bind is None or bind.dialect.name != "mysql":
         yield True
         return
-    from .. import db as dbmod
-
-    if dbmod.engine.sync_engine is bind:
-        async with dbmod.engine.connect() as lock_conn:
-            got = (
-                await lock_conn.execute(text("SELECT GET_LOCK(:name, :timeout)"), {"name": name, "timeout": timeout})
-            ).scalar()
-            await lock_conn.commit()
+    # AsyncSession.bind 返回异步引擎。若误走会话连接，业务 commit 后可能在另一连接上解锁。
+    if isinstance(bind, AsyncEngine):
+        async with bind.connect() as lock_conn:
+            try:
+                got = (
+                    await lock_conn.execute(text("SELECT GET_LOCK(:name, :timeout)"), {"name": name, "timeout": timeout})
+                ).scalar()
+                await lock_conn.commit()
+            except BaseException:
+                # 请求中断时服务端可能已经取得锁，销毁连接以免连同命名锁一起归池。
+                await lock_conn.invalidate()
+                raise
             if got != 1:
                 yield False
                 return
@@ -34,8 +38,10 @@ async def try_mysql_lock(db: AsyncSession, name: str, timeout: int = 0) -> Async
                 try:
                     await lock_conn.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": name})
                     await lock_conn.commit()
-                except Exception:  # noqa: BLE001  连接已断时 MySQL 会自动释放会话级命名锁
-                    pass
+                except BaseException:
+                    # 释放语句中断时不能让仍持锁的物理连接回到池中。
+                    await lock_conn.invalidate()
+                    raise
         return
 
     got = (await db.execute(text("SELECT GET_LOCK(:name, :timeout)"), {"name": name, "timeout": timeout})).scalar()

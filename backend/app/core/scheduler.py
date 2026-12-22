@@ -20,6 +20,17 @@ _stop_event: asyncio.Event | None = None
 _tick_fn: Callable[[AsyncSession], Awaitable[dict | None]] | None = None
 
 
+def _tick_summary(result: dict) -> dict:
+    """保留巡检统计，账号变更、离职明细和待办收件人仅供管理员在同步记录查看。"""
+    daily = result.get("daily")
+    contacts = daily.get("contact_sync") if isinstance(daily, dict) else None
+    if not isinstance(contacts, dict):
+        return result
+    details = {"changes", "offboard_details", "out_of_scope", "invalid_members", "directory_error"}
+    summary = {k: v for k, v in contacts.items() if k not in details}
+    return {**result, "daily": {**daily, "contact_sync": summary}}
+
+
 async def _run() -> None:
     if _tick_fn is None:
         return
@@ -28,7 +39,7 @@ async def _run() -> None:
             res = await _tick_fn(db)
             await db.commit()
             if res:
-                log.info("tick %s", res)
+                log.info("tick %s", _tick_summary(res))
         except asyncio.CancelledError:
             await db.rollback()
             raise

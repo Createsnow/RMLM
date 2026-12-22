@@ -178,8 +178,12 @@ async def master_sync_material(full: bool = False, user: User = Depends(current_
     require_perm(user, "master:edit")
     try:
         return await master_sync.sync_materials(db, full=full, commit_batches=True)
-    except K3Error as e:
-        raise BizError(str(e), 502)
+    except BizError:
+        raise
+    except Exception as e:
+        message = await master_sync.record_failure(db, e)
+        await db.commit()  # HTTP 错误会回滚当前请求，先保存本次失败记录与管理员待办。
+        raise BizError(message, 502 if isinstance(e, K3Error) else 500) from None
 
 
 @router.get("/locations")

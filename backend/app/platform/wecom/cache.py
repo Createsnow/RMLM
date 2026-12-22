@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-import logging
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,10 +11,8 @@ from ...core import clock
 from ...core.config import settings
 from ...db.models import WeComMember
 from ..common import kv_get, kv_set
-from .client import WeComClient, fetch_user
-from .constants import DEFAULT_EMP_NO_ATTRS, NO_PRIVILEGE, STATUS_ACTIVE, WeComError
-
-log = logging.getLogger("rmlm.wecom")
+from .client import DirectoryIncomplete, WeComClient, directory_read, fetch_directory_user, member_status
+from .constants import DEFAULT_EMP_NO_ATTRS
 
 DEPTS_CACHE_KEY = "wecom_depts"
 
@@ -112,13 +109,8 @@ async def expand_tags(
     users = list(scope_users)
     depts = list(scope_depts)
     for tid in scope_tags:
-        try:
+        with directory_read("tag", tid):
             t_users, t_parties = await client.tag_users(tid)
-        except WeComError as e:
-            if e.code == NO_PRIVILEGE:
-                log.warning("wecom tag/get %s skipped (60011)", tid)
-                continue
-            raise
         users.extend(t_users)
         depts.extend(t_parties)
     return list(dict.fromkeys(users)), list(dict.fromkeys(depts))
@@ -128,21 +120,16 @@ async def collect_depts(client: WeComClient, scope_depts: list[int], include_chi
     """拉取指定部门节点（可选含子部门）的部门架构，不拉取成员详情。"""
     dept_map: dict[int, dict] = {}
     for did in scope_depts:
-        if include_children:
-            try:
-                rows = await client.list_departments(did)
-            except WeComError as e:
-                if e.code == NO_PRIVILEGE:
-                    log.warning("wecom list_departments %s skipped (60011)", did)
-                    continue
-                raise
-            for d in rows:
-                cur = dept_map.get(d["id"])
-                if cur is None or (cur["name"].startswith("部门 ") and not d["name"].startswith("部门 ")):
-                    dept_map[d["id"]] = d
-        if did not in dept_map:
-            single = await client.get_department(did)
-            if single:
+        with directory_read("department", did):
+            if include_children:
+                for d in await client.list_departments(did):
+                    cur = dept_map.get(d["id"])
+                    if cur is None or (cur["name"].startswith("部门 ") and not d["name"].startswith("部门 ")):
+                        dept_map[d["id"]] = d
+            if did not in dept_map:
+                single = await client.get_department(did)
+                if not single:
+                    raise DirectoryIncomplete("department", did)
                 dept_map[did] = single
     return dept_map
 
@@ -187,14 +174,17 @@ def _subtree_ids(root_id: int, dept_map: dict[int, dict]) -> set[int]:
 def _merge_member_rows(member_map: dict[str, dict], rows: list[dict], fallback_dept: int | None = None) -> None:
     for raw in rows:
         uid = (raw.get("userid") or "").strip()
-        if not uid:
-            continue
+        # 在写入部门树时间之前校验每一行，包括跨部门重复出现的成员。
+        status = member_status(raw, uid)
         if uid not in member_map:
             info = dict(raw)
+            info["status"] = status
             if not info.get("department") and fallback_dept is not None:
                 info["department"] = [fallback_dept]
             member_map[uid] = info
         else:
+            if member_map[uid]["status"] != status:
+                raise DirectoryIncomplete("user", uid)
             depts = [int(x) for x in (member_map[uid].get("department") or []) if str(x).isdigit()]
             raw_depts = [int(x) for x in (raw.get("department") or []) if str(x).isdigit()]
             if not raw_depts and fallback_dept is not None:
@@ -217,50 +207,33 @@ async def collect_members(
 ) -> dict[str, dict]:
     """按选定部门节点与单独授权成员拉取成员详情。"""
     member_map: dict[str, dict] = {}
-    all_depts = sorted(set(dept_map) | set(scope_depts))
-    can_recursive = include_children and hasattr(client, "department_users_recursive") and len(all_depts) > len(scope_depts)
+    pending = set(dept_map) | set(scope_depts)
+    can_recursive = include_children and hasattr(client, "department_users_recursive") and len(pending) > len(scope_depts)
     if can_recursive:
-        roots = _minimal_roots(scope_depts, dept_map)
-        covered: set[int] = set()
-        for rid in roots:
-            sub_ids = _subtree_ids(rid, dept_map) & set(all_depts)
-            rows = await client.department_users_recursive(rid)
+        for rid in _minimal_roots(scope_depts, dept_map):
+            with directory_read("members", rid):
+                rows = await client.department_users_recursive(rid)
             if rows:
-                if rid not in dept_map:
-                    dept_map[rid] = {"id": rid, "name": f"部门 {rid}", "parentid": 0, "order": 0}
                 _merge_member_rows(member_map, rows, fallback_dept=rid)
-                covered |= sub_ids
-            else:
-                for did in sorted(sub_ids):
-                    d_rows = await client.department_users(did)
-                    if d_rows and did not in dept_map:
-                        dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
-                    _merge_member_rows(member_map, d_rows, fallback_dept=did)
-                    covered.add(did)
-        for did in sorted(set(all_depts) - covered):
-            d_rows = await client.department_users(did)
-            if d_rows and did not in dept_map:
-                dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
-            _merge_member_rows(member_map, d_rows, fallback_dept=did)
-    else:
-        for did in all_depts:
+                pending -= _subtree_ids(rid, dept_map)
+    # 递归返回空列表时逐部门再核对。读取受限会直接抛错，不参与空列表回退。
+    for did in sorted(pending):
+        with directory_read("members", did):
             rows = await client.department_users(did)
-            if rows and did not in dept_map:
-                dept_map[did] = {"id": did, "name": f"部门 {did}", "parentid": 0, "order": 0}
-            _merge_member_rows(member_map, rows, fallback_dept=did)
+        _merge_member_rows(member_map, rows, fallback_dept=did)
 
     for uid in scope_users:
         if uid in member_map:
             continue
-        flag, info = await fetch_user(client, uid)
-        if flag != "OK" or info is None:
-            continue
+        info = await fetch_directory_user(client, uid)
         member_map[uid] = info
         for d in info.get("department") or []:
             if str(d).isdigit() and int(d) not in dept_map:
-                detail = await client.get_department(int(d))
-                if detail:
-                    dept_map[detail["id"]] = detail
+                with directory_read("department", int(d)):
+                    detail = await client.get_department(int(d))
+                if not detail:
+                    raise DirectoryIncomplete("department", int(d))
+                dept_map[detail["id"]] = detail
     return member_map
 
 
@@ -325,7 +298,7 @@ async def save_members_cache(
         )
         leaders = [x for x in (info.get("direct_leader") or []) if x and x != uid]
         leader = leaders[0][:64] if leaders else None
-        st = int(info.get("status") or STATUS_ACTIVE)
+        st = member_status(info, uid)
         row = existing_members.get(uid)
         if row is None:
             db.add(
@@ -344,9 +317,17 @@ async def save_members_cache(
                 )
             )
         else:
+            # 局部返回可能只列出当前部门。未同步到的其他部门归属待相应节点核实后再移除。
+            if not replace_all and synced_dept_ids and row.in_scope:
+                previous = row.dept_ids or ([row.main_dept_id] if row.main_dept_id else [])
+                prior_ids = (int(d) for d in previous if str(d).isdigit())
+                retained = [d for d in prior_ids if d not in synced_dept_ids or d in dept_ids]
+                dept_ids = list(dict.fromkeys(retained + dept_ids))
+                if not raw_main and row.main_dept_id in dept_ids:
+                    main_dept = row.main_dept_id
             row.name = name[:64]
-            if emp_no is not None:
-                row.emp_no = emp_no
+            # 工号是人工核对身份的依据，目录必须反映本次读取结果，不能沿用过往值。
+            row.emp_no = emp_no
             row.position = pos
             if email is not None:
                 row.email = email

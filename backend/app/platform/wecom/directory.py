@@ -9,11 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
 from ...db.models import User, WeComMember
-from ..common import get_job
+from ..common import get_job, kv_get
 from ..hooks import emit_manager_changed
 from ..policies.roles import descendants
+from .availability import is_stale, stale_scope
 from .cache import CachedDept, load_depts_cache
 from .constants import ACTIVE_STATUSES, JOB
+from .offboarding import offboarding_status
 from .scope import sync_scope
 
 UserFormatter = Callable[[User, AsyncSession], dict]
@@ -53,7 +55,13 @@ async def link_subordinates(db: AsyncSession, leader: User) -> int:
     """当某位上级新开通（或新绑定企微账号）时，自动回连此前已开通但尚未设置直属上级的企微下属。"""
     if not leader.active or not leader.wecom_userid:
         return 0
-    sub_wx = list((await db.scalars(select(WeComMember.userid).where(WeComMember.direct_leader == leader.wecom_userid))).all())
+    stale = await stale_scope(db)
+    query = select(WeComMember).where(
+        WeComMember.direct_leader == leader.wecom_userid,
+        WeComMember.in_scope.is_(True),
+        WeComMember.status.in_(ACTIVE_STATUSES),
+    )
+    sub_wx = [m.userid for m in await db.scalars(query) if not is_stale(stale, m)]
     if not sub_wx:
         return 0
     subs = list(
@@ -135,6 +143,8 @@ async def directory(
         )
     ).all()
     member_name_by_uid = {m.userid: m.name for m in all_cached}
+    pending = set((await offboarding_status(db))["offboard_pending_ids"])
+    stale = await stale_scope(db)
     in_scope_members = [m for m in all_cached if m.in_scope]
 
     users = list((await db.scalars(select(User))).all())
@@ -234,16 +244,18 @@ async def directory(
             "dept_names": [dept_by_id[x].name for x in m_depts if x in dept_by_id],
             "direct_leader": leader_uid,
             "direct_leader_name": leader_name,
-            "direct_leader_user_id": leader_user.id if (leader_user and leader_user.active) else None,
+            "direct_leader_user_id": leader_user.id if (
+                leader_user and leader_user.active and leader_user.id not in pending
+            ) else None,
             "status": m.status,
             "provisioned": provisioned,
+            "stale": is_stale(stale, m),
             "user_id": u.id if u else None,
             "username": u.username if u else None,
             "user_active": u.active if u else None,
             "suggested_username": u.username if u else suggest_username(m.emp_no, m.userid, taken_usernames),
         })
 
-    jr = await get_job(db, JOB)
     bound_total = sum(1 for m in active_scope if m.userid in user_by_wx)
     return {
         "depts": dept_out,
@@ -252,7 +264,8 @@ async def directory(
         "bound_total": bound_total,
         "unbound_total": len(active_scope) - bound_total,
         "sync_scope": scope_cfg,
-        "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
+        "last_run_at": (await kv_get(db, "wecom_sync_times") or {}).get("directory_at"),
+        "directory_stale": stale,
     }
 
 
@@ -272,10 +285,20 @@ async def status(db: AsyncSession) -> dict:
         ).all()
     )
     bound_wx = set((await db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None)))).all())
+    # 姓名只能提示候选，实际绑定必须由管理员明确选择系统账号和企微成员。
+    candidates = select(WeComMember.name).where(
+        WeComMember.in_scope.is_(True), WeComMember.status.in_(ACTIVE_STATUSES),
+        ~select(User.id).where(User.wecom_userid == WeComMember.userid).exists(),
+    )
+    pending = select(User.id).where(
+        User.active.is_(True), User.wecom_userid.is_(None), User.name.in_(candidates),
+    )
+    pending_ids = list(await db.scalars(pending))
     unbound_count = sum(1 for uid in in_scope_active if uid not in bound_wx)
     scope_cfg = await sync_scope(db)
     return {
         "configured": settings.wecom_enabled,
+        **await offboarding_status(db),
         "sync_depts": scope_cfg["effective_dept_ids"],
         "sync_tags": settings.wecom_sync_tags,
         "scope": scope_cfg,
@@ -283,6 +306,10 @@ async def status(db: AsyncSession) -> dict:
         "synced_dept_count": synced_dept_count,
         "member_count": len(in_scope_active),
         "unbound_count": unbound_count,
+        "candidate_user_ids": pending_ids,
+        "directory_stale": await stale_scope(db),
+        "sync_times": await kv_get(db, "wecom_sync_times") or {},
+        "material_sync": await kv_get(db, "k3_material_attempt") or {},
         "last_run_at": jr.last_run_at.isoformat(sep=" ", timespec="seconds") if jr and jr.last_run_at else None,
         "last_result": json.loads(jr.last_result) if jr and jr.last_result else None,
     }

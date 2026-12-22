@@ -1,6 +1,8 @@
 """企业微信 HTTP 接口客户端（纯协议层，仅依赖 config / errors / constants）。"""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import logging
 import time
 from urllib.parse import quote
@@ -10,26 +12,102 @@ import httpx
 from ...core.config import settings
 from ...core.errors import BizError
 from .constants import (
+    ACTIVE_STATUSES,
     API_FORBIDDEN,
     DEPT_NOT_FOUND,
     IP_NOT_ALLOWED,
     NO_PRIVILEGE,
+    STATUS_DISABLED,
+    STATUS_QUIT,
     TOKEN_ERRORS,
     USER_NOT_FOUND,
     WeComError,
 )
 
 log = logging.getLogger("rmlm.wecom")
+_MEMBER_STATUSES = (*ACTIVE_STATUSES, STATUS_DISABLED, STATUS_QUIT)
+
+
+class DirectoryIncomplete(WeComError):
+    """目录读取不完整。调用方需保留原快照，不能把未读到的记录视作已移出。"""
+
+    def __init__(self, resource: str, resource_id: str | int, code: int | None = None) -> None:
+        self.resource = resource
+        self.resource_id = str(resource_id)
+        label = {
+            "agent": "应用可见范围", "department": "部门", "members": "部门成员",
+            "tag": "标签", "user": "成员",
+        }[resource]
+        self.reason, message = {
+            NO_PRIVILEGE: ("no_privilege", "无权读取"),
+            API_FORBIDDEN: ("api_forbidden", "接口未授权"),
+            DEPT_NOT_FOUND: ("not_found", "部门不存在"),
+            USER_NOT_FOUND: ("not_found", "成员不存在"),
+        }.get(code, ("invalid_response", "返回数据不完整"))
+        suffix = f"（{code}）" if code is not None else ""
+        super().__init__(f"企微{label} {resource_id} {message}{suffix}", code)
+
+
+@contextmanager
+def directory_read(resource: str, resource_id: str | int) -> Iterator[None]:
+    """只转换目录读取受限的错误。网络异常等仍由原有任务失败流程处理。"""
+    try:
+        yield
+    except DirectoryIncomplete:
+        raise
+    except WeComError as exc:
+        if exc.code in (NO_PRIVILEGE, API_FORBIDDEN, DEPT_NOT_FOUND, USER_NOT_FOUND):
+            raise DirectoryIncomplete(resource, resource_id, exc.code) from exc
+        raise
+
+
+def _valid_scope(users: list, *id_lists: list) -> bool:
+    """范围中任一项缺失标识都会缩小拉取范围，不可静默丢弃。"""
+    if not isinstance(users, list):
+        return False
+    for row in users:
+        if not isinstance(row, dict) or not isinstance(row.get("userid"), str) or not row["userid"].strip():
+            return False
+    return all(isinstance(ids, list) and all(str(i).isdigit() for i in ids) for ids in id_lists)
+
+
+def _valid_departments(rows: list) -> bool:
+    return isinstance(rows, list) and all(isinstance(d, dict) and str(d.get("id")).isdigit() for d in rows)
+
+
+def member_status(info: dict, uid: str) -> int:
+    """只采信身份匹配且已明确返回的成员状态，不能将缺失值、布尔值或未知代码视为在职。"""
+    actual = info.get("userid") if isinstance(info, dict) else None
+    if not isinstance(actual, str) or not actual or actual.casefold() != uid.casefold():
+        raise DirectoryIncomplete("user", uid)
+    status = info.get("status")
+    if isinstance(status, str) and len(status) == 1 and status.isdecimal():
+        status = int(status)
+    if type(status) is not int or status not in _MEMBER_STATUSES:
+        raise DirectoryIncomplete("user", uid)
+    return status
+
+
+async def fetch_directory_user(client: WeComClient, uid: str) -> dict:
+    """列表中有该成员，详情读取失败时整份目录不完整。"""
+    with directory_read("user", uid):
+        info = await client.get_user(uid)
+    member_status(info, uid)
+    return info
 
 
 async def fetch_user(client: WeComClient, uid: str) -> tuple[str, dict | None]:
-    """定点查询单个企微成员：区分正常返回、账号已删除（60111）和无权查看（60011）。"""
+    """单独核对已绑定账号，区分已删除、无权查看和身份或状态无法核实。"""
     try:
-        return "OK", await client.get_user(uid)
+        info = await client.get_user(uid)
+        member_status(info, uid)
+        return "OK", info
+    except DirectoryIncomplete:
+        return "INVALID", None
     except WeComError as e:
         if e.code == USER_NOT_FOUND:
             return "NOT_FOUND", None
-        if e.code == NO_PRIVILEGE:
+        if e.code in (NO_PRIVILEGE, API_FORBIDDEN):
             return "NO_PRIVILEGE", None
         raise
 
@@ -125,11 +203,15 @@ class WeComClient:
     # -- 通讯录（只读；应用可见范围 / 部门树 / 成员详情优先用应用 Secret，兼容通讯录同步 Secret）--
     async def agent_scope(self) -> tuple[list[str], list[int], list[int]]:
         """获取自建应用的可见范围：(单独授权的 userid 列表, 部门 ID 列表, 标签 ID 列表)。"""
-        data = await self.call("GET", "/cgi-bin/agent/get", self.secret, params={"agentid": self.agent_id})
-        users = [row["userid"] for row in (data.get("allow_userinfos") or {}).get("user", []) if row.get("userid")]
-        parties = [int(p) for p in (data.get("allow_partys") or {}).get("partyid", []) if str(p).isdigit()]
-        tags = [int(t) for t in (data.get("allow_tags") or {}).get("tagid", []) if str(t).isdigit()]
-        return list(dict.fromkeys(users)), list(dict.fromkeys(parties)), list(dict.fromkeys(tags))
+        with directory_read("agent", self.agent_id):
+            data = await self.call("GET", "/cgi-bin/agent/get", self.secret, params={"agentid": self.agent_id})
+        users = (data.get("allow_userinfos") or {}).get("user", [])
+        parties = (data.get("allow_partys") or {}).get("partyid", [])
+        tags = (data.get("allow_tags") or {}).get("tagid", [])
+        if not _valid_scope(users, parties, tags):
+            raise DirectoryIncomplete("agent", self.agent_id)
+        return (list(dict.fromkeys(row["userid"] for row in users)),
+                list(dict.fromkeys(map(int, parties))), list(dict.fromkeys(map(int, tags))))
 
     @staticmethod
     def _norm_dept(d: dict) -> dict:
@@ -141,56 +223,38 @@ class WeComClient:
             "order": int(d.get("order") or 0),
         }
 
-    async def get_department(self, dept_id: int) -> dict | None:
-        """获取单个部门详情；无权读取或不存在时返回 None。"""
-        secrets_to_try = [self.secret] if self.contact_secret == self.secret else [self.secret, self.contact_secret]
-        for idx, sec in enumerate(secrets_to_try):
+    async def get_department(self, dept_id: int) -> dict:
+        """仅接口未授权时尝试通讯录 Secret。无权查看的部门不能伪装为成功读取。"""
+        with directory_read("department", dept_id):
             try:
-                data = await self.call("GET", "/cgi-bin/department/get", sec, params={"id": dept_id})
+                data = await self.call("GET", "/cgi-bin/department/get", self.secret, params={"id": dept_id})
             except WeComError as e:
-                if e.code == DEPT_NOT_FOUND:
-                    return None
-                if e.code in (NO_PRIVILEGE, API_FORBIDDEN):
-                    if idx + 1 < len(secrets_to_try):
-                        continue
-                    return None
-                raise
-            d = data.get("department")
-            return self._norm_dept(d) if isinstance(d, dict) and d.get("id") is not None else None
-        return None
+                if e.code != API_FORBIDDEN or self.contact_secret == self.secret:
+                    raise
+                data = await self.call("GET", "/cgi-bin/department/get", self.contact_secret, params={"id": dept_id})
+        d = data.get("department")
+        if not isinstance(d, dict) or str(d.get("id")) != str(dept_id):
+            raise DirectoryIncomplete("department", dept_id)
+        return self._norm_dept(d)
 
     async def list_departments(self, root: int | None = None) -> list[dict]:
         """获取指定部门（含子部门）详情列表；department/list 受限时自动退回 simplelist + department/get。"""
         params = {"id": root} if root is not None else {}
         try:
             data = await self.call("GET", "/cgi-bin/department/list", self.secret, params=params)
-            rows = [self._norm_dept(d) for d in data.get("department", []) if d.get("id") is not None]
-            if rows:
-                return rows
+            rows = data.get("department")
+            if rows and _valid_departments(rows):
+                return [self._norm_dept(d) for d in rows]
         except WeComError as e:
-            if e.code not in (API_FORBIDDEN, NO_PRIVILEGE):
+            if e.code != API_FORBIDDEN:
                 raise
-        try:
-            sdata = await self.call("GET", "/cgi-bin/department/simplelist", self.contact_secret, params=params)
-        except WeComError as e:
-            if e.code in (API_FORBIDDEN, NO_PRIVILEGE):
-                return []
-            raise
+        sdata = await self.call("GET", "/cgi-bin/department/simplelist", self.contact_secret, params=params)
+        rows = sdata.get("department_id")
+        if not _valid_departments(rows):
+            raise DirectoryIncomplete("department", root or "全部")
         out: list[dict] = []
-        for row in sdata.get("department_id", []):
-            if row.get("id") is None:
-                continue
-            did = int(row["id"])
-            detail = await self.get_department(did)
-            if detail:
-                out.append(detail)
-            else:
-                out.append({
-                    "id": did,
-                    "name": f"部门 {did}",
-                    "parentid": int(row.get("parentid") or 0),
-                    "order": int(row.get("order") or 0),
-                })
+        for row in rows:
+            out.append(await self.get_department(int(row["id"])))
         return out
 
     async def department_users(self, dept_id: int) -> list[dict]:
@@ -202,6 +266,7 @@ class WeComClient:
         return await self._department_users(dept_id, fetch_child=1)
 
     async def _department_users(self, dept_id: int, fetch_child: int) -> list[dict]:
+        # 只有明确返回的空列表才表示无人。缺少列表或某一条成员详情时不能覆盖原目录。
         try:
             data = await self.call(
                 "GET",
@@ -209,30 +274,23 @@ class WeComClient:
                 self.secret,
                 params={"department_id": dept_id, "fetch_child": fetch_child},
             )
-            return [row for row in data.get("userlist", []) if row.get("userid")]
         except WeComError as e:
-            if e.code == NO_PRIVILEGE:
-                return []
             if e.code != API_FORBIDDEN:
                 raise
-        try:
-            s_params: dict = {"department_id": dept_id}
-            if fetch_child:
-                s_params["fetch_child"] = fetch_child
-            sdata = await self.call("GET", "/cgi-bin/user/simplelist", self.contact_secret, params=s_params)
-        except WeComError as e:
-            if e.code == NO_PRIVILEGE:
-                return []
-            raise
-        out: list[dict] = []
-        for row in sdata.get("userlist", []):
-            uid = row.get("userid")
-            if not uid:
-                continue
-            flag, info = await fetch_user(self, uid)
-            if flag == "OK" and info is not None:
-                out.append(info)
-        return out
+        else:
+            return self._member_rows(data, dept_id)
+        params = {"department_id": dept_id}
+        if fetch_child:
+            params["fetch_child"] = fetch_child
+        data = await self.call("GET", "/cgi-bin/user/simplelist", self.contact_secret, params=params)
+        return [await fetch_directory_user(self, row["userid"]) for row in self._member_rows(data, dept_id)]
+
+    @staticmethod
+    def _member_rows(data: dict, dept_id: int) -> list[dict]:
+        rows = data.get("userlist")
+        if not _valid_scope(rows):
+            raise DirectoryIncomplete("members", dept_id)
+        return rows
 
     async def department_ids(self, root: int) -> set[int]:
         data = await self.call("GET", "/cgi-bin/department/simplelist", self.contact_secret, params={"id": root})
@@ -254,9 +312,10 @@ class WeComClient:
     async def tag_users(self, tag_id: int) -> tuple[list[str], list[int]]:
         """获取指定企微标签下的成员 UserID 列表和部门 ID 列表。"""
         data = await self.call("GET", "/cgi-bin/tag/get", self.contact_secret, params={"tagid": tag_id})
-        uids = [row["userid"] for row in data.get("userlist", []) if row.get("userid")]
-        pids = [int(p) for p in data.get("partylist", []) if str(p).isdigit()]
-        return list(dict.fromkeys(uids)), list(dict.fromkeys(pids))
+        users, parties = data.get("userlist", []), data.get("partylist", [])
+        if ("userlist" not in data and "partylist" not in data) or not _valid_scope(users, parties):
+            raise DirectoryIncomplete("tag", tag_id)
+        return list(dict.fromkeys(row["userid"] for row in users)), list(dict.fromkeys(map(int, parties)))
 
     async def _user_ids_by_department(self, departments: set[int]) -> list[str]:
         out = []

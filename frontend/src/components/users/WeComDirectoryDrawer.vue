@@ -11,7 +11,7 @@
         <div>
           <span class="wx-drawer-title">从企微通讯录开通账号</span>
           <span class="muted" style="margin-left: 10px">
-            已拉取 {{ totalMembers }} 名在职成员，已开通 {{ boundTotal }} 人，待开通 {{ unboundTotal }} 人{{ lastRunAt ? ` · 最近同步 ${lastRunAt}` : '' }}
+            {{ $t('wx.directoryCount', { n: totalMembers }) }}，已开通 {{ boundTotal }} 人，待开通 {{ unboundTotal }} 人{{ lastRunAt ? ` · 最近同步 ${lastRunAt}` : '' }}
           </span>
         </div>
         <div class="wx-drawer-actions">
@@ -87,7 +87,6 @@
                   <span v-if="!data.members_synced_at && data.member_count === 0" class="wx-tree-unsynced" title="尚未同步成员">/</span>
                   <span v-else class="wx-tree-cnt" :title="`已开通 ${boundCount(data)} / 共 ${data.member_count} 人`">
                     <span
-                      v-if="boundCount(data) > 0"
                       :class="boundCount(data) >= data.member_count ? 'wx-tree-done' : 'wx-tree-new'"
                     >{{ boundCount(data) }}</span>
                     <span class="muted">/{{ data.member_count }}</span>
@@ -121,7 +120,8 @@
             <el-table-column label="姓名" min-width="135">
               <template #default="{ row }">
                 <span style="font-weight: 600">{{ row.name }}</span>
-                <el-tag v-if="!isWxActive(row)" size="small" type="danger" style="margin-left: 6px">已离职</el-tag>
+                <el-tag v-if="row.stale" size="small" type="warning" style="margin-left: 6px">{{ $t('wx.stale') }}</el-tag>
+                <el-tag v-else-if="!isWxActive(row)" size="small" type="danger" style="margin-left: 6px">已离职</el-tag>
                 <el-tag v-else-if="row.provisioned && row.user_active" size="small" type="success" style="margin-left: 6px">已开通</el-tag>
                 <el-tag v-else-if="row.provisioned && !row.user_active" size="small" type="info" style="margin-left: 6px">已停用</el-tag>
                 <el-tag v-else size="small" type="warning" style="margin-left: 6px">未开通</el-tag>
@@ -150,7 +150,7 @@
             </el-table-column>
             <el-table-column label="操作" width="126" fixed="right">
               <template #default="{ row }">
-                <el-button v-if="!row.provisioned && isWxActive(row)" size="small" type="primary" link @click="$emit('provision-single', row)">
+                <el-button v-if="canSelectMember(row)" size="small" type="primary" link @click="$emit('provision-single', row)">
                   开通账号
                 </el-button>
                 <el-button v-else-if="row.provisioned" size="small" type="primary" link @click="$emit('edit-user', row.user_id)">
@@ -295,7 +295,7 @@ watch([dirQ, dirStatus, dirDeptId, dirInactive, dirPageSize], () => {
 })
 
 function canSelectMember(row) {
-  return !row.provisioned && isWxActive(row)
+  return !row.provisioned && !row.stale && isWxActive(row)
 }
 
 function filterDirDeptNode(val, data) {

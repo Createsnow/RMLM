@@ -66,6 +66,9 @@ async def sync_scope(db: AsyncSession) -> dict:
             if isinstance(d, dict) and d.get("id") in want:
                 dept_names[str(d["id"])] = str(d.get("name") or "")
     return {
+        # 确认弹窗与实际拉取使用同一套配置，切换节点、子部门选项或来源后需重新确认。
+        "revision": json.dumps([source, effective_depts, include_children if web_depts else True,
+                                env_tags if source == "env" else []], separators=(",", ":")),
         "dept_ids": web_depts,
         "include_children": include_children,
         "env_dept_ids": env_depts,

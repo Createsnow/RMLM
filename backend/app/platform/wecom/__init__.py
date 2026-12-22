@@ -192,6 +192,7 @@ async def run_sync(
     db: AsyncSession,
     client: WeComClient | None = None,
     *,
+    scope_revision: str | None = None,
     dept_ids: list[int] | None = None,
     include_children: bool | None = None,
     only_bound_users: bool = False,
@@ -200,6 +201,7 @@ async def run_sync(
 ) -> dict:
     return await _sync.run_sync(
         db,
+        scope_revision=scope_revision,
         client=client,
         dept_ids=dept_ids,
         include_children=include_children,

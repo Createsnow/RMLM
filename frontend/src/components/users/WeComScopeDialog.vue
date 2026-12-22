@@ -6,7 +6,7 @@
     @update:model-value="$emit('update:modelValue', $event)"
   >
     <div class="muted" style="margin-bottom: 10px">
-      选择需要同步成员目录的企微部门节点（推荐在大企业场景下仅选研发、仓库、财务等相关部门）；未勾选任何节点时，默认按应用可见范围处理（部门较多时自动拦截防误拉全员）。
+      {{ $t('wx.scopeHelp') }}
     </div>
     <div class="wx-toolbar" style="margin-bottom: 10px">
       <el-input v-model="scopeQ" size="small" placeholder="搜索部门名称 / ID" clearable style="flex: 1">
@@ -60,7 +60,7 @@
       </el-tag>
     </div>
     <div v-else class="muted" style="margin-top: 6px">
-      当前未指定节点{{ envDeptIds.length ? `（将使用 .env 配置的部门：${envDeptIds.join(', ')}）` : '（将按企微应用可见范围处理）' }}
+      {{ fallbackScope }}
     </div>
     <template #footer>
       <el-button @click="$emit('update:modelValue', false)">取消</el-button>
@@ -80,7 +80,7 @@ const props = defineProps({
   modelValue: { type: Boolean, default: false },
   depts: { type: Array, default: () => [] },
   deptNamesFallback: { type: Object, default: () => ({}) },
-  envDeptIds: { type: Array, default: () => [] },
+  fallbackScope: { type: String, default: '' },
   syncing: { type: Boolean, default: false },
   syncingDepts: { type: Boolean, default: false }
 })
@@ -146,9 +146,7 @@ async function save(andSync = false) {
       dept_ids: form.dept_ids,
       include_children: form.include_children
     })
-    if (!andSync) {
-      ElMessage.success(form.dept_ids.length ? `已保存 ${form.dept_ids.length} 个同步节点` : '已清空网页同步节点设置')
-    }
+    ElMessage.success(form.dept_ids.length ? `已保存 ${form.dept_ids.length} 个同步节点` : '已清空网页同步节点设置')
     emit('update:modelValue', false)
     emit('saved', { andSync })
   } finally {

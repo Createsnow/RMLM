@@ -61,15 +61,22 @@ export function buildSyncedDeptSet(depts) {
   return out
 }
 
-export function formatScopeSummary(sc) {
-  if (!sc) return '同步范围：应用可见范围'
-  if (sc.effective_source === 'web' && sc.dept_ids?.length) {
-    const names = sc.dept_ids.slice(0, 3).map(id => sc.dept_names?.[String(id)] || `部门#${id}`)
-    const suffix = sc.dept_ids.length > 3 ? ` 等 ${sc.dept_ids.length} 个节点` : ''
-    return `同步范围：${names.join('、')}${suffix}（${sc.include_children ? '含子部门' : '仅本部门'}）`
+export function formatScopeSummary(sc, t, fallback = false) {
+  if (!fallback && sc?.effective_source === 'web' && sc.dept_ids?.length) {
+    const names = sc.dept_ids.map(id => sc.dept_names?.[String(id)] || `#${id}`)
+    return names.join('、') + ' · ' + t(sc.include_children ? 'wx.children' : 'wx.oneDept')
   }
-  if (sc.effective_source === 'env') {
-    return `同步范围：.env 指定（${(sc.env_dept_ids || []).join(',') || '标签'}）`
+  const depts = sc?.env_dept_ids || []
+  const tags = sc?.env_tag_ids || []
+  if (depts.length || tags.length) {
+    return t('wx.defaults', { depts: depts.join(', ') || '—', tags: tags.join(', ') || '—' })
   }
-  return '同步范围：应用可见范围（未指定节点）'
+  return t('wx.visible')
+}
+
+export function syncSummary(r, t) {
+  return t('wx.summary', {
+    checked: r.checked ?? 0, updated: r.updated ?? 0, manager: r.manager_set ?? 0,
+    stopped: r.deactivated ?? 0, blocked: r.blocked ?? 0, skipped: r.skipped ?? 0
+  })
 }
