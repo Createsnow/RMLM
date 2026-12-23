@@ -59,7 +59,7 @@
         </span>
         <span class="hero-title">{{ t('dash.bannerTitle') }}</span>
         <span class="hero-sub">
-          一份物料从申请到关账的七个环节 · <i class="hf-lg" />为您负责的环节，点击直达
+          <i class="hf-lg" />蓝色编号表示您负责的环节，点击卡片进入对应功能
         </span>
         <span class="grow" />
         <a v-if="ops && d?.gate" class="gate-pill" :class="{ ok: d.gate.passed, warn: !d.gate.passed }"
@@ -71,18 +71,18 @@
       </div>
       <ol class="hero-flow" aria-label="业务流程七个环节">
         <li v-for="s in flow" :key="s.no" class="hf-item">
-          <el-tooltip placement="bottom" :show-after="220"
-            :content="`${s.no}. ${s.name}（${s.who}）— ${s.hint}${s.path ? ' · 点击进入' : ''}`">
-            <div class="hf-node" :class="{ mine: s.mine, link: !!s.path }"
-              :role="s.path ? 'button' : undefined" :tabindex="s.path ? 0 : undefined"
-              @click="s.path && go(s.path)" @keyup.enter="s.path && go(s.path)">
-              <div class="hf-top">
-                <span class="hf-no">{{ s.no }}</span>
-                <b class="hf-name">{{ s.name.replace(/\s*·\s*/g, '·') }}</b>
-              </div>
-              <div class="hf-who">{{ s.who.replace(/\s*·\s*/g, '·') }}</div>
-            </div>
-          </el-tooltip>
+          <button type="button" class="hf-node" :class="{ mine: s.mine }"
+            :title="`${s.dest} · ${s.hint}`" @click="enterStep(s.path)">
+            <span class="hf-top">
+              <span class="hf-no">{{ s.no }}</span>
+              <b class="hf-name">{{ s.name }}</b>
+            </span>
+            <span class="hf-who">{{ s.who }}</span>
+            <span class="hf-go">
+              <span>{{ s.dest }}</span>
+              <el-icon :size="14" aria-hidden="true"><Right /></el-icon>
+            </span>
+          </button>
         </li>
       </ol>
     </section>
@@ -375,7 +375,7 @@ import { hasPerm, store } from '../store'
 import { dashboardMetrics, dashboardTodoPath } from '../dashboardMetrics'
 import { STATUS_TYPE, TODO_KINDS, dictName, fmtMoney, todoLink } from '../utils'
 import { badgeOf, canOpen, flowSteps, isOps, quickEntries, visibleModules } from '../nav'
-import { findTab } from '../tabs'
+import { findTab, refreshTab } from '../tabs'
 import { useRefresh } from '../useRefresh'
 
 const router = useRouter()
@@ -414,6 +414,18 @@ const flow = computed(() => flowSteps(mods.value))
 
 function go(path) {
   router.push(path.includes('?') ? path : (findTab(path)?.fullPath ?? path))
+}
+
+function enterStep(path) {
+  // 申请表沿用已打开的页签，保留未提交的普通草稿。
+  if (path === '/apply') return go(path)
+  // 流程节点要回到指定视图。相同地址也可能已切换内部页签、筛选或扫码结果。
+  // 台账和出入库页面自行处理入口参数，保留它们的缓存和配单上下文。
+  const key = path.split('?')[0]
+  if (['/approve', '/reqs', '/scan', '/reports', '/recon'].includes(key) && findTab(key)?.fullPath === path) {
+    refreshTab(key)
+  }
+  return router.push(path)
 }
 
 // ---------------- 看板与作业页共用汇总口径，侧栏仍按个人待办计数
@@ -590,25 +602,31 @@ useRefresh(fetchAll)
 .hf-item:not(:last-child)::after { content: ''; position: absolute; right: -9px; top: 50%; width: 6px; height: 6px;
   border-top: 1.8px solid rgba(191, 219, 254, .48); border-right: 1.8px solid rgba(191, 219, 254, .48);
   transform: translateY(-50%) rotate(45deg); pointer-events: none; }
-.hf-node { height: 100%; padding: 9px 9px; border-radius: 8px;
+.hf-node { display: flex; flex-direction: column; width: 100%; height: 100%; padding: 10px 11px 9px;
+  font: inherit; line-height: 1.42; text-align: left; color: #fff; cursor: pointer; border-radius: 8px;
   background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .11);
   transition: background .15s, border-color .15s, transform .15s, box-shadow .15s; }
 .hf-node.mine { background: rgba(255, 255, 255, .13); border-color: rgba(147, 197, 253, .46);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14); }
-.hf-node.link { cursor: pointer; }
-.hf-node.link:hover, .hf-node.link:focus-visible { outline: none; background: rgba(255, 255, 255, .22);
+.hf-node:focus-visible { outline: 2px solid #c1e4ff; outline-offset: 2px; }
+.hf-node:hover, .hf-node:focus-visible { background: rgba(255, 255, 255, .22);
   border-color: rgba(191, 219, 254, .82); transform: translateY(-1px);
   box-shadow: 0 4px 12px rgba(7, 21, 45, .25); }
 .hf-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .hf-no { flex: none; width: 19px; height: 19px; border-radius: 50%; display: grid; place-items: center;
   font-size: 11px; font-weight: 700; background: rgba(255, 255, 255, .15); color: rgba(226, 238, 252, .78); }
 .hf-node.mine .hf-no { background: #2f84ff; color: #fff; box-shadow: 0 0 0 2px rgba(147, 197, 253, .32); }
-.hf-name { min-width: 0; font-size: 12.5px; font-weight: 600; color: rgba(232, 241, 252, .85);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hf-name, .hf-who, .hf-go span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hf-name { min-width: 0; font-size: 13px; font-weight: 600; color: rgba(232, 241, 252, .85); }
 .hf-node.mine .hf-name { color: #fff; }
-.hf-who { margin-top: 5px; font-size: 11px; color: rgba(196, 217, 244, .68);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hf-who { margin-top: 5px; font-size: 11px; color: #c0d4ec; }
 .hf-node.mine .hf-who { color: rgba(219, 234, 254, .88); }
+.hf-go { display: flex; align-items: center; justify-content: space-between; gap: 3px; margin-top: 9px;
+  font-size: 12px; font-weight: 500; line-height: 1.5; color: #b2dcff; }
+.hf-node.mine .hf-go { color: #d1e9ff; }
+.hf-node:hover .hf-go { color: #fff; }
+.hf-go .el-icon { transition: transform .17s; }
+.hf-node:hover .hf-go .el-icon { transform: translateX(2px); }
 
 /* 3 紧凑多列 KPI 指标卡 */
 .kpi-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; }
@@ -770,6 +788,12 @@ useRefresh(fetchAll)
   .kpi-grid.cols-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .kpi-grid.cols-9 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .kpi-grid.cols-9 .kpi-card:nth-child(n+7) { grid-column: span 2; }
+}
+@media (min-width: 1261px) and (max-width: 1410px) {
+  .hf-node { padding-inline: 7px; }
+  .hf-top { gap: 4px; }
+  .hf-name { font-size: 12px; }
+  .hf-who { font-size: 10.8px; }
 }
 @media (max-width: 1260px) {
   .hero-flow { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 14px; }

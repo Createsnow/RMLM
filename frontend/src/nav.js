@@ -4,10 +4,9 @@
  * 按岗定责：菜单可见性与工作台环节统一依据后端下发的原子权限点（user.perms），
  * 仅在动态汇报关系（直属上级、代理审核人）处补充组织关系判定。
  */
-import { isApprover, localizedModules } from './modules'
+import { localizedModules } from './modules'
 import { hasPerm, hasRole, store } from './store'
-
-const perms = (...p) => () => hasPerm(...p)
+import { dashboardFlow } from './dashboardFlow'
 
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
 export const isOps = () => hasRole('APPROVER', 'KEEPER', 'FINANCE', 'ADMIN')
@@ -63,7 +62,7 @@ export function moduleOf(key, mods = visibleModules()) {
   return mods.find(m => m.items.some(it => it.path === p)) || null
 }
 
-/** 能否打开某地址（工作台流程图只给能进的环节加链接） */
+/** 按当前用户的可见菜单判断页面能否打开。 */
 export function canOpen(path, mods = visibleModules()) {
   const base = String(path || '').split('?')[0]
   if (base === '/apply' || base === '/scan') return true
@@ -75,19 +74,7 @@ export function quickEntries(mods = visibleModules()) {
   return mods.flatMap(m => m.items.filter(isQuick))
 }
 
-/**
- * 工作台「业务流程」：一份物料从申请到关账的七个环节。
- */
-export const FLOW = [
-  { name: '提交申请', who: '申请人', hint: '选项目、物料和数量；支持修改重提', paths: ['/apply'], mine: () => true },
-  { name: '审核把关', who: '直属上级 / 审核人', hint: '4 小时提醒，24 小时升级', paths: ['/approve'], mine: isApprover },
-  { name: '出库配单', who: '领料对账员', hint: '接单后绑定金蝶出库单，无法开单时退回申请', paths: ['/issue'], mine: perms('issue:view') },
-  { name: '本人签收', who: '使用人', hint: '扫仓储条码、拍照', paths: ['/scan'], mine: () => true },
-  { name: '使用 · 暂存 · 转交', who: '持有人', hint: '在物料详情或扫码登记', paths: ['/ledger'], mine: () => true },
-  { name: '退库核销', who: '持有人 → 领料对账员', hint: '登记良品或报废退库，按金蝶退库单核销并确认实物收货', paths: ['/returns', '/ledger'], mine: () => true },
-  { name: '对账关账', who: '领料对账员 · 关账复核员', hint: '单对单/物料/数量核对确认，财务复核关账', paths: ['/recon'], mine: perms('recon:confirm', 'recon:close') }
-]
-
+/** 流程入口沿用侧栏的可见性判断，包含直属上级和代理审核人。 */
 export function flowSteps(mods = visibleModules()) {
-  return FLOW.map((s, i) => ({ ...s, no: i + 1, mine: s.mine(), path: s.paths.find(p => canOpen(p, mods)) || '' }))
+  return dashboardFlow(path => canOpen(path, mods), hasPerm)
 }

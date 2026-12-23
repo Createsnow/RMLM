@@ -74,7 +74,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
@@ -153,9 +153,8 @@ async function loadCopy(copyId) {
   } catch { /* ignore */ }
 }
 
-watch(() => route.query.copy, val => {
-  if (val) loadCopy(val)
-}, { immediate: true })
+// 更换来源单时，两端都会按新地址创建表单。切回电脑端缓存的表单时保留已编辑内容。
+loadCopy(route.query.copy)
 
 const rules = {
   project_id: [{ required: true, message: '请从项目档案中选择项目', trigger: 'change' }],
