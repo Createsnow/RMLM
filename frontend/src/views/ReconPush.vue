@@ -5,7 +5,7 @@
       <div class="head-title">
         <div class="head-row">
           <h2>企微推送</h2>
-          <el-popover placement="bottom-start" :width="520" trigger="click" popper-class="push-guide-pop">
+          <el-popover placement="bottom-start" width="min(520px, 92vw)" trigger="click" popper-class="push-guide-pop">
             <template #reference>
               <button type="button" class="guide-trigger">
                 <el-icon :size="14"><QuestionFilled /></el-icon>
@@ -15,7 +15,7 @@
             <div class="pg-wrap">
               <div class="pg-head">
                 <b>企业微信推送机制速查</b>
-                <span class="muted">所有通道开关只影响企微推送，不影响站内待办与业务流转</span>
+                <span class="muted">事件开关控制应用消息卡，原生待办和手动汇总另行管理</span>
               </div>
               <div class="pg-list">
                 <div class="pg-item">
@@ -50,7 +50,7 @@
           </el-popover>
           <span v-if="isDirty" class="head-dirty">有未保存修改</span>
         </div>
-        <span class="sub">统一管理企业微信的提醒方式、推送范围与定时汇总；关闭仅停发企微消息，不影响站内待办</span>
+        <span class="sub">先核对收件人，再调整企微提醒。保存配置不会群发消息，也不改变站内派单。</span>
       </div>
 
       <div class="head-actions">
@@ -65,9 +65,9 @@
         >
           <el-icon><Delete /></el-icon><span>清理积压（{{ suppressedCount }}）</span>
         </el-button>
-        <el-button v-if="canEdit" size="small" @click="resetDefault">恢复默认</el-button>
-        <el-button v-if="canEdit" size="small" type="primary" :loading="saving" @click="saveAll">
-          <el-icon><Check /></el-icon><span>保存配置</span>
+        <el-button v-if="canEdit && bundle?.defaults" size="small" @click="resetDefault">恢复默认</el-button>
+        <el-button v-if="canEdit" size="small" type="primary" :loading="checking || saving" :disabled="!isDirty || staleDraft" @click="reviewSave">
+          <el-icon><Check /></el-icon><span>查看保存影响</span>
         </el-button>
       </div>
     </header>
@@ -83,6 +83,24 @@
     <!-- 主体：左侧通道导航 + 右侧聚焦配置画布 -->
     <div v-if="bundle" class="push-shell">
       <aside class="push-nav">
+        <button type="button" class="pnav-item pnav-overview" :class="{ active: activeSection === 'flow' }" @click="activeSection = 'flow'">
+          <div class="pnav-top"><el-icon :size="14"><View /></el-icon><span class="pnav-name">领料流程预览</span></div>
+          <div class="pnav-meta">试算收件人和卡数</div>
+        </button>
+        <button
+          type="button"
+          class="pnav-item pnav-overview"
+          :class="{ active: activeSection === 'catalog' }"
+          @click="activeSection = 'catalog'"
+        >
+          <div class="pnav-top">
+            <el-icon :size="14" class="pnav-ic"><List /></el-icon>
+            <span class="pnav-name">全事件策略总览</span>
+          </div>
+          <div class="pnav-meta">已保存 · {{ catalogEnabledCount }}/{{ catalogTotal }} 项启用</div>
+        </button>
+
+        <div class="pnav-divider" />
         <div v-for="grp in navGroups" :key="grp.label" class="pnav-group">
           <div class="pnav-group-label">{{ grp.label }}</div>
           <button
@@ -97,26 +115,13 @@
               <span class="pnav-dot" :class="item.dot" />
               <span class="pnav-name">{{ item.name }}</span>
               <span v-if="item.dirty" class="pnav-dirty" title="有未保存修改" />
-              <span v-if="item.badge" class="pnav-badge" :class="item.badgeTone">{{ item.badge }}</span>
+              <span v-if="item.badge" class="pnav-badge" :class="item.badgeTone">{{ item.key === 'recon' ? '单据' : '待办' }} {{ item.badge }}</span>
             </div>
             <div class="pnav-meta">{{ item.meta }}</div>
           </button>
         </div>
 
         <div class="pnav-divider" />
-
-        <button
-          type="button"
-          class="pnav-item pnav-overview"
-          :class="{ active: activeSection === 'catalog' }"
-          @click="activeSection = 'catalog'"
-        >
-          <div class="pnav-top">
-            <el-icon :size="14" class="pnav-ic"><List /></el-icon>
-            <span class="pnav-name">全事件策略总览</span>
-          </div>
-          <div class="pnav-meta">共 {{ catalogTotal }} 项 · 已启用 {{ catalogEnabledCount }} 项</div>
-        </button>
 
         <div class="pnav-foot">
           <template v-if="bundle.updated_at">
@@ -127,7 +132,14 @@
       </aside>
 
       <div class="push-main">
-        <!-- ==================== 1. 业务待办（默认首屏） ==================== -->
+        <PushFlowPreview
+          v-show="activeSection === 'flow'"
+          :saved="savedPolicy"
+          :draft="policyPayload()"
+          :configured="bundle.configured"
+          :dirty="dirtyMap.realtime_todos || dirtyMap.instant_notices"
+          @jump="activeSection = $event"
+        />
         <div v-if="activeSection === 'realtime_todos'" class="sec-stack">
           <section class="card head-card">
             <div class="hc-row">
@@ -139,7 +151,7 @@
                   </span>
                   <span v-if="dirtyMap.realtime_todos" class="dirty-pill">待保存</span>
                 </div>
-                <p class="hc-sub">审批、开单、签收、转交、冲销复核等需要对方及时处理的实时业务任务</p>
+                <p class="hc-sub">开关控制应用消息卡。首轮按业务岗位派发，关闭卡片不会取消站内待办。</p>
               </div>
               <el-switch
                 v-model="realtimeForm.enabled"
@@ -150,63 +162,6 @@
                 aria-label="业务待办开关"
               />
             </div>
-
-            <!-- 推送方式二选一（开启时展示） -->
-            <template v-if="realtimeForm.enabled">
-              <div class="delivery-block">
-                <div class="block-label">企微客户端推送方式</div>
-                <div class="delivery-cards">
-                  <button
-                    type="button"
-                    class="delivery-card"
-                    :class="{ active: !realtimeForm.auto_native_todo_popup }"
-                    :disabled="!canEdit"
-                    @click="canEdit && (realtimeForm.auto_native_todo_popup = false)"
-                  >
-                    <div class="dc-top">
-                      <span class="dc-radio" />
-                      <b>仅发应用消息卡</b>
-                      <span class="dc-tag rec">默认 · 零弹窗</span>
-                    </div>
-                    <div class="dc-desc">
-                      后台直接发送至「研发物料管家」应用会话，点击卡片直达处理页面；不会弹窗打断操作，也不写入企微原生「待办」列表。
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    class="delivery-card"
-                    :class="{ active: realtimeForm.auto_native_todo_popup }"
-                    :disabled="!canEdit"
-                    @click="canEdit && (realtimeForm.auto_native_todo_popup = true)"
-                  >
-                    <div class="dc-top">
-                      <span class="dc-radio" />
-                      <b>同步企微原生「待办」</b>
-                      <span class="dc-tag">自动销项</span>
-                    </div>
-                    <div class="dc-desc">
-                      在企微内提交或审核后弹出原生「保存待办」确认框，写入企微「待办」列表，站内办结后自动标记完成（电脑浏览器仍发消息卡兜底）。
-                    </div>
-                  </button>
-                </div>
-
-                <!-- 仅在选择原生待办时展示联动选项 -->
-                <div v-if="realtimeForm.auto_native_todo_popup" class="sub-opt-box">
-                  <el-checkbox v-model="realtimeForm.send_card_after_native_todo" :disabled="!canEdit">
-                    写入企微原生「待办」后，同时补发一条可点击直达的应用消息卡（企微原生待办不支持超链接跳转，建议开启）
-                  </el-checkbox>
-                </div>
-              </div>
-
-              <div class="inline-switch-row">
-                <div>
-                  <div class="isr-title">超时升级推送</div>
-                  <div class="isr-desc">24 小时未审升级、48 小时二级升级与 3 天三级挂账时一并推送企微</div>
-                </div>
-                <el-switch v-model="realtimeForm.escalate_enabled" size="small" :disabled="!canEdit" />
-              </div>
-            </template>
           </section>
 
           <section v-if="!realtimeForm.enabled" class="card off-card">
@@ -214,7 +169,7 @@
               <div class="off-ic"><el-icon :size="20"><MuteNotification /></el-icon></div>
               <div class="off-text">
                 <div class="off-title">业务待办企微推送已关闭</div>
-                <div class="off-desc">审批、开单、签收等 9 类实时待办仅在系统内生成与流转，不会向企业微信发送提醒。</div>
+                <div class="off-desc">9 类实时待办停发自动应用卡和自动原生弹窗。手动补推、结果通知仍由各自入口管理。</div>
               </div>
               <el-button v-if="canEdit" size="small" type="primary" plain @click="realtimeForm.enabled = true">开启推送</el-button>
             </div>
@@ -223,7 +178,7 @@
           <section v-else class="card list-card">
             <div class="lc-head">
               <div>
-                <h4>推送范围</h4>
+                <h4>事件与收件人</h4>
                 <span class="muted">已开启 {{ draftRealtimeCount }} / {{ realtimeOptions.length }} 项</span>
               </div>
               <div v-if="canEdit" class="lc-ops">
@@ -251,6 +206,62 @@
                 </div>
                 <el-switch v-model="realtimeForm.kinds[item.code]" size="small" :disabled="!canEdit" />
               </div>
+            </div>
+          </section>
+          <section v-if="realtimeForm.enabled" class="card head-card">
+            <div class="delivery-block">
+              <div class="block-label">企微客户端推送方式</div>
+              <div class="delivery-cards">
+                <button
+                  type="button"
+                  class="delivery-card"
+                  :class="{ active: !realtimeForm.auto_native_todo_popup }"
+                  :disabled="!canEdit"
+                  @click="canEdit && (realtimeForm.auto_native_todo_popup = false)"
+                >
+                  <div class="dc-top">
+                    <span class="dc-radio" />
+                    <b>仅发应用消息卡</b>
+                    <span class="dc-tag rec">默认 · 零弹窗</span>
+                  </div>
+                  <div class="dc-desc">
+                    后台直接发送至「研发物料管家」应用会话，点击卡片直达处理页面；不会弹窗打断操作，也不写入企微原生「待办」列表。
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  class="delivery-card"
+                  :class="{ active: realtimeForm.auto_native_todo_popup }"
+                  :disabled="!canEdit"
+                  @click="canEdit && (realtimeForm.auto_native_todo_popup = true)"
+                >
+                  <div class="dc-top">
+                    <span class="dc-radio" />
+                    <b>同步企微原生「待办」</b>
+                    <span class="dc-tag">自动销项</span>
+                  </div>
+                  <div class="dc-desc">
+                    在企微内提交或审核后弹出原生「保存待办」确认框，写入企微「待办」列表，站内办结后自动标记完成（电脑浏览器仍发消息卡兜底）。
+                  </div>
+                </button>
+              </div>
+
+              <!-- 仅在选择原生待办时展示联动选项 -->
+              <div v-if="realtimeForm.auto_native_todo_popup" class="sub-opt-box">
+                <div class="native-note">企微内自动创建草稿独立于事件卡片开关。关闭单项或其他通道的消息卡后，仍可能提示创建原生待办，确认后才会创建。</div>
+                <el-checkbox v-model="realtimeForm.send_card_after_native_todo" :disabled="!canEdit">
+                  写入企微原生「待办」后，同时补发一条可点击直达的应用消息卡（企微原生待办不支持超链接跳转，建议开启）
+                </el-checkbox>
+              </div>
+            </div>
+
+            <div class="inline-switch-row">
+              <div>
+                <div class="isr-title">超时升级推送</div>
+                <div class="isr-desc">领料审批 24 小时升上一级。其他待办 48 小时升上级，3 天通知全部审核岗，无审核岗时由管理员接收。同批同事项同级升级每人合并一张卡。</div>
+              </div>
+              <el-switch v-model="realtimeForm.escalate_enabled" size="small" :disabled="!canEdit" />
             </div>
           </section>
         </div>
@@ -362,7 +373,7 @@
           channel="ledger_alerts"
           title="台账周期预警"
           subtitle="超期未归还、长周期到期续期、项目结项清零、实验结论预警、季度确认、冻结与离职清零"
-          disabled-hint="关闭后站内仍每日巡检生成预警待办，但不向持有人或上级发送企业微信提醒。"
+          disabled-hint="关闭后停止自动发送预警卡，站内巡检与待办照常运行。"
           :form="ledgerForm"
           :saved-config="savedPolicy?.ledger_alerts"
           :runtime="channels.ledger_alerts"
@@ -372,12 +383,9 @@
           :interval-options="intervalOptions"
           :link-presets="ledgerLinkPresets"
           :users="users"
-          :configured="!!bundle.configured"
           :can-edit="canEdit"
           :previewing="previewingMap.ledger_alerts"
-          :sending="sendingMap.ledger_alerts"
           @preview="openPreview('ledger_alerts')"
-          @send-now="doSendNowChannel('ledger_alerts')"
         />
 
         <!-- ==================== 4. 对账差异 ==================== -->
@@ -385,8 +393,8 @@
           v-else-if="activeSection === 'recon'"
           channel="recon"
           title="对账差异"
-          subtitle="每日或手动对账发现 ERP 与中台数量不一致、无明细或待关闭差异时提醒处理"
-          disabled-hint="默认关闭，避免历史存量差异一次性刷屏；开启后建议使用「定时汇总」按工作日发送。"
+          subtitle="按待确认对账、待关账、升级与挂账分别提醒，按单据查看权限筛选收件人"
+          disabled-hint="默认关闭自动推送，站内对账待办照常运行。历史差异较多时建议开启工作日定时汇总。"
           :form="reconForm"
           :saved-config="savedRecon"
           :runtime="reconStatus"
@@ -398,12 +406,9 @@
           :interval-options="intervalOptions"
           :link-presets="reconLinkPresets"
           :users="users"
-          :configured="!!bundle.configured"
           :can-edit="canEdit"
           :previewing="previewingMap.recon"
-          :sending="sendingMap.recon"
           @preview="openPreview('recon')"
-          @send-now="doSendNowChannel('recon')"
         />
 
         <!-- ==================== 5. ERP 单据异常 ==================== -->
@@ -412,7 +417,7 @@
           channel="erp_alerts"
           title="ERP 单据异常"
           subtitle="金蝶已审核领料单超 24 小时未补登、单据反审核/作废及月末关账提醒"
-          disabled-hint="默认关闭，避免同步历史未绑定金蝶单据时产生大量刷屏消息；开启后推荐使用「定时汇总」。"
+          disabled-hint="默认关闭自动推送，站内待办照常运行。历史单据较多时建议使用定时汇总。"
           :form="erpForm"
           :saved-config="savedPolicy?.erp_alerts"
           :runtime="channels.erp_alerts"
@@ -422,12 +427,9 @@
           :interval-options="intervalOptions"
           :link-presets="erpLinkPresets"
           :users="users"
-          :configured="!!bundle.configured"
           :can-edit="canEdit"
           :previewing="previewingMap.erp_alerts"
-          :sending="sendingMap.erp_alerts"
           @preview="openPreview('erp_alerts')"
-          @send-now="doSendNowChannel('erp_alerts')"
         />
 
         <!-- ==================== 6. 系统运维告警 ==================== -->
@@ -442,7 +444,7 @@
                   </span>
                   <span v-if="dirtyMap.ops_alerts" class="dirty-pill">待保存</span>
                 </div>
-                <p class="hc-sub">面向系统管理员，出现结存锁行、金蝶/企微同步失败或定时任务报错时即时提醒，单批超限自动折叠</p>
+                <p class="hc-sub">主要通知系统管理员，金蝶单据同步跳过也通知领料对账员。每人每批超限自动折叠。</p>
               </div>
               <el-switch
                 v-model="opsForm.enabled"
@@ -596,7 +598,15 @@
         </div>
 
         <!-- ==================== 7. 全事件策略总览 ==================== -->
-        <div v-else class="sec-stack">
+        <div v-else-if="activeSection === 'catalog'" class="sec-stack">
+          <div class="card catalog-guide">
+            <b>全事件策略总览 · 已保存</b>
+            <span class="muted">统计为站内记录数和队列条数。实际人数请按申请或汇总预览核对。</span>
+            <span v-if="savedPolicy.realtime_todos.enabled && savedPolicy.realtime_todos.auto_native_todo_popup" class="native-note">
+              已开启原生待办弹窗。关闭单项消息卡仍可能生成待确认的原生草稿。
+            </span>
+            <span v-if="isDirty" class="dirty-pill">不含未保存修改</span>
+          </div>
           <div class="filter-bar">
             <el-select v-model="catalogChannel" size="small" style="width: 148px">
               <el-option value="ALL" label="全部通道" />
@@ -610,7 +620,7 @@
             <el-radio-group v-model="catalogState" size="small">
               <el-radio-button value="ALL">全部</el-radio-button>
               <el-radio-button value="ON">已启用企微</el-radio-button>
-              <el-radio-button value="OFF">仅站内</el-radio-button>
+              <el-radio-button value="OFF">自动卡关闭</el-radio-button>
             </el-radio-group>
             <el-input
               v-model="catalogQ"
@@ -648,8 +658,8 @@
                   </div>
                 </template>
               </el-table-column>
-              <el-table-column prop="recipients" label="接收人" width="110" show-overflow-tooltip />
-              <el-table-column label="生效策略" width="98" align="center">
+              <el-table-column prop="recipients" label="收件规则" min-width="175" />
+              <el-table-column label="已保存策略" width="108" align="center">
                 <template #default="{ row }">
                   <el-tag size="small" :type="modeTagType(row.effective_mode)" effect="light" class="nowrap-tag">
                     {{ modeTagText(row.effective_mode) }}
@@ -677,23 +687,47 @@
       </div>
     </div>
 
-    <!-- 按需右侧预览抽屉（释放主表单空间，不自动刷接口） -->
+    <el-dialog v-model="impactOpen" title="核对保存影响" width="min(650px, 94vw)" :close-on-click-modal="false">
+      <template v-if="saveImpact">
+        <div class="impact-intro">仅更新推送策略，不主动群发。下次汇总可能包含已有未办事项。</div>
+        <div v-for="item in changes" :key="item.key" class="impact-item">
+          <b>{{ item.label }}</b>
+          <div v-for="part in item.parts" :key="part.field" class="impact-row">
+            <span>{{ part.field }}</span><span>{{ part.before }}</span><strong>→ {{ part.after }}</strong>
+          </div>
+        </div>
+        <div class="impact-note">
+          预计清理 {{ saveImpact.cleared }} 条待发记录，顺延 {{ saveImpact.deferred }} 条。以保存时队列为准，不删除站内待办。
+          <div v-for="(n, key) in saveImpact.by_channel" :key="key">{{ displayChannelName(key) }} · 清理 {{ n }} 条</div>
+        </div>
+      </template>
+      <template #footer>
+        <el-button @click="impactOpen = false">继续编辑</el-button>
+        <el-button type="primary" :loading="saving" :disabled="!saveImpact || staleDraft" @click="saveAll">确认保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 只预览手动全量汇总。正式发送前后台重新校验配置和名单。 -->
     <el-drawer
       v-model="previewDrawerOpen"
       :title="previewDrawerTitle"
-      size="460px"
+      size="min(510px, 100vw)"
       destroy-on-close
       class="push-preview-drawer"
     >
       <div v-loading="previewLoading" class="pv-wrap">
         <div class="pv-sub-bar">
-          <span class="muted">按当前表单草稿实时模拟效果，不会真实发送给企微</span>
+          <span class="muted">以下为本次手动汇总，预览不会发消息</span>
           <el-button size="small" link type="primary" :loading="previewLoading" @click="refreshDrawerPreview">
             <el-icon><Refresh /></el-icon><span>刷新</span>
           </el-button>
         </div>
 
         <template v-if="activePreview">
+          <div class="impact-note">
+            <b>{{ dirtyMap[previewChannel] ? '未保存草稿' : '已保存配置' }} · {{ activePreview.auto_enabled ? (activePreview.mode === 'digest' ? '自动汇总已开' : '自动模式为实时逐条') : '自动推送已关闭' }}</b>
+            <div>手动发送会跳过自动开关、排期和仅变化限制，不改变定时计划。预览 10 分钟内有效，实时逐条的名单可能不同。</div>
+          </div>
           <div class="pv-stats">
             <div class="pv-st">
               <span class="k">{{ previewChannel === 'recon' ? '匹配差异' : '匹配事项' }}</span>
@@ -709,6 +743,13 @@
             </div>
           </div>
 
+          <div class="cc-summary">
+            抄送 {{ activePreview.cc_names?.length || 0 }} 人（已计入收件人数）
+            <span v-if="activePreview.cc_names?.length">{{ activePreview.cc_names.join('、') }}</span>
+          </div>
+          <el-alert v-if="activePreview.excluded_recipient_count" type="warning" :closable="false"
+            :title="`已对 ${activePreview.excluded_recipient_count} 人过滤无查看权限的单据，同一人仍可能收到其他有权单据。`" />
+          <el-alert v-for="msg in activePreview.recipient_warnings" :key="msg" type="warning" :closable="false" :title="msg" />
           <el-alert
             v-if="activePreview.skip_reason"
             type="info"
@@ -724,7 +765,7 @@
             :closable="false"
             show-icon
             style="margin-bottom: 12px"
-            :title="`${activePreview.unlinked_recipients.length} 人未绑企微账号，将跳过：${activePreview.unlinked_recipients.map(u => u.user_name).join('、')}`"
+            :title="`${activePreview.unlinked_recipients.length} 人无有效企微绑定，将跳过：${activePreview.unlinked_recipients.map(u => u.user_name).join('、')}`"
           />
 
           <div v-if="activePreview.messages?.length" class="wx-list">
@@ -750,16 +791,19 @@
       </div>
 
       <template #footer>
+        <div v-if="activePreview?.confirm_token && !activePreview.skip_reason" class="pv-check">
+          <el-checkbox v-model="reviewed">已核对 {{ activePreview.recipient_count }} 人及抄送范围，确认本次手动发送</el-checkbox>
+        </div>
         <div class="pv-footer">
           <el-button @click="previewDrawerOpen = false">关闭</el-button>
           <el-button
             v-if="canEdit && previewChannel"
             type="warning"
-            :disabled="!bundle?.configured"
+            :disabled="!bundle?.configured || staleDraft || !reviewed || !activePreview?.confirm_token || !!activePreview?.skip_reason || previewLoading"
             :loading="sendingMap[previewChannel]"
             @click="doSendNowChannel(previewChannel)"
           >
-            <el-icon><Promotion /></el-icon><span>按此配置立即发一次</span>
+            <el-icon><Promotion /></el-icon><span>发送本次汇总</span>
           </el-button>
         </div>
       </template>
@@ -768,140 +812,18 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, onDeactivated, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { hasPerm } from '../store'
+import { describeChanges } from '../components/pushPolicy.js'
 import { useRefresh } from '../useRefresh'
 import CardDigestPanel from '../components/CardDigestPanel.vue'
+import PushFlowPreview from '../components/PushFlowPreview.vue'
 
 const canEdit = computed(() => hasPerm('sys:sync_settings'))
 
-const DEFAULT_RECON = () => ({
-  enabled: false,
-  mode: 'digest',
-  weekdays: [1, 2, 3, 4, 5],
-  window_enabled: true,
-  window_start: '09:00',
-  window_end: '18:00',
-  outside_window_policy: 'defer',
-  schedule_type: 'daily_times',
-  daily_times: ['09:00'],
-  interval_minutes: 60,
-  skip_when_empty: true,
-  only_on_change: false,
-  scenes: { claim: true, resolve: true, escalate: true },
-  diff_kinds: ['LL_UNBOUND', 'LL_MISMATCH', 'TL_MISMATCH', 'BF_MISMATCH', 'EVT_NO_ERP', 'ERP_UNPOSTED'],
-  recipient_mode: 'default',
-  claim_roles: ['RECON'],
-  claim_user_ids: [],
-  resolve_roles: ['FINANCE', 'ADMIN'],
-  resolve_user_ids: [],
-  extra_user_ids: [],
-  title_prefix: '【对账差异】',
-  btn_text: '查看',
-  link_path: '/recon',
-  digest_max_items: 5,
-  realtime_max_per_run: 20
-})
-
-const DEFAULT_ERP = () => ({
-  enabled: false,
-  mode: 'digest',
-  weekdays: [1, 2, 3, 4, 5],
-  window_enabled: true,
-  window_start: '09:00',
-  window_end: '18:00',
-  outside_window_policy: 'defer',
-  schedule_type: 'daily_times',
-  daily_times: ['09:00', '14:00'],
-  interval_minutes: 120,
-  skip_when_empty: true,
-  only_on_change: false,
-  kinds: ['ERP_UNBOUND', 'ERP_UNPOSTED', 'CLOSE_REMIND'],
-  include_escalate: true,
-  extra_user_ids: [],
-  title_prefix: '【ERP异常】',
-  btn_text: '查看',
-  link_path: '/erp',
-  digest_max_items: 5,
-  realtime_max_per_run: 10
-})
-
-const DEFAULT_LEDGER = () => ({
-  enabled: true,
-  mode: 'digest',
-  weekdays: [1, 2, 3, 4, 5],
-  window_enabled: true,
-  window_start: '09:00',
-  window_end: '18:00',
-  outside_window_policy: 'defer',
-  schedule_type: 'daily_times',
-  daily_times: ['09:00'],
-  interval_minutes: 240,
-  skip_when_empty: true,
-  only_on_change: false,
-  kinds: ['OVERDUE', 'RENEW_REMIND', 'PROJECT_CLOSED', 'LAB_CONCLUSION', 'QCONFIRM', 'UNFREEZE', 'OFFBOARD'],
-  include_escalate: true,
-  extra_user_ids: [],
-  title_prefix: '【台账预警】',
-  btn_text: '查看',
-  link_path: '/m/todos',
-  digest_max_items: 5,
-  realtime_max_per_run: 10
-})
-
-const DEFAULT_REALTIME = () => ({
-  enabled: true,
-  auto_native_todo_popup: false,
-  send_card_after_native_todo: true,
-  escalate_enabled: true,
-  kinds: {
-    APPROVE: true,
-    ISSUE: true,
-    SIGN: true,
-    TRANSFER_CONFIRM: true,
-    TRANSFER_ASSIGN: true,
-    RETURN_DOC: true,
-    LINE_APPROVE: true,
-    REVERSAL_REVIEW: true,
-    DICT_APPROVE: true
-  }
-})
-
-const DEFAULT_NOTICES = () => ({
-  enabled: true,
-  subtypes: {
-    APPROVE_REMIND_4H: true,
-    REQ_DECIDE: true,
-    REQ_RETURNED: true,
-    LINE_UNBIND: true,
-    TRANSFER_CHANGE: true,
-    LINE_REQ_DECIDE: true,
-    FREEZE_STATUS: true,
-    REVERSAL_RESULT: true,
-    DELEGATE_SET: true,
-    PROXY_ACTION: true,
-    TRANSFER_ACCEPTED: true,
-    QCONFIRM_DONE: true
-  }
-})
-
-const DEFAULT_OPS = () => ({
-  enabled: true,
-  kinds: ['LOCKED_LINE', 'SYNC_FAIL', 'JOB_FAIL'],
-  include_escalate: true,
-  weekdays: [1, 2, 3, 4, 5, 6, 7],
-  window_enabled: false,
-  window_start: '08:00',
-  window_end: '22:00',
-  outside_window_policy: 'defer',
-  max_per_run: 5,
-  title_prefix: '【系统告警】',
-  btn_text: '查看'
-})
-
-const activeSection = ref('realtime_todos')
+const activeSection = ref('flow')
 const opsAdvOpen = ref(false)
 const catalogChannel = ref('ALL')
 const catalogState = ref('ALL')
@@ -912,12 +834,20 @@ const users = ref([])
 const saving = ref(false)
 const clearing = ref(false)
 
-const reconForm = reactive(DEFAULT_RECON())
-const erpForm = reactive(DEFAULT_ERP())
-const ledgerForm = reactive(DEFAULT_LEDGER())
-const realtimeForm = reactive(DEFAULT_REALTIME())
-const noticesForm = reactive(DEFAULT_NOTICES())
-const opsForm = reactive(DEFAULT_OPS())
+// 后端提供完整且已规范化的六通道策略，恢复默认也使用同一来源。
+const reconForm = reactive({})
+const erpForm = reactive({})
+const ledgerForm = reactive({})
+const realtimeForm = reactive({})
+const noticesForm = reactive({})
+const opsForm = reactive({})
+const checking = ref(false)
+const saveImpact = ref(null)
+const impactOpen = ref(false)
+const impactDraft = ref(null)
+const reviewed = ref(false)
+const draftRevision = ref('')
+const staleDraft = computed(() => isDirty.value && draftRevision.value !== bundle.value?.revision)
 
 const savedSnapshots = reactive({
   realtime_todos: '',
@@ -976,6 +906,8 @@ const envNotices = computed(() => {
   const b = bundle.value
   if (!b) return []
   const list = []
+  if (staleDraft.value) list.push({ key: 'stale', tone: 'warn', text: '已保存策略在其他页面发生变化。已保留当前草稿，请记录改动后放弃草稿，重新核对最新配置。' })
+  for (const msg of b.recon?.recipient_warnings || []) list.push({ key: msg, tone: 'warn', text: msg })
   if (!b.configured) {
     list.push({ key: 'wecom', tone: 'warn', text: '未配置企业微信应用参数（.env 缺 WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET），配置可先保存，配齐后自动生效。' })
   } else if (!b.public_url_configured) {
@@ -985,7 +917,7 @@ const envNotices = computed(() => {
     list.push({ key: 'sched', tone: 'info', text: '后台定时任务未启动（RMLM_SCHEDULER=0），定时汇总和时段外顺延不会自动触发。' })
   }
   if (suppressedCount.value > 0) {
-    list.push({ key: 'sup', tone: 'warn', text: `有 ${suppressedCount.value} 条历史待发队列属于已关闭或定时汇总通道，可点击右上角「清理积压」或保存配置自动清空。` })
+    list.push({ key: 'sup', tone: 'warn', text: `有 ${suppressedCount.value} 条待发记录已不符合生效策略。清理积压按已保存策略执行，不读取草稿。` })
   }
   return list
 })
@@ -999,10 +931,12 @@ function compactCount(n) {
 }
 
 function digestNavMeta(cfg) {
-  if (!cfg?.enabled) return '已关闭 · 仅站内'
+  if (!cfg?.enabled) return '自动卡关闭'
   if (cfg.mode === 'realtime') return '已开启 · 实时逐条'
   if (cfg.schedule_type === 'interval') return `每 ${intervalText(cfg.interval_minutes || 60)} 汇总`
-  return cfg.daily_times?.length ? `每日 ${cfg.daily_times.slice(0, 2).join(' / ')}${cfg.daily_times.length > 2 ? '…' : ''}` : '定时汇总'
+  const days = cfg.weekdays?.slice().sort().join('')
+  const when = days === '12345' ? '周一至周五' : days === '1234567' ? '每天' : '指定日期'
+  return cfg.daily_times?.length ? `${when} ${cfg.daily_times.slice(0, 2).join(' / ')}${cfg.daily_times.length > 2 ? '…' : ''}` : '定时汇总'
 }
 
 // ------------------------------------------------------------------ 序列化与脏状态对比
@@ -1141,7 +1075,7 @@ const navGroups = computed(() => [
         dot: realtimeForm.enabled ? 'on' : 'off',
         dirty: dirtyMap.value.realtime_todos,
         meta: !realtimeForm.enabled
-          ? '已关闭 · 仅站内'
+          ? '自动卡关闭'
           : `${realtimeForm.auto_native_todo_popup ? '企微原生待办' : '应用消息卡'} · ${draftRealtimeCount.value}/${realtimeOptions.value.length || 9}`,
         badge: compactCount(channels.value.realtime_todos?.open_count),
         badgeTone: 'primary'
@@ -1151,7 +1085,7 @@ const navGroups = computed(() => [
         name: '结果与提醒通知',
         dot: noticesForm.enabled ? 'on' : 'off',
         dirty: dirtyMap.value.instant_notices,
-        meta: !noticesForm.enabled ? '已关闭 · 仅站内' : `应用消息卡 · ${draftNoticeCount.value}/${allNoticeCount.value || 12}`,
+        meta: !noticesForm.enabled ? '自动卡关闭' : `应用消息卡 · ${draftNoticeCount.value}/${allNoticeCount.value || 12}`,
         badge: '',
         badgeTone: 'info'
       }
@@ -1197,7 +1131,7 @@ const navGroups = computed(() => [
         name: '系统运维告警',
         dot: opsForm.enabled ? 'on' : 'off',
         dirty: dirtyMap.value.ops_alerts,
-        meta: opsForm.enabled ? `折叠告警 · ≤${opsForm.max_per_run}张/批` : '已关闭 · 仅站内',
+        meta: opsForm.enabled ? `折叠告警 · ≤${opsForm.max_per_run}张/批` : '自动卡关闭',
         badge: compactCount(channels.value.ops_alerts?.open_count),
         badgeTone: opsForm.enabled ? 'danger' : 'info'
       }
@@ -1206,7 +1140,12 @@ const navGroups = computed(() => [
 ])
 
 // ------------------------------------------------------------------ 全事件总览
-const catalogList = computed(() => bundle.value?.catalog || [])
+const catalogList = computed(() => (bundle.value?.catalog || []).map(row => {
+  const cfg = row.channel === 'recon' ? savedRecon.value : savedPolicy.value[row.channel]
+  const count = cfg?.extra_user_ids?.length
+  if (!count || (row.channel === 'recon' && reconStatus.value.blocked_scenes?.includes(row.code))) return row
+  return { ...row, recipients: row.recipients + '。另配置抄送 ' + count + ' 人' }
+}))
 const catalogTotal = computed(() => catalogList.value.length)
 const catalogEnabledCount = computed(() => catalogList.value.filter(x => x.effective_mode !== 'OFF').length)
 
@@ -1250,12 +1189,12 @@ function cleanEventName(name) {
 
 function modeTagText(mode) {
   return {
-    NATIVE_TODO: '企微待办+卡',
+    NATIVE_TODO: savedPolicy.value?.realtime_todos?.send_card_after_native_todo ? '原生待办+卡' : '原生待办',
     INSTANT_CARD: '应用消息卡',
     DIGEST: '定时汇总',
     REALTIME: '实时逐条',
     FOLDED_CARD: '折叠告警',
-    OFF: '仅站内'
+    OFF: '自动卡关闭'
   }[mode] || mode
 }
 
@@ -1276,59 +1215,17 @@ function jumpToRowChannel(row) {
 
 // ------------------------------------------------------------------ 表单填充与操作
 function hydrateAll(data, { takeSnapshot = false } = {}) {
-  const rBase = DEFAULT_RECON()
-  const rSrc = data?.recon?.config || {}
-  Object.assign(reconForm, rBase, rSrc, {
-    weekdays: [...(rSrc.weekdays || rBase.weekdays)],
-    daily_times: [...(rSrc.daily_times || rBase.daily_times)],
-    diff_kinds: [...(rSrc.diff_kinds || rBase.diff_kinds)],
-    claim_roles: [...(rSrc.claim_roles || rBase.claim_roles)],
-    claim_user_ids: [...(rSrc.claim_user_ids || rBase.claim_user_ids)],
-    resolve_roles: [...(rSrc.resolve_roles || rBase.resolve_roles)],
-    resolve_user_ids: [...(rSrc.resolve_user_ids || rBase.resolve_user_ids)],
-    extra_user_ids: [...(rSrc.extra_user_ids || rBase.extra_user_ids)],
-    scenes: { ...rBase.scenes, ...(rSrc.scenes || {}) }
-  })
-
-  const p = data?.policy || {}
-  const eBase = DEFAULT_ERP()
-  const eSrc = p.erp_alerts || {}
-  Object.assign(erpForm, eBase, eSrc, {
-    weekdays: [...(eSrc.weekdays || eBase.weekdays)],
-    daily_times: [...(eSrc.daily_times || eBase.daily_times)],
-    kinds: [...(eSrc.kinds || eBase.kinds)],
-    extra_user_ids: [...(eSrc.extra_user_ids || eBase.extra_user_ids)]
-  })
-
-  const lBase = DEFAULT_LEDGER()
-  const lSrc = p.ledger_alerts || {}
-  Object.assign(ledgerForm, lBase, lSrc, {
-    weekdays: [...(lSrc.weekdays || lBase.weekdays)],
-    daily_times: [...(lSrc.daily_times || lBase.daily_times)],
-    kinds: [...(lSrc.kinds || lBase.kinds)],
-    extra_user_ids: [...(lSrc.extra_user_ids || lBase.extra_user_ids)]
-  })
-
-  const rtBase = DEFAULT_REALTIME()
-  const rtSrc = p.realtime_todos || {}
-  Object.assign(realtimeForm, rtBase, rtSrc, {
-    kinds: { ...rtBase.kinds, ...(rtSrc.kinds || {}) }
-  })
-
-  const nBase = DEFAULT_NOTICES()
-  const nSrc = p.instant_notices || {}
-  Object.assign(noticesForm, nBase, nSrc, {
-    subtypes: { ...nBase.subtypes, ...(nSrc.subtypes || {}) }
-  })
-
-  const oBase = DEFAULT_OPS()
-  const oSrc = p.ops_alerts || {}
-  Object.assign(opsForm, oBase, oSrc, {
-    kinds: [...(oSrc.kinds || oBase.kinds)],
-    weekdays: [...(oSrc.weekdays || oBase.weekdays)]
-  })
-
-  if (takeSnapshot) snapshotCurrent()
+  const policy = JSON.parse(JSON.stringify(data.policy))
+  Object.assign(reconForm, JSON.parse(JSON.stringify(data.recon.config)))
+  Object.assign(erpForm, policy.erp_alerts)
+  Object.assign(ledgerForm, policy.ledger_alerts)
+  Object.assign(realtimeForm, policy.realtime_todos)
+  Object.assign(noticesForm, policy.instant_notices)
+  Object.assign(opsForm, policy.ops_alerts)
+  if (takeSnapshot) {
+    draftRevision.value = data.revision
+    snapshotCurrent()
+  }
 }
 
 function setAllRealtime(val) {
@@ -1359,6 +1256,8 @@ function discardChanges() {
 
 // ------------------------------------------------------------------ 预览抽屉与发送
 function channelConfigFor(ch) {
+  // 未编辑时让后端读取当时生效的配置。若核对后其他管理员改动，发送时凭据会失效。
+  if (!dirtyMap.value[ch]) return undefined
   if (ch === 'recon') return reconPayload()
   if (ch === 'erp_alerts') return digestChannelPayload(erpForm, '/erp')
   return digestChannelPayload(ledgerForm, '/m/todos')
@@ -1379,7 +1278,12 @@ const previewMatchedCount = computed(() => {
 async function fetchPreview(ch) {
   previewingMap[ch] = true
   try {
+    reviewed.value = false
+    previewCache[ch] = null
     previewCache[ch] = await api.post('/api/wecom/card-policy/preview', { channel: ch, config: channelConfigFor(ch) })
+  } catch (err) {
+    if (!err.status) ElMessage.error('暂时无法生成预览，请检查网络后重试')
+    previewCache[ch] = null
   } finally {
     previewingMap[ch] = false
   }
@@ -1397,21 +1301,33 @@ async function refreshDrawerPreview() {
 
 async function doSendNowChannel(ch) {
   const label = displayChannelName(ch)
+  const pv = activePreview.value
+  if (staleDraft.value || !reviewed.value || !pv?.confirm_token || previewLoading.value || sendingMap[ch]) return
+  const source = dirtyMap.value[ch] ? '未保存草稿' : '已保存配置'
+  const bypass = pv.auto_enabled ? '将跳过排期和仅变化限制。' : '自动推送已关闭，本次仍将真实发送。'
   try {
-    await ElMessageBox.confirm(`确认按当前配置立即向企业微信发送一次「${label}」汇总卡片？`, '立即发送', { type: 'warning' })
+    await ElMessageBox.confirm(`${bypass}按${source}向 ${pv.recipient_count} 人发送「${label}」汇总，含抄送 ${pv.cc_names.length} 人。发送后无法撤回。`,
+      '确认手动发送', { type: 'warning', confirmButtonText: '确认发送', cancelButtonText: '取消' })
   } catch {
     return
   }
+  if (!reviewed.value || !previewDrawerOpen.value || activePreview.value !== pv || staleDraft.value || sendingMap[ch]) return
   sendingMap[ch] = true
   try {
-    const res = await api.post('/api/wecom/card-policy/send-now', { channel: ch, config: channelConfigFor(ch) })
+    const res = await api.post('/api/wecom/card-policy/send-now', {
+      channel: ch, config: channelConfigFor(ch), confirm_manual: true, confirm_token: pv.confirm_token
+    })
     const r = res?.result || {}
     if (r.skipped) ElMessage.info(r.skipped)
     else if (r.failed) ElMessage.warning(`发送完成：成功 ${r.sent} 人，失败 ${r.failed} 人`)
     else ElMessage.success(`已向 ${r.sent} 人发送「${label}」汇总卡片`)
-    if (res?.status) bundle.value = res.status
-    if (previewDrawerOpen.value && previewChannel.value === ch) await fetchPreview(ch)
+    if (res?.status) updateStatus(res.status)
+    previewDrawerOpen.value = false
+  } catch (err) {
+    if (err.status === 409) await fetchPreview(ch)
+    if (!err.status) ElMessage.error('未收到发送结果，请核实是否送达后再决定是否重试')
   } finally {
+    reviewed.value = false
     sendingMap[ch] = false
   }
 }
@@ -1419,7 +1335,7 @@ async function doSendNowChannel(ch) {
 async function doClearQueue() {
   try {
     await ElMessageBox.confirm(
-      `将清空已关闭或定时汇总通道积压的 ${suppressedCount.value} 条待发队列（不影响站内待办与正常推送），是否继续？`,
+      `将按已保存策略清理不再符合发送条件的 ${suppressedCount.value} 条待发队列（不影响站内待办与正常推送），是否继续？`,
       '清理积压队列',
       { type: 'warning' }
     )
@@ -1429,9 +1345,11 @@ async function doClearQueue() {
   clearing.value = true
   try {
     const res = await api.post('/api/wecom/card-policy/clear-queue')
-    if (res?.status) bundle.value = res.status
+    if (res?.status) updateStatus(res.status)
     const n = res?.cleanup?.cleared || 0
     ElMessage.success(n ? `已清理 ${n} 条历史积压队列` : '当前无待清理的积压队列')
+  } catch (err) {
+    if (!err.status) ElMessage.error('未收到队列清理结果，请刷新后核对')
   } finally {
     clearing.value = false
   }
@@ -1439,34 +1357,71 @@ async function doClearQueue() {
 
 async function resetDefault() {
   try {
-    await ElMessageBox.confirm('将所有通道重置为系统推荐默认策略（需点击「保存配置」后生效），是否继续？', '恢复默认', { type: 'info' })
+    await ElMessageBox.confirm('将所有通道重置为系统默认策略，核对影响并确认保存后生效。是否继续？', '恢复默认', { type: 'info' })
   } catch {
     return
   }
-  hydrateAll({
-    recon: { config: DEFAULT_RECON() },
-    policy: {
-      realtime_todos: DEFAULT_REALTIME(),
-      instant_notices: DEFAULT_NOTICES(),
-      erp_alerts: DEFAULT_ERP(),
-      ledger_alerts: DEFAULT_LEDGER(),
-      ops_alerts: DEFAULT_OPS()
+  const d = bundle.value.defaults
+  hydrateAll({ recon: { config: d.recon }, policy: d.policy })
+  ElMessage.info(isDirty.value ? '已填入系统默认值，请核对保存影响' : '已是系统默认策略')
+}
+
+function draftBody() {
+  return { revision: draftRevision.value, recon: reconPayload(), policy: policyPayload() }
+}
+
+const changes = computed(() => {
+  if (!impactDraft.value) return []
+  const current = impactDraft.value
+  const channels = { ...current.policy, recon: current.recon }
+  return Object.entries(channels).filter(([key]) => dirtyMap.value[key]).map(([key, cfg]) => ({
+    key, label: displayChannelName(key),
+    parts: describeChanges(JSON.parse(savedSnapshots[key]), cfg, bundle.value, users.value)
+  }))
+})
+
+async function reviewSave() {
+  if (!isDirty.value || staleDraft.value) return
+  checking.value = true
+  try {
+    const draft = draftBody()
+    const result = await api.post('/api/wecom/card-policy/save-impact', draft)
+    if (JSON.stringify(draft) !== JSON.stringify(draftBody())) {
+      ElMessage.warning('表单已有变化，请重新核对保存影响')
+      return
     }
-  })
-  ElMessage.info('已填回推荐默认策略，点击右上角「保存配置」后生效')
+    impactDraft.value = draft
+    saveImpact.value = result
+    impactOpen.value = true
+  } catch (err) {
+    if (err.status === 409) await load()
+    if (!err.status) ElMessage.error('暂时无法核对保存影响，请检查网络后重试')
+  } finally {
+    checking.value = false
+  }
 }
 
 async function saveAll() {
+  if (staleDraft.value || saving.value || !impactDraft.value) return
+  if (JSON.stringify(impactDraft.value) !== JSON.stringify(draftBody())) {
+    impactOpen.value = false
+    ElMessage.warning('表单已有变化，请重新核对保存影响')
+    return
+  }
   saving.value = true
   try {
-    const res = await api.put('/api/wecom/card-policy', {
-      recon: reconPayload(),
-      policy: policyPayload()
-    })
+    const res = await api.put('/api/wecom/card-policy', impactDraft.value)
+    impactOpen.value = false
     bundle.value = res
     hydrateAll(res, { takeSnapshot: true })
     const cleared = res?.cleanup?.cleared || 0
     ElMessage.success(cleared ? `配置已保存（同时清理了 ${cleared} 条历史积压队列）` : '配置已保存并生效')
+  } catch (err) {
+    if (err.status === 409) {
+      impactOpen.value = false
+      await load()
+    }
+    if (!err.status) ElMessage.error('未收到保存结果，请刷新后核对生效策略')
   } finally {
     saving.value = false
   }
@@ -1477,16 +1432,42 @@ async function load() {
     api.get('/api/wecom/card-policy'),
     api.get('/api/users', { silent: true }).catch(() => [])
   ])
-  bundle.value = st
   users.value = us || []
-  hydrateAll(st, { takeSnapshot: true })
+  updateStatus(st)
 }
 
+function updateStatus(st) {
+  const keep = isDirty.value
+  bundle.value = st
+  if (!keep) hydrateAll(st, { takeSnapshot: true })
+}
+
+// 其他管理员改过策略时，当前草稿退回原值后应直接显示新的已保存配置。
+watch(isDirty, dirty => {
+  if (!dirty && bundle.value && draftRevision.value !== bundle.value.revision) {
+    hydrateAll(bundle.value, { takeSnapshot: true })
+  }
+})
+onDeactivated(() => {
+  impactOpen.value = false
+  previewDrawerOpen.value = false
+  reviewed.value = false
+})
 useRefresh(load)
 </script>
 
 <style scoped>
 .push-page { min-width: 0; }
+.catalog-guide { padding: 12px 16px; display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; font-size: 13px; }
+.impact-intro, .cc-summary { margin-bottom: 12px; overflow-wrap: anywhere; }
+.impact-item { margin-top: 14px; }
+.impact-row { display: grid; grid-template-columns: 1fr 1fr 1.1fr; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.impact-row strong { color: var(--brand); }
+.impact-note, .native-note { color: #854d0e; background: #fffbeb; padding: 10px; border-radius: 8px; margin: 10px 0 14px; font-size: 13px; line-height: 1.6; }
+.pv-check { text-align: left; margin-bottom: 10px; }
+.pv-check :deep(.el-checkbox) { height: auto; }
+.pv-check :deep(.el-checkbox__label) { white-space: normal; }
+.pv-wrap :deep(.el-alert) { margin-bottom: 10px; }
 
 /* ---- 顶栏速查按钮与弹窗 ---- */
 .guide-trigger {
@@ -1670,11 +1651,6 @@ useRefresh(load)
 }
 
 /* ---- 业务待办：推送方式二选一 ---- */
-.delivery-block {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line-soft);
-}
 .block-label { font-size: 12.5px; font-weight: 600; color: #475569; margin-bottom: 8px; }
 .delivery-cards {
   display: grid;
@@ -1788,7 +1764,7 @@ useRefresh(load)
 .sw-top b { font-size: 13px; color: var(--ink); line-height: 1.35; }
 .rec-tag {
   font-size: 11px; color: var(--ink2); background: #f1f5f9;
-  padding: 1px 6px; border-radius: 4px; white-space: nowrap;
+  padding: 1px 6px; border-radius: 4px; white-space: normal; overflow-wrap: anywhere;
 }
 .open-tag {
   font-size: 11px; font-weight: 600; color: var(--brand); background: #e8f1ff;
@@ -1917,6 +1893,14 @@ useRefresh(load)
 }
 
 @media (max-width: 780px) {
+  .pnav-top, .ok-top { flex-wrap: wrap; }
+  .pnav-name { flex-basis: auto; font-size: 12px; }
+  .pnav-meta { white-space: normal; }
+  .ops-form :deep(.el-form-item) { flex-direction: column; align-items: stretch; }
+  .ops-form :deep(.el-form-item__label) { width: auto !important; justify-content: flex-start; }
+  .ops-form :deep(.el-checkbox) { height: auto; white-space: normal; }
+  .ops-form :deep(.el-checkbox__label) { white-space: normal; }
+  .wx-recip { gap: 6px; overflow-wrap: anywhere; flex-wrap: wrap; }
   .delivery-cards, .switch-grid, .ops-adv-grid { grid-template-columns: 1fr; }
   .ops-metrics { flex-direction: column; gap: 8px; }
   .om-cell { padding: 0; }

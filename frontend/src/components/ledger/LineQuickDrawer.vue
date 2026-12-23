@@ -217,7 +217,7 @@
         </footer>
       </template>
 
-      <LineOps ref="ops" :line="detail" @done="onOpDone" />
+      <LineOps ref="ops" :line="detail" ledger-drawer @done="onOpDone" />
 
       <el-dialog v-model="cdlg" title="回填实验结论" width="min(480px, 94%)" append-to-body>
         <div class="muted" style="margin-bottom: 8px"> #{{ cEvent?.id }} · {{ cEvent?.created_at }} 送可靠性实验 {{ cEvent?.qty }} {{ detail.unit }}</div>

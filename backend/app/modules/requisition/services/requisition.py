@@ -178,24 +178,26 @@ async def create(db: AsyncSession, op: User, data: dict) -> Requisition:
     return req
 
 
-async def _push_approval(db: AsyncSession, req: Requisition, approver_id: int) -> None:
-    title = f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}"
-    pushed: set[int] = set()
-    await add_todo(db, approver_id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
-    pushed.add(approver_id)
+async def approval_targets(db: AsyncSession, applicant_id: int, approver_id: int) -> dict[int, bool]:
+    """首次派审和只读试算共用收件顺序，值标记是否以代理身份派单。"""
+    targets = {approver_id: False}
     for agent in await active_delegates(db, approver_id):
-        if agent != req.user_id and agent not in pushed:
-            await add_todo(db, agent, "APPROVE", title + "【代理】", "req", req.id, due_hours=24, dedupe=True)
-            pushed.add(agent)
+        if agent != applicant_id:
+            targets.setdefault(agent, True)
     # 静态审核人岗（按岗派单，含本人具备审核人权限时的自审待办；任一人审完即自动关闭同单所有待办）
     for ap in await users_with_role(db, "APPROVER"):
-        if ap.id not in pushed:
-            await add_todo(db, ap.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
-            pushed.add(ap.id)
-    applicant = await db.get(User, req.user_id)
-    if applicant and applicant.active and has_perm(applicant, "req:approve") and applicant.id not in pushed:
-        await add_todo(db, applicant.id, "APPROVE", title, "req", req.id, due_hours=24, dedupe=True)
-        pushed.add(applicant.id)
+        targets.setdefault(ap.id, False)
+    applicant = await db.get(User, applicant_id)
+    if applicant and applicant.active and has_perm(applicant, "req:approve"):
+        targets.setdefault(applicant.id, False)
+    return targets
+
+
+async def _push_approval(db: AsyncSession, req: Requisition, approver_id: int) -> None:
+    title = f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}"
+    for uid, proxy in (await approval_targets(db, req.user_id, approver_id)).items():
+        await add_todo(db, uid, "APPROVE", title + ("【代理】" if proxy else ""), "req", req.id,
+                       due_hours=24, dedupe=True)
 
 
 async def approver_capacity(db: AsyncSession, op: User, req: Requisition) -> str | None:

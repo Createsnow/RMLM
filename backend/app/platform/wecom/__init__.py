@@ -121,12 +121,14 @@ async def send_recon_card_digest(
     *,
     force: bool = False,
     draft_config: dict | None = None,
+    confirm_token: str | None = None,
     client: WeComClient | None = None,
 ) -> dict | None:
     return await _recon_card.send_digest(
         db,
         force=force,
         draft_config=draft_config,
+        confirm_token=confirm_token,
         client=client,
         client_factory=make_client,
     )
@@ -146,6 +148,7 @@ async def send_card_policy_digest(
     *,
     force: bool = False,
     draft_config: dict | None = None,
+    confirm_token: str | None = None,
     client: WeComClient | None = None,
 ) -> dict | None:
     return await _policy.send_channel_digest(
@@ -153,6 +156,7 @@ async def send_card_policy_digest(
         channel,
         force=force,
         draft_config=draft_config,
+        confirm_token=confirm_token,
         client=client,
         client_factory=make_client,
     )

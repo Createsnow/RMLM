@@ -12,7 +12,7 @@ from ..db.models import AuditLog
 from ..platform.wecom import WECOM_TODOS_HEADER, begin_request_todos, end_request_todos
 
 log = logging.getLogger("rmlm")
-SENSITIVE = {"password", "old", "new", "code"}
+SENSITIVE = {"password", "old", "new", "code", "confirm_token"}
 
 
 async def audit_middleware(request: Request, call_next):

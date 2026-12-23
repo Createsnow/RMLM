@@ -8,6 +8,7 @@ from ...api.deps import current_user, get_db, get_or_404
 from ...core import clock
 from ...db.models import DocRecon, Event, User
 from ...platform import wecom
+from ...platform.wecom.send_review import require_send_review
 from ...platform.common import period_of
 from ...platform.policies import require_perm
 from ...platform.queries import list_period_closes
@@ -215,7 +216,7 @@ async def preview_recon_card_push(
 ):
     require_perm(user, "sys:sync_settings")
     draft = body if isinstance(body, dict) and body else None
-    return await wecom.preview_recon_card_digest(db, draft_config=draft)
+    return await wecom.preview_recon_card_digest(db, draft_config=draft, reviewer_id=user.id)
 
 
 @router.post("/recon/card-push/send-now")
@@ -225,8 +226,9 @@ async def send_recon_card_push_now(
     db: AsyncSession = Depends(get_db),
 ):
     require_perm(user, "sys:sync_settings")
-    draft = body if isinstance(body, dict) and body else None
-    result = await wecom.send_recon_card_digest(db, force=True, draft_config=draft)
+    token = require_send_review(body or {}, user.id)
+    draft = {k: v for k, v in body.items() if k not in {"confirm_token", "confirm_manual"}}
+    result = await wecom.send_recon_card_digest(db, force=True, draft_config=draft or None, confirm_token=token)
     return {"result": result, "status": await wecom.recon_card_status(db)}
 
 
@@ -255,7 +257,7 @@ async def preview_wecom_card_policy(
     require_perm(user, "sys:sync_settings")
     channel = str((body or {}).get("channel") or "").strip()
     draft = body.get("config") if isinstance(body.get("config"), dict) and body.get("config") else None
-    return await wecom.preview_card_policy_digest(db, channel, draft_config=draft)
+    return await wecom.preview_card_policy_digest(db, channel, draft_config=draft, reviewer_id=user.id)
 
 
 @router.post("/wecom/card-policy/send-now")
@@ -267,8 +269,17 @@ async def send_wecom_card_policy_now(
     require_perm(user, "sys:sync_settings")
     channel = str((body or {}).get("channel") or "").strip()
     draft = body.get("config") if isinstance(body.get("config"), dict) and body.get("config") else None
-    result = await wecom.send_card_policy_digest(db, channel, force=True, draft_config=draft)
+    token = require_send_review(body, user.id)
+    result = await wecom.send_card_policy_digest(db, channel, force=True, draft_config=draft, confirm_token=token)
     return {"result": result, "status": await wecom.card_policy_status(db)}
+
+
+@router.post("/wecom/card-policy/save-impact")
+async def preview_save_impact(
+    body: dict = Body(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db),
+):
+    require_perm(user, "sys:sync_settings")
+    return await wecom.clear_card_policy_queue(db, draft=body)
 
 
 @router.post("/wecom/card-policy/clear-queue")

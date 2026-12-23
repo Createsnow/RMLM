@@ -36,7 +36,7 @@ from ..hooks import (
 )
 from .client import WeComClient, make_client
 from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
-from . import policy, recon_card
+from . import escalation, policy, recon_card
 
 log = logging.getLogger("rmlm.wecom")
 
@@ -373,6 +373,9 @@ async def mark_todo_closing(db: AsyncSession, todo_ids: list[int]) -> None:
     await db.flush()
 
 
+_PUSH_BATCH_SIZE = 500
+
+
 async def push_pending(
     db: AsyncSession,
     ids: list[int] | None = None,
@@ -381,15 +384,21 @@ async def push_pending(
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict:
     """发送待推送的企微消息卡片（纯通知类、原生待办配套直达卡片、以及普通浏览器/后台任务/唤起失败的兜底卡片）。"""
-    stmt = (
-        select(Todo)
-        .where(Todo.push_state == "PENDING")
-        .order_by(Todo.id)
-        .limit(500)
-    )
-    if ids:
-        stmt = stmt.where(Todo.id.in_(ids))
-    todos = list((await db.scalars(stmt)).all())
+    pol = recon_cfg = None
+
+    async def has_copies(t: Todo) -> bool:
+        # 只有升级事项跨页才需要提前读取抄送设置。
+        nonlocal pol, recon_cfg
+        channel, _, _ = policy.classify_todo(t)
+        if channel == "recon":
+            recon_cfg = recon_cfg or await recon_card.get_config(db)
+            return bool(recon_cfg.get("extra_user_ids"))
+        if channel in ("erp_alerts", "ledger_alerts"):
+            pol = pol or await policy.get_policy(db)
+            return bool(pol[channel].get("extra_user_ids"))
+        return False
+
+    todos = await escalation.read_batch(db, "PENDING", ids, _PUSH_BATCH_SIZE, has_copies=has_copies)
     stats = {"sent": 0, "failed": 0}
     if not todos:
         return stats
@@ -408,32 +417,39 @@ async def push_pending(
             buckets["direct"].append(t)
 
     if buckets["direct"]:
-        pol = await policy.get_policy(db)
+        pol = pol or await policy.get_policy(db)
+        parents = await escalation.sources(db, buckets["direct"])
+        user_ids = {t.user_id for t in buckets["direct"]}
+        users = {u.id: u for u in await db.scalars(select(User).where(User.id.in_(user_ids)))}
+        groups: dict[tuple, list[Todo]] = {}
+        for t in buckets["direct"]:
+            u = users.get(t.user_id)
+            if (not t.is_notice and t.state != "OPEN") or not u or not u.active or not u.wecom_userid:
+                t.push_state = None
+                continue
+            if await policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
+                t.push_state = None
+                continue
+            key = escalation.group_key(t, parents, by_person=True)
+            groups.setdefault(key, []).append(t)
         own = client is None
         cli = client or client_factory()
         try:
-            for t in buckets["direct"]:
-                if not t.is_notice and t.state != "OPEN":
-                    t.push_state = None
-                    continue
-                if await policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
-                    t.push_state = None
-                    continue
-                u = await db.get(User, t.user_id)
-                if not u or not u.active or not u.wecom_userid:
-                    t.push_state = None
-                    continue
-                title, desc = card_of(t)
+            for group in groups.values():
+                first = group[0]
+                title, desc = escalation.merged_card(group, parents, *card_of(first))
                 try:
-                    await cli.send_card([u.wecom_userid], title, desc, link_of(t))
-                    t.push_state = "SENT"
+                    await cli.send_card([users[first.user_id].wecom_userid], title, desc, link_of(first))
+                    for t in group:
+                        t.push_state = "SENT"
                     stats["sent"] += 1
                 except WeComError as e:
-                    t.push_tries += 1
-                    if t.push_tries >= MAX_TRIES:
-                        t.push_state = "FAIL"
+                    for t in group:
+                        t.push_tries += 1
+                        if t.push_tries >= MAX_TRIES:
+                            t.push_state = "FAIL"
                     stats["failed"] += 1
-                    log.warning("push notice todo %s failed: %s", t.id, e)
+                    log.warning("push notice todo %s (%s rows) failed: %s", first.id, len(group), e)
         finally:
             if own:
                 await cli.close()

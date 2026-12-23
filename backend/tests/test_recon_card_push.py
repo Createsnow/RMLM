@@ -269,7 +269,7 @@ def test_realtime_mode_window_defer_skip_filters_and_wecom_client(org, ref, wx_c
 
 def test_realtime_custom_recipients_cc_and_antispam_fold(org, ref, wx_card):
     """实时模式：自定义接收人 + 额外抄送，以及单批超出 realtime_max_per_run 时自动折叠成汇总卡防刷屏。"""
-    _bind_wecom_users(ref, {"keeper": "wx.keeper", "fin": "wx.fin", "vp": "wx.vp"})
+    _bind_wecom_users(ref, {"keeper": "wx.keeper", "fin": "wx.fin", "admin": "wx.admin", "vp": "wx.vp"})
     clock.set_now(datetime(2026, 11, 2, 10, 0, 0))
 
     org.ok(org.put("admin", "/api/recon/card-push/settings", {
@@ -286,7 +286,7 @@ def test_realtime_custom_recipients_cc_and_antispam_fold(org, ref, wx_card):
         "claim_user_ids": [ref.user("fin")],
         "resolve_roles": ["FINANCE"],
         "resolve_user_ids": [],
-        "extra_user_ids": [ref.user("vp")],
+        "extra_user_ids": [ref.user("admin"), ref.user("vp")],
         "realtime_max_per_run": 3,
     }))
 
@@ -304,8 +304,9 @@ def test_realtime_custom_recipients_cc_and_antispam_fold(org, ref, wx_card):
     by_user: dict[str, list[str]] = {}
     for uids, title, _, _, _ in wx_card.sent:
         by_user.setdefault(uids[0], []).append(title)
-    assert set(by_user) == {"wx.fin", "wx.vp"}
-    assert "wx.keeper" not in by_user
+    # 指定关账复核员、抄送有查看权限的管理员。无单据查看权限的审核人不收到卡片。
+    assert set(by_user) == {"wx.fin", "wx.admin"}
+    assert "wx.keeper" not in by_user and "wx.vp" not in by_user
     assert res["sent"] == 6 and res["failed"] == 0
     for titles in by_user.values():
         assert len(titles) == 3
@@ -367,20 +368,26 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert wx_card.sent == []
 
-    # 4. 08:50 管理员手动立即测试发送
+    # 4. 08:50 首次预览已过期，必须重新核对名单后确认手动发送。
     clock.set_now(datetime(2026, 11, 2, 8, 50, 0))
-    now_res = org.ok(org.post("admin", "/api/recon/card-push/send-now", {}))
+    send_url = "/api/recon/card-push/send-now"
+    assert org.post("admin", send_url, {}).status_code == 409
+    assert org.post("admin", send_url, {"confirm_manual": True, "confirm_token": pv["confirm_token"]}).status_code == 409
+    assert wx_card.sent == []
+    fresh = org.ok(org.post("admin", "/api/recon/card-push/preview", {}))
+    now_res = org.ok(org.post("admin", send_url, {"confirm_manual": True, "confirm_token": fresh["confirm_token"]}))
     assert now_res["result"]["sent"] == 3 and now_res["result"]["manual"] is True
     assert len(wx_card.sent) == 3
     assert all(btn == "立即核对" and title.startswith("【日报】") for _, title, _, _, btn in wx_card.sent)
     wx_card.sent.clear()
 
-    # 5. 09:05 到达 09:00 槽位：only_on_change=True 指纹一致自动跳过
+    # 5. 手动发送不占用定时基线，09:05 到达 09:00 槽位后仍正常发给三人。
     clock.set_now(datetime(2026, 11, 2, 9, 5, 0))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
-    assert wx_card.sent == []
+    assert sorted(c[0][0] for c in wx_card.sent) == ["wx.admin", "wx.fin", "wx.keeper"]
+    wx_card.sent.clear()
 
-    # 新增 1 张单据后，09:20 同一槽位不重发；14:05 自动发出
+    # 新增待核对单据，09:20 同一槽位不重发。14:05 仅经手人与抄送人有变化。
     partial_issue(org, ref, qty=9)
     clock.set_now(datetime(2026, 11, 2, 9, 20, 0))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
@@ -388,7 +395,7 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
 
     clock.set_now(datetime(2026, 11, 2, 14, 5, 0))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
-    assert len(wx_card.sent) == 3
+    assert sorted(c[0][0] for c in wx_card.sent) == ["wx.admin", "wx.keeper"]
     wx_card.sent.clear()
 
     def recon_cards():

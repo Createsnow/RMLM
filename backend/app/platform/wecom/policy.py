@@ -27,10 +27,12 @@ from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import SysSetting, Todo, User
-from ..common import JobState, get_job, put_job, users_with_role
-from . import recon_card
-from .client import WeComClient, make_client
-from .constants import MAX_TRIES, WeComError
+from ..common import JobState, get_job, users_with_role
+from . import escalation, recon_card
+from .client import WeComClient, is_single_userid, make_client
+from .constants import WeComError
+from .realtime_delivery import RealtimeBatch
+from .digest_delivery import deliver_digest, recipient_signature
 
 log = logging.getLogger("rmlm.wecom.policy")
 
@@ -45,32 +47,32 @@ DIGEST_JOB_BY_CHANNEL: dict[str, str] = {
 
 # ------------------------------------------------------------------ 事件全量分类目录
 REALTIME_TODO_META: list[dict] = [
-    {"code": "APPROVE", "name": "领料申请待审核", "desc": "新提交、重提或 24 小时超时升级的领料审批", "recipients": "直属上级 / 代理人 / 审核员"},
-    {"code": "ISSUE", "name": "审核通过待开单", "desc": "申请审核通过或撤绑重开后通知去金蝶开单", "recipients": "领料专员"},
+    {"code": "APPROVE", "name": "领料申请待审核", "desc": "首次提交、重提或换主审时派发，24 小时未审另升上一级", "recipients": "主审、有效代理及全体审核岗（含有审核权的本人）"},
+    {"code": "ISSUE", "name": "审核通过待开单", "desc": "审核通过、释放接单或撤绑重开", "recipients": "当前接单人，未接单时为全体领料对账员"},
     {"code": "SIGN", "name": "已过账待签收", "desc": "金蝶领料单已绑定过账，催使用人扫码拍照签收", "recipients": "领用人 / 持有人"},
     {"code": "TRANSFER_CONFIRM", "name": "转交待确认接收", "desc": "内部转交或外部转交指派后，待受让人确认", "recipients": "受让人"},
-    {"code": "TRANSFER_ASSIGN", "name": "外部受让待指派", "desc": "受让人不在通讯录，需领料专员指派系统账号", "recipients": "领料专员"},
-    {"code": "RETURN_DOC", "name": "退库待开退料单", "desc": "持有人登记退库后，通知在金蝶开具退料单", "recipients": "领料专员"},
-    {"code": "LINE_APPROVE", "name": "续期 / 改归还日待审", "desc": "长周期续期或修改预计归还日审批", "recipients": "直属上级 / 代理人 / 审核员"},
+    {"code": "TRANSFER_ASSIGN", "name": "外部受让待指派", "desc": "受让人不在通讯录，需领料对账员指派系统账号", "recipients": "全体领料对账员"},
+    {"code": "RETURN_DOC", "name": "退库待核销", "desc": "登记良品退库或整件报废退库后通知核销", "recipients": "全体领料对账员"},
+    {"code": "LINE_APPROVE", "name": "续期 / 改归还日待审", "desc": "长周期续期或修改预计归还日审批", "recipients": "主审、有效代理及全体审核岗（含有审核权的本人）"},
     {"code": "REVERSAL_REVIEW", "name": "冲销待复核", "desc": "冲销申请经另一人复核通过后生效", "recipients": "具有关账复核权限的人员（发起人除外）"},
-    {"code": "DICT_APPROVE", "name": "字典变更待批准", "desc": "系统管理员提出数据字典新增/停用/改名", "recipients": "管理员"},
+    {"code": "DICT_APPROVE", "name": "字典变更待批准", "desc": "系统管理员提出数据字典新增/停用/改名", "recipients": "全体审核岗，无人时由管理员接收"},
 ]
 REALTIME_TODO_KINDS: tuple[str, ...] = tuple(x["code"] for x in REALTIME_TODO_META)
 
 IMPORTANT_NOTICE_META: list[dict] = [
-    {"code": "APPROVE_REMIND_4H", "name": "4 小时未审核催办", "desc": "领料申请超过 4 小时未审的定时催办", "recipients": "审核人 / 代理人"},
+    {"code": "APPROVE_REMIND_4H", "name": "4 小时未审核催办", "desc": "领料申请超过 4 小时未审的定时催办", "recipients": "主审和有效代理"},
     {"code": "REQ_DECIDE", "name": "领料申请审核结果", "desc": "领料申请已通过或被驳回", "recipients": "使用人"},
     {"code": "REQ_RETURNED", "name": "领料专员退单", "desc": "申请因缺料/有误被退单打回重提", "recipients": "使用人 / 代申请人"},
     {"code": "LINE_UNBIND", "name": "撤销未签收开单绑定", "desc": "领料专员撤销尚未签收的错绑领用行", "recipients": "持有人"},
     {"code": "TRANSFER_CHANGE", "name": "转交指派 / 撤回 / 拒绝", "desc": "外部转交已指派、转交被撤回或被拒绝接收", "recipients": "原持有人 / 受让人"},
     {"code": "LINE_REQ_DECIDE", "name": "续期 / 改期审核结果", "desc": "长周期续期或改归还日申请通过或驳回", "recipients": "申请操作人"},
     {"code": "FREEZE_STATUS", "name": "超期冻结 / 解冻 / 确认过期", "desc": "超期 2 周冻结新领用、账号解冻、季度确认过期转标准类", "recipients": "持有人 / 被解冻人"},
-    {"code": "REVERSAL_RESULT", "name": "冲销复核结果与解锁", "desc": "冲销审核通过/驳回，以及冲销修正结存后解锁", "recipients": "冲销发起人 / 持有人"},
-    {"code": "DELEGATE_SET", "name": "代理审核人设置通知", "desc": "被其他审核人设置为临时代理审核人", "recipients": "代理人"},
+    {"code": "REVERSAL_RESULT", "name": "冲销复核结果与解锁", "desc": "冲销审核结果、冲销修正结存后解锁或管理员手动解锁", "recipients": "冲销发起人 / 持有人"},
+    {"code": "DELEGATE_SET", "name": "代理审核人设置通知", "desc": "设置临时代理审核人", "recipients": "代理人，代设时另告知委托人"},
 ]
 LOW_NOISE_NOTICE_META: list[dict] = [
     {"code": "PROXY_ACTION", "name": "代提交 / 代修改 / 代登记", "desc": "他人代提交申请、代改申请或代登记耗用/暂存等事件", "recipients": "使用人 / 持有人"},
-    {"code": "TRANSFER_ACCEPTED", "name": "转交已确认接收回执", "desc": "受让人已确认接收转交物料的完成回执", "recipients": "原持有人"},
+    {"code": "TRANSFER_ACCEPTED", "name": "转交已确认接收回执", "desc": "受让人已确认接收转交物料的完成回执", "recipients": "原持有人，代确认时另告知受让人"},
     {"code": "QCONFIRM_DONE", "name": "下属季度确认完成回执", "desc": "下属完成长周期物料季度在用确认的告知", "recipients": "直属上级"},
 ]
 IMPORTANT_NOTICE_CODES: tuple[str, ...] = tuple(x["code"] for x in IMPORTANT_NOTICE_META)
@@ -78,8 +80,8 @@ LOW_NOISE_NOTICE_CODES: tuple[str, ...] = tuple(x["code"] for x in LOW_NOISE_NOT
 ALL_NOTICE_CODES: tuple[str, ...] = IMPORTANT_NOTICE_CODES + LOW_NOISE_NOTICE_CODES
 
 ERP_ALERT_META: list[dict] = [
-    {"code": "ERP_UNBOUND", "name": "ERP 有单无明细（补登领用行）", "desc": "已过账领料单入库超 24 小时未绑定领用行（每 15 分钟巡检）", "recipients": "领料专员"},
-    {"code": "ERP_UNPOSTED", "name": "金蝶单据反审核 / 作废", "desc": "金蝶同步发现单据反审核或作废，需核对已签收/分摊明细", "recipients": "领料专员"},
+    {"code": "ERP_UNBOUND", "name": "ERP 有单无明细（补登领用行）", "desc": "已过账领料单入库超 24 小时未绑定领用行（每 15 分钟巡检）", "recipients": "全体领料对账员"},
+    {"code": "ERP_UNPOSTED", "name": "金蝶单据反审核 / 作废", "desc": "金蝶同步发现单据反审核或作废，需核对已签收/分摊明细", "recipients": "全体领料对账员"},
     {"code": "CLOSE_REMIND", "name": "月末关账提醒", "desc": "每月首日提醒 3 日前完成上月中台关账", "recipients": "关账复核员"},
 ]
 ERP_ALERT_KINDS: tuple[str, ...] = tuple(x["code"] for x in ERP_ALERT_META)
@@ -92,14 +94,14 @@ LEDGER_ALERT_META: list[dict] = [
     {"code": "LAB_CONCLUSION", "name": "D02 送实验室超 30 天预警", "desc": "每日巡检：送可靠性实验超 30 天未回填结论", "recipients": "持有人"},
     {"code": "QCONFIRM", "name": "长周期季度在用确认", "desc": "每季度首日：7 天内确认长周期物料仍在用", "recipients": "持有人"},
     {"code": "UNFREEZE", "name": "下属被冻结待解冻", "desc": "每日巡检：超期 2 周无动作冻结后提醒上级处理", "recipients": "直属上级"},
-    {"code": "OFFBOARD", "name": "离职人员名下未清零", "desc": "企微同步发现离职/停用但名下仍有未清结存或单据", "recipients": "直属上级 / 系统管理员"},
+    {"code": "OFFBOARD", "name": "离职人员名下未清零", "desc": "企微同步发现离职/停用但名下仍有未清结存或单据", "recipients": "合格直属上级优先，无人时由管理员接收"},
 ]
 LEDGER_ALERT_KINDS: tuple[str, ...] = tuple(x["code"] for x in LEDGER_ALERT_META)
 LEDGER_ALERT_LABELS: dict[str, str] = {x["code"]: x["name"] for x in LEDGER_ALERT_META}
 
 OPS_ALERT_META: list[dict] = [
     {"code": "LOCKED_LINE", "name": "结存异常自动锁行", "desc": "每 15 分钟巡检发现结存小于 0 或大于初始量", "recipients": "系统管理员"},
-    {"code": "SYNC_FAIL", "name": "金蝶 / 企微同步失败或跳过", "desc": "单据/物料/通讯录同步异常或跳过无权账号", "recipients": "系统管理员 / 领料专员"},
+    {"code": "SYNC_FAIL", "name": "金蝶 / 企微同步失败或跳过", "desc": "单据/物料/通讯录同步异常或跳过无权账号", "recipients": "系统管理员，金蝶单据同步跳过另通知领料对账员"},
     {"code": "JOB_FAIL", "name": "后台定时任务出错", "desc": "任意后台巡检步骤抛出异常", "recipients": "系统管理员"},
 ]
 OPS_ALERT_KINDS: tuple[str, ...] = tuple(x["code"] for x in OPS_ALERT_META)
@@ -224,9 +226,9 @@ def classify_notice_subtype(t: Todo) -> str:
         return "LINE_REQ_DECIDE"
     if "新领用已被冻结" in title or "已为您解冻新领用权限" in title or "未按期做季度在用确认" in title:
         return "FREEZE_STATUS"
-    if "冲销已" in title or "已通过冲销修正结存" in title:
+    if "冲销已" in title or "已通过冲销修正结存" in title or "已解锁领用行" in title:
         return "REVERSAL_RESULT"
-    if "设置您为代理审核人" in title:
+    if "设置您为代理审核人" in title or "已为您设置代理审核人" in title:
         return "DELEGATE_SET"
     return "OTHER_IMPORTANT"
 
@@ -252,7 +254,7 @@ def _classify_l3_escalation(t: Todo) -> tuple[str, str]:
     if ref_type == "line":
         if "结存异常已锁行" in title:
             return "ops_alerts", "LOCKED_LINE"
-        if "已超过预计归还日" in title:
+        if "已超过预计归还日" in title or "须全额退库" in title:
             return "ledger_alerts", "OVERDUE"
         if "到达最长期限" in title:
             return "ledger_alerts", "RENEW_REMIND"
@@ -272,7 +274,7 @@ def _classify_l3_escalation(t: Todo) -> tuple[str, str]:
             return "realtime_todos", "TRANSFER_ASSIGN"
         if "确认接收转交" in title:
             return "realtime_todos", "TRANSFER_CONFIRM"
-        if "待开退料单" in title:
+        if "待核销退库" in title or "待开退料单" in title:
             return "realtime_todos", "RETURN_DOC"
         if "冲销复核" in title:
             return "realtime_todos", "REVERSAL_REVIEW"
@@ -602,7 +604,7 @@ async def save_policy(db: AsyncSession, user_id: int, raw: dict) -> dict:
 # ------------------------------------------------------------------ 单条待办动作判定
 async def _user_can_receive_card(db: AsyncSession, user_id: int) -> bool:
     u = await db.get(User, user_id)
-    return bool(u and u.active and u.wecom_userid)
+    return bool(u and u.active and is_single_userid(u.wecom_userid))
 
 
 async def _has_managed_recipient(db: AsyncSession, cfg: dict, t: Todo) -> bool:
@@ -611,7 +613,7 @@ async def _has_managed_recipient(db: AsyncSession, cfg: dict, t: Todo) -> bool:
     extra_ids = cfg.get("extra_user_ids") or []
     if extra_ids:
         for u in (await db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True)))).all():
-            if u.wecom_userid:
+            if is_single_userid(u.wecom_userid):
                 return True
     return False
 
@@ -692,10 +694,16 @@ async def todo_card_action(
     return "SEND" if await _user_can_receive_card(db, t.user_id) else "SKIP"
 
 
-async def clear_suppressed_queue(db: AsyncSession) -> dict:
-    """清理已被关闭或切换为定时汇总模式的通道在 todo 表中积压的 PENDING / WAIT 队列。"""
-    pol = await get_policy(db)
-    rcfg = await recon_card.get_config(db)
+async def clear_suppressed_queue(db: AsyncSession, *, draft: dict | None = None) -> dict:
+    """未传草稿时清理队列，传草稿时复用同一判断只读试算。"""
+    if draft is not None:
+        raw = draft["policy"] if isinstance(draft.get("policy"), dict) else draft
+        pol = normalize_policy(raw, strict=True)
+        rcfg = (recon_card.normalize_config(draft["recon"], strict=True)
+                if isinstance(draft.get("recon"), dict) else await recon_card.get_config(db))
+    else:
+        pol = await get_policy(db)
+        rcfg = await recon_card.get_config(db)
     now = clock.now()
     cleared = 0
     deferred = 0
@@ -705,13 +713,16 @@ async def clear_suppressed_queue(db: AsyncSession) -> dict:
         ch, _, _ = classify_todo(t)
         act = await todo_card_action(db, t, policy=pol, recon_cfg=rcfg, now=now)
         if act == "SKIP":
-            t.push_state = None
+            if draft is None:
+                t.push_state = None
             cleared += 1
             by_channel[ch] = by_channel.get(ch, 0) + 1
         elif t.push_state == "PENDING" and act == "WAIT":
-            t.push_state = "WAIT"
+            if draft is None:
+                t.push_state = "WAIT"
             deferred += 1
-    await db.flush()
+    if draft is None:
+        await db.flush()
     return {"cleared": cleared, "deferred": deferred, "by_channel": by_channel}
 
 
@@ -794,54 +805,35 @@ async def send_managed_realtime_todos(
         await db.flush()
         return stats
 
-    extra_ids = list(cfg.get("extra_user_ids") or []) if not is_ops else []
-    extra_users: list[User] = []
-    if extra_ids:
-        extra_users = [
-            u
-            for u in (await db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True)))).all()
-            if u.wecom_userid
-        ]
-
-    # 按业务事项聚合同类待办，避免额外抄送人收到多份重复卡
-    groups: list[tuple[str, bool, list[Todo]]] = []
-    group_idx: dict[tuple, int] = {}
+    extra_ids = set(cfg.get("extra_user_ids") or []) if not is_ops else set()
+    ids = {t.user_id for t, _, _ in eligible} | extra_ids
+    users = {
+        u.id: u for u in await db.scalars(select(User).where(User.id.in_(ids), User.active.is_(True)))
+        if is_single_userid(u.wecom_userid)
+    }
+    extra_ids.intersection_update(users)
+    parents = await escalation.sources(db, (t for t, _, _ in eligible))
+    groups: dict[tuple, tuple[str, bool, list[Todo]]] = {}
     for t, subkey, is_esc in eligible:
-        key = (t.kind, t.ref_type, t.ref_id, t.level, t.is_notice)
-        idx = group_idx.get(key)
-        if idx is None:
-            group_idx[key] = len(groups)
-            groups.append((subkey, is_esc, [t]))
-        else:
-            groups[idx][2].append(t)
+        key = escalation.group_key(t, parents, by_person=not extra_ids)
+        groups.setdefault(key, (subkey, is_esc, []))[2].append(t)
 
+    receipts = RealtimeBatch()
+    await receipts.load(db, (t for t, _, _ in eligible))
     by_wx: dict[str, list[tuple[Todo, str, bool, list[Todo]]]] = {}
-    for subkey, is_esc, g_todos in groups:
-        if not extra_users:
-            for t in g_todos:
-                u = await db.get(User, t.user_id)
-                if not u or not u.active or not u.wecom_userid:
-                    t.push_state = None
-                    continue
-                by_wx.setdefault(u.wecom_userid, []).append((t, subkey, is_esc, [t]))
-        else:
-            targets: dict[str, User] = {}
-            for t in g_todos:
-                u = await db.get(User, t.user_id)
-                if u and u.active and u.wecom_userid:
-                    targets[u.wecom_userid] = u
-            for eu in extra_users:
-                targets[eu.wecom_userid] = eu
-            if not targets:
-                for t in g_todos:
-                    t.push_state = None
-                continue
-            rep = g_todos[0]
-            for wx_uid in sorted(targets):
-                by_wx.setdefault(wx_uid, []).append((rep, subkey, is_esc, g_todos))
+    for subkey, is_esc, group in groups.values():
+        targets = extra_ids | {t.user_id for t in group if t.user_id in users}
+        if not targets:
+            for t in group:
+                t.push_state = None
+        for uid in sorted(targets):
+            affected = escalation.for_recipient(group, uid, extra_ids)
+            affected = receipts.pending(users[uid].wecom_userid, affected)
+            if affected:
+                by_wx.setdefault(users[uid].wecom_userid, []).append((affected[0], subkey, is_esc, affected))
 
     if not by_wx:
-        await db.flush()
+        await receipts.finish(db)
         return stats
 
     btn = cfg.get("btn_text") or "查看"
@@ -852,9 +844,6 @@ async def send_managed_realtime_todos(
     default_url = recon_card.card_url(
         "/m/todos" if is_ops else (cfg.get("link_path") or ("/erp" if channel == "erp_alerts" else "/m/todos"))
     )
-
-    todo_failed: set[int] = set()
-    todo_touched: set[int] = set()
 
     own = client is None
     client = client or client_factory()
@@ -869,26 +858,23 @@ async def send_managed_realtime_todos(
 
             for rep, subkey, is_esc, affected in singles:
                 title, desc = _managed_realtime_card(cfg, rep, subkey, is_esc)
+                title, desc = escalation.merged_card(affected, parents, title, desc, prefix)
                 url = _todo_link_url(channel, cfg, rep)
-                for t in affected:
-                    todo_touched.add(t.id)
                 try:
                     await recon_card.send_card_message(client, [wx_uid], title, desc, url, btntxt=btn)
+                    receipts.success(wx_uid, affected)
                     stats["sent"] += 1
                 except WeComError as e:
                     stats["failed"] += 1
-                    for t in affected:
-                        todo_failed.add(t.id)
+                    receipts.failure(affected)
                     log.warning("push %s todo %s to %s failed: %s", channel, rep.id, wx_uid, e)
 
             if folded:
                 folded_todos = [t for _, _, _, aff in folded for t in aff]
-                for t in folded_todos:
-                    todo_touched.add(t.id)
                 fold_title = recon_card.prefixed_title(prefix, f"另有 {len(folded)} 条{fold_label}待处理")
                 lines = [f"{fold_label} · {now:%m-%d %H:%M}"]
-                for idx, (rep, _, _, _) in enumerate(folded[:3], start=1):
-                    lines.append(f"{idx}. {(rep.title or '')[:36]}")
+                for idx, (rep, _, _, affected) in enumerate(folded[:3], start=1):
+                    lines.append(f"{idx}. {escalation.folded_line(affected, parents)}")
                 if len(folded) > 3:
                     lines.append(f"……共 {len(folded)} 条，点击进入系统查看全部")
                 else:
@@ -902,25 +888,17 @@ async def send_managed_realtime_todos(
                         default_url,
                         btntxt=btn,
                     )
+                    receipts.success(wx_uid, folded_todos)
                     stats["sent"] += 1
                 except WeComError as e:
                     stats["failed"] += 1
-                    for t in folded_todos:
-                        todo_failed.add(t.id)
+                    receipts.failure(folded_todos)
                     log.warning("push folded %s todos to %s failed: %s", channel, wx_uid, e)
     finally:
         if own:
             await client.close()
 
-    by_id = {t.id: t for t, _, _ in eligible}
-    for tid in todo_touched:
-        t = by_id[tid]
-        if tid in todo_failed:
-            t.push_tries += 1
-            t.push_state = "FAIL" if t.push_tries >= MAX_TRIES else "PENDING"
-        else:
-            t.push_state = "SENT"
-    await db.flush()
+    await receipts.finish(db)
     return stats
 
 
@@ -934,7 +912,11 @@ async def flush_deferred(
     pol = await get_policy(db)
     now = clock.now()
     buckets: dict[str, list[Todo]] = {"erp_alerts": [], "ledger_alerts": [], "ops_alerts": []}
-    for t in (await db.scalars(select(Todo).where(Todo.push_state == "WAIT").order_by(Todo.id).limit(500))).all():
+    async def has_copies(t: Todo) -> bool:
+        channel, _, _ = classify_todo(t)
+        return bool(pol.get(channel, {}).get("extra_user_ids"))
+
+    for t in await escalation.read_batch(db, "WAIT", has_copies=has_copies):
         ch, _, _ = classify_todo(t)
         if ch in buckets:
             buckets[ch].append(t)
@@ -1047,6 +1029,7 @@ async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict
     ok_noun = "ERP 单据正常" if channel == "erp_alerts" else "台账状态正常"
 
     messages: list[dict] = []
+    signatures: dict[str, str] = {}
     unlinked: list[dict] = []
     seen_wx: set[str] = set()
 
@@ -1054,7 +1037,7 @@ async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict
         u = user_cache[uid]
         if not u.active:
             continue
-        if not u.wecom_userid:
+        if not is_single_userid(u.wecom_userid):
             unlinked.append({"user_id": u.id, "user_name": u.name, "username": u.username})
             continue
         if u.wecom_userid in seen_wx:
@@ -1062,6 +1045,10 @@ async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict
         seen_wx.add(u.wecom_userid)
 
         items = per_user[uid]
+        signatures[str(uid)] = recipient_signature(u.wecom_userid, [
+            (t.id, subkey, t.ref_type, t.ref_id, t.level, t.is_notice, t.title)
+            for t, subkey, _ in items
+        ])
         if not items:
             title = recon_card.prefixed_title(prefix, f"{ok_noun}（{now:%m-%d %H:%M} 无待处理项）")
             desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无符合条件的待处理{noun}。\n点击进入系统查看详情。"
@@ -1107,15 +1094,17 @@ async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict
         "by_kind": by_kind_counts,
         "escalate_count": escalate_count,
         "signature": signature,
+        "_recipient_signatures": signatures,
         "messages": messages,
         "unlinked_recipients": unlinked,
     }
 
 
-async def preview_channel_digest(db: AsyncSession, channel: str, draft_config: dict | None = None) -> dict:
+async def preview_channel_digest(db: AsyncSession, channel: str, draft_config: dict | None = None,
+                                 *, reviewer_id: int | None = None) -> dict:
     """预览 erp_alerts 或 ledger_alerts 的汇总卡片效果（不发企微、不落库）。"""
     if channel == "recon":
-        return await recon_card.preview_digest(db, draft_config=draft_config)
+        return await recon_card.preview_digest(db, draft_config=draft_config, reviewer_id=reviewer_id)
     if channel not in DIGEST_JOB_BY_CHANNEL:
         raise BizError(f"不支持预览的通道：{channel}")
     if draft_config is not None:
@@ -1125,6 +1114,7 @@ async def preview_channel_digest(db: AsyncSession, channel: str, draft_config: d
         cfg = _normalize_digest_channel(draft_config, base, allowed_kinds=allowed, channel_label=label, strict=True)
     else:
         cfg = (await get_policy(db))[channel]
+    from .send_review import review_fields
     payload = await build_channel_digest_payload(db, channel, cfg)
     skip_reason = None
     if payload["matched_items"] == 0 and cfg.get("skip_when_empty", True):
@@ -1134,6 +1124,7 @@ async def preview_channel_digest(db: AsyncSession, channel: str, draft_config: d
     return {
         "configured": settings.wecom_enabled,
         "channel": channel,
+        **review_fields(channel, cfg, payload, reviewer_id),
         "matched_items": payload["matched_items"],
         "by_kind": payload["by_kind"],
         "escalate_count": payload["escalate_count"],
@@ -1150,12 +1141,16 @@ async def send_channel_digest(
     *,
     force: bool = False,
     draft_config: dict | None = None,
+    confirm_token: str | None = None,
     client: WeComClient | None = None,
     client_factory: Callable[[], WeComClient] = make_client,
 ) -> dict | None:
     """发送 erp_alerts / ledger_alerts 定时汇总消息卡（force=True 为手动立即发送一次）。"""
     if channel == "recon":
-        return await recon_card.send_digest(db, force=force, draft_config=draft_config, client=client, client_factory=client_factory)
+        return await recon_card.send_digest(
+            db, force=force, draft_config=draft_config, confirm_token=confirm_token,
+            client=client, client_factory=client_factory,
+        )
     if channel not in DIGEST_JOB_BY_CHANNEL:
         raise BizError(f"不支持发送汇总的通道：{channel}")
     if not settings.wecom_enabled:
@@ -1183,111 +1178,11 @@ async def send_channel_digest(
             return {"skipped": "未到定时推送时间"}
 
     payload = await build_channel_digest_payload(db, channel, cfg)
-    prev_result = {}
-    if jr.last_result:
-        try:
-            prev_result = json.loads(jr.last_result) or {}
-        except ValueError:
-            prev_result = {}
-
-    if payload["matched_items"] == 0 and cfg.get("skip_when_empty", True):
-        summary = {
-            "sent": 0,
-            "failed": 0,
-            "matched_items": 0,
-            "escalate_count": 0,
-            "recipient_count": 0,
-            "skipped": "当前无符合条件的待处理事项",
-            "manual": force,
-            "signature": payload["signature"],
-        }
-        if not force:
-            jr.last_key = slot
-            jr.last_run_at = now
-            jr.last_result = json.dumps(summary, ensure_ascii=False)
-            await put_job(db, jr)
-        return summary
-
-    if not force and cfg.get("only_on_change") and prev_result.get("signature") == payload["signature"]:
-        summary = {
-            "sent": 0,
-            "failed": 0,
-            "matched_items": payload["matched_items"],
-            "escalate_count": payload["escalate_count"],
-            "recipient_count": len(payload["messages"]),
-            "skipped": "与上次推送相比无变化",
-            "manual": False,
-            "signature": payload["signature"],
-        }
-        jr.last_key = slot
-        jr.last_run_at = now
-        jr.last_result = json.dumps(summary, ensure_ascii=False)
-        await put_job(db, jr)
-        return summary
-
-    messages = payload["messages"]
-    if not messages:
-        summary = {
-            "sent": 0,
-            "failed": 0,
-            "matched_items": payload["matched_items"],
-            "escalate_count": payload["escalate_count"],
-            "recipient_count": 0,
-            "skipped": "没有已绑定企业微信的有效接收人",
-            "manual": force,
-            "unlinked_recipients": payload["unlinked_recipients"],
-            "signature": payload["signature"],
-        }
-        if not force:
-            jr.last_key = slot
-            jr.last_run_at = now
-            jr.last_result = json.dumps({k: v for k, v in summary.items() if k != "unlinked_recipients"}, ensure_ascii=False)
-            await put_job(db, jr)
-        return summary
-
-    sent, failed = 0, 0
-    errors: list[str] = []
-    own = client is None
-    client = client or client_factory()
-    try:
-        for msg in messages:
-            try:
-                await recon_card.send_card_message(
-                    client,
-                    [msg["wecom_userid"]],
-                    msg["title"],
-                    msg["description"],
-                    msg["url"],
-                    btntxt=msg["btn_text"],
-                )
-                sent += 1
-            except WeComError as e:
-                failed += 1
-                errors.append(f"{msg['user_name']}：{e}")
-                log.warning("send %s digest to %s failed: %s", channel, msg["wecom_userid"], e)
-    finally:
-        if own:
-            await client.close()
-
-    summary = {
-        "sent": sent,
-        "failed": failed,
-        "matched_items": payload["matched_items"],
-        "escalate_count": payload["escalate_count"],
-        "recipient_count": len(messages),
-        "manual": force,
-        "signature": payload["signature"],
-    }
-    if sent > 0 or failed == 0:
-        jr.last_run_at = now
-        if not force and slot:
-            jr.last_key = slot
-        jr.last_result = json.dumps(summary, ensure_ascii=False)
-        await put_job(db, jr)
-    out = {**summary, "unlinked_recipients": payload["unlinked_recipients"]}
-    if errors:
-        out["errors"] = errors[:20]
-    return out
+    return await deliver_digest(
+        db, channel, cfg, payload, job=jr, slot=slot, now=now, interval_slack=recon_card.INTERVAL_SLACK,
+        force=force, confirm_token=confirm_token, client=client, client_factory=client_factory,
+        send_card=recon_card.send_card_message,
+    )
 
 
 async def run_scheduled_jobs(
@@ -1359,6 +1254,10 @@ def _effective_mode_of(channel: str, code: str, pol: dict, rcfg: dict) -> str:
             return "OFF"
         return "FOLDED_CARD"
     return "OFF"
+
+
+def policy_revision(pol: dict, rcfg: dict) -> str:
+    return hashlib.sha256(json.dumps([pol, rcfg], sort_keys=True).encode()).hexdigest()
 
 
 async def full_status(db: AsyncSession) -> dict:
@@ -1442,11 +1341,18 @@ async def full_status(db: AsyncSession) -> dict:
         })
     # 2. 对账差异
     for code, name, desc, recips in (
-        ("claim", "单据对账待核对（RECON_CONFIRM）", "单据对账存在异常待领料对账员核对确认", "领料对账员 / 经手人"),
-        ("resolve", "单据对账待关账（RECON_CLOSE）", "领料对账员已确认对账，待关账复核员复核关账", "关账复核员 / 系统管理员"),
-        ("escalate", "对账超时升级与三级挂账", "对账待办满 48h 二级升级、满 3 天三级挂账", "直属上级 / 审核人"),
+        ("claim", "单据对账待核对（RECON_CONFIRM）", "单据对账存在异常待领料对账员核对确认", "实时按经手人和归属人，汇总优先归属人，无人时按领料对账员岗兜底"),
+        ("resolve", "单据对账待关账（RECON_CLOSE）", "领料对账员已确认对账，待关账复核员复核关账", "实时为关账复核员，汇总另含管理员"),
+        ("escalate", "对账超时升级与三级挂账", "对账待办满 48h 二级升级、满 3 天三级挂账", "上级、审核岗或兜底管理员，须有单据查看权限"),
     ):
-        enabled_scene = bool(rcfg.get("enabled") and (rcfg.get("scenes") or {}).get(code))
+        enabled_scene = bool(rcfg.get("enabled") and (rcfg.get("scenes") or {}).get(code)
+                             and code not in recon_st["blocked_scenes"])
+        if code in recon_st["blocked_scenes"]:
+            recips = "已暂停，需移除申请人全员默认岗"
+        elif code in ("claim", "resolve") and rcfg.get("recipient_mode") == "custom":
+            names = {r["code"]: r["name"] for r in recon_st["options"]["roles"]}
+            roles = [names.get(k, k) for k in rcfg[code + "_roles"]]
+            recips = f"自定义岗位：{'、'.join(roles) or '无'}，指定 {len(rcfg[code + '_user_ids'])} 人，按单据权限过滤"
         catalog.append({
             "channel": "recon",
             "channel_name": "对账差异",
@@ -1563,6 +1469,8 @@ async def full_status(db: AsyncSession) -> dict:
         "updated_by": updated_by_name or recon_st["updated_by"],
         "recon": recon_st,
         "policy": pol,
+        "defaults": {"recon": recon_card.DEFAULT_CONFIG, "policy": DEFAULT_POLICY},
+        "revision": policy_revision(pol, rcfg),
         "channels": channels_rt,
         "queue_summary": {
             "total_pending": sum(pending_by_ch.values()),
@@ -1590,11 +1498,20 @@ async def full_status(db: AsyncSession) -> dict:
 
 
 async def save_full_policy(db: AsyncSession, user_id: int, body: dict) -> dict:
-    """原子保存完整企微消息卡策略（含 recon + 其余 4 大通道），并自动清理已被抑制的历史待发队列。"""
+    """原子保存六通道策略，再统一清理并统计受影响的队列。"""
     if not isinstance(body, dict):
         raise BizError("配置内容格式不正确")
+    if "revision" in body:
+        locked = (await db.scalars(select(SysSetting).where(
+            SysSetting.key.in_((POLICY_KEY, recon_card.CONFIG_KEY))
+        ).order_by(SysSetting.key).with_for_update().execution_options(populate_existing=True))).all()
+        keys = {r.key for r in locked}
+        current = await get_policy(db) if POLICY_KEY in keys else DEFAULT_POLICY
+        current_recon = await recon_card.get_config(db) if recon_card.CONFIG_KEY in keys else recon_card.DEFAULT_CONFIG
+        if body["revision"] != policy_revision(current, current_recon):
+            raise BizError("其他管理员已更新策略，请放弃本地草稿并重新核对最新配置", 409)
     if isinstance(body.get("recon"), dict):
-        await recon_card.save_config(db, user_id, body["recon"])
+        await recon_card.save_config(db, user_id, body["recon"], clear_queue=False)
     pol_raw = body.get("policy") if isinstance(body.get("policy"), dict) else body
     await save_policy(db, user_id, pol_raw)
     cleanup = await clear_suppressed_queue(db)

@@ -28,6 +28,15 @@ log = logging.getLogger("rmlm.wecom")
 _MEMBER_STATUSES = (*ACTIVE_STATUSES, STATUS_DISABLED, STATUS_QUIT)
 
 
+def is_single_userid(value: str) -> bool:
+    """消息卡按个人授权。保留正常账号原值，拒绝全员标识、列表分隔符和空白控制字符。"""
+    return (
+        isinstance(value, str) and bool(value) and value.isprintable()
+        and value.casefold() != "@all"
+        and not any(ch.isspace() or ch in "|｜,，;；、" for ch in value)
+    )
+
+
 class DirectoryIncomplete(WeComError):
     """目录读取不完整。调用方需保留原快照，不能把未读到的记录视作已移出。"""
 
@@ -389,9 +398,11 @@ class WeComClient:
         url: str,
         btntxt: str = "查看",
     ) -> dict:
+        if not isinstance(userids, list) or len(userids) != 1 or not is_single_userid(userids[0]):
+            raise WeComError("消息卡只能发送给一位企微成员，请检查账号绑定")
         btn = (btntxt or "查看").strip()[:12] or "查看"
         body = {
-            "touser": "|".join(userids),
+            "touser": userids[0],
             "msgtype": "textcard",
             "agentid": int(self.agent_id),
             "textcard": {"title": title[:60], "description": description[:250], "url": url, "btntxt": btn},

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from ..db.models import Todo, User
+    from ..db.models import DocRecon, Todo, User
 
 _todo_hooks: list[Callable[[AsyncSession, Todo], Awaitable[None] | None]] = []
 _todo_batch_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
@@ -19,6 +19,7 @@ _manager_changed_hooks: list[Callable[[AsyncSession, User], Awaitable[None] | No
 _line_changed_hooks: list[Callable[[AsyncSession, object], Awaitable[None] | None]] = []
 _reversal_decided_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
 _recon_refresh_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
+_recon_view_filter: Callable[[AsyncSession, list[DocRecon]], Awaitable[Callable[[User, int], bool]]] | None = None
 _event_alloc_cleaner: Callable[[AsyncSession, list[int]], Awaitable[int] | int] | None = None
 _req_lines_cleaner: Callable[[AsyncSession, int], Awaitable[dict] | dict] | None = None
 _req_line_deleted_hooks: list[Callable[[AsyncSession, int | None, User, list[str], str], Awaitable[None] | None]] = []
@@ -178,6 +179,21 @@ def register_recon_refresh_hook(fn: Callable[[AsyncSession], Awaitable[None] | N
 async def emit_recon_refresh(db: AsyncSession) -> None:
     for fn in _recon_refresh_hooks:
         await _maybe_await(fn(db))
+
+
+def register_recon_view_filter(
+    fn: Callable[[AsyncSession, list[DocRecon]], Awaitable[Callable[[User, int], bool]]],
+) -> None:
+    """由对账模块提供和正式单据列表一致的批量可见性判定。"""
+    global _recon_view_filter
+    _recon_view_filter = fn
+
+
+async def recon_view_filter(db: AsyncSession, records: list[DocRecon]) -> Callable[[User, int], bool]:
+    """返回本批次的 (用户, 对账记录 ID) 判定函数。未装配时禁止下发单据内容。"""
+    if not records or _recon_view_filter is None:
+        return lambda _user, _record_id: False
+    return await _recon_view_filter(db, records)
 
 
 def register_event_alloc_cleaner(fn: Callable[[AsyncSession, list[int]], Awaitable[int] | int]) -> None:

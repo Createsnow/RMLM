@@ -211,6 +211,7 @@ async def _escalate_todos(db: AsyncSession) -> dict:
                     "ref_type": t.ref_type,
                     "ref_id": t.ref_id,
                     "notice": True,
+                    "parent_id": t.id,
                 })
             out["todo_l3"] += 1
     if bulk_todos:

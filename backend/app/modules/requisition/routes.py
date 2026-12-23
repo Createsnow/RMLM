@@ -15,6 +15,7 @@ from ...platform.policies import has_perm, is_admin, require_perm, visible_user_
 from ...schemas import BatchIdsIn, DecideIn
 from .serializers import req_out, reqs_out
 from .services import requisition as reqsvc
+from .services.push_preview import preview_flow
 
 router = APIRouter(prefix="/api")
 
@@ -47,6 +48,12 @@ async def _delegating_principals(db: AsyncSession, user: User) -> list[int]:
             )
         ).all()
     )
+
+
+@router.get("/wecom/card-policy/flow-preview")
+async def wecom_flow_preview(no: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    require_perm(user, "sys:sync_settings")
+    return await preview_flow(db, no)
 
 
 @router.post("/requisitions")

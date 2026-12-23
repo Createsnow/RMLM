@@ -49,6 +49,7 @@ from ...platform.policies import (
 )
 from ...platform.queries import dict_changes_store, list_period_closes
 from ...platform.wecom.availability import member_stale
+from ...platform.wecom.client import is_single_userid
 from ...schemas import ActiveIn, BatchIdsIn
 from .services.provision import provision_members, validate_directory_pick
 
@@ -186,6 +187,8 @@ async def _apply_user(db: AsyncSession, u: User, body: UserIn) -> None:
         if u.id and (body.manager_id == u.id or body.manager_id in await descendants(db, u.id)):
             raise BizError("直属上级不能是本人或其下属")
     wx = (body.wecom_userid or "").strip() or None
+    if wx and not is_single_userid(wx):
+        raise BizError("企微账号请填写一位成员的 UserID，不能使用全员标识、空格或多个账号")
     if body.directory_userid is not None:
         await validate_directory_pick(db, u, body.directory_userid, wx, body.emp_no, body.manager_id)
     if wx and await db.scalar(select(User.id).where(User.wecom_userid == wx, User.id != (u.id or 0)).with_for_update()):

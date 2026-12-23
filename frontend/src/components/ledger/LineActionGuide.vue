@@ -8,20 +8,23 @@
           @click="$emit('action', act.key, act)">{{ act.label }}</el-button>
       </div>
     </div>
-    <section v-for="group in groups" :key="group.key" :class="group.key">
-      <div class="heading">
-        <h4>{{ group.title }}</h4>
-        <span v-if="group.key === 'consume_close'">{{ $t('drawer.destinationHint') }}</span>
-      </div>
-      <div class="buttons">
-        <button v-for="item in group.items" :key="item.key" type="button" :class="item.key"
-          :title="item.hint" @click="$emit('action', item.key, item)">
-          <el-icon v-if="icons[item.key]" class="symbol"><component :is="icons[item.key]" /></el-icon>
-          <span>{{ item.label }}<small v-if="group.key === 'consume_close'">{{ $t('drawer.hint.' + item.key) }}</small></span>
-          <el-icon v-if="group.key === 'consume_close'" class="chevron"><ArrowRight /></el-icon>
-        </button>
-      </div>
-    </section>
+    <div v-if="groups.length" class="action-groups">
+      <section v-for="group in groups" :key="group.key" :class="group.key">
+        <div class="heading">
+          <h4>{{ group.title }}</h4>
+          <span v-if="group.key === 'consume_close'">{{ $t('drawer.destinationHint') }}</span>
+        </div>
+        <div class="action-list">
+          <button v-for="item in group.items" :key="item.key" type="button" :class="item.key"
+            :title="item.hint" @click="$emit('action', item.key, item)">
+            <el-icon v-if="icons[item.key]" class="symbol" aria-hidden="true"><component :is="icons[item.key]" /></el-icon>
+            <span class="action-label">{{ item.label }}</span>
+            <small>{{ $t('drawer.hint.' + (item.key === 'move' && line.out_dest ? 'move_out' : item.key)) }}</small>
+            <el-icon class="chevron" aria-hidden="true"><ArrowRight /></el-icon>
+          </button>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
@@ -89,36 +92,58 @@ const groups = computed(() => {
 </script>
 
 <style scoped>
-.guide { display: grid; gap: 19px; font-size: 13px; color: var(--ink); }
+.guide { display: grid; gap: 16px; font-size: 13px; color: var(--ink); container-type: inline-size; }
 .notice { padding: 12px 14px; background: var(--brand-soft); border-radius: 8px; line-height: 1.6; overflow-wrap: anywhere; }
 .notice.critical { color: #9b3034; background: #fff2f2; }
 .notice strong { display: block; margin-bottom: 3px; }
-.notice .buttons { margin-top: 10px; }
-.heading, .buttons, .term_util { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
-.heading, .term_util { justify-content: space-between; }
-.heading h4 { margin: 0; font-size: 14px; }
+.notice .buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 10px; }
+.action-groups { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+section { display: flex; flex-direction: column; gap: 9px; }
+.heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.heading h4 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 14px; line-height: 1.5; }
+.heading h4::before { content: ''; width: 3px; height: 14px; background: var(--brand); border-radius: 2px; }
 .heading span, small, .chevron { color: var(--ink2); font-size: 12px; }
-section:not(.term_util) .buttons { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); }
-section.consume_close .buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.term_util { border-top: 1px solid var(--line-soft); padding-top: 15px; }
-section button {
-  display: flex; justify-content: center; align-items: center; gap: 7px; min-height: 37px;
-  font: inherit; color: inherit; line-height: 1.5; padding: 7px 10px; background: #fff;
-  border: 1px solid var(--line); border-radius: 7px; cursor: pointer; overflow-wrap: anywhere;
+.action-list {
+  display: grid; grid-auto-rows: 1fr; flex: 1; border: 1px solid var(--line);
+  border-radius: 9px; overflow: hidden; background: var(--surface);
 }
-.symbol { font-size: 16px; }
-.consume_close button { gap: 11px; padding: 12px; min-height: 74px; justify-content: flex-start; text-align: left; font-size: 14px; font-weight: 600; border-radius: 9px; }
-.consume_close small { display: block; font-weight: 400; margin-top: 2px; }
-.chevron { margin-left: auto; }
-.consume_close .symbol { flex: none; width: 34px; height: 34px; border-radius: 9px; font-size: 19px; background: #e0edff; color: var(--brand); }
+.action-list button {
+  display: grid; grid-template-columns: 20px auto minmax(0, 1fr) 14px; align-items: center;
+  gap: 8px; min-height: 50px; padding: 8px 11px; border: 0; background: transparent;
+  font: inherit; color: inherit; line-height: 1.5; text-align: left; cursor: pointer; overflow-wrap: anywhere;
+}
+.action-list button + button { border-top: 1px solid var(--line); }
+.action-label { font-weight: 500; }
+small { text-align: right; }
+.symbol { justify-self: center; font-size: 16px; color: var(--ink2); }
+.chevron { justify-self: end; }
+.consume_close button {
+  grid-template-columns: 32px minmax(0, 1fr) 14px; grid-template-rows: auto auto;
+  gap: 3px 10px; align-content: center; padding: 10px 12px; min-height: 66px;
+}
+.consume_close .action-label { font-size: 14px; font-weight: 600; }
+.consume_close small { grid-column: 2; text-align: left; }
+.consume_close .chevron { grid-area: 1 / 3 / 3 / 4; }
+.consume_close .symbol {
+  grid-row: 1 / 3; width: 32px; height: 32px; border-radius: 8px;
+  font-size: 18px; background: var(--brand-soft); color: var(--brand);
+}
 .return .symbol { color: var(--ok); background: #e9f7f2; }
 .scrap_whole .symbol { color: var(--bad); background: #fcecec; }
 .scrap_residue .symbol { color: var(--warn); background: #fdf4e8; }
-button.consume, section button:hover, section button:focus-visible { color: var(--brand); background: var(--brand-soft); border-color: #aacafa; }
-section button.consume:hover { border-color: var(--brand); }
-@media (max-width: 500px) {
-  section.consume_close .buttons { grid-template-columns: 1fr; }
-  .consume_close button { padding: 9px; min-height: 56px; }
+.action-list button:hover, .action-list button:focus-visible { color: var(--brand); background: var(--brand-soft); }
+.action-list button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+@container (min-width: 500px) {
+  .action-groups { grid-template-columns: minmax(0, 1.02fr) minmax(0, 1fr); }
+  section:only-child { grid-column: 1 / -1; }
+  /* 三组齐全时，去向处理与右边两组等高。只有两组时各占一栏。 */
+  .consume_close:nth-last-child(3) { grid-row: span 2; }
+  .consume_close button { min-height: 84px; }
 }
-@media (pointer: coarse) { section button { min-height: 44px; } }
+@media (max-height: 840px) and (pointer: fine) {
+  .notice + .action-groups { gap: 12px; }
+  .notice + .action-groups section { gap: 6px; }
+  .notice + .action-groups button { min-height: 40px; padding-block: 6px; }
+  .notice + .action-groups .consume_close button { min-height: 66px; }
+}
 </style>

@@ -15,42 +15,43 @@
         </div>
 
         <div class="cdp-head-actions">
-          <el-button size="small" :loading="previewing" @click="$emit('preview')">
-            <el-icon><View /></el-icon><span>预览效果</span>
-          </el-button>
           <el-button
-            v-if="canEdit"
             size="small"
-            type="warning"
+            type="primary"
             plain
-            :disabled="!configured"
-            :loading="sending"
-            @click="$emit('send-now')"
+            :disabled="blockedByRole"
+            :loading="previewing"
+            @click="$emit('preview')"
           >
-            <el-icon><Promotion /></el-icon><span>立即发一次</span>
+            <el-icon><View /></el-icon><span>预览手动汇总</span>
           </el-button>
+          <span class="muted">自动推送</span>
           <el-switch
             v-model="form.enabled"
             :disabled="!canEdit"
             inline-prompt
             active-text="开"
             inactive-text="关"
-            aria-label="推送开关"
+            :aria-label="title + '自动推送'"
           />
         </div>
       </div>
 
-      <!-- 轻量三栏态势条 -->
+      <p class="manual-note">
+        <span v-if="form.mode === 'realtime'">预览按汇总规则计算，名单可能与实时推送不同。</span>
+        手动汇总不受自动开关和排期限制，事项未变也可发送。请先预览，核对名单并确认后再发送。
+      </p>
+
       <div v-if="runtime || reconStats" class="cdp-metrics">
         <div class="cdp-metric">
-          <span class="mk">当前已生效</span>
+          <span class="mk">已保存的自动策略</span>
           <b class="mv" :class="savedConfig?.enabled ? 'ok' : 'muted-v'">{{ savedStatusTitle }}</b>
           <span class="ms">{{ savedStatusSub }}</span>
         </div>
         <div class="cdp-metric-sep" />
         <div class="cdp-metric">
-          <span class="mk">{{ isRecon ? '当前未平差异' : '站内待处理' }}</span>
-          <b class="mv num" :class="openTotal > 0 ? 'bad' : 'ok'">{{ openTotal.toLocaleString() }} 条</b>
+          <span class="mk">{{ isRecon ? '站内待处理单据' : '站内待处理' }}</span>
+          <b class="mv num" :class="openTotal > 0 ? 'bad' : 'ok'">{{ openTotal.toLocaleString() }} {{ isRecon ? '单' : '条' }}</b>
           <span class="ms">{{ openBreakdown }}</span>
         </div>
         <div class="cdp-metric-sep" />
@@ -58,7 +59,7 @@
           <span class="mk">{{ savedConfig?.mode === 'realtime' ? '待发 / 顺延队列' : '定时汇总进度' }}</span>
           <b class="mv num">
             <template v-if="savedConfig?.mode === 'realtime'">
-              待发 {{ pendingCount }} · 顺延 {{ waitCount }}
+              <template v-if="pendingCount != null">待发 {{ pendingCount }} · </template>顺延 {{ waitCount }}
             </template>
             <template v-else>
               {{ savedConfig?.enabled && nextRunText ? `下次 ${nextRunText}` : '未排期' }}
@@ -69,6 +70,20 @@
       </div>
     </section>
 
+    <section v-if="legacyScenes.length" class="legacy-roles" role="alert">
+      <b>申请人是全员默认岗位，不能用于对账推送。</b>
+      <span>{{ blockedByRole ? '含该岗位的环节暂停推送。请移除下方标签并核对接收人，再预览或保存。' : '默认规则不使用该岗位。请移除下方标签后再启用自定义规则。' }}</span>
+      <div class="inline-row">
+        <el-tag
+          v-for="s in legacyScenes"
+          :key="s.roles"
+          type="danger"
+          :closable="canEdit"
+          @close="removeLegacyRole(s.roles)"
+        >{{ s.label }} · 申请人（USER）</el-tag>
+      </div>
+    </section>
+
     <!-- 关闭状态：极简说明，不展示冗余表单 -->
     <section v-if="!form.enabled" class="card cdp-off-card">
       <div class="cdp-off-body">
@@ -76,23 +91,168 @@
           <el-icon :size="20"><MuteNotification /></el-icon>
         </div>
         <div class="cdp-off-text">
-          <div class="cdp-off-title">当前已关闭企业微信推送</div>
+          <div class="cdp-off-title">{{ savedConfig?.enabled ? '保存后关闭自动推送' : '自动推送已关闭' }}</div>
           <div class="cdp-off-desc">{{ disabledHint }}</div>
         </div>
         <div class="cdp-off-acts">
-          <el-button size="small" :loading="previewing" @click="$emit('preview')">预览当前待处理项</el-button>
-          <el-button v-if="canEdit" size="small" type="primary" plain @click="form.enabled = true">开启推送</el-button>
+          <el-button v-if="canEdit" size="small" type="primary" plain @click="form.enabled = true">配置自动推送</el-button>
         </div>
       </div>
     </section>
 
     <!-- 开启状态：精简两段核心配置 + 可折叠高级设置 -->
     <template v-else>
-      <!-- 一、推送方式与时间 -->
+      <!-- 一、推送内容与接收人 -->
+      <section class="card cdp-sec">
+        <div class="cdp-sec-head">
+          <h4>推送内容与接收人</h4>
+          <span class="muted">仅向已启用并绑定企微的账号发送</span>
+        </div>
+
+        <el-form label-width="96px" size="small" :disabled="!canEdit" class="cdp-form">
+          <!-- 对账差异专属范围与接收人 -->
+          <template v-if="isRecon">
+            <el-form-item label="触发环节" required>
+              <div class="check-inline">
+                <el-checkbox v-model="form.scenes.claim">待确认对账</el-checkbox>
+                <el-checkbox v-model="form.scenes.resolve">待关账</el-checkbox>
+                <el-checkbox v-model="form.scenes.escalate">升级与挂账</el-checkbox>
+              </div>
+            </el-form-item>
+
+            <el-form-item label="差异类型" required>
+              <div class="full-w">
+                <div class="mini-ops">
+                  <span class="muted">已选 {{ form.diff_kinds.length }}/{{ diffKindOptions.length }} 项</span>
+                  <el-button link type="primary" @click="form.diff_kinds = diffKindOptions.map(x => x.code)">全选</el-button>
+                  <el-button link type="primary" @click="form.diff_kinds = []">清空</el-button>
+                </div>
+                <el-checkbox-group v-model="form.diff_kinds" class="check-grid-2">
+                  <el-checkbox v-for="k in diffKindOptions" :key="k.code" :value="k.code">{{ k.name }}</el-checkbox>
+                </el-checkbox-group>
+                <div v-if="form.scenes.resolve" class="field-tip">汇总会纳入全部已确认且待关账的单据，包括无差异单据。</div>
+              </div>
+            </el-form-item>
+
+            <el-form-item label="接收人">
+              <div class="full-w">
+                <el-radio-group v-model="form.recipient_mode" style="margin-bottom: 10px">
+                  <el-radio-button value="default">系统默认</el-radio-button>
+                  <el-radio-button value="custom">自定义岗位和人员</el-radio-button>
+                </el-radio-group>
+
+                <div v-if="form.recipient_mode === 'default'" class="rule-note">
+                  <span v-if="form.scenes.claim">
+                    <b>待确认对账</b>
+                    {{ form.mode === 'realtime' ? '按站内待办发送给经手人和单据负责人。两者都未指定时发给领料对账员。' : '优先通知单据负责人。未指定或已停用时发给领料对账员。' }}
+                  </span>
+                  <span v-if="form.scenes.resolve">
+                    <b>待关账</b>
+                    {{ form.mode === 'realtime' ? '通知收到站内关账待办的关账复核员。' : '通知关账复核员和系统管理员。' }}
+                  </span>
+                  <span v-if="form.scenes.escalate"><b>升级与挂账</b>按站内升级待办或通知的实际接收人发送。</span>
+                  <span v-if="!Object.values(form.scenes).some(Boolean)" class="warn-hint">请至少选择一个触发环节。</span>
+                </div>
+
+                <template v-else>
+                  <div class="custom-rec-grid">
+                    <template v-for="s in reconScenes" :key="s.roles">
+                      <div class="cr-cell">
+                        <label class="cr-lbl">{{ s.label }}岗位</label>
+                        <el-select
+                          :model-value="selectedRoles(s.roles)"
+                          multiple collapse-tags collapse-tags-tooltip placeholder="选择岗位"
+                          :aria-label="s.label + '岗位'"
+                          @update:model-value="updateRoles(s.roles, $event)"
+                        >
+                          <el-option v-for="r in allowedRoles" :key="r.code" :value="r.code" :label="r.name" />
+                        </el-select>
+                      </div>
+                      <div class="cr-cell">
+                        <label class="cr-lbl">{{ s.label }}指定人员</label>
+                        <el-select v-model="form[s.users]" multiple filterable collapse-tags collapse-tags-tooltip placeholder="指定人员" :aria-label="s.label + '指定人员'">
+                          <el-option
+                            v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)"
+                            :disabled="lacksAccess(u) && !form[s.users].includes(u.id)"
+                          />
+                        </el-select>
+                      </div>
+                    </template>
+                  </div>
+                  <div class="field-tip">勾选的环节按所选岗位和指定人员合并去重，替代默认名单。升级与挂账仍按站内接收人发送。</div>
+                </template>
+              </div>
+            </el-form-item>
+          </template>
+
+          <!-- ERP / 台账通道事件勾选 -->
+          <template v-else>
+            <el-form-item label="纳入事件" required>
+              <div class="full-w">
+                <div class="mini-ops">
+                  <span class="muted">已选 {{ form.kinds.length }}/{{ kindOptions.length }} 项</span>
+                  <el-button link type="primary" @click="form.kinds = kindOptions.map(x => x.code)">全选</el-button>
+                  <el-button link type="primary" @click="form.kinds = []">清空</el-button>
+                </div>
+                <div class="event-pick-grid">
+                  <div
+                    v-for="k in kindOptions"
+                    :key="k.code"
+                    class="event-pick-item"
+                    :class="{ checked: form.kinds.includes(k.code), disabled: !canEdit }"
+                    @click="toggleKind(k.code)"
+                  >
+                    <div class="ep-top">
+                      <el-checkbox
+                        :model-value="form.kinds.includes(k.code)"
+                        :disabled="!canEdit"
+                        @click.stop
+                        @change="toggleKind(k.code)"
+                      >
+                        {{ k.name }}
+                      </el-checkbox>
+                      <span class="ep-rec">{{ k.recipients }}</span>
+                    </div>
+                    <div class="ep-desc">{{ k.desc }}</div>
+                  </div>
+                </div>
+              </div>
+            </el-form-item>
+
+            <el-form-item label="超时升级">
+              <el-checkbox v-model="form.include_escalate">
+                包含 48 小时二级升级与 3 天三级挂账提醒
+              </el-checkbox>
+              <div v-if="form.include_escalate" class="field-tip">二级优先通知直属上级，三级通知全体审核岗。没有审核岗时，三级通知系统管理员。</div>
+            </el-form-item>
+          </template>
+
+          <el-form-item label="额外抄送">
+            <el-select
+              v-model="form.extra_user_ids"
+              multiple
+              filterable
+              collapse-tags
+              collapse-tags-tooltip
+              placeholder="可选，选择抄送人员"
+              style="width: 100%; max-width: 520px"
+            >
+              <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)"
+                         :disabled="lacksAccess(u) && !form.extra_user_ids.includes(u.id)" />
+            </el-select>
+            <div class="field-tip">
+              抄送覆盖所选环节，不改变站内待办归属。
+              <strong v-if="isRecon">所有接收人（含抄送）均须有对账查看权限，且只能收到本人可查看的单据。</strong>
+            </div>
+          </el-form-item>
+        </el-form>
+      </section>
+
+      <!-- 二、推送方式与时间 -->
       <section class="card cdp-sec">
         <div class="cdp-sec-head">
           <h4>推送方式与时间</h4>
-          <span class="muted">决定消息按定时汇总还是实时逐条发出</span>
+          <span class="muted">以下排期仅用于自动推送</span>
         </div>
 
         <el-form label-width="96px" size="small" :disabled="!canEdit" class="cdp-form">
@@ -102,6 +262,7 @@
                 type="button"
                 class="mode-card"
                 :class="{ active: form.mode === 'digest' }"
+                :aria-pressed="form.mode === 'digest'"
                 :disabled="!canEdit"
                 @click="canEdit && (form.mode = 'digest')"
               >
@@ -110,13 +271,14 @@
                   <b>定时汇总</b>
                   <span class="mc-badge rec">推荐</span>
                 </div>
-                <span class="mc-desc">到点将每人的待处理项合并为 1 张卡片，防刷屏</span>
+                <span class="mc-desc">到点汇总待处理事项，每人最多 1 张卡片</span>
               </button>
 
               <button
                 type="button"
                 class="mode-card"
                 :class="{ active: form.mode === 'realtime' }"
+                :aria-pressed="form.mode === 'realtime'"
                 :disabled="!canEdit"
                 @click="canEdit && (form.mode = 'realtime')"
               >
@@ -124,7 +286,7 @@
                   <span class="mc-radio" />
                   <b>实时逐条</b>
                 </div>
-                <span class="mc-desc">产生新待办立即推送，单批过多时自动折叠</span>
+                <span class="mc-desc">允许时段内产生新待办即推送，同批超限时折叠</span>
               </button>
             </div>
           </el-form-item>
@@ -138,13 +300,15 @@
                   type="button"
                   class="week-pill"
                   :class="{ on: form.weekdays.includes(w.value) }"
+                  :aria-pressed="form.weekdays.includes(w.value)"
+                  :aria-label="w.label"
                   :disabled="!canEdit"
                   @click="toggleWeekday(w.value)"
                 >
                   {{ shortWeekLabel(w.label) }}
                 </button>
               </div>
-              <el-button link type="primary" @click="form.weekdays = [1, 2, 3, 4, 5]">工作日</el-button>
+              <el-button link type="primary" @click="form.weekdays = [1, 2, 3, 4, 5]">周一至周五</el-button>
               <el-button link type="primary" @click="form.weekdays = [1, 2, 3, 4, 5, 6, 7]">每天</el-button>
             </div>
           </el-form-item>
@@ -201,7 +365,7 @@
                     <span class="muted">至</span>
                     <el-input v-model="form.window_end" placeholder="18:00" style="width: 78px" />
                   </template>
-                  <span v-else class="muted">（全天触发）</span>
+                  <span v-else class="muted">所选日期内全天触发</span>
                 </div>
               </el-form-item>
             </template>
@@ -209,8 +373,10 @@
             <el-form-item label="防打扰">
               <div class="check-inline">
                 <el-checkbox v-model="form.skip_when_empty">无待处理事项时不发送</el-checkbox>
-                <el-checkbox v-model="form.only_on_change">仅当事项较上次有变化时发送</el-checkbox>
+                <el-checkbox v-model="form.only_on_change">仅向个人事项有变化的人发送</el-checkbox>
               </div>
+              <div v-if="form.only_on_change" class="field-tip">逐人对比上次成功发送的自动汇总。其他人的事项变化不会触发重复提醒。</div>
+              <div v-if="!form.skip_when_empty" class="field-tip warn-hint">{{ emptyRecipientHint }}</div>
             </el-form-item>
           </template>
 
@@ -229,8 +395,8 @@
               </div>
             </el-form-item>
 
-            <el-form-item v-if="form.window_enabled" label="时段外处理">
-              <el-radio-group v-model="form.outside_window_policy">
+            <el-form-item v-if="form.window_enabled || form.weekdays.length < 7" label="时段外处理">
+              <el-radio-group v-model="form.outside_window_policy" class="window-policy">
                 <el-radio value="defer">进入允许时段后自动补发</el-radio>
                 <el-radio value="skip">直接跳过（仅留站内待办）</el-radio>
               </el-radio-group>
@@ -239,140 +405,9 @@
         </el-form>
       </section>
 
-      <!-- 二、推送内容与接收人 -->
-      <section class="card cdp-sec">
-        <div class="cdp-sec-head">
-          <h4>推送内容与接收人</h4>
-          <span class="muted">勾选需要推送的业务场景，仅向已绑定企微账号的启用人员发卡</span>
-        </div>
-
-        <el-form label-width="96px" size="small" :disabled="!canEdit" class="cdp-form">
-          <!-- 对账差异专属范围与接收人 -->
-          <template v-if="isRecon">
-            <el-form-item label="触发环节" required>
-              <div class="check-inline">
-                <el-checkbox v-model="form.scenes.claim">待认领差异</el-checkbox>
-                <el-checkbox v-model="form.scenes.resolve">待关闭差异</el-checkbox>
-                <el-checkbox v-model="form.scenes.escalate">超时升级与三级挂账</el-checkbox>
-              </div>
-            </el-form-item>
-
-            <el-form-item label="差异类型" required>
-              <div class="full-w">
-                <div class="mini-ops">
-                  <span class="muted">已选 {{ form.diff_kinds.length }}/{{ diffKindOptions.length }} 项</span>
-                  <el-button link type="primary" @click="form.diff_kinds = diffKindOptions.map(x => x.code)">全选</el-button>
-                  <el-button link type="primary" @click="form.diff_kinds = []">清空</el-button>
-                </div>
-                <el-checkbox-group v-model="form.diff_kinds" class="check-grid-2">
-                  <el-checkbox v-for="k in diffKindOptions" :key="k.code" :value="k.code">{{ k.name }}</el-checkbox>
-                </el-checkbox-group>
-              </div>
-            </el-form-item>
-
-            <el-form-item label="接收人">
-              <div class="full-w">
-                <el-radio-group v-model="form.recipient_mode" style="margin-bottom: 10px">
-                  <el-radio-button value="default">按系统默认岗位</el-radio-button>
-                  <el-radio-button value="custom">自定义岗位 / 人员</el-radio-button>
-                </el-radio-group>
-
-                <div v-if="form.recipient_mode === 'default'" class="rule-note">
-                  <span><b>待认领</b>：对账专员（未设则兜底领料专员）+ 经手人</span>
-                  <span><b>待关闭</b>：关账复核员 + 系统管理员（自动避开认领人）</span>
-                  <span><b>升级挂账</b>：直属上级 / 系统管理员</span>
-                </div>
-
-                <div v-else class="custom-rec-grid">
-                  <div class="cr-cell">
-                    <label class="cr-lbl">待认领接收岗位</label>
-                    <el-select v-model="form.claim_roles" multiple collapse-tags collapse-tags-tooltip placeholder="选择岗位" style="width: 100%">
-                      <el-option v-for="r in roleOptions" :key="r.code" :value="r.code" :label="r.name" />
-                    </el-select>
-                  </div>
-                  <div class="cr-cell">
-                    <label class="cr-lbl">待认领指定人员</label>
-                    <el-select v-model="form.claim_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可选：指定人员" style="width: 100%">
-                      <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
-                    </el-select>
-                  </div>
-                  <div class="cr-cell">
-                    <label class="cr-lbl">待关闭接收岗位</label>
-                    <el-select v-model="form.resolve_roles" multiple collapse-tags collapse-tags-tooltip placeholder="选择岗位" style="width: 100%">
-                      <el-option v-for="r in roleOptions" :key="r.code" :value="r.code" :label="r.name" />
-                    </el-select>
-                  </div>
-                  <div class="cr-cell">
-                    <label class="cr-lbl">待关闭指定人员</label>
-                    <el-select v-model="form.resolve_user_ids" multiple filterable collapse-tags collapse-tags-tooltip placeholder="可选：指定人员" style="width: 100%">
-                      <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
-                    </el-select>
-                  </div>
-                </div>
-              </div>
-            </el-form-item>
-          </template>
-
-          <!-- ERP / 台账通道事件勾选 -->
-          <template v-else>
-            <el-form-item label="纳入事件" required>
-              <div class="full-w">
-                <div class="mini-ops">
-                  <span class="muted">已选 {{ form.kinds.length }}/{{ kindOptions.length }} 项</span>
-                  <el-button link type="primary" @click="form.kinds = kindOptions.map(x => x.code)">全选</el-button>
-                  <el-button link type="primary" @click="form.kinds = []">清空</el-button>
-                </div>
-                <div class="event-pick-grid">
-                  <div
-                    v-for="k in kindOptions"
-                    :key="k.code"
-                    class="event-pick-item"
-                    :class="{ checked: form.kinds.includes(k.code), disabled: !canEdit }"
-                    @click="toggleKind(k.code)"
-                  >
-                    <div class="ep-top">
-                      <el-checkbox
-                        :model-value="form.kinds.includes(k.code)"
-                        :disabled="!canEdit"
-                        @click.stop
-                        @change="toggleKind(k.code)"
-                      >
-                        {{ k.name }}
-                      </el-checkbox>
-                      <span class="ep-rec">{{ k.recipients }}</span>
-                    </div>
-                    <div class="ep-desc">{{ k.desc }}</div>
-                  </div>
-                </div>
-              </div>
-            </el-form-item>
-
-            <el-form-item label="超时升级">
-              <el-checkbox v-model="form.include_escalate">
-                包含上述事项的 48 小时二级升级与 3 天三级挂账提醒
-              </el-checkbox>
-            </el-form-item>
-          </template>
-
-          <el-form-item label="额外抄送">
-            <el-select
-              v-model="form.extra_user_ids"
-              multiple
-              filterable
-              collapse-tags
-              collapse-tags-tooltip
-              placeholder="可选：追加抄送给指定负责人（不改变站内待办归属）"
-              style="width: 100%; max-width: 520px"
-            >
-              <el-option v-for="u in users" :key="u.id" :value="u.id" :label="userLabel(u)" />
-            </el-select>
-          </el-form-item>
-        </el-form>
-      </section>
-
       <!-- 三、折叠高级设置（卡片样式、跳转、上限） -->
       <section class="card cdp-adv-card">
-        <button type="button" class="adv-toggle" @click="advOpen = !advOpen">
+        <button type="button" class="adv-toggle" :aria-expanded="advOpen" @click="advOpen = !advOpen">
           <div class="adv-left">
             <el-icon class="adv-arrow" :class="{ open: advOpen }"><ArrowRight /></el-icon>
             <b>高级设置</b>
@@ -381,7 +416,7 @@
               {{ form.mode === 'digest' ? `每卡最多 ${form.digest_max_items} 条` : `单批最多 ${form.realtime_max_per_run} 张/人` }}
             </span>
           </div>
-          <span class="adv-action">{{ advOpen ? '收起' : '展开修改' }}</span>
+          <span class="adv-action">{{ advOpen ? '收起' : '展开' }}</span>
         </button>
 
         <div v-show="advOpen" class="adv-body">
@@ -433,7 +468,7 @@ const props = defineProps({
   channel: { type: String, required: true },
   title: { type: String, required: true },
   subtitle: { type: String, default: '' },
-  disabledHint: { type: String, default: '站内待办与业务流程照常运行，仅不发送企业微信消息。' },
+  disabledHint: { type: String, default: '站内待办与业务流程照常运行。' },
   form: { type: Object, required: true },
   savedConfig: { type: Object, default: null },
   runtime: { type: Object, default: null },
@@ -446,17 +481,46 @@ const props = defineProps({
   intervalOptions: { type: Array, default: () => [15, 30, 60, 120, 240, 480, 720, 1440] },
   linkPresets: { type: Array, default: () => [] },
   users: { type: Array, default: () => [] },
-  configured: { type: Boolean, default: false },
   canEdit: { type: Boolean, default: false },
-  previewing: { type: Boolean, default: false },
-  sending: { type: Boolean, default: false }
+  previewing: { type: Boolean, default: false }
 })
 
-defineEmits(['preview', 'send-now'])
+defineEmits(['preview'])
 
 const isRecon = computed(() => props.channel === 'recon')
 const advOpen = ref(false)
 const newTime = ref('09:00')
+const reconScenes = [
+  { label: '待确认对账', roles: 'claim_roles', users: 'claim_user_ids' },
+  { label: '待关账', roles: 'resolve_roles', users: 'resolve_user_ids' }
+]
+const allowedRoles = computed(() => props.roleOptions.filter(role => role.code !== 'USER'))
+const legacyScenes = computed(() => isRecon.value
+  ? reconScenes.filter(s => props.form[s.roles]?.includes('USER'))
+  : [])
+const blockedByRole = computed(() => props.form.recipient_mode === 'custom' && legacyScenes.value.length > 0)
+
+function selectedRoles(field) {
+  return (props.form[field] || []).filter(role => role !== 'USER')
+}
+
+function updateRoles(field, roles) {
+  if (!props.canEdit) return
+  // 存量全员岗位只能通过风险提示中的删除操作移除，编辑其他岗位时保留提示。
+  const next = roles.filter(role => role !== 'USER')
+  if (props.form[field]?.includes('USER')) next.push('USER')
+  props.form[field] = next
+}
+
+function removeLegacyRole(field) {
+  if (props.canEdit) props.form[field] = selectedRoles(field)
+}
+
+const emptyRecipientHint = computed(() => {
+  if (isRecon.value) return '没有待处理事项时，所选环节的岗位、指定人员及抄送人仍可能收到空汇总。'
+  if (props.channel === 'erp_alerts') return '没有待处理事项时，所选事件对应的岗位和抄送人仍可能收到空汇总。'
+  return '没有待处理事项时，仅抄送人可能收到空汇总。'
+})
 
 function intervalText(m) {
   return m % 60 ? `${m} 分钟` : `${m / 60} 小时`
@@ -466,20 +530,25 @@ function shortWeekLabel(lbl) {
   return String(lbl || '').replace(/^周/, '')
 }
 
+function lacksAccess(user) {
+  return isRecon.value && Array.isArray(user.perms) && !user.perms.includes('recon:view')
+}
+
 function userLabel(u) {
-  return `${u.name}（${u.username}）${u.wecom_userid ? '' : ' · 未绑企微'}`
+  const hint = lacksAccess(u) ? ' · 无对账查看权限' : !u.wecom_userid ? ' · 未绑企微' : ''
+  return `${u.name}（${u.username}）${hint}`
 }
 
 function weekdaysSummary(wds) {
   const s = [...(wds || [])].sort((a, b) => a - b).join(',')
-  if (s === '1,2,3,4,5') return '工作日'
+  if (s === '1,2,3,4,5') return '周一至周五'
   if (s === '1,2,3,4,5,6,7') return '每天'
   const map = { 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日' }
   return (wds || []).map(v => map[v] || v).join('、') || '未选日期'
 }
 
 const draftModeLabel = computed(() => {
-  if (!props.form.enabled) return '已关闭'
+  if (!props.form.enabled) return props.savedConfig?.enabled ? '待关闭' : '自动推送已关闭'
   return props.form.mode === 'digest' ? '定时汇总' : '实时逐条'
 })
 
@@ -488,18 +557,18 @@ const savedStatusTitle = computed(() => {
   if (!c?.enabled) return '已关闭'
   if (c.mode === 'digest') {
     if (c.schedule_type === 'interval') return `每 ${intervalText(c.interval_minutes || 60)} 汇总`
-    return c.daily_times?.length ? `每日 ${c.daily_times.join(' / ')}` : '定时汇总'
+    return c.daily_times?.length ? `${weekdaysSummary(c.weekdays)} ${c.daily_times.join(' / ')}` : '定时汇总'
   }
   return '实时逐条'
 })
 
 const savedStatusSub = computed(() => {
   const c = props.savedConfig
-  if (!c?.enabled) return '仅站内保留，不发企微消息'
+  if (!c?.enabled) return '站内待办照常流转'
   const wd = weekdaysSummary(c.weekdays)
   if (c.mode === 'digest') {
-    if (c.schedule_type === 'interval' && c.window_enabled) return `${wd} · ${c.window_start}~${c.window_end}`
-    return `${wd}定时汇总`
+    if (c.schedule_type === 'interval') return `${wd} · ${c.window_enabled ? c.window_start + '~' + c.window_end : '全天'}`
+    return c.only_on_change ? '定时汇总 · 按人判断变化' : '定时汇总 · 每人每次最多 1 张'
   }
   const win = c.window_enabled ? `${c.window_start}~${c.window_end}` : '全天'
   return `${wd} ${win}（当前${props.runtime?.in_window_now ? '在时段内' : '时段外'}）`
@@ -514,7 +583,7 @@ const openBreakdown = computed(() => {
   if (isRecon.value) {
     const c = props.reconStats?.claim ?? 0
     const r = props.reconStats?.resolve ?? 0
-    return openTotal.value ? `待认领 ${c.toLocaleString()} · 待关闭 ${r.toLocaleString()}` : '当前无未平差异'
+    return openTotal.value ? `待确认对账 ${c.toLocaleString()} · 待关账 ${r.toLocaleString()}` : '当前无待处理单据'
   }
   const m = props.runtime?.open_by_kind || {}
   const parts = props.kindOptions
@@ -523,7 +592,7 @@ const openBreakdown = computed(() => {
   return parts.length ? parts.join(' · ') : '当前无待处理项'
 })
 
-const pendingCount = computed(() => Number(props.runtime?.pending_count ?? 0))
+const pendingCount = computed(() => props.runtime?.pending_count)
 const waitCount = computed(() => Number(props.runtime?.wait_count ?? props.runtime?.pending_wait_count ?? 0))
 
 const nextRunText = computed(() => {
@@ -532,13 +601,16 @@ const nextRunText = computed(() => {
 })
 
 const lastRunDesc = computed(() => {
+  if (!props.savedConfig?.enabled) return '自动推送已关闭'
   if (props.savedConfig?.mode === 'realtime') {
-    return props.savedConfig?.window_enabled ? '非允许时段按策略顺延或跳过' : '全天即时触发'
+    if (!props.savedConfig.window_enabled && props.savedConfig.weekdays?.length === 7) return '全天即时触发'
+    return props.savedConfig.outside_window_policy === 'skip' ? '非允许时段跳过' : '非允许时段顺延'
   }
   const lr = props.runtime?.last_result
   const at = props.runtime?.last_run_at ? String(props.runtime.last_run_at).slice(5, 16) : ''
-  if (lr?.skipped) return at ? `上次 ${at}：${lr.skipped}` : `上次：${lr.skipped}`
-  if (at) return `上次汇总：${at}`
+  if (lr?.failed) return `上次发送失败 ${lr.failed} 人`
+  if (lr?.skipped) return at ? `上次 ${at} · ${lr.skipped}` : lr.skipped
+  if (at) return `上次汇总 ${at}`
   return '尚未执行过定时汇总'
 })
 
@@ -579,8 +651,8 @@ function removeTime(t) {
 </script>
 
 <style scoped>
-.cdp-wrap { display: flex; flex-direction: column; gap: 12px; }
-.cdp-wrap > .card { margin-bottom: 0; }
+.cdp-wrap { display: flex; flex-direction: column; gap: 12px; min-width: 0; container-type: inline-size; }
+.cdp-wrap > .card { margin-bottom: 0; min-width: 0; }
 
 .cdp-head-card { padding: 16px 18px; }
 .cdp-head-row {
@@ -590,11 +662,25 @@ function removeTime(t) {
   gap: 12px 16px;
   flex-wrap: wrap;
 }
-.cdp-head-info { min-width: 0; flex: 1; }
+.cdp-head-info { min-width: 0; flex: 1 1 260px; }
 .cdp-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cdp-title-line h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink); }
 .cdp-sub { margin: 4px 0 0; font-size: 12.5px; color: var(--ink2); line-height: 1.45; }
 .cdp-head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
+.cdp-head-actions .muted { margin-left: 6px; }
+.manual-note { font-size: 12px; line-height: 1.55; margin: 9px 0 0; color: var(--ink2); }
+.manual-note > span { color: var(--brand); }
+.legacy-roles {
+  display: grid;
+  gap: 6px;
+  padding: 12px 16px;
+  border: 1px solid #fed7aa;
+  border-radius: 8px;
+  background: #fff7ed;
+  color: #9a3412;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
 
 .state-pill {
   display: inline-flex; align-items: center; height: 21px; padding: 0 8px;
@@ -630,7 +716,7 @@ function removeTime(t) {
 .cdp-metric:last-child { padding-right: 0; }
 .cdp-metric-sep { width: 1px; background: var(--line); margin: 2px 0; }
 .cdp-metric .mk { font-size: 11.5px; color: var(--ink2); }
-.cdp-metric .mv { font-size: 14.5px; font-weight: 700; color: var(--ink); line-height: 1.35; }
+.cdp-metric .mv { font-size: 14.5px; font-weight: 700; color: var(--ink); line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
 .cdp-metric .mv.ok { color: var(--ok); }
 .cdp-metric .mv.bad { color: var(--bad); }
 .cdp-metric .mv.muted-v { color: var(--ink2); }
@@ -651,7 +737,7 @@ function removeTime(t) {
   background: #f1f5f9; color: var(--ink2);
   display: grid; place-items: center;
 }
-.cdp-off-text { flex: 1; min-width: 200px; }
+.cdp-off-text { flex: 1; min-width: min(200px, 100%); }
 .cdp-off-title { font-size: 14px; font-weight: 600; color: var(--ink); }
 .cdp-off-desc { font-size: 12.5px; color: var(--ink2); margin-top: 3px; line-height: 1.5; }
 .cdp-off-acts { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
@@ -670,6 +756,10 @@ function removeTime(t) {
 .cdp-sec-head h4 { margin: 0; font-size: 14px; font-weight: 700; color: var(--ink); }
 .cdp-form > :deep(.el-form-item:last-child) { margin-bottom: 0; }
 .cdp-form :deep(.el-form-item__label) { color: #475569; font-weight: 500; }
+.cdp-form :deep(.el-form-item__content) { min-width: 0; }
+.cdp-form :deep(.el-checkbox), .cdp-form :deep(.el-radio) { height: auto; max-width: 100%; margin-right: 0; white-space: normal; }
+.cdp-form :deep(.el-checkbox__label), .cdp-form :deep(.el-radio__label) { line-height: 1.55; white-space: normal; overflow-wrap: anywhere; }
+.window-policy { gap: 6px 14px; }
 
 .mode-cards {
   display: grid;
@@ -732,11 +822,13 @@ function removeTime(t) {
 .times-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .time-adder { display: inline-flex; align-items: center; gap: 6px; }
 .warn-hint { font-size: 12px; color: var(--warn); }
-.field-tip { font-size: 11.5px; color: var(--ink2); margin-top: 5px; line-height: 1.45; }
+.field-tip { width: 100%; font-size: 12px; color: var(--ink2); margin-top: 5px; line-height: 1.5; }
+.field-tip strong { font-weight: 500; color: var(--brand); }
+.field-tip.warn-hint { color: var(--warn); }
 
 .check-inline { display: flex; align-items: center; gap: 6px 20px; flex-wrap: wrap; }
 .full-w { width: 100%; }
-.mini-ops { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.mini-ops { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
 
 .check-grid-2 {
   display: grid;
@@ -773,7 +865,7 @@ function removeTime(t) {
 .event-pick-item.disabled { opacity: 0.7; cursor: not-allowed; }
 .event-pick-item:hover:not(.disabled) { border-color: #b7d2fa; }
 .event-pick-item.checked { background: #f8fbff; border-color: #c5dbf8; }
-.ep-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; line-height: 1.4; }
+.ep-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; line-height: 1.4; }
 .ep-top :deep(.el-checkbox) { height: auto; margin-right: 0; align-items: center; }
 .ep-top :deep(.el-checkbox__label) { font-weight: 600; font-size: 12.5px; color: var(--ink); white-space: normal; line-height: 1.35; }
 .ep-rec {
@@ -784,7 +876,8 @@ function removeTime(t) {
   background: #f1f5f9;
   padding: 1px 6px;
   border-radius: 4px;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .ep-desc { font-size: 11.5px; color: var(--ink2); padding-left: 22px; line-height: 1.45; }
 
@@ -800,7 +893,7 @@ function removeTime(t) {
   color: var(--ink2);
   line-height: 1.5;
 }
-.rule-note b { color: var(--ink); font-weight: 600; }
+.rule-note b { display: inline-block; min-width: 64px; margin-right: 8px; color: var(--ink); font-weight: 600; }
 
 .custom-rec-grid {
   display: grid;
@@ -854,12 +947,35 @@ function removeTime(t) {
 .adv-grid:last-child { margin-bottom: 0; }
 .adv-grid :deep(.el-form-item) { margin-top: 0 !important; margin-bottom: 0 !important; }
 
-@media (max-width: 820px) {
+@container (max-width: 650px) {
   .cdp-metrics { flex-direction: column; gap: 10px; }
   .cdp-metric { padding: 0; }
   .cdp-metric-sep { width: 100%; height: 1px; margin: 0; }
   .mode-cards, .event-pick-grid, .check-grid-2, .custom-rec-grid, .adv-grid {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-width: 600px) {
+  .cdp-head-card, .cdp-off-card, .cdp-sec, .adv-body { padding: 12px; }
+  .cdp-head-actions { width: 100%; }
+  .cdp-head-actions .muted { margin-left: auto; }
+  .cdp-head-actions :deep(.el-button), .cdp-off-acts :deep(.el-button) { min-height: 32px; }
+  .cdp-off-body { align-items: flex-start; }
+  .cdp-form :deep(.el-form-item) { flex-direction: column; align-items: stretch; }
+  .cdp-form :deep(.el-form-item__label) {
+    width: auto !important;
+    height: auto;
+    justify-content: flex-start;
+    line-height: 1.45;
+    padding: 0 0 7px;
+  }
+  .cdp-form :deep(.el-checkbox), .cdp-form :deep(.el-radio) { min-height: 26px; }
+  .cdp-form :deep(.el-form-item__content) { margin-left: 0 !important; }
+  .cdp-form :deep(.el-radio-button__inner) { padding: 8px; }
+  .cdp-metric .ms { white-space: normal; overflow-wrap: anywhere; }
+  .week-pills { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); width: 100%; }
+  .week-pill { width: auto; min-height: 32px; }
+  .inline-row { width: 100%; }
 }
 </style>

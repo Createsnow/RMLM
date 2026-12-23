@@ -125,29 +125,79 @@
     "vi-VN": "Xem lịch sử"
   },
   "drawer.destinationHint": {
-    "zh-CN": "按实物去向选择，登记后扣减本行结存",
-    "en-US": "Choose the actual use. Recording it reduces the balance.",
-    "vi-VN": "Chọn theo thực tế. Khi ghi nhận sẽ giảm số tồn."
+    "zh-CN": "扣减结存",
+    "en-US": "Reduces balance",
+    "vi-VN": "Giảm số tồn"
   },
   "drawer.hint.consume": {
-    "zh-CN": "记录实际用量或损失",
+    "zh-CN": "按实际耗用或损耗量登记",
     "en-US": "Record actual usage or loss",
     "vi-VN": "Ghi nhận sử dụng hoặc hao hụt"
   },
   "drawer.hint.return": {
-    "zh-CN": "完好余料，交仓后核销",
+    "zh-CN": "可用余料退回仓库，等待核销",
     "en-US": "Return usable material for matching",
     "vi-VN": "Trả vật tư còn tốt để đối trừ"
   },
   "drawer.hint.scrap_whole": {
-    "zh-CN": "整件判废，拍照交仓",
-    "en-US": "Photograph and return whole scrap",
-    "vi-VN": "Chụp ảnh và trả phế phẩm nguyên chiếc"
+    "zh-CN": "整件判废，交仓后待核销",
+    "en-US": "Return whole scrap for matching",
+    "vi-VN": "Trả phế phẩm nguyên chiếc để đối trừ"
   },
   "drawer.hint.scrap_residue": {
-    "zh-CN": "全部余量计入 L2 损耗",
-    "en-US": "Record the entire balance as L2 loss",
-    "vi-VN": "Ghi toàn bộ số còn lại là hao hụt L2"
+    "zh-CN": "全部记为 L2 损耗，无需退仓",
+    "en-US": "All remaining stock is L2 loss. No return.",
+    "vi-VN": "Ghi hết số dư là hao hụt L2, không trả kho"
+  },
+  "drawer.hint.split": {
+    "zh-CN": "分份换新码",
+    "en-US": "Issue new codes",
+    "vi-VN": "Tách và cấp mã mới"
+  },
+  "drawer.hint.hold": {
+    "zh-CN": "放回固定库位",
+    "en-US": "Use a fixed location",
+    "vi-VN": "Lưu tại vị trí cố định"
+  },
+  "drawer.hint.out": {
+    "zh-CN": "委外或出差",
+    "en-US": "Outsourcing or travel",
+    "vi-VN": "Gia công hoặc công tác"
+  },
+  "drawer.hint.move": {
+    "zh-CN": "更换暂存库位",
+    "en-US": "Change storage location",
+    "vi-VN": "Đổi vị trí lưu kho"
+  },
+  "drawer.hint.move_out": {
+    "zh-CN": "返回或换地点",
+    "en-US": "Return or relocate",
+    "vi-VN": "Trở về hoặc đổi vị trí"
+  },
+  "drawer.hint.transfer": {
+    "zh-CN": "接收后转移责任",
+    "en-US": "Responsibility shifts on acceptance",
+    "vi-VN": "Chuyển trách nhiệm khi nhận"
+  },
+  "drawer.hint.due_change": {
+    "zh-CN": "需上级审核",
+    "en-US": "Manager approval",
+    "vi-VN": "Cần cấp trên duyệt"
+  },
+  "drawer.hint.renew": {
+    "zh-CN": "需上级审核",
+    "en-US": "Manager approval",
+    "vi-VN": "Cần cấp trên duyệt"
+  },
+  "drawer.hint.qconfirm": {
+    "zh-CN": "通知上级",
+    "en-US": "Notifies manager",
+    "vi-VN": "Thông báo cho cấp trên"
+  },
+  "drawer.hint.labels": {
+    "zh-CN": "50 × 30 mm",
+    "en-US": "50 × 30 mm",
+    "vi-VN": "50 × 30 mm"
   },
   "app.brand": {
     "zh-CN": "研发物料管家",

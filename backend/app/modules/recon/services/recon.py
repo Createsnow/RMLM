@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -126,13 +127,16 @@ async def _require_managed(db: AsyncSession, rec: DocRecon) -> None:
         raise BizError(_OUT_OF_SCOPE)
 
 
-async def _compute_all(db: AsyncSession) -> dict[int, dict]:
+async def _compute_all(db: AsyncSession, *, handler_doc_ids: set[int] | None = None) -> dict[int, dict]:
     """以已绑定申请的出库单为单位核对整单及关联退库单。
 
-    返回 {erp_doc.id: detail_dict}。
+    返回 {erp_doc.id: detail_dict}。推送鉴权传入 handler_doc_ids 时只需经手关系，不计算金额、物料及差异详情。
     """
     # 按主单筛选，不能只拿绑定过的行，否则会漏掉同一出库单中未配单的物料。
-    scope = or_(ErpDoc.id.in_(managed_recon_doc_ids()), ErpDoc.doc_type == "TL")
+    managed = managed_recon_doc_ids()
+    if handler_doc_ids is not None:
+        managed = managed.where(ErpLine.doc_id.in_(handler_doc_ids))
+    scope = or_(ErpDoc.id.in_(managed), ErpDoc.doc_type == "TL")
     docs = list((await db.scalars(
         select(ErpDoc).options(noload(ErpDoc.lines)).where(scope).order_by(ErpDoc.doc_date.desc(), ErpDoc.id.desc())
     )).all())
@@ -169,17 +173,22 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
     tl_docs = [d for d in docs if d.doc_type == "TL" and not scopes[d.id]["history_source_only"]]
 
     # 预加载台账、申请、事件、物料、项目、用户（仅按实际引用 ID 加载，避免全表扫 20 万+ 物料）
-    all_ledgers = list(
-        (
-            await db.scalars(
-                select(LedgerLine)
-                .join(Requisition, Requisition.id == LedgerLine.requisition_id)
-                .options(noload(LedgerLine.events))
-                .where(LedgerLine.voided.is_(False))
-                .order_by(LedgerLine.id)
-            )
-        ).all()
+    ledger_query = (
+        select(LedgerLine)
+        .join(Requisition, Requisition.id == LedgerLine.requisition_id)
+        .options(noload(LedgerLine.events))
+        .where(LedgerLine.voided.is_(False))
+        .order_by(LedgerLine.id)
     )
+    if handler_doc_ids is not None:
+        # 单条提醒也要覆盖子行的退库核销人，但无需读取其他主单的整套台账及事件。
+        roots = (
+            select(LedgerLine.id)
+            .join(ErpLine, ErpLine.id == LedgerLine.erp_line_id)
+            .where(ErpLine.doc_id.in_(handler_doc_ids), LedgerLine.level == 1, LedgerLine.voided.is_(False))
+        )
+        ledger_query = ledger_query.where(or_(LedgerLine.id.in_(roots), LedgerLine.root_id.in_(roots)))
+    all_ledgers = list((await db.scalars(ledger_query)).all())
     roots_by_erp_line: dict[int, list[LedgerLine]] = defaultdict(list)
     ledgers_by_root: dict[int, list[LedgerLine]] = defaultdict(list)
     for ll in all_ledgers:
@@ -188,15 +197,10 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
         if ll.level == 1 and ll.erp_line_id:
             roots_by_erp_line[ll.erp_line_id].append(ll)
 
-    all_events = list(
-        (
-            await db.scalars(
-                select(Event)
-                .where(Event.status == "EFFECTIVE", Event.etype != "REVERSAL")
-                .order_by(Event.id)
-            )
-        ).all()
-    )
+    event_query = select(Event).where(Event.status == "EFFECTIVE", Event.etype != "REVERSAL").order_by(Event.id)
+    if handler_doc_ids is not None:
+        event_query = event_query.where(Event.line_id.in_([ll.id for ll in all_ledgers]), Event.etype.in_(("RETURN", "SCRAP")))
+    all_events = list((await db.scalars(event_query)).all())
     events_by_line: dict[int, list[Event]] = defaultdict(list)
     for ev in all_events:
         if ev.id not in reversed_ids:
@@ -217,14 +221,14 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
     needed_mat_ids = {ln.material_id for ln in all_erp_lines} | {ll.material_id for ll in all_ledgers}
     mats_by_id = (
         {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(needed_mat_ids)))).all()}
-        if needed_mat_ids else {}
+        if handler_doc_ids is None and needed_mat_ids else {}
     )
     needed_proj_ids = {ll.project_id for ll in all_ledgers}
     projs_by_id = (
         {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(needed_proj_ids)))).all()}
-        if needed_proj_ids else {}
+        if handler_doc_ids is None and needed_proj_ids else {}
     )
-    users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()}
+    users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()} if handler_doc_ids is None else {}
 
     def uname(uid: int | None) -> str | None:
         u = users_by_id.get(uid) if uid else None
@@ -327,6 +331,13 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
             if tln and tln.doc_id in doc_by_id:
                 tl_lines_by_tdoc[tln.doc_id].append(tln)
 
+        for tdid in tl_lines_by_tdoc:
+            if doc_by_id[tdid].received_by:
+                handler_ids.add(doc_by_id[tdid].received_by)
+        if handler_doc_ids is not None:
+            computed[out_doc.id] = {"handler_ids": handler_ids}
+            continue
+
         # ---- 单对单（其他入库单 vs 绑定其他出库单）校验 ----
         in_docs_out: list[dict] = []
         doc_src_ok = True
@@ -334,8 +345,6 @@ async def _compute_all(db: AsyncSession) -> dict[int, dict]:
         for tdid, tlines in sorted(tl_lines_by_tdoc.items(), key=lambda kv: (doc_by_id[kv[0]].doc_date, kv[0])):
             tdoc = doc_by_id[tdid]
             tlines.sort(key=lambda x: (x.line_no, x.id))
-            if tdoc.received_by:
-                handler_ids.add(tdoc.received_by)
             src_nos = sorted({(ln.src_bill_no or "").strip() for ln in tlines if (ln.src_bill_no or "").strip()})
             alloc_sum = sum((alloc_for_out_by_tl_line.get(ln.id, D(0)) for ln in tlines), D(0))
             # 对本出库单归属的退库单数量：源单指向本单的按原单行量，跨单核销的按分摊到本单的量
@@ -857,6 +866,21 @@ def _can_access_doc(user: User, rec: DocRecon, handlers: set[int]) -> bool:
     if not handlers and has_perm(user, "recon:confirm"):
         return True
     return False
+
+
+async def build_view_filter(db: AsyncSession, records: list[DocRecon]) -> Callable[[User, int], bool]:
+    """一批卡片共享一次经手关系计算。没有在管快照不能当成公共待认领单。"""
+    computed = await _compute_all(db, handler_doc_ids={r.erp_doc_id for r in records})
+    by_id = {
+        r.id: (r, _effective_handlers(r, computed[r.erp_doc_id]))
+        for r in records if r.erp_doc_id in computed
+    }
+
+    def can_view(user: User, record_id: int) -> bool:
+        row = by_id.get(record_id)
+        return bool(row and has_perm(user, "recon:view") and _can_access_doc(user, *row))
+
+    return can_view
 
 
 async def _build_summary(
