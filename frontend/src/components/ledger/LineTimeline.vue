@@ -49,10 +49,11 @@ import { eventTitle, quantityKey } from './lineQuantity'
 import { canReverseEvent, timelineGroups } from './lineTimeline'
 import LineEventDetail from './LineEventDetail.vue'
 
-const props = defineProps({ line: { type: Object, required: true }, canReverse: Boolean })
+const props = defineProps({ line: { type: Object, required: true }, canReverse: Boolean, ledgerDrawer: Boolean })
 const emit = defineEmits(['conclusion', 'reverse', 'quantity', 'trace'])
 const filters = [
   { key: 'all', label: '全部', count: true },
+  ...(props.ledgerDrawer ? [{ key: 'deductions', label: '扣减结存' }] : []),
   { key: 'photos', label: '有照片' },
   { key: 'labs', label: '待回填', count: true },
   { key: 'reversals', label: '冲销相关' }
@@ -67,7 +68,7 @@ const index = computed(() => timelineGroups(props.line))
 const groups = computed(() => index.value.groups)
 const labs = computed(() => index.value.labs)
 const pendingReversals = computed(() => index.value.pendingReversals)
-const rows = computed(() => groups.value[filter.value])
+const rows = computed(() => filter.value === 'deductions' ? groups.value.all.filter(quantityKey) : groups.value[filter.value])
 const selected = computed(() => rows.value.find(e => e.id === chosen.value) || rows.value[0])
 const visibleId = computed(() => narrow.value && !expanded.value ? null : selected.value?.id)
 const stage = computed(() => ({ sign: '本人签收 / 拆入', flow: '在制流转' })[filter.value])
@@ -76,7 +77,7 @@ const emptyMessage = computed(() => !props.line.signed ? '等待签收，暂无�
 const detail = computed(() => {
   const e = selected.value
   return {
-    line: props.line, event: e, waiting: labs.value.has(e.id),
+    line: props.line, event: e, waiting: labs.value.has(e.id), ledgerDrawer: props.ledgerDrawer,
     pending: pendingReversals.value.has(e.id),
     reversible: props.canReverse && canReverseEvent(e, pendingReversals.value)
   }

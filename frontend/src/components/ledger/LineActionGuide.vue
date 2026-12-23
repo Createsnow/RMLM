@@ -35,10 +35,12 @@ import {
   Location, Printer, Switch, TopRight, Warning
 } from '@element-plus/icons-vue'
 import { buildActionGroups } from '../../ledgerFlow'
+import { batchAction } from '../../ledgerBatch'
 
 const props = defineProps({
   line: { type: Object, required: true },
-  flow: { type: Object, required: true }
+  flow: { type: Object, required: true },
+  batchActions: { type: Array, default: null }
 })
 defineEmits(['action'])
 
@@ -51,6 +53,7 @@ const icons = {
 const bannerActions = computed(() => {
   const a = props.line?.actions || {}
   const list = []
+  if (props.batchActions) return list
   if (props.line.locked) {
     if (a.unlock) list.push({ key: 'unlock', label: '管理员解锁', type: 'danger' })
     return list
@@ -85,8 +88,10 @@ const groups = computed(() => {
   // 撤绑只在签收引导中出现一次。锁行允许打印已有标签。
   return buildActionGroups(line, { ledgerDrawer: true }).map(group => ({
     ...group,
-    items: group.items.filter(item => item.key !== 'unbind' &&
-      (!(line.locked || line.status === 'S0') || item.key === 'labels'))
+    items: group.items.filter(item => {
+      if (props.batchActions) return batchAction(props.batchActions, item.key)
+      return item.key !== 'unbind' && (!(line.locked || line.status === 'S0') || item.key === 'labels')
+    })
   })).filter(group => group.items.length)
 })
 </script>

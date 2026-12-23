@@ -1,6 +1,6 @@
 <template>
-  <el-dialog v-model="visible" :title="dialogTitle" :class="{ 'ledger-line-op': drawerMode }"
-    :width="drawerMode ? 'min(700px, 96%)' : mobile ? '94%' : '520px'" :align-center="drawerMode || !!forecast"
+  <el-dialog v-model="visible" :title="dialogTitle" :class="{ 'ledger-line-op': drawerMode, 'ledger-sign-op': ledgerDrawer && !drawerMode }"
+    :width="ledgerDrawer ? 'min(860px, 96%)' : mobile ? '94%' : '520px'" :align-center="ledgerDrawer || !!forecast"
     destroy-on-close append-to-body>
     <template v-if="drawerMode" #header>
       <div class="op-title">
@@ -9,13 +9,12 @@
         <el-tag v-if="isProxy" type="warning" size="small">代录，将通知持有人</el-tag>
       </div>
     </template>
-    <div v-if="drawerMode" class="op-context">
-      <b>{{ line.material }}</b>
-      <span class="mono">{{ line.code }}</span>
-      <el-tag v-if="line.status_name" :type="STATUS_TYPE[line.status]" size="small">{{ statusLabel }}</el-tag>
-      <el-tag v-if="line.long_cycle" size="small" type="warning">{{ line.long_cycle_lapsed ? '长周期（已按标准类）' : '长周期' }}</el-tag>
-      <span class="op-holder">持有人 <strong>{{ line.holder }}</strong></span>
-      <span>结存 <b class="num">{{ line.balance }} {{ line.unit }}</b></span>
+    <div v-if="ledgerDrawer" class="one-table">
+      <PickingGrid mode="single" :rows="[line]" />
+      <div v-if="line.long_cycle || (!drawerMode && isProxy)" class="one-flags">
+        <el-tag v-if="line.long_cycle" size="small" type="warning">{{ line.long_cycle_lapsed ? '长周期（已按标准类）' : '长周期' }}</el-tag>
+        <el-tag v-if="!drawerMode && isProxy" size="small" type="warning">代录，将通知持有人</el-tag>
+      </div>
     </div>
     <div v-else class="head">
       <div class="head-line">
@@ -246,7 +245,8 @@ import { ElMessage } from 'element-plus'
 import { Box, Calendar, CircleCheck, Clock, Connection, Delete, EditPen, House, Location, Switch, TopRight, Warning } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { store } from '../store'
-import { dictOptions, STATUS_TYPE } from '../utils'
+import { dictOptions } from '../utils'
+import PickingGrid from './ledger/PickingGrid.vue'
 import { lineOpReview } from './ledger/lineOpReview.js'
 import PhotoPicker from './PhotoPicker.vue'
 import RemoteSelect from './RemoteSelect.vue'
@@ -278,10 +278,6 @@ const drawerActions = {
 }
 const actionKey = computed(() => kind.value === 'scrap' ? (scrapMode.value === 'WHOLE' ? 'scrap_whole' : 'scrap_residue') : kind.value)
 const drawerMode = computed(() => props.ledgerDrawer && !!drawerActions[actionKey.value])
-const statusLabel = computed(() => {
-  if (!props.line.out_dest) return props.line.status_name
-  return props.line.out_dest === 'D08' ? '外出 · 委外加工' : '外出 · 展会 / 出差'
-})
 const actionIcon = computed(() => drawerActions[actionKey.value]?.[0])
 const submitLabel = computed(() => {
   if (!drawerMode.value) return '确认提交'
@@ -451,6 +447,8 @@ defineExpose({ open })
 </script>
 
 <style scoped>
+.one-table { grid-column: 1 / -1; min-width: 0; }
+.one-flags { display: flex; gap: 10px; padding: 6px 16px; flex-wrap: wrap; }
 .head { background: #f7f9fc; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
 .head-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 2px; }
 .outcome-hint { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px; color: #1e40af; line-height: 1.45; }
@@ -469,7 +467,14 @@ defineExpose({ open })
 </style>
 
 <style>
-/* 弹窗挂载在 body，样式只作用于领用台账的单行快捷办理。 */
+/* 弹窗挂载在 body，单行与整表共用台账快捷办理的标题、表单和底栏。 */
+.el-dialog.ledger-sign-op {
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+}
+.ledger-sign-op .el-dialog__body { overflow-y: auto; }
+.ledger-sign-op .one-table { margin-bottom: 16px; }
 .el-dialog.ledger-line-op {
   --el-dialog-padding-primary: 0px;
   --el-dialog-border-radius: 12px;
@@ -503,16 +508,6 @@ defineExpose({ open })
   font-size: 13px;
   line-height: 1.55;
 }
-.ledger-line-op .op-context {
-  grid-column: 1 / -1;
-  padding: 11px var(--op-pad);
-  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px;
-  background: var(--surface-sub); border-bottom: 1px solid var(--line);
-  color: var(--ink2); font-size: 12px;
-}
-.ledger-line-op .op-context b { color: var(--ink); font-size: 14px; }
-.ledger-line-op .op-context strong { color: var(--ink); font-size: 13px; font-weight: 500; }
-.ledger-line-op .op-holder { margin-left: auto; }
 .ledger-line-op .el-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -596,7 +591,6 @@ defineExpose({ open })
 }
 @media (max-width: 460px) {
   .ledger-line-op .el-form > .op-half { grid-column: 1/-1; }
-  .ledger-line-op .op-holder { margin-left: 0; }
   .ledger-line-op .op-feedback:not(:empty) { width: 100%; }
 }
 </style>

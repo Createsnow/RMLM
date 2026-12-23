@@ -33,6 +33,12 @@
         <dd><button type="button" class="related" @click="emit('locate', relatedId)">#{{ relatedId }} ›</button></dd>
       </div>
       <div v-if="event.extra?.children?.length" class="wide"><dt>拆分新码</dt><dd class="mono">{{ event.extra.children.join('、') }}</dd></div>
+      <div v-if="ledgerDrawer && event.extra?.pieces?.length" class="wide">
+        <dt>拆出数量</dt>
+        <dd>{{ event.extra.pieces.join('、') }} {{ line.unit }}
+          <template v-if="event.extra.remainder != null">，余量 {{ event.extra.remainder }} {{ line.unit }}</template>
+        </dd>
+      </div>
       <div v-if="event.etype === 'BIND_CODE'" class="wide"><dt>换码</dt><dd class="mono">{{ event.extra?.old }} → {{ event.extra?.new }}</dd></div>
       <div v-if="event.etype === 'SPLIT_IN' && event.extra?.from"><dt>来源码</dt><dd class="mono">{{ event.extra.from }}</dd></div>
       <div><dt>记录数量</dt><dd>{{ +event.qty ? quantity : '—' }}</dd></div>
@@ -69,6 +75,7 @@ import { eventTitle, quantitySourceKey } from './lineQuantity'
 
 const props = defineProps({
   event: { type: Object, required: true },
+  ledgerDrawer: Boolean,
   line: { type: Object, required: true },
   waiting: Boolean,
   pending: Boolean,

@@ -287,14 +287,16 @@
 
     <div v-if="selectedLines.length" class="batch-strip">
       <span>已选 <b class="num">{{ selectedLines.length }}</b> 行</span>
-      <span v-if="batch.error" class="batch-warning" role="status">{{ batch.error }}</span>
+      <span v-if="selectionError" class="batch-warning" role="status">{{ selectionError }}</span>
       <template v-else>
         <span class="batch-state">{{ selectedLines[0]._dotStatus.label }}</span>
         <span v-if="proxyCount" class="batch-warning">含 {{ proxyCount }} 行代录</span>
       </template>
       <span class="grow" />
       <el-button text size="small" :disabled="batchDeleting" @click="clearSelection">取消选择</el-button>
-      <el-button type="primary" :disabled="!!batch.error || batchDeleting || loading" @click="batchOpen = true">批量去向处理</el-button>
+      <el-button type="primary" :disabled="!!selectionError || batchDeleting || loading" @click="openSelected">
+        办理所选物料（{{ selectedLines.length }} 行）
+      </el-button>
       <template v-if="canBatchDelete">
         <el-divider direction="vertical" />
         <el-button type="danger" plain :disabled="loading" :loading="batchDeleting" @click="batchRemoveLines">批量删除</el-button>
@@ -377,22 +379,19 @@
           结存总额<template v-if="hasUnsigned">（含待签收）</template> <b>¥{{ fmtMoney(filteredBalanceAmount) }}</b>
         </template>
       </div>
-      <div class="foot-right">
-        <template v-if="pageTotal > 20">
-          <el-select v-model="pageSize" size="small" aria-label="每页数量" style="width: 106px">
-            <el-option v-for="size in [20, 50, 100]" :key="size" :value="size"
-              :label="`${size} ${grouped ? '组' : '行'}/页`" />
-          </el-select>
-          <el-pagination v-model:current-page="page" :page-size="pageSize" :total="pageTotal"
-            size="small" layout="prev, pager, next" background />
-        </template>
-        <span v-else-if="pageTotal" class="foot-hint">完整流水与照片可在抽屉内点击「完整详情」查看</span>
+      <div v-if="pageTotal > 20" class="foot-right">
+        <el-select v-model="pageSize" size="small" aria-label="每页数量" style="width: 106px">
+          <el-option v-for="size in [20, 50, 100]" :key="size" :value="size"
+            :label="`${size} ${grouped ? '组' : '行'}/页`" />
+        </el-select>
+        <el-pagination v-model:current-page="page" :page-size="pageSize" :total="pageTotal"
+          size="small" layout="prev, pager, next" background />
       </div>
     </footer>
 
-    <BatchDestinationDrawer
+    <LineQuickDrawer
       v-if="batchOpen && !batch.error"
-      :rows="selectedLines" :actions="batch.actions"
+      :model-value="true" :rows="selectedLines" :actions="batch.actions"
       @close="batchOpen = false" @done="onBatchDone"
     />
 
@@ -431,7 +430,6 @@ import {
 } from '../ledgerFlow'
 import { groupLedgerRows, isLedgerDueSoon, ledgerGroupPage, matchesLedgerSearch } from '../ledgerGroups'
 import { batchOptions } from '../ledgerBatch'
-import BatchDestinationDrawer from '../components/ledger/BatchDestinationDrawer.vue'
 import LedgerCode from '../components/ledger/LedgerCode.vue'
 import LedgerLineTable from '../components/ledger/LedgerLineTable.vue'
 import LedgerReqGroups from '../components/ledger/LedgerReqGroups.vue'
@@ -736,13 +734,16 @@ function toggleAll() {
   expandedOverride.value = new Set(allExpanded.value ? [] : pagedGroups.value.map(g => g.key))
 }
 
-const selectedLines = computed(() => {
+const selectedLines = computed(previous => {
+  // 打开后固定勾选顺序与结存快照，避免账号信息刷新导致重排或替换表单中的行。
+  if (batchOpen.value && previous) return previous
   if (!selectedIds.value.size) return []
   const rows = grouped.value ? pagedGroups.value.flatMap(g => g.rows) : pagedRows.value
   return rows.filter(row => selectedIds.value.has(row.id))
 })
 const batch = computed(() => batchOptions(selectedLines.value))
-const proxyCount = computed(() => selectedLines.value.filter(row => row.holder_id !== store.user?.id).length)
+const selectionError = computed(() => selectedLines.value.length > 1 ? batch.value.error : '')
+const proxyCount = computed(() => selectedLines.value.filter(row => row._flow.isProxy).length)
 const canBatchDelete = computed(() => isAdmin() && selectedLines.value.length > 0 &&
   selectedLines.value.every(row => row.actions?.delete))
 const hasUnsigned = computed(() => filteredRows.value.some(row => row.status === 'S0'))
@@ -837,7 +838,17 @@ function closeDeletedLineTabs(ids) {
 // 快速切换范围时，先发出的响应不能覆盖当前范围的分组和统计。
 let loadSeq = 0
 let loadedScope
+let refreshPending = false
+watch(batchOpen, open => {
+  if (!open && refreshPending) load()
+})
 async function load() {
+  // 切回缓存页签时推迟刷新，避免 clearSelection 关闭正在办理的批次。
+  if (batchOpen.value) {
+    refreshPending = true
+    return
+  }
+  refreshPending = false
   const seq = ++loadSeq
   if (scope.value !== loadedScope) rawRows.value = []
   loading.value = true
@@ -866,6 +877,13 @@ async function doAssignExternal(row) {
 function openDrawer(row) {
   drawerInitialLine.value = row
   drawerOpen.value = true
+}
+
+function openSelected() {
+  const rows = selectedLines.value
+  if (!rows.length || loading.value || batchDeleting.value || selectionError.value) return
+  if (rows.length === 1) return openDrawer(rows[0])
+  batchOpen.value = true
 }
 
 function onDrawerDeleted(row) {
@@ -1306,7 +1324,6 @@ useRefresh(load)
 }
 .foot-stat b { color: #111827; font-weight: 600; }
 .foot-sep { margin: 0 6px; color: #cbd5e1; }
-.foot-hint { color: #9ca3af; }
 
 /* 筛选弹窗 */
 .fp-body {

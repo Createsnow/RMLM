@@ -1,4 +1,4 @@
-// 仅供电脑台账单行抽屉使用。退库核销与实验回填可以同时存在。
+// 电脑台账抽屉按当前查看行显示页签。退库核销与实验回填可以同时存在。
 export function defaultDrawerTab(line) {
   if (line.status === 'S6') return 'returns'
   if (line.status === 'S7' && line.lab_pending?.length) return 'labs'

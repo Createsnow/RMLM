@@ -30,7 +30,7 @@ export function canSelectLine(row) {
 }
 
 export function batchOptions(rows) {
-  if (rows.length < 2) return { error: '批量去向需至少选 2 行' }
+  if (rows.length < 2) return { error: '多行办理需至少选择 2 行' }
   if (rows.some(r => r.pending_transfer)) return { error: '存在待确认转交，请单独处理' }
   if (rows.some(r => r.status !== rows[0].status || statusBranch(r) !== statusBranch(rows[0]))) {
     return { error: '状态不同，请勾选相同状态的物料行' }
@@ -40,11 +40,50 @@ export function batchOptions(rows) {
   return actions.length ? { actions } : { error: '所选行没有共同可办理的去向' }
 }
 
+// 单行的报废入口还包括残料清零，整批报废仅支持整件退仓。
+export function batchAction(actions, key) {
+  return actions.find(action => action.key === (key === 'scrap_whole' ? 'scrap' : key))
+}
+
+export function selectionChanged(row, detail, actions) {
+  return row.id !== detail.id || row.status !== detail.status || statusBranch(row) !== statusBranch(detail) ||
+    row.holder_id !== detail.holder_id || +row.balance !== +detail.balance || !active(detail) ||
+    actions.some(action => !allowed(detail, action))
+}
+
 export function quantityValid(value, balance) {
   return /^(?:\d+|\d*\.\d{1,3})$/.test(String(value).trim()) && +value > 0 && +value <= +balance
 }
 
-export function destinationError(action, form, rows, details) {
+export function fillBlankBalances(rows, details) {
+  for (const row of rows) {
+    const detail = details[row.id]
+    if (!String(detail.qty).trim()) detail.qty = String(row.balance)
+  }
+}
+
+// 录入与核对共用校验结果。每行只定位首个待补字段，合计只计入有效数量。
+export function batchProgress(action, rows, details) {
+  const issues = []
+  const totals = new Map()
+  let cleared = 0
+  rows.forEach((row, index) => {
+    const detail = details[row.id]
+    if (action.deduct) {
+      if (!quantityValid(detail.qty, row.balance)) {
+        issues.push({ index, type: 'qty' })
+        return
+      }
+      // 台账最多三位小数，先换算为千分单位，避免浮点累加误差。
+      totals.set(row.unit, (totals.get(row.unit) || 0) + Math.round(+detail.qty * 1000))
+      if (+detail.qty === +row.balance) cleared++
+    }
+    if (detail.busy || (action.proof && !detail.photos.length)) issues.push({ index, type: 'photo' })
+  })
+  return { issues, cleared, totals: Array.from(totals, ([unit, n]) => `${n / 1000} ${unit}`) }
+}
+
+export function commonError(action, form, rows) {
   if (!action) return '请选择去向'
   switch (action.key) {
     case 'consume':
@@ -72,16 +111,20 @@ export function destinationError(action, form, rows, details) {
       if (!form.reason.trim()) return '请填写转交原因'
       break
   }
-  for (const r of rows) {
-    const detail = details[r.id]
-    const name = `${r.material}（${r.code}）`
-    if (action.deduct && !quantityValid(detail.qty, r.balance)) {
-      return `${name} 的数量应大于 0 且不超过 ${r.balance} ${r.unit}，最多 3 位小数`
-    }
-    if (detail.busy) return `${name} 照片上传中`
-    if (action.proof && !detail.photos.length) return `请添加${name}的照片`
-  }
   return ''
+}
+
+export function destinationError(action, form, rows, details) {
+  const problem = commonError(action, form, rows)
+  if (problem) return problem
+  const issue = batchProgress(action, rows, details).issues[0]
+  if (!issue) return ''
+  const row = rows[issue.index]
+  const name = `${row.material}（${row.code}）`
+  if (issue.type === 'qty') {
+    return `${name}的数量应大于 0 且不超过 ${row.balance} ${row.unit}，最多 3 位小数`
+  }
+  return details[row.id].busy ? `${name} 照片上传中` : `请添加${name}的照片`
 }
 
 // 只带当前去向的字段。按行保留用户核对过的快照，提交时由后端再校验。

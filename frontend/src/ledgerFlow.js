@@ -106,7 +106,10 @@ export const SCENARIO_CHEATSHEET = [
   extendScenario
 ]
 export const LEDGER_SCENARIOS = [
-  { when: '多行办理同一去向', action: '批量去向处理', detail: '勾选至少两行状态相同的物料，选择共同去向，逐行核对数量和照片后提交。' },
+  {
+    ledgerOnly: true, when: '勾选一行或多行物料', action: '办理所选物料',
+    detail: '勾选 1 行打开单行办理。勾选多行时，状态须相同。点击物料行切换查看，统一选择去向，逐行核对数量和照片后整批提交。'
+  },
   ...sharedScenarios, { ...returnScenario, action: '良品退库' },
   { when: '整件实物判废', action: '报废退仓', detail: '填写退仓数量、选择原因并拍照，交回仓库后由领料对账员核销。' },
   { when: '用完后残料无法回收', action: '残料清零', detail: '在单行弹窗中拍照确认，全部余量按 L2 损耗清零，无需退仓。' },

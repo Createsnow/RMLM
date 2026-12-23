@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildActionGroups, describeLineFlow } from '../src/ledgerFlow.js'
+import { buildActionGroups, describeLineFlow, LEDGER_SCENARIOS } from '../src/ledgerFlow.js'
 import { defaultDrawerTab, drawerTabs } from '../src/components/ledger/drawerTabs.js'
 
 const drawer = { ledgerDrawer: true }
@@ -8,6 +8,13 @@ const line = {
   status: 'S2', signed: true, balance: 5, holder_id: 3,
   actions: { consume: true, return: true, scrap: true, transfer: true }
 }
+
+test('勾选办理指引仅在台账出现，区分单行办理和多行统一去向', () => {
+  const selection = LEDGER_SCENARIOS.filter(item => item.ledgerOnly)
+  assert.deepEqual(selection.map(item => item.action), ['办理所选物料'])
+  assert.match(selection[0].detail, /1 行.*单行/)
+  assert.match(selection[0].detail, /多行.*状态须相同.*统一选择去向/)
+})
 
 test('普通行保留四个基础入口，部分退仓和实验挂起不打断快捷办理', () => {
   const basic = ['actions', 'quantity', 'timeline', 'archive']

@@ -227,7 +227,7 @@ const tabs = [
   { key: 'trace', label: '拆分追溯', icon: 'Connection' },
   { key: 'archive', label: '基础档案', icon: 'User' }
 ]
-const guide = LEDGER_SCENARIOS.filter(item => item.action !== '批量去向处理').map(item => {
+const guide = LEDGER_SCENARIOS.filter(item => !item.ledgerOnly).map(item => {
   if (item.action === '良品退库') return { ...item, detail: '可继续使用的余料交回仓库，按实退数量登记。登记时扣减结存。' }
   if (item.action === '报废退仓') return { ...item, detail: '整件判废时填写数量、选择原因并拍照，将实物交回仓库。' }
   if (item.action === '残料清零') return { ...item, detail: '在报废退仓中选择残料清零，拍照后全部余量计入 L2 损耗，无需退仓。' }

@@ -5,7 +5,7 @@ import { qtyDiff, qtySum } from '../../utils/reconCompare'
 import { eventTitle, quantityKey, traceRows } from './lineQuantity'
 
 const props = defineProps({ line: { type: Object, required: true } })
-const emit = defineEmits(['event'])
+const emit = defineEmits(['event', 'close'])
 const selected = ref('')
 const rows = computed(() => traceRows(props.line))
 const current = computed(() => rows.value.find(r => r.code === selected.value) ||
@@ -63,6 +63,7 @@ const selectedEvents = computed(() => current.value?.own
   <section class="drawer-trace">
     <header>
       <h3>拆分换码记录</h3>
+      <router-link v-if="line.parent_id" :to="`/line/${line.parent_id}`" @click="emit('close')">查看父行 #{{ line.parent_id }} ›</router-link>
       <span class="muted">数量按各码生成时记录</span>
     </header>
     <div v-if="!tree.length" class="muted">{{ line.signed ? '暂无物料码或拆分记录' : '签收后可查看物料码及拆分记录' }}</div>
@@ -113,6 +114,7 @@ const selectedEvents = computed(() => current.value?.own
       <div v-else-if="current.child">子行 #{{ current.child.id }} · 这里展示拆出时的数量。当前结存请查看对应子行。</div>
       <div v-else-if="!current.own">此处仅保留拆出时的物料码，当前子行可能已换码。</div>
       <div v-else-if="current.state === 'B4'" class="muted">此码已失效，仅用于追溯历史记录。</div>
+      <router-link v-if="current.child?.id" :to="`/line/${current.child.id}`" @click="emit('close')">查看子行 #{{ current.child.id }} ›</router-link>
     </article>
   </section>
 </template>

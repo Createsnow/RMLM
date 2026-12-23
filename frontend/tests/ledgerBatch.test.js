@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  batchOptions, canSelectLine, destinationError, destinationRequest,
-  destinations, quantityValid, statusBranch
+  batchAction, batchOptions, batchProgress, canSelectLine, commonError, destinationError, destinationRequest,
+  destinations, fillBlankBalances, quantityValid, selectionChanged, statusBranch
 } from '../src/ledgerBatch.js'
 
 const action = key => destinations.find(a => a.key === key)
@@ -39,6 +39,54 @@ test('仅提供全部行共同可办去向，不因物料、单位、持有人�
   assert.deepEqual(batchOptions(rows).actions.map(a => a.key), ['return', 'out'])
   assert.match(batchOptions([first, { ...second, actions: { scrap: true } }]).error, /共同/)
   assert.match(batchOptions([first, { ...second, status: 'S1' }]).error, /状态不同/)
+})
+
+test('抽屉批量操作按权限交集过滤，报废仅对应整件退仓', () => {
+  const { actions } = batchOptions(rows)
+  assert.equal(batchAction(actions, 'out'), action('out'))
+  assert.equal(batchAction(actions, 'consume'), undefined)
+  assert.equal(batchAction(destinations, 'scrap_whole'), action('scrap'))
+  for (const key of ['scrap_residue', 'split', 'labels', 'sign', 'renew', 'delete']) {
+    assert.equal(batchAction(destinations, key), undefined)
+  }
+})
+
+test('切换查看行时发现快照失效，不能以最新行替换用户核对的整批数据', () => {
+  const { actions } = batchOptions(rows)
+  const changed = patch => selectionChanged(first, { ...first, ...patch }, actions)
+  assert.equal(changed({ balance: '8.250', actions: { return: true, go_out: true } }), false)
+  for (const patch of [
+    { id: 8 }, { balance: '8.249' }, { status: 'S1' }, { lab_pending_count: 1 }, { holder_id: 3 },
+    { pending_transfer: { id: 12 } }, { locked: true }, { actions: { return: true } }
+  ]) assert.equal(changed(patch), true)
+})
+
+test('整表填满只补空白，按物料行保留已填数值、超额输入和照片', () => {
+  const draft = { 11: { qty: '1.225', photos: [8] }, 8: { qty: '   ', photos: [] } }
+  fillBlankBalances(rows, draft)
+  assert.deepEqual(draft, { 11: { qty: '1.225', photos: [8] }, 8: { qty: '4', photos: [] } })
+  draft[11].qty = '9'
+  fillBlankBalances(rows, draft)
+  assert.equal(draft[11].qty, '9')
+  assert.deepEqual(batchProgress(action('consume'), rows, draft), {
+    issues: [{ index: 0, type: 'qty' }, { index: 1, type: 'photo' }], cleared: 1, totals: ['4 套']
+  })
+})
+
+test('核对合计按单位分开，忽略无效数量，返回修改后重新计算待补行', () => {
+  const extra = { ...first, id: 21, code: 'RM03' }
+  const draft = { ...details, 11: { qty: '.1', photos: [] }, 21: { qty: '0.2', photos: [5], busy: true } }
+  const list = [first, second, extra]
+  const state = key => batchProgress(action(key), list, draft)
+  assert.deepEqual(state('consume').totals, ['0.3 米', '4 套'])
+  assert.deepEqual(state('consume').issues, [{ index: 0, type: 'photo' }, { index: 2, type: 'photo' }])
+  assert.deepEqual(state('return').issues, [{ index: 2, type: 'photo' }])
+  draft[21].busy = false
+  assert.deepEqual(state('move'), { issues: [], cleared: 0, totals: [] })
+  assert.deepEqual(state('hold').issues, [{ index: 0, type: 'photo' }])
+  draft[11].qty = '0'
+  assert.deepEqual(state('return').totals, ['4 套', '0.2 米'])
+  assert.match(commonError(action('transfer'), { to_user_id: 3, reason: '交接' }, list), /当前持有人/)
 })
 
 test('展示分支和实际状态均须一致，超期优先于实验，外出与普通暂存区分', () => {
