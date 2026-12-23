@@ -1,12 +1,45 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildActionGroups, describeLineFlow } from '../src/ledgerFlow.js'
+import { defaultDrawerTab, drawerTabs } from '../src/components/ledger/drawerTabs.js'
 
 const drawer = { ledgerDrawer: true }
 const line = {
   status: 'S2', signed: true, balance: 5, holder_id: 3,
   actions: { consume: true, return: true, scrap: true, transfer: true }
 }
+
+test('普通行保留四个基础入口，部分退仓和实验挂起不打断快捷办理', () => {
+  const basic = ['actions', 'quantity', 'timeline', 'archive']
+  const keys = row => drawerTabs(row, false).map(t => t.key)
+  assert.deepEqual(keys(line), basic)
+  const partial = { ...line, returned: '1.25', return_pending: '1', lab_pending: [39], split_out: '2' }
+  assert.equal(defaultDrawerTab(partial), 'actions')
+  assert.deepEqual(keys(partial), ['actions', 'quantity', 'timeline', 'trace', 'returns', 'labs', 'archive'])
+  assert.ok(keys({ ...line, parent_id: 8 }).includes('trace'))
+  assert.ok(keys({ ...line, events: [{ etype: 'SPLIT_OUT', reversed: true }] }).includes('trace'))
+})
+
+test('S6 优先核销，S7 尚有实验时优先逐笔回填，全部回填后恢复普通入口', () => {
+  const pending = { status: 'S6', balance: '0', lab_pending: [4, 9], actions: {} }
+  assert.equal(defaultDrawerTab(pending), 'returns')
+  assert.equal(drawerTabs(pending, false).find(t => t.key === 'labs').count, 2)
+  assert.equal(defaultDrawerTab({ ...pending, status: 'S7' }), 'labs')
+  const complete = { ...pending, status: 'S7', lab_pending: [] }
+  assert.equal(defaultDrawerTab(complete), 'actions')
+  assert.ok(!drawerTabs(complete, false).some(t => t.key === 'labs'))
+})
+
+test('金蝶查看权限和退库工作台入口独立，核销跳转携带领用行 ID', () => {
+  const active = { ...line, erp_downstream_docs: [{ erp_line_id: 8 }] }
+  assert.equal(drawerTabs(active, false).some(t => t.key === 'returns'), false)
+  assert.equal(drawerTabs(active, true).some(t => t.key === 'returns'), true)
+  const closed = { ...active, status: 'S6', id: 123, balance: 0, returned: 5, return_pending: 2, actions: {} }
+  assert.equal(drawerTabs(closed, false).some(t => t.key === 'returns'), true)
+  const flow = perm => describeLineFlow(closed, { id: 5 }, p => p === perm, drawer)
+  assert.equal(flow('erp:view').primaryAction, null)
+  assert.equal(flow('disposal:view').primaryAction.route, '/returns?view=pending&ledgerLine=123')
+})
 
 test('台账抽屉按业务分开良品退库、整件报废退仓与残料清零', () => {
   const [group, ...otherGroups] = buildActionGroups(line, drawer)

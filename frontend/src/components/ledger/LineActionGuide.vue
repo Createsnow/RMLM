@@ -1,88 +1,50 @@
 <template>
-  <div class="guide-wrap" :class="[`tone-${flow.urgency}`, { compact }]">
-    <!-- 顶部：当前环节与责任归属引导条 -->
-    <div class="guide-banner">
-      <div class="gb-left">
-        <div class="gb-head">
-          <span class="owner-pill" :class="{ mine: flow.ownerIsMe, crit: flow.urgency === 'critical' }">
-            {{ flow.ownerLabel }}
-          </span>
-          <span class="gb-title">{{ flow.detailTitle }}</span>
-        </div>
-        <div class="gb-desc">{{ flow.detailGuide }}</div>
-      </div>
-
-      <!-- 聚焦主操作（签收 / 接收转交 / 退废核销 / 解锁 / 撤回转交 等单步强引导动作） -->
-      <div v-if="bannerActions.length" class="gb-actions">
-        <el-button
-          v-for="act in bannerActions"
-          :key="act.key"
-          :size="compact ? 'small' : 'default'"
-          :type="act.type || 'default'"
-          :plain="!!act.plain"
-          @click="$emit('action', act.key, act)"
-        >
-          {{ act.label }}
-        </el-button>
+  <div class="guide">
+    <div v-if="showNotice" class="notice" :class="{ critical: flow.urgency === 'critical' }">
+      <strong>{{ flow.detailTitle }}</strong>
+      <div>{{ flow.detailGuide }}</div>
+      <div v-if="bannerActions.length" class="buttons">
+        <el-button v-for="act in bannerActions" :key="act.key" :type="act.type" :plain="act.plain"
+          @click="$emit('action', act.key, act)">{{ act.label }}</el-button>
       </div>
     </div>
-
-    <!-- 场景分组操作面板（仅在制可用时展示，彻底取代 12 个平铺按钮） -->
-    <div v-if="showActionGroups && actionGroups.length" class="action-lanes" :class="{ compact }">
-      <div v-for="grp in actionGroups" :key="grp.key" class="action-lane">
-        <div class="lane-meta">
-          <span class="lane-title">{{ grp.title }}</span>
-          <span class="lane-sub">{{ grp.subtitle }}</span>
-        </div>
-        <div v-if="grp.items.length" class="lane-btns">
-          <el-tooltip
-            v-for="it in grp.items"
-            :key="it.key"
-            :content="it.hint"
-            placement="top"
-            :show-after="300"
-            :disabled="!it.hint"
-          >
-            <el-button
-              size="small"
-              :type="it.btnType || 'default'"
-              :plain="it.plain !== undefined ? it.plain : false"
-              @click="$emit('action', it.key, it)"
-            >
-              <el-icon v-if="it.key === 'labels'" style="margin-right: 3px"><Printer /></el-icon>
-              {{ it.label }}
-            </el-button>
-          </el-tooltip>
-        </div>
+    <section v-for="group in groups" :key="group.key" :class="group.key">
+      <div class="heading">
+        <h4>{{ group.title }}</h4>
+        <span v-if="group.key === 'consume_close'">{{ $t('drawer.destinationHint') }}</span>
       </div>
-    </div>
-
-    <!-- 未签收时静默告知解锁条件 -->
-    <div v-else-if="line.status === 'S0' && !line.locked" class="locked-note">
-      <template v-if="ledgerDrawer">签收后可登记使用 / 损耗、良品退库、报废退仓或残料清零，也可办理拆分、暂存、外出、转交与延期。</template>
-      <template v-else>签收完成后自动解锁：使用 / 损耗、拆分换码、WIP 暂存 / 外出、转交、退库、报废与延期申请。</template>
-    </div>
+      <div class="buttons">
+        <button v-for="item in group.items" :key="item.key" type="button" :class="item.key"
+          :title="item.hint" @click="$emit('action', item.key, item)">
+          <el-icon v-if="icons[item.key]" class="symbol"><component :is="icons[item.key]" /></el-icon>
+          <span>{{ item.label }}<small v-if="group.key === 'consume_close'">{{ $t('drawer.hint.' + item.key) }}</small></span>
+          <el-icon v-if="group.key === 'consume_close'" class="chevron"><ArrowRight /></el-icon>
+        </button>
+      </div>
+    </section>
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue'
+import {
+  Box, Calendar, CircleCheck, Clock, Connection, Delete, EditPen, House,
+  Location, Printer, Switch, TopRight, Warning
+} from '@element-plus/icons-vue'
 import { buildActionGroups } from '../../ledgerFlow'
 
 const props = defineProps({
   line: { type: Object, required: true },
-  flow: { type: Object, required: true },
-  compact: Boolean,
-  ledgerDrawer: Boolean
+  flow: { type: Object, required: true }
 })
-
 defineEmits(['action'])
 
-/**
- * 顶部聚焦按钮：
- * - 当处于 S0、待确认转交、待指派外部转交、锁行、S6 待核销、S7 待补实验结论时，直接把核心动作放到引导条右侧
- * - 在制流转时下方已有清晰的三栏场景操作面板，不重复放「记使用」，只在有特殊待办（如填实验结论 / 确认转交）时放聚焦按钮
- */
+const icons = {
+  consume: EditPen, return: Box, scrap_whole: Warning, scrap_residue: Delete, split: Connection,
+  hold: House, out: TopRight, move: Location, transfer: Switch, due_change: Calendar,
+  renew: Clock, qconfirm: CircleCheck, labels: Printer
+}
+
 const bannerActions = computed(() => {
   const a = props.line?.actions || {}
   const list = []
@@ -107,179 +69,56 @@ const bannerActions = computed(() => {
     list.push({ key: 'reject_transfer', label: '拒绝转交', type: 'default' })
     return list
   }
-  if (props.flow.primaryAction?.key === 'go_dispose') {
-    list.push(props.flow.primaryAction)
-    return list
-  }
-  if (props.flow.primaryAction?.key === 'conclusion') {
-    list.push(props.flow.primaryAction)
-    return list
-  }
   return list
 })
 
-const bannerActionKeys = computed(() => new Set(bannerActions.value.map(a => a.key)))
+// 在制行直接展示去向。签收、转交、超期、锁行等需要单独说明责任与限制。
+const showNotice = computed(() => props.line.locked || props.line.pending_transfer ||
+  ['S0', 'S3', 'S5', 'S6', 'S7', 'VOID'].includes(props.line.status) || !props.flow.canOperate)
 
-const actionGroups = computed(() =>
-  buildActionGroups(props.line, { ledgerDrawer: props.ledgerDrawer })
-    .map(g => ({ ...g, items: g.items.filter(it => !bannerActionKeys.value.has(it.key)) }))
-    .filter(g => g.items.length > 0 || (g.key === 'flow_hold' && props.line.status === 'S5' && props.line.actions?.consume))
-)
-
-const showActionGroups = computed(() => {
-  if (props.line.locked || props.line.status === 'VOID') return false
-  // S0 时只保留标签/撤绑在引导条，不铺开分组；S6/S7 若只有打印标签则按需展示
-  if (props.line.status === 'S0') {
-    return Boolean(props.line.signed || !props.line.actions?.sign_needs_codes) && actionGroups.value.some(g => g.items.some(i => i.key === 'labels'))
-  }
-  return actionGroups.value.length > 0
+const groups = computed(() => {
+  const line = props.line
+  if (line.status === 'VOID') return []
+  // 撤绑只在签收引导中出现一次。锁行允许打印已有标签。
+  return buildActionGroups(line, { ledgerDrawer: true }).map(group => ({
+    ...group,
+    items: group.items.filter(item => item.key !== 'unbind' &&
+      (!(line.locked || line.status === 'S0') || item.key === 'labels'))
+  })).filter(group => group.items.length)
 })
 </script>
 
 <style scoped>
-.guide-wrap {
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: var(--surface-sub);
-  overflow: hidden;
+.guide { display: grid; gap: 19px; font-size: 13px; color: var(--ink); }
+.notice { padding: 12px 14px; background: var(--brand-soft); border-radius: 8px; line-height: 1.6; overflow-wrap: anywhere; }
+.notice.critical { color: #9b3034; background: #fff2f2; }
+.notice strong { display: block; margin-bottom: 3px; }
+.notice .buttons { margin-top: 10px; }
+.heading, .buttons, .term_util { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.heading, .term_util { justify-content: space-between; }
+.heading h4 { margin: 0; font-size: 14px; }
+.heading span, small, .chevron { color: var(--ink2); font-size: 12px; }
+section:not(.term_util) .buttons { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); }
+section.consume_close .buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.term_util { border-top: 1px solid var(--line-soft); padding-top: 15px; }
+section button {
+  display: flex; justify-content: center; align-items: center; gap: 7px; min-height: 37px;
+  font: inherit; color: inherit; line-height: 1.5; padding: 7px 10px; background: #fff;
+  border: 1px solid var(--line); border-radius: 7px; cursor: pointer; overflow-wrap: anywhere;
 }
-.guide-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 16px;
-  flex-wrap: wrap;
-  padding: 12px 14px;
+.symbol { font-size: 16px; }
+.consume_close button { gap: 11px; padding: 12px; min-height: 74px; justify-content: flex-start; text-align: left; font-size: 14px; font-weight: 600; border-radius: 9px; }
+.consume_close small { display: block; font-weight: 400; margin-top: 2px; }
+.chevron { margin-left: auto; }
+.consume_close .symbol { flex: none; width: 34px; height: 34px; border-radius: 9px; font-size: 19px; background: #e0edff; color: var(--brand); }
+.return .symbol { color: var(--ok); background: #e9f7f2; }
+.scrap_whole .symbol { color: var(--bad); background: #fcecec; }
+.scrap_residue .symbol { color: var(--warn); background: #fdf4e8; }
+button.consume, section button:hover, section button:focus-visible { color: var(--brand); background: var(--brand-soft); border-color: #aacafa; }
+section button.consume:hover { border-color: var(--brand); }
+@media (max-width: 500px) {
+  section.consume_close .buttons { grid-template-columns: 1fr; }
+  .consume_close button { padding: 9px; min-height: 56px; }
 }
-.gb-left {
-  flex: 1;
-  min-width: 220px;
-}
-.gb-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.gb-title {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--ink);
-}
-.gb-desc {
-  margin-top: 4px;
-  font-size: 12.5px;
-  color: #475569;
-  line-height: 1.55;
-}
-.gb-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
-
-.owner-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 21px;
-  padding: 0 8px;
-  border-radius: 11px;
-  font-size: 11.5px;
-  font-weight: 600;
-  background: #e2e8f0;
-  color: #334155;
-  white-space: nowrap;
-}
-.owner-pill.mine {
-  background: var(--brand);
-  color: #fff;
-}
-.owner-pill.crit {
-  background: #dc2626;
-  color: #fff;
-}
-
-/* Tone tints */
-.tone-critical {
-  border-color: #fecaca;
-  background: #fff7f7;
-}
-.tone-critical .gb-title { color: #991b1b; }
-
-.tone-action {
-  border-color: #bfdbfe;
-  background: #f3f8ff;
-}
-.tone-action .gb-title { color: #1e3a8a; }
-
-.tone-waiting {
-  border-color: #fde68a;
-  background: #fffbeb;
-}
-.tone-waiting .gb-title { color: #92400e; }
-
-.tone-done {
-  border-color: #bbf7d0;
-  background: #f4fdf7;
-}
-.tone-done .gb-title { color: #166534; }
-.tone-done .owner-pill { background: #dcfce7; color: #166534; }
-
-/* Scenario action lanes */
-.action-lanes {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
-  padding: 11px 14px 13px;
-  background: #fff;
-  border-top: 1px solid var(--line-soft);
-}
-.action-lanes.compact {
-  grid-template-columns: 1fr;
-  gap: 8px;
-  padding: 10px 12px 12px;
-}
-.action-lane {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: #f8fafd;
-  border: 1px solid #edf2f8;
-}
-.lane-meta {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.lane-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--ink);
-}
-.lane-sub {
-  font-size: 11px;
-  color: var(--ink2);
-}
-.lane-btns {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.lane-btns .el-button + .el-button {
-  margin-left: 0;
-}
-
-.locked-note {
-  padding: 8px 14px;
-  background: rgba(255, 255, 255, .7);
-  border-top: 1px dashed rgba(148, 163, 184, .35);
-  font-size: 12px;
-  color: var(--ink2);
-}
+@media (pointer: coarse) { section button { min-height: 44px; } }
 </style>

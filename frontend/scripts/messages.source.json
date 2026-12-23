@@ -1,4 +1,154 @@
 {
+  "drawer.loadError": {
+    "zh-CN": "物料详情加载失败，请重试。",
+    "en-US": "Unable to load material details. Please retry.",
+    "vi-VN": "Không tải được chi tiết vật tư. Vui lòng thử lại."
+  },
+  "drawer.retry": {
+    "zh-CN": "重试",
+    "en-US": "Retry",
+    "vi-VN": "Thử lại"
+  },
+  "drawer.close": {
+    "zh-CN": "关闭",
+    "en-US": "Close",
+    "vi-VN": "Đóng"
+  },
+  "drawer.unsigned": {
+    "zh-CN": "待签收数量",
+    "en-US": "Awaiting receipt",
+    "vi-VN": "Số lượng chờ ký nhận"
+  },
+  "drawer.balance": {
+    "zh-CN": "本行结存",
+    "en-US": "Line balance",
+    "vi-VN": "Tồn của dòng"
+  },
+  "drawer.value": {
+    "zh-CN": "结存金额",
+    "en-US": "Value",
+    "vi-VN": "Giá trị tồn"
+  },
+  "drawer.holder": {
+    "zh-CN": "当前持有人",
+    "en-US": "Current holder",
+    "vi-VN": "Người đang giữ"
+  },
+  "drawer.lastHolder": {
+    "zh-CN": "最后持有人",
+    "en-US": "Last holder",
+    "vi-VN": "Người giữ cuối cùng"
+  },
+  "drawer.pending": {
+    "zh-CN": "本行待核销",
+    "en-US": "Pending match",
+    "vi-VN": "Chờ đối trừ"
+  },
+  "drawer.pendingKinds": {
+    "zh-CN": "良品 {good} · 报废 {scrap}",
+    "en-US": "Good {good} · Scrap {scrap}",
+    "vi-VN": "Hàng tốt {good} · Phế phẩm {scrap}"
+  },
+  "drawer.labCount": {
+    "zh-CN": "{count} 条实验待回填",
+    "en-US": "Pending results: {count}",
+    "vi-VN": "Chờ kết quả: {count}"
+  },
+  "drawer.labTerm": {
+    "zh-CN": "送实验后 30 天内回填",
+    "en-US": "Enter results within 30 days of sending samples",
+    "vi-VN": "Nhập kết quả trong vòng 30 ngày sau khi gửi mẫu"
+  },
+  "drawer.due": {
+    "zh-CN": "预计归还日",
+    "en-US": "Due date",
+    "vi-VN": "Ngày dự kiến trả"
+  },
+  "drawer.tabs": {
+    "zh-CN": "领用行栏目",
+    "en-US": "Line sections",
+    "vi-VN": "Các mục của dòng"
+  },
+  "drawer.actions": {
+    "zh-CN": "快捷办理",
+    "en-US": "Actions",
+    "vi-VN": "Thao tác"
+  },
+  "drawer.quantity": {
+    "zh-CN": "数量收支",
+    "en-US": "Quantities",
+    "vi-VN": "Số lượng"
+  },
+  "drawer.timeline": {
+    "zh-CN": "事件流水",
+    "en-US": "Activity",
+    "vi-VN": "Lịch sử"
+  },
+  "drawer.trace": {
+    "zh-CN": "拆分追溯",
+    "en-US": "Split history",
+    "vi-VN": "Truy vết tách"
+  },
+  "drawer.returns": {
+    "zh-CN": "退库对照",
+    "en-US": "Returns",
+    "vi-VN": "Đối chiếu trả kho"
+  },
+  "drawer.labs": {
+    "zh-CN": "实验待办",
+    "en-US": "Lab results",
+    "vi-VN": "Kết quả thử nghiệm"
+  },
+  "drawer.archive": {
+    "zh-CN": "单据与归属",
+    "en-US": "Documents",
+    "vi-VN": "Chứng từ và người giữ"
+  },
+  "drawer.downstream": {
+    "zh-CN": "关联退库单有 {qty} {unit} 已审核未分摊。请核实交仓及登记情况，避免重复扣减。",
+    "en-US": "Approved returns have {qty} {unit} unallocated. Check warehouse handover and return records before recording more.",
+    "vi-VN": "Phiếu trả kho đã duyệt còn {qty} {unit} chưa phân bổ. Kiểm tra việc giao kho và ghi nhận để tránh trừ lặp."
+  },
+  "drawer.waiting": {
+    "zh-CN": "等待领料对账员核销，持有人无需重复登记。",
+    "en-US": "Pending reconciliation. No further return entry is needed.",
+    "vi-VN": "Đang chờ đối trừ. Người giữ không cần ghi nhận lại."
+  },
+  "drawer.latest": {
+    "zh-CN": "最近一次",
+    "en-US": "Latest",
+    "vi-VN": "Gần nhất"
+  },
+  "drawer.history": {
+    "zh-CN": "查看流水",
+    "en-US": "View history",
+    "vi-VN": "Xem lịch sử"
+  },
+  "drawer.destinationHint": {
+    "zh-CN": "按实物去向选择，登记后扣减本行结存",
+    "en-US": "Choose the actual use. Recording it reduces the balance.",
+    "vi-VN": "Chọn theo thực tế. Khi ghi nhận sẽ giảm số tồn."
+  },
+  "drawer.hint.consume": {
+    "zh-CN": "记录实际用量或损失",
+    "en-US": "Record actual usage or loss",
+    "vi-VN": "Ghi nhận sử dụng hoặc hao hụt"
+  },
+  "drawer.hint.return": {
+    "zh-CN": "完好余料，交仓后核销",
+    "en-US": "Return usable material for matching",
+    "vi-VN": "Trả vật tư còn tốt để đối trừ"
+  },
+  "drawer.hint.scrap_whole": {
+    "zh-CN": "整件判废，拍照交仓",
+    "en-US": "Photograph and return whole scrap",
+    "vi-VN": "Chụp ảnh và trả phế phẩm nguyên chiếc"
+  },
+  "drawer.hint.scrap_residue": {
+    "zh-CN": "全部余量计入 L2 损耗",
+    "en-US": "Record the entire balance as L2 loss",
+    "vi-VN": "Ghi toàn bộ số còn lại là hao hụt L2"
+  },
   "app.brand": {
     "zh-CN": "研发物料管家",
     "en-US": "R&D Material Lifecycle",
