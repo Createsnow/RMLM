@@ -6,7 +6,7 @@
         <el-radio-button value="table"><el-icon><Grid /></el-icon> 逐行对照</el-radio-button>
         <el-radio-button value="review"><el-icon><Finished /></el-icon> 逐料复核</el-radio-button>
       </el-radio-group>
-      <span v-if="view === 'map'" class="help">选行看对应关系，点物料名复核，点退库行查分录</span>
+      <span v-if="view === 'map'" class="help">点字母选物料，点名称复核，点退库行看分录</span>
       <el-switch v-if="view === 'table'" v-model="compact" size="small" active-text="按物料汇总" />
       <div class="issue-tools">
         <el-checkbox v-model="onlyIssues" size="small" :disabled="!data.issues.length">
@@ -19,14 +19,16 @@
     </div>
     <ReconReview v-if="view === 'review'" v-bind="common" :seen="seen"
       @mark="mark" @select="select" @open-material="emit('open-material', $event)">
-      <ReconProof :material="active.material" :row="row" review />
+      <ReconProof v-bind="active" :row="row" :groups="data.groups" review
+        @open-material="emit('open-material', $event)" />
     </ReconReview>
     <template v-else>
       <ReconConnections v-if="view === 'map'" v-bind="common"
         @select="select" @review="review" @open-material="emit('open-material', $event)" />
       <ReconPairs v-else v-bind="common" :compact="compact"
         @select="select" @review="review" @open-material="emit('open-material', $event)" />
-      <ReconProof :material="active.material" :row="row" @review="review(active.index)" />
+      <ReconProof v-bind="active" :row="row" :groups="data.groups" @review="review(active.index)"
+        @open-material="emit('open-material', $event)" />
     </template>
   </div>
 </template>
@@ -91,16 +93,19 @@ async function nextIssue() {
 <style scoped>
 .comparison { border-top: 1px solid var(--line); padding: 0 14px 12px; }
 .compare-tools, .issue-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
-.compare-tools { padding: 10px 0; }
-.compare-tools :deep(.el-radio-button__inner) { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; }
+.compare-tools { padding: 11px 0; justify-content: space-between; }
+.compare-tools :deep(.el-radio-group) { --el-color-primary: var(--brand); }
+.compare-tools :deep(.el-radio-button__inner) { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; }
+.compare-tools :deep(.el-button) { --el-button-text-color: #155bbd; min-height: 30px; }
+.compare-tools :deep(.el-checkbox) { --el-checkbox-text-color: #516681; }
 .issue-tools { margin-left: auto; }
-.help { color: var(--ink2); }
+.help { color: #516681; margin-left: auto; }
 @container (max-width: 940px) {
   .help { display: none; }
 }
 @container (max-width: 660px) {
   .comparison { padding: 0 8px 8px; }
   .compare-tools :deep(.el-radio-button__inner) { padding-inline: 7px; }
-  .issue-tools { margin-left: 0; }
+  .issue-tools { margin-left: 0; width: 100%; justify-content: space-between; }
 }
 </style>

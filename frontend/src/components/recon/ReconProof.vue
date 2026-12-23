@@ -1,17 +1,19 @@
 <template>
   <div class="proof" :class="{ standalone: !review }">
-    <div v-if="!review" class="proof-title">
+    <div v-if="!review" class="proof-title" aria-live="polite">
+      <b class="scope">当前物料合计</b>
+      <ReconMaterialMark :index="index" active />
       <strong>{{ material.material_name }}</strong>
       <code>{{ material.material_code }}</code>
       <el-tag size="small" :type="checkTagType(material.status)">{{ material.status_name }}</el-tag>
-      <span v-for="[key, label] in checks" :key="key" :class="{ bad: !material[key] }">
-        {{ label }} {{ material[key] ? '✓' : '×' }}
+      <span v-for="[key, label] in checks" :key="key" :class="{ bad: material[key] === false, ok: material[key] === true }">
+        {{ label }} {{ material[key] == null ? '—' : material[key] ? '✓' : '×' }}
       </span>
       <el-button size="small" plain type="primary" @click="emit('review')">
         分录与核对依据 <el-icon><ArrowRight /></el-icon>
       </el-button>
     </div>
-    <div class="math">
+    <div class="math" aria-label="当前物料合计">
       <div v-for="(pair, i) in quantities" :key="pair.left" :class="{ mismatch: pair.diff !== '0' }">
         <div>{{ pair.left }} / {{ pair.right }}
           <b v-if="!material.in_out_doc && i === 0" class="bad">无出库行</b>
@@ -33,7 +35,12 @@
       </div>
     </div>
     <div v-if="isIssue(material)" class="explanation" role="status">
-      <el-icon><Warning /></el-icon> {{ explainMaterial(material) }}
+      <el-icon><Warning /></el-icon>
+      <span><b v-if="issue.label">{{ issue.label }}　</b>{{ issue.text }}</span>
+      <button v-if="issue.entry" type="button" aria-haspopup="dialog"
+        @click="emit('open-material', { row, ...issue.entry, trigger: $event.currentTarget })">
+        查看异常行 <el-icon><ArrowRight /></el-icon>
+      </button>
     </div>
     <details v-if="review && material.out_line_nos?.length && row.erp_doc_id" class="source" @toggle="onToggle">
       <summary>查看出库原始分录 · {{ row.erp_doc_no }} · {{ material.out_line_nos.length }} 行</summary>
@@ -58,17 +65,32 @@
 <script setup>
 import { computed, ref, shallowRef, watch } from 'vue'
 import { api } from '../../api'
-import { explainMaterial, isIssue, quantityChecks, qtyDiff, qtySum } from '../../utils/reconCompare'
+import { explainMaterial, isIssue, issueRef, quantityChecks, qtyDiff, qtySum, returnCheck } from '../../utils/reconCompare'
 import { checkTagType } from '../../utils/reconMaterials'
+import ReconMaterialMark from './ReconMaterialMark.vue'
 
 const props = defineProps({
   material: { type: Object, required: true },
+  index: { type: Number, required: true },
+  groups: { type: Array, required: true },
   row: { type: Object, required: true },
   review: Boolean
 })
-const emit = defineEmits(['review'])
+const emit = defineEmits(['review', 'open-material'])
 const checks = [['src_ok', '源单'], ['mat_ok', '物料'], ['qty_ok', '数量']]
 const quantities = computed(() => quantityChecks(props.material))
+const issue = computed(() => {
+  const ref = issueRef(props.material)
+  const text = explainMaterial(props.material, ref)
+  if (!ref) return { text }
+  const { label } = returnCheck(props.material, ref)
+  // 使用原分录引用，缺单头时只显示说明，避免误开同号的其他单据。
+  for (const doc of props.groups) {
+    const line = doc.lines.find(l => l.index === props.index && l.ref === ref)
+    if (line) return { text, label, entry: { doc, line } }
+  }
+  return { text, label }
+})
 const lines = shallowRef(null)
 const original = computed(() => (lines.value || []).filter(line =>
   line.material_code === props.material.material_code && props.material.out_line_nos?.includes(line.line_no)))
@@ -106,23 +128,38 @@ watch(() => props.row, () => {
 </script>
 
 <style scoped>
-.proof { container-type: inline-size; color: #526985; font-size: 12px; margin-top: 12px; }
+.proof { container-type: inline-size; color: #516681; font-size: 12px; margin-top: 12px; overflow-wrap: anywhere; }
 .proof.standalone { border-top: 1px solid var(--line); padding-top: 10px; }
 .proof-title, .original { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; }
 .proof-title { margin-bottom: 9px; }
-.proof-title strong { font-size: 14px; color: var(--ink); }
+.scope { font-size: 13px; border-right: 1px solid #d8e1ed; padding-right: 10px; }
+.proof-title strong { font-size: 15px; color: var(--ink); }
+.proof-title code { font: 12px Consolas, Menlo, monospace; }
 .proof-title .el-button { margin-left: auto; }
-.proof-title span, .ok { color: var(--ok); }
-.proof-title span.bad, .bad { color: var(--bad); }
+.ok { color: #087567; }
+.bad { color: #ac4108; }
 .math { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.math > div { padding: 9px 11px; background: #f5f8fc; border-radius: 7px; }
+.math > div { padding: 10px; background: #f5f8fc; border-radius: 6px; box-shadow: inset 0 2px #087567; }
+.math > div:first-child { box-shadow: inset 0 2px #145bbf; }
+.math > div:nth-child(3) { box-shadow: inset 0 2px #6046ac; }
+.math > div:last-child { background: #eff9f7; }
 .math > div > div { display: flex; flex-wrap: wrap; justify-content: space-between; margin-bottom: 5px; }
 .math b { font-weight: 500; }
 .math strong { color: var(--ink); font-size: 19px; line-height: 1.2; }
-.math .mismatch, .explanation { background: #fff5ea; }
+.math > div.mismatch { box-shadow: inset 0 0 0 1px #e4925b; }
+.math .mismatch, .explanation { background: #fff3e7; }
 .mismatch strong, .explanation { color: #b54708; }
-.explanation { display: flex; align-items: center; gap: 7px; margin-top: 8px; font-size: 13px; padding: 9px 12px; border-radius: 6px; }
-.explanation .el-icon { flex: none; font-size: 16px; }
+.explanation {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 9px; font-size: 13px;
+  padding: 8px 10px; border-radius: 6px; border-left: 3px solid #db641d;
+}
+.explanation > .el-icon { flex: none; font-size: 16px; }
+.explanation > span { flex: 1 1 min(300px, 80%); }
+.explanation button {
+  display: inline-flex; align-items: center; gap: 5px; margin-left: auto; padding: 3px 5px;
+  color: inherit; background: none; border: 0; cursor: pointer; font-size: 12px; font-weight: 600;
+}
+.explanation button:hover { text-decoration: underline; }
 .source { margin-top: 12px; }
 .source summary { cursor: pointer; color: var(--brand); }
 .original { margin-top: 6px; padding: 6px 10px; background: var(--surface-sub); }

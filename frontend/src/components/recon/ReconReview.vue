@@ -8,8 +8,10 @@
       <progress aria-label="当前范围已看物料" :value="done" :max="items.length || 1" />
       <div ref="menu" class="menu">
         <button v-for="{ material: mat, index } in items" :key="index" type="button" :data-material-index="index"
+          :style="{ '--track': materialColor(index) }"
           :aria-pressed="index === activeIndex" @click="emit('select', index)">
           <span class="name">
+            <ReconMaterialMark :index="index" :active="index === activeIndex" />
             <span class="indicator" :class="{ seen: seen.has(index) }" role="img"
               :aria-label="seen.has(index) ? '已看' : '未看'">{{ seen.has(index) ? '✓' : '' }}</span>
             <b>{{ mat.material_name || mat.material_code }}</b>
@@ -28,7 +30,10 @@
       <header class="spread">
         <div aria-live="polite">
           <div class="name">
-            <strong>{{ material.material_name }}</strong>
+            <strong>
+              <ReconMaterialMark :index="activeIndex" active />
+              {{ material.material_name || material.material_code || '未填写物料名称' }}
+            </strong>
             <code>{{ material.material_code }}</code>
             <el-tag size="small" :type="checkTagType(material.status)">{{ material.status_name }}</el-tag>
           </div>
@@ -77,8 +82,8 @@
                 <code v-else>{{ doc?.doc_no || line.ref.doc_no || '退库单' }}</code>
                 <button v-if="doc" type="button" class="line-no" aria-haspopup="dialog"
                   :aria-label="'查看 ' + doc.doc_no + ' 第 ' + line.ref.line_no + ' 行物料详情'"
-                  @click.stop="openReturn(doc, line, $event)">#{{ line.ref.line_no }}</button>
-                <span v-else>#{{ line.ref.line_no }}</span>
+                  @click.stop="openReturn(doc, line, $event)">退 {{ line.ref.line_no }}</button>
+                <span v-else>退 {{ line.ref.line_no }}</span>
               </td>
               <td>{{ line.ref.doc_date || doc?.doc_date || '—' }}</td>
               <td data-label="行源单号" :class="{ bad: line.ref.src_matched === false }">
@@ -124,7 +129,8 @@
 import { computed, ref, watch } from 'vue'
 import { hasPerm } from '../../store'
 import { checkTagType, erpLink, materialAction, materialLocation } from '../../utils/reconMaterials'
-import { isIssue, qtyDiff, sourceLabel } from '../../utils/reconCompare'
+import { isIssue, materialColor, returnWarning, sourceLabel } from '../../utils/reconCompare'
+import ReconMaterialMark from './ReconMaterialMark.vue'
 import ReconMaterialTrace from './ReconMaterialTrace.vue'
 
 const props = defineProps({
@@ -179,20 +185,10 @@ watch([menu, () => props.activeIndex, () => props.items], () => {
   else if (right > list.scrollLeft + list.clientWidth) list.scrollLeft = right - list.clientWidth
 }, { flush: 'post' })
 
-// 跨单分摊时原行量可能大于本单计入量，只比较计入本单和核销到本单的数量。
-function lineIssue({ material: mat, ref }) {
-  if (ref.erp_approved === false) return '未审或作废'
-  if (mat.mat_ok === false) return '编码不符'
-  if (ref.src_matched === false) return '源单不符'
-  const diff = qtyDiff(ref.qty, ref.allocated_qty)
-  if (diff == null || ref.src_matched == null) return '待核实'
-  return diff === '0' ? '' : '差 ' + diff
-}
-
 const entries = computed(() => {
   const rows = props.groups.flatMap(doc => doc.lines
     .filter(line => line.index === props.activeIndex)
-    .map(line => ({ doc, line, issue: lineIssue(line) })))
+    .map(line => ({ doc, line, issue: returnWarning(line.material, line.ref) })))
   // 保留历史记录中缺少单头的分录，不能用同号单据代替原单打开详情。
   const refs = material.value.in_refs || []
   if (rows.length < refs.length) {
@@ -217,6 +213,9 @@ function openReturn(doc, line, event) {
   container-type: inline-size;
   display: grid;
   grid-template-columns: clamp(210px, 22%, 255px) minmax(0, 1fr);
+  gap: 15px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
   color: var(--ink);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -227,28 +226,29 @@ function openReturn(doc, line, event) {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px;
 }
 .spread { justify-content: space-between; }
-.rail { min-width: 0; background: #f7f9fc; border-right: 1px solid var(--line); padding: 12px; }
+.rail { min-width: 0; background: #f5f8fc; border-radius: 6px; padding: 9px; }
 .rail .spread { color: #53667f; font-size: 12px; }
 .rail strong { font-size: 13px; color: var(--ink); }
-.rail progress { display: block; width: 100%; height: 7px; accent-color: var(--ok); margin: 8px 0 12px; }
+.rail progress { display: block; width: 100%; height: 6px; accent-color: #087567; margin: 7px 0 10px; }
 .menu { display: grid; gap: 5px; position: relative; overflow: auto; max-height: min(55dvh, 480px); }
 .menu button {
-  padding: 10px; font: inherit; color: inherit; text-align: left; background: transparent;
-  border: 1px solid transparent; border-radius: 8px; min-width: 0; cursor: pointer;
+  padding: 9px; font: inherit; color: inherit; text-align: left; background: transparent;
+  border: 1px solid transparent; border-radius: 6px; min-width: 0; cursor: pointer;
 }
 .menu button:hover { background: var(--brand-soft); }
-.menu button[aria-pressed="true"] { background: var(--surface); border-color: #8fb9fc; }
+.menu button[aria-pressed="true"] { background: var(--surface); border-color: var(--track); box-shadow: inset 3px 0 var(--track); }
 .menu button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
-.menu .name { flex-wrap: nowrap; gap: 7px; }
+.menu .name { flex-wrap: nowrap; gap: 6px; }
+.menu .name b { min-width: 0; }
 .menu .spread { margin-top: 6px; }
 .indicator {
   flex: none; display: grid; place-items: center; width: 15px; height: 15px;
   font-size: 11px; color: white; border-radius: 50%; border: 1px solid #b3c3d8;
 }
 .indicator.seen { background: var(--ok); border-color: var(--ok); }
-.review-body { container-type: inline-size; padding: 16px 18px; min-width: 0; }
+.review-body { container-type: inline-size; min-width: 0; }
 header { margin-bottom: 12px; }
-header strong { font-size: 17px; }
+header strong { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; }
 .spec, .steps, .hint { color: #586b83; font-size: 12px; }
 .spec { margin-top: 4px; }
 .steps { margin-left: auto; flex-wrap: nowrap; }
@@ -261,7 +261,7 @@ th, td { padding: 9px 8px; }
 th { position: sticky; top: 0; font-weight: 500; background: var(--surface-sub); color: #526680; white-space: nowrap; }
 td { border-top: 1px solid var(--line); }
 tbody tr.linked { cursor: pointer; }
-tbody tr.flagged { background: #fff6ec; }
+tbody tr.flagged td:last-child { background: #fff3e7; color: #ac4108; font-weight: 600; }
 tbody tr:hover, tbody tr:focus-within { background: var(--brand-soft); }
 .qty { text-align: right; }
 .line-no {
@@ -278,11 +278,13 @@ footer { border-top: 1px solid var(--line); padding-top: 12px; }
 .actions .el-button + .el-button { margin-left: 0; }
 .hint { text-align: right; margin-top: 6px; }
 @container (max-width: 800px) {
-  .rail, .review-body { grid-column: 1 / -1; padding: 10px; }
-  .rail { border-right: 0; border-bottom: 1px solid var(--line); }
-  .menu { display: flex; max-height: 150px; }
-  .menu button { flex: 0 0 185px; padding: 7px; }
+  .rail, .review-body { grid-column: 1 / -1; }
+  .menu { grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 150px; }
+  .menu button { padding: 6px; }
   .rail progress { margin: 4px 0 7px; }
+}
+@container (max-width: 360px) {
+  .menu { grid-template-columns: minmax(0, 1fr); }
 }
 @container (max-width: 700px) {
   table, tbody { display: block; }

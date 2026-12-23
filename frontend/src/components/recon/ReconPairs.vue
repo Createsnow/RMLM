@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
-import { isIssue, qtyDiff, qtySum, sourceLabel } from '../../utils/reconCompare.js'
+import { isIssue, materialColor, qtyDiff, qtySum, sourceLabel } from '../../utils/reconCompare.js'
+import ReconMaterialMark from './ReconMaterialMark.vue'
 
 const props = defineProps({
   row: { type: Object, required: true },
@@ -98,14 +99,20 @@ function openLine(entry, trigger) {
           </thead>
           <tbody v-for="{ material: m, index, count, lines } in pairs" :key="index"
             :data-material-index="index" :class="{ active: index === activeIndex }"
+            :style="{ '--track': materialColor(index) }"
             @click="emit('select', index)">
             <tr v-for="(entry, i) in lines" :key="i">
               <template v-if="i === 0">
                 <td :rowspan="lines.length" class="identity left">
-                  <button type="button" class="name" title="逐料复核" @click.stop="emit('review', index)">
-                    {{ m.material_name || m.material_code || '未填写物料名称' }}
-                  </button>
-                  <small><code>{{ m.material_code || '—' }}</code> · {{ m.unit || '单位未填' }}</small>
+                  <div class="material">
+                    <ReconMaterialMark :index="index" :active="index === activeIndex" />
+                    <div>
+                      <button type="button" class="name" title="逐料复核" @click.stop="emit('review', index)">
+                        {{ m.material_name || m.material_code || '未填写物料名称' }}
+                      </button>
+                      <small><code>{{ m.material_code || '—' }}</code> · {{ m.unit || '单位未填' }}</small>
+                    </div>
+                  </div>
                 </td>
                 <td :rowspan="lines.length" class="left out-lines" data-label="出库行">
                   <button type="button" class="select-line" :aria-pressed="index === activeIndex"
@@ -128,9 +135,9 @@ function openLine(entry, trigger) {
                   <button v-if="entry.doc" type="button" class="bill" aria-haspopup="dialog"
                     @click.stop="openLine(entry, $event.currentTarget)">
                     <code>{{ entry.doc.doc_no || entry.ref.doc_no || '退库单' }}</code>
-                    <span>#{{ display(entry.ref.line_no) }}</span>
+                    <span>退 {{ display(entry.ref.line_no) }}</span>
                   </button>
-                  <span v-else>{{ entry.ref.doc_no || '退库单' }} #{{ display(entry.ref.line_no) }} · 单头缺失</span>
+                  <span v-else>{{ entry.ref.doc_no || '退库单' }} 退库行 {{ display(entry.ref.line_no) }} · 单头缺失</span>
                   <small :class="{ danger: entry.ref.src_matched === false || entry.ref.erp_approved === false }">
                     <template v-if="entry.ref.erp_approved === false">未审/作废 · </template>
                     {{ sourceLabel(m, entry.ref) }}
@@ -180,27 +187,29 @@ function openLine(entry, trigger) {
 
 <style scoped>
 .pairs { container-type: inline-size; min-width: 0; color: var(--ink); font-size: 13px; line-height: 1.5; }
-.pairs-scroll { overflow: auto; }
+.pairs-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 7px; }
 table { border-spacing: 0; width: 100%; text-align: right; font-variant-numeric: tabular-nums; }
 th, td { padding: 9px 11px; vertical-align: middle; white-space: nowrap; border-bottom: 1px solid var(--line); }
 th { background: #f5f8fc; font-size: 12px; font-weight: 600; color: #48617d; }
 .left { text-align: left; }
 .sep { border-left: 1px solid #dce5f0; }
 .bands th { padding-block: 7px; text-align: center; font-size: 13px; letter-spacing: .03em; }
-.bands th:nth-child(1) { background: #e8f2ff; color: #23559b; }
-.bands th:nth-child(2) { background: #edf6f5; color: #216f66; }
-.bands th:nth-child(3) { background: #f0edfd; color: #66509f; }
+.bands th:nth-child(1) { background: #edf5ff; color: #145bbf; }
+.bands th:nth-child(2) { background: #e8f7f3; color: #087567; }
+.bands th:nth-child(3) { background: #f2effc; color: #6046ac; }
 .bands th:nth-child(4) { background: #eef2f7; color: #465c78; }
 tbody { cursor: pointer; }
 tbody:hover td { background: #f2f7ff; }
-tbody.active td { background: var(--brand-soft); }
-tbody.active .identity { box-shadow: inset 3px 0 var(--brand); }
+tbody.active td { background: color-mix(in srgb, var(--track) 8%, var(--surface)); }
+tbody.active .identity { box-shadow: inset 3px 0 var(--track); }
 .identity, .returns, .out-lines, .result { white-space: normal; overflow-wrap: anywhere; }
 .identity { width: 17%; min-width: 120px; background: #fcfdff; }
+.material { display: flex; align-items: center; gap: 7px; }
+.material > div { min-width: 0; }
 .returns { width: 18%; min-width: 144px; }
 .out-lines { max-width: 115px; }
 .result { min-width: 86px; }
-tbody td.mismatch { background: #fff2e5; color: #a83f04; font-weight: 600; }
+tbody td.mismatch { background: #fff3e7; color: #ac4108; font-weight: 600; }
 .status { display: inline-block; padding: 2px 7px; font-size: 12px; color: #23559b; background: #e8f2ff; border-radius: 5px; }
 .status.matched { color: #09695b; background: #eaf7f4; }
 .status.issue { color: #a83f04; background: #ffebda; }
@@ -210,12 +219,12 @@ button:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .name { font-size: 14px; font-weight: 600; color: #223f61; }
 .select-line { color: #425a75; }
 .bill { display: inline-flex; gap: 5px; align-items: center; max-width: 100%; }
-.bill span { border: 1px solid #dbe5f1; border-radius: 5px; padding: 0 4px; color: #537094; background: #f8fafd; font-size: 12px; }
+.bill span { flex: none; border: 1px solid #dbe5f1; border-radius: 5px; padding: 0 4px; color: #537094; background: #f8fafd; font-size: 12px; }
 code { font-family: Consolas, Menlo, monospace; }
 small { display: block; color: var(--ink2); font-size: 12px; }
 .danger { color: var(--bad); }
-tfoot td { background: #f5f8fc; color: #274664; font-weight: 600; }
-.note { padding: 8px 12px; background: #f6f9fc; color: #536a84; font-size: 12px; }
+tfoot td { background: #f5f8fc; color: #274664; font-weight: 600; border-bottom: 0; }
+.note { margin-top: 7px; color: #516681; font-size: 12px; }
 .note span { font-weight: 600; }
 @container (max-width: 1200px) {
   th, td { padding: 7px 6px; }

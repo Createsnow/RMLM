@@ -17,6 +17,19 @@ function combine(values, subtract) {
 export const qtyDiff = (a, b) => combine([a, b], true)
 export const qtySum = values => combine(values, false)
 
+// 标记只在当前主单内生效。取整单原始下标，筛选后不重排，超过 Z 继续 AA、AB。
+export function materialMark(index) {
+  if (!Number.isSafeInteger(index) || index < 0) return ''
+  let label = ''
+  for (let n = index; n >= 0; n = Math.floor(n / 26) - 1) {
+    label = String.fromCharCode(65 + n % 26) + label
+  }
+  return label
+}
+
+const markColors = ['#1a64cd', '#007d71', '#7748ac', '#496480', '#186d93', '#9a4676']
+export const materialColor = index => markColors[index % markColors.length]
+
 export function isIssue(material) {
   return !['MATCHED', 'IN_USE'].includes(material.status)
 }
@@ -41,23 +54,44 @@ export function comparisonData(row, onlyIssues) {
   }
 }
 
+function isSplitReturn(ref) {
+  if (ref.src_matched !== false || !ref.src_bill_no?.trim()) return false
+  const diff = qtyDiff(ref.doc_line_qty, ref.qty)
+  return diff !== null && diff !== '0'
+}
+
 export function sourceLabel(material, ref) {
   if (!material.in_out_doc) return '无同料行'
+  if (ref.src_matched == null) return '待核实'
   if (!ref.src_matched) {
     if (!ref.src_bill_no?.trim()) return '缺源单'
-    const diff = qtyDiff(ref.doc_line_qty, ref.qty)
-    return diff && diff !== '0' ? '跨单分摊' : '来源不符'
+    return isSplitReturn(ref) ? '跨单分摊' : '源单不符'
   }
   // src_matched 只确认来源单据。同料多行时接口没有指定逐行分摊比例。
   const lines = material.out_line_nos || []
-  return lines.length === 1 ? '对应 #' + lines[0] : lines.length ? '同料合计' : '同料匹配'
+  return lines.length === 1 ? '出库行 ' + lines[0] : lines.length ? '同料合计' : '同料匹配'
 }
+
+// 同一分录在连线、复核和详情中共用核查提示。来源异常不能被相等的核销量掩盖。
+export function returnCheck(material, ref) {
+  if (ref.erp_approved === false) return { label: '单据异常', warning: '未审/作废' }
+  if (material.mat_ok === false || material.in_out_doc === false) return { label: '物料异常', warning: '编码不符' }
+  if (ref.src_matched === false) {
+    return { label: '来源异常', warning: ref.src_bill_no?.trim() ? '源单不符' : '缺源单' }
+  }
+  const diff = qtyDiff(ref.qty, ref.allocated_qty)
+  if (diff === null || ref.src_matched == null) return { label: '待核实', warning: '待核实' }
+  if (diff === '0') return { label: '', warning: '' }
+  return { label: '数量差异', warning: '差 ' + diff + (material.unit ? ' ' + material.unit : '') }
+}
+
+export const returnWarning = (material, ref) => returnCheck(material, ref).warning
 
 export function quantityChecks(material) {
   return [
     ['金蝶出库', '绑定领用', material.out_qty, material.bound_qty],
     ['登记退库', '本单核销', material.reg_return_qty, material.allocated_qty],
-    ['退库计入', '本单核销', material.in_qty, material.allocated_qty]
+    ['计入合计', '本单核销', material.in_qty, material.allocated_qty]
   ].map(([left, right, a, b]) => ({ left, right, a, b, diff: qtyDiff(a, b) }))
 }
 
@@ -74,21 +108,28 @@ const reasons = {
   MATCHED: '出库与绑定、登记退库与核销、退库计入与核销均一致。'
 }
 
-export function explainMaterial(material) {
+// 提示文字与“查看异常行”必须指向同一条原始退库分录。
+export function issueRef(material) {
   const refs = material.in_refs || []
-  const invalid = refs.find(ref => ref.erp_approved === false)
-  const source = refs.find(ref => ref.src_matched === false)
-  const difference = refs.find(ref => {
-    const diff = qtyDiff(ref.qty, ref.allocated_qty)
-    return diff !== null && diff !== '0'
-  })
-  const ref = invalid || source || difference
+  return refs.find(ref => ref.erp_approved === false)
+    || refs.find(ref => ref.src_matched === false)
+    || refs.find(ref => returnWarning(material, ref))
+}
+
+export function explainMaterial(material, ref = issueRef(material)) {
   const reason = reasons[material.status] || material.status_name
   if (!ref) return reason
   const line = ref.doc_no + ' 第 ' + ref.line_no + ' 行'
-  if (ref === invalid) return line + '未审核或已作废。' + reason
-  if (ref === source) return line + '来源为' + (ref.src_bill_no || '空') + '。' + reason
+  if (ref.erp_approved === false) return line + '未审核或已作废。' + reason
   const unit = material.unit ? ' ' + material.unit : ''
+  if (ref.src_matched === false) {
+    const amounts = isSplitReturn(ref)
+      ? '原行 ' + ref.doc_line_qty + unit + '，计入 ' + ref.qty + unit + '，核销 ' + (ref.allocated_qty ?? '—') + unit + '。'
+      : ''
+    return line + '来源为' + (ref.src_bill_no || '空') + '。' + amounts + reason
+  }
+  const diff = qtyDiff(ref.qty, ref.allocated_qty)
+  if (diff === null || diff === '0') return line + returnWarning(material, ref) + '。' + reason
   return line + '计入 ' + ref.qty + unit + '，核销 ' + ref.allocated_qty + unit + '，相差 ' +
-    qtyDiff(ref.qty, ref.allocated_qty).replace(/^-/, '') + unit + '。' + reason
+    diff.replace(/^-/, '') + unit + '。' + (material.status === 'UNALLOCATED' ? '' : reason)
 }
