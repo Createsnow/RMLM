@@ -1,5 +1,5 @@
 <template>
-  <el-dialog v-model="visible" :title="scrapAction?.label || titles[kind]" :width="mobile ? '94%' : '520px'" destroy-on-close append-to-body>
+  <el-dialog v-model="visible" :title="dialogTitle" :width="mobile ? '94%' : '520px'" :align-center="!!forecast" destroy-on-close append-to-body>
     <div class="head">
       <div class="head-line">
         <b>{{ line.material }}</b>
@@ -30,7 +30,10 @@
             <el-radio-button :value="true">损耗</el-radio-button>
           </el-radio-group>
         </el-form-item>
-        <el-form-item label="数量" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" :step="1" style="width: 100%" /></el-form-item>
+        <el-form-item label="数量" required>
+          <el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" :step="1" class="qty-input" />
+          <el-button v-if="detail" class="qty-all" plain type="primary" @click="f.qty = +line.balance">全部</el-button>
+        </el-form-item>
         <el-form-item v-if="!f.is_loss" label="去向" required>
           <el-radio-group v-model="f.dest">
             <el-radio-button v-for="d in dictOptions('DEST', d => USE_DESTS.includes(d.code))" :key="d.code" :value="d.code">{{ d.name }}</el-radio-button>
@@ -122,24 +125,30 @@
       </template>
 
       <template v-if="kind === 'return'">
-        <el-form-item label="实退数量" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
-        <div class="muted">完好物料退回仓库（良品退库）。登记后由领料对账员在金蝶开具退库单（其他入库单）并核销。</div>
+        <el-form-item label="实退数量" required>
+          <el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" class="qty-input" />
+          <el-button v-if="detail" class="qty-all" plain type="primary" @click="f.qty = +line.balance">全部</el-button>
+        </el-form-item>
+        <div v-if="!detail" class="muted">完好物料退回仓库（良品退库）。登记后由领料对账员在金蝶开具退库单（其他入库单）并核销。</div>
       </template>
 
       <template v-if="kind === 'scrap'">
         <el-form-item v-if="!scrapAction" label="报废方式" required>
           <el-radio-group v-model="f.mode">
-            <el-radio-button value="RESIDUE">残料（用完后剩余）</el-radio-button>
-            <el-radio-button value="WHOLE">报废退库（整件）</el-radio-button>
+            <el-radio-button value="RESIDUE">{{ detail ? '残料清零' : '残料（用完后剩余）' }}</el-radio-button>
+            <el-radio-button value="WHOLE">{{ detail ? '报废退仓（整件）' : '报废退库（整件）' }}</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <template v-if="scrapMode === 'RESIDUE'">
-          <el-alert v-if="scrapAction" type="warning" :closable="false"
+          <el-alert v-if="scrapAction || detail" type="warning" :closable="false"
             :title="`将全部剩余的 ${line.balance} ${line.unit} 记为残料损耗（L2）。请确认这些残料均无法回收。`" />
           <el-alert v-else type="info" :closable="false" :title="`将按损耗（L2 残料无法回收）清零 ${line.balance} ${line.unit}，直接结案、不开退库单`" />
         </template>
         <template v-else>
-          <el-form-item :label="scrapAction ? '报废退仓数量' : '报废退库数量'" required><el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" style="width: 100%" /></el-form-item>
+          <el-form-item :label="scrapAction || detail ? '报废退仓数量' : '报废退库数量'" required>
+            <el-input-number v-model="f.qty" :min="0" :max="+line.balance" :precision="3" class="qty-input" />
+            <el-button v-if="detail" class="qty-all" plain type="primary" @click="f.qty = +line.balance">全部</el-button>
+          </el-form-item>
           <el-form-item label="报废原因" required>
             <el-select v-model="f.reason" style="width: 100%">
               <el-option v-for="d in dictOptions('SCRAP_REASON')" :key="d.code" :value="d.code" :label="d.name" />
@@ -151,7 +160,7 @@
             </el-select>
           </el-form-item>
           <div v-if="scrapAction" class="muted">请将报废实物交回仓库，领料对账员会在金蝶开具退库单（其他入库单）并办理核销。</div>
-          <div v-else class="muted">退库与报废在金蝶统一开具「退库单（其他入库单）」，登记后直接进入退库核销队列，由领料对账员核销退库单结案。</div>
+          <div v-else-if="!detail" class="muted">退库与报废在金蝶统一开具「退库单（其他入库单）」，登记后直接进入退库核销队列，由领料对账员核销退库单结案。</div>
         </template>
       </template>
 
@@ -174,10 +183,17 @@
       <el-form-item v-if="needPhoto || ['move','return','qconfirm'].includes(kind)" :label="needPhoto ? '现场照片（必拍）' : '现场照片（选填）'" :required="needPhoto">
         <PhotoPicker v-model="f.photos" />
       </el-form-item>
+      <div v-if="forecast" class="forecast" aria-live="polite">
+        <span>当前结存<b>{{ line.balance }} {{ line.unit }}</b></span>
+        <span>−</span>
+        <span>本次扣减<b>{{ forecast.qty }} {{ line.unit }}</b></span>
+        <span>=</span>
+        <span>登记后结存<b>{{ forecast.balance }} {{ line.unit }}</b></span>
+      </div>
     </el-form>
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">确认提交</el-button>
+      <el-button type="primary" :loading="saving" :disabled="forecast && !forecast.qty" @click="submit">确认提交</el-button>
     </template>
   </el-dialog>
 </template>
@@ -192,7 +208,7 @@ import PhotoPicker from './PhotoPicker.vue'
 import RemoteSelect from './RemoteSelect.vue'
 import ScanInput from './ScanInput.vue'
 
-const props = defineProps({ line: { type: Object, required: true }, mobile: Boolean })
+const props = defineProps({ line: { type: Object, required: true }, mobile: Boolean, detail: Boolean })
 const emit = defineEmits(['done'])
 const visible = ref(false)
 const kind = ref('')
@@ -207,6 +223,20 @@ const scrapMode = computed(() => scrapAction.value?.scrapMode ?? f.mode)
 const USE_DESTS = ['D01', 'D02', 'D03', 'D10']
 const titles = { sign: '签收', consume: '使用登记', split: '拆分换码', hold: 'WIP 暂存', out: '外出（委外加工 / 展会 / 出差）', move: '更新位置', transfer: '转交他人',
   return: '良品退库', scrap: '报废退库 / 残料', qconfirm: '季度在用确认', renew: '长周期续期', due_change: '申请改归还日' }
+const dialogTitle = computed(() => {
+  if (scrapAction.value) return scrapAction.value.label
+  if (props.detail && kind.value === 'consume') return '使用 / 损耗'
+  if (props.detail && kind.value === 'scrap') return scrapMode.value === 'WHOLE' ? '报废退仓' : '残料清零'
+  return titles[kind.value]
+})
+// 清零按本行全部余量计算；切换方式时保留用户填过的整件数量。
+const detailResidue = computed(() => props.detail && kind.value === 'scrap' && scrapMode.value === 'RESIDUE')
+const deductionQty = computed(() => detailResidue.value ? +props.line.balance : f.qty)
+const forecast = computed(() => {
+  if (!props.detail || !['consume', 'return', 'scrap'].includes(kind.value)) return null
+  const qty = deductionQty.value || 0
+  return { qty, balance: +(+props.line.balance - qty).toFixed(3) }
+})
 const needPhoto = computed(() => ['sign', 'consume', 'split', 'hold', 'out', 'scrap'].includes(kind.value))
 const isProxy = computed(() => store.user && props.line.holder_id !== store.user.id)
 const sumPieces = computed(() => +(f.pieces || []).reduce((a, b) => a + (+b || 0), 0).toFixed(3))
@@ -217,6 +247,11 @@ const notePlaceholder = computed(() => kind.value === 'consume' && !f.is_loss &&
 const codeSum = computed(() => +(f.codes || []).reduce((a, c) => a + (+c.qty || 0), 0).toFixed(3))
 const outcomeHint = computed(() => {
   const k = kind.value
+  if (props.detail) {
+    if (k === 'consume') return '按实际耗用或损耗数量扣减本行结存。'
+    if (k === 'return') return '请将完好物料退回仓库，按实退数量登记。'
+    if (k === 'scrap') return scrapMode.value === 'WHOLE' ? '请将整件报废物料交回仓库，按实际退仓数量登记。' : '残料清零无需退仓。'
+  }
   if (k === 'sign') return '效果：确认实物已收到，状态进入「在制未使用」，解锁后续流转操作。'
   if (k === 'consume') return '效果：扣减当前结存；若结存归零且无待核销退库单，本行将自动结案。'
   if (k === 'split') return '效果：拆出部分生成独立子行与新码，原码失效；有余量时原行同步换发新码。'
@@ -255,6 +290,10 @@ async function open(k, preset = {}) {
     codes: [], ship_no: '', station_id: null, external: false, external_name: '', out_dest: 'D09', location_text: '', use_text: false })
   if (k === 'sign' && preset.code && needCodes.value) addCode(preset.code).catch(() => {})
   if (k === 'consume') f.qty = 0
+  if (props.detail && (k === 'return' || k === 'scrap')) {
+    f.qty = Math.min(1, +props.line.balance)
+    if (k === 'scrap') f.mode = 'WHOLE'
+  }
   visible.value = true
   if (k === 'hold' || k === 'move') locations.value = (await api.get('/api/locations')).filter(l => l.kind !== 'SCRAP_BOX')
   if (k === 'scrap' && scrapAction.value?.scrapMode !== 'RESIDUE') boxes.value = await api.get('/api/locations?kind=SCRAP_BOX')
@@ -274,7 +313,8 @@ async function submit() {
       : { location_id: f.location_id, note: f.note, photos: f.photos }],
     transfer: () => ['transfer', f.external ? { external_name: f.external_name, reason: f.reason } : { to_user_id: f.to_user_id, reason: f.reason }],
     return: () => ['return', { qty: f.qty, note: f.note, photos: f.photos }],
-    scrap: () => ['scrap', { mode: scrapMode.value, qty: f.qty, reason: f.reason, box: f.box, note: f.note, photos: f.photos }],
+    scrap: () => ['scrap', { mode: scrapMode.value, qty: deductionQty.value, note: f.note, photos: f.photos,
+      reason: detailResidue.value ? null : f.reason, box: detailResidue.value ? null : f.box }],
     qconfirm: () => ['qconfirm', { note: f.note, photos: f.photos }],
     renew: () => ['renew', { months: f.months, reason: f.reason }],
     due_change: () => ['due-change', { new_date: f.new_date, reason: f.reason }]
@@ -296,6 +336,15 @@ defineExpose({ open })
 .head-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 2px; }
 .outcome-hint { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px; color: #1e40af; line-height: 1.45; }
 .piece { display: flex; gap: 6px; width: 100%; margin-bottom: 6px; align-items: center; }
+.qty-input { flex: 1; min-width: 0; }
+.qty-all { margin-left: 8px; }
+.forecast {
+  display: flex; align-items: center; justify-content: space-around; gap: 5px;
+  background: var(--surface-sub); border-radius: 8px; color: var(--ink2);
+  padding: 12px 6px; font-size: 12px; text-align: center; overflow-wrap: anywhere;
+}
+.forecast b { display: block; margin-top: 5px; font-size: 14px; color: var(--ink); }
+.forecast span:last-child b { color: var(--brand); }
 .code-row { display: flex; gap: 12px; align-items: center; padding: 4px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
 .code-row .num { margin-left: auto; }
 </style>
