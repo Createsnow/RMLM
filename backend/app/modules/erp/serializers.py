@@ -28,6 +28,7 @@ async def erp_doc_out(
     materials_by_id: dict[int, Material] | None = None,
     bound_lines: dict[int, list[dict]] | None = None,
     closed_periods: set[str] | None = None,
+    compact: bool = False,
 ) -> dict:
     doc_lines = (
         doc_lines_override
@@ -60,6 +61,57 @@ async def erp_doc_out(
     downstream_by_line = downstream_by_line or {}
     alloc_by_line = alloc_by_line or {}
     downstream_doc_ids: set[int] = set()
+
+    if compact and doc.doc_type == "TL":
+        lines = []
+        total_qty = D(0)
+        alloc_total = D(0)
+        unalloc_total = D(0)
+        for ln in doc_lines:
+            m = materials_by_id.get(ln.material_id) if materials_by_id is not None else None
+            if m is None:
+                m = await db.get(Material, ln.material_id)
+            sinfo = line_sources.get(ln.id)
+            qty_d = D(ln.qty)
+            alloc_q = D(alloc_by_line.get(ln.id, 0))
+            unalloc_q = max(D(0), qty_d - alloc_q)
+            total_qty += qty_d
+            alloc_total += alloc_q
+            unalloc_total += unalloc_q
+            lines.append({
+                "id": ln.id,
+                "line_no": ln.line_no,
+                "material_code": m.code,
+                "material": m.name,
+                "spec": m.spec,
+                "unit": m.unit,
+                "qty": s(ln.qty),
+                "src_bill_no": ln.src_bill_no,
+                "src_entry_id": ln.src_entry_id,
+                "src_line_no": sinfo.get("src_line_no") if sinfo else None,
+                "allocated_qty": s(alloc_q),
+                "unallocated_qty": s(unalloc_q),
+            })
+        return {
+            "id": doc.id,
+            "no": doc.no,
+            "doc_type": doc.doc_type,
+            "doc_date": s(doc.doc_date),
+            "erp_doc_status": doc.erp_doc_status,
+            "erp_doc_status_name": DOC_STATUS_NAMES.get(doc.erp_doc_status, doc.erp_doc_status) if doc.erp_doc_status else None,
+            "erp_cancel_status": doc.erp_cancel_status,
+            "erp_approved": doc.erp_approved,
+            "remark": doc.remark,
+            "received": doc.received,
+            "src_scope": source_scope["src_scope"],
+            "history_source_only": bool(source_scope["history_source_only"]),
+            "src_bill_nos": source_scope["src_bill_nos"],
+            "in_history_baseline": bool(source_scope["in_history_baseline"]),
+            "total_qty": s(total_qty),
+            "allocated_qty": s(alloc_total),
+            "unallocated_qty": s(unalloc_total),
+            "lines": lines,
+        }
 
     lines = []
     bound_line_count = 0

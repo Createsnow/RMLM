@@ -1,36 +1,135 @@
 <script setup>
-import { computed, onDeactivated, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../../api'
+import { listErpDocs } from '../../apis/requisitions'
 import { fmtQty, fromMilli, toMilli } from '../../disposalFlow'
+import { normalizeReturnDoc } from './returnWork'
 import { hasPerm } from '../../store'
 
+const PAGE_SIZE = 50
 const props = defineProps({
   docs: { type: Array, required: true },
   active: Boolean,
-  loading: Boolean
+  loading: Boolean,
+  refreshToken: { type: Number, default: 0 }
 })
 const emit = defineEmits(['received'])
 const canReceive = computed(() => hasPerm('wh:receive'))
 const query = ref('')
 const includeHistory = ref(false)
+const page = ref(1)
 const checked = ref(new Set())
 const expanded = ref(null)
 const confirming = shallowRef([])
 const submitting = ref(false)
+const serverDocs = shallowRef([])
+const serverTotal = ref(0)
+const serverLoading = ref(false)
+const serverFailed = ref(false)
 const states = {
   DONE: { label: '已核销', color: 'ok' },
   PARTIAL: { label: '部分核销', color: 'warn' },
   NONE: { label: '待核销', color: 'muted' }
 }
-const shown = computed(() => {
+
+const managedFiltered = computed(() => {
   const keyword = query.value.trim().toLowerCase()
-  return props.docs.filter(d => (includeHistory.value || !d.history_source_only) && d.searchText.includes(keyword))
+  return props.docs.filter(d => !d.history_source_only && d.searchText.includes(keyword))
 })
+const totalCount = computed(() => includeHistory.value ? serverTotal.value : managedFiltered.value.length)
+const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / PAGE_SIZE)))
+const showPager = computed(() => totalCount.value > PAGE_SIZE)
+const shown = computed(() => {
+  if (includeHistory.value) return serverDocs.value
+  const start = (page.value - 1) * PAGE_SIZE
+  return managedFiltered.value.slice(start, start + PAGE_SIZE)
+})
+const rangeStart = computed(() => shown.value.length ? (page.value - 1) * PAGE_SIZE + 1 : 0)
+const rangeEnd = computed(() => shown.value.length ? rangeStart.value + shown.value.length - 1 : 0)
+const busy = computed(() => props.loading || serverLoading.value)
 const selected = computed(() => shown.value.filter(d => checked.value.has(d.id)))
 const all = computed(() => shown.value.length > 0 && selected.value.length === shown.value.length)
 
-// 收货对整张单据生效。搜索或切换范围后，不保留已不可见的勾选。
+let serverSeq = 0
+let searchTimer = null
+let lastFetchedQuery = null
+function clearSearchTimer() {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+}
+
+async function fetchServerPage(targetPage = page.value) {
+  clearSearchTimer()
+  const seq = ++serverSeq
+  const kw = query.value.trim()
+  lastFetchedQuery = kw
+  serverLoading.value = true
+  serverFailed.value = false
+  try {
+    const data = await listErpDocs({
+      doc_type: 'TL',
+      biz_state: 'PENDING_RECEIVE',
+      compact: true,
+      q: kw,
+      page: targetPage,
+      page_size: PAGE_SIZE
+    })
+    if (seq !== serverSeq) return
+    const items = (Array.isArray(data) ? data : (data?.items || [])).map(normalizeReturnDoc)
+    const total = Array.isArray(data) ? items.length : Number(data?.total || 0)
+    if (!items.length && total > 0 && targetPage > 1) {
+      page.value = Math.max(1, Math.ceil(total / PAGE_SIZE))
+      return await fetchServerPage(page.value)
+    }
+    serverDocs.value = items
+    serverTotal.value = total
+  } catch {
+    if (seq === serverSeq) serverFailed.value = true
+  } finally {
+    if (seq === serverSeq) serverLoading.value = false
+  }
+}
+
+function goPage(nextPage) {
+  const clamped = Math.min(Math.max(1, nextPage), totalPages.value)
+  if (clamped === page.value) return
+  checked.value.clear()
+  page.value = clamped
+  if (includeHistory.value) fetchServerPage(clamped)
+}
+
+watch(totalPages, maxPage => {
+  if (!includeHistory.value && page.value > maxPage) page.value = maxPage
+})
+
+watch(includeHistory, on => {
+  clearSearchTimer()
+  page.value = 1
+  checked.value.clear()
+  serverFailed.value = false
+  if (on) fetchServerPage(1)
+})
+
+watch(query, () => {
+  clearSearchTimer()
+  page.value = 1
+  checked.value.clear()
+  if (includeHistory.value && query.value.trim() !== lastFetchedQuery) {
+    searchTimer = setTimeout(() => {
+      searchTimer = null
+      if (includeHistory.value && query.value.trim() !== lastFetchedQuery) fetchServerPage(1)
+    }, 250)
+  }
+})
+
+watch(() => props.refreshToken, () => {
+  if (includeHistory.value && props.active) fetchServerPage(page.value)
+})
+
+// 收货对整张单据生效。搜索、翻页或切换范围后，不保留已不可见的勾选。
 watch(shown, list => {
   const visible = new Set(list.map(d => d.id))
   checked.value = new Set([...checked.value].filter(id => visible.has(id)))
@@ -43,24 +142,40 @@ watch(shown, list => {
 
 watch(() => props.active, active => {
   if (!active) {
+    clearSearchTimer()
     checked.value.clear()
     confirming.value = []
+  } else if (includeHistory.value) {
+    fetchServerPage(page.value)
   }
 })
-onDeactivated(() => { confirming.value = [] })
+onDeactivated(() => { clearSearchTimer(); confirming.value = [] })
+onBeforeUnmount(clearSearchTimer)
 
 function focus(doc) {
+  clearSearchTimer()
   checked.value.clear()
   confirming.value = []
-  includeHistory.value = doc.history_source_only
+  page.value = 1
+  const wantHistory = !!doc.history_source_only
   query.value = doc.no
   expanded.value = doc.id
+  if (wantHistory) {
+    serverDocs.value = [doc]
+    serverTotal.value = 1
+    if (!includeHistory.value) includeHistory.value = true
+    else fetchServerPage(1)
+  } else {
+    includeHistory.value = false
+  }
 }
 
 function reset() {
+  clearSearchTimer()
   checked.value.clear()
   confirming.value = []
   query.value = ''
+  page.value = 1
   includeHistory.value = false
   expanded.value = shown.value[0]?.id
 }
@@ -73,7 +188,7 @@ function allocated(line) {
 
 async function receive() {
   const docs = confirming.value
-  if (!canReceive.value || props.loading || submitting.value || !docs.length) return
+  if (!canReceive.value || busy.value || submitting.value || !docs.length) return
   if (docs.some(d => !shown.value.includes(d) || !d.erp_approved || d.received)) {
     confirming.value = []
     ElMessage.warning('待收单据已更新，请重新核对实物')
@@ -91,6 +206,7 @@ async function receive() {
     confirming.value = []
     docs.forEach(d => checked.value.delete(d.id))
     if (docs.some(d => d.no === query.value.trim())) query.value = ''
+    if (includeHistory.value) await fetchServerPage(page.value)
     emit('received', docs.map(d => d.id))
   } catch (error) {
     // 接口已提示业务错误，保留原勾选便于核对后重试。
@@ -106,7 +222,7 @@ defineExpose({ focus, reset })
   <section class="receive">
     <div class="toolbar">
       <h2>待收退库单</h2>
-      <span class="muted">共 {{ shown.length }} 张</span>
+      <span class="muted">共 {{ totalCount }} 张</span>
       <div class="spacer"></div>
       <label class="check"><input type="checkbox" v-model="includeHistory" />包含历史源单</label>
       <label class="search">
@@ -114,12 +230,16 @@ defineExpose({ focus, reset })
         <input type="search" aria-label="搜索待收退库单" v-model="query" placeholder="搜索退库单号、源出库单或物料" />
       </label>
     </div>
-    <div class="scroll">
-      <table v-if="shown.length">
+    <div class="scroll" v-loading="serverLoading">
+      <div v-if="includeHistory && serverFailed" class="empty">
+        待收历史源单加载失败，请重试。
+        <button class="btn" @click="fetchServerPage(page)">重新加载</button>
+      </div>
+      <table v-else-if="shown.length">
         <thead>
           <tr>
             <th class="tick">
-              <input v-if="canReceive" type="checkbox" aria-label="全选当前退库单" :checked="all"
+              <input v-if="canReceive" type="checkbox" :aria-label="showPager ? '全选当前页退库单' : '全选当前退库单'" :checked="all"
                 :indeterminate="!!selected.length && !all"
                 @change="checked = new Set($event.target.checked ? shown.map(d => d.id) : [])" />
             </th>
@@ -150,7 +270,7 @@ defineExpose({ focus, reset })
               <span class="status" :class="states[d.allocState].color"><i class="dot"></i>{{ states[d.allocState].label }}</span>
             </td>
             <td class="end" @click.stop>
-              <button v-if="canReceive" class="link" :disabled="loading || submitting" @click="confirming = [d]">确认收货</button>
+              <button v-if="canReceive" class="link" :disabled="busy || submitting" @click="confirming = [d]">确认收货</button>
               <router-link v-else-if="hasPerm('erp:view')" class="link" :to="{ path: '/erp', query: { q: d.no, exact: '1' } }">查看单据</router-link>
               <span v-else class="muted">只读</span>
             </td>
@@ -177,19 +297,26 @@ defineExpose({ focus, reset })
           </tr>
         </tbody>
       </table>
-      <div v-else-if="!loading" class="empty">
+      <div v-else-if="!busy" class="empty">
         <el-icon :size="32"><Search v-if="query" /><Box v-else /></el-icon>
         {{ query ? '没有匹配的退库单' : includeHistory ? '暂无待收退库单' : '暂无在管待收退库单' }}
         <button v-if="query" class="link" @click="query = ''">清空搜索</button>
-        <button v-else-if="!includeHistory && docs.length" class="link" @click="includeHistory = true">查看历史源单</button>
+        <button v-else-if="!includeHistory" class="link" @click="includeHistory = true">查看历史源单</button>
       </div>
+    </div>
+    <div v-if="showPager" class="pager">
+      <span class="muted">显示第 {{ rangeStart }}–{{ rangeEnd }} 张，共 {{ totalCount }} 张（每页 {{ PAGE_SIZE }} 张）</span>
+      <div class="spacer"></div>
+      <button class="btn" :disabled="page <= 1 || busy" @click="goPage(page - 1)">上一页</button>
+      <span class="page-num">{{ page }} / {{ totalPages }}</span>
+      <button class="btn" :disabled="page >= totalPages || busy" @click="goPage(page + 1)">下一页</button>
     </div>
     <footer v-if="canReceive" class="action">
       <span>已选 <strong class="blue">{{ selected.length }}</strong> 张</span>
       <button v-if="selected.length" class="link" @click="checked.clear()">清空已选</button>
       <span v-else class="muted summary">仅显示金蝶已审核的退库单，收货不影响核销进度。</span>
       <div class="spacer"></div>
-      <button class="primary" :disabled="!selected.length || loading || submitting" @click="confirming = selected.slice()">
+      <button class="primary" :disabled="!selected.length || busy || submitting" @click="confirming = selected.slice()">
         <el-icon :size="17"><Box /></el-icon>批量确认收货{{ selected.length ? ' (' + selected.length + ')' : '' }}
       </button>
     </footer>
@@ -209,7 +336,7 @@ defineExpose({ focus, reset })
       </div>
       <template #footer>
         <el-button :disabled="submitting" @click="confirming = []">取消</el-button>
-        <el-button type="primary" :loading="submitting" :disabled="!canReceive || loading" @click="receive">
+        <el-button type="primary" :loading="submitting" :disabled="!canReceive || busy" @click="receive">
           确认已收货{{ confirming.length > 1 ? ' (' + confirming.length + ')' : '' }}
         </el-button>
       </template>
@@ -259,6 +386,12 @@ th, .doc .status, .doc .end .link { white-space: normal; word-break: keep-all; }
 .review article div + div { border-top: 1px solid var(--line); }
 .review article div:not(:first-child) b { white-space: nowrap; }
 .review small { display: block; color: var(--ink2); font-size: 12px; }
+.pager {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 9px var(--pad); border-top: 1px solid var(--line); background: #f8fafd; font-size: 12.5px;
+}
+.pager .btn { height: 30px; padding-inline: 11px; font-size: 12.5px; }
+.pager .page-num { min-width: 48px; text-align: center; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
 @container warehouse (max-width: 1120px) {
   .receive { --pad: 14px; }
   .toolbar { gap: 10px; padding-block: 14px; }

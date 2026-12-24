@@ -8,23 +8,25 @@ import re
 
 from fastapi import APIRouter, Body, Depends, File, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy import and_, func, not_, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
 from ...api.deps import current_user, get_db, get_or_404
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import DocAlloc, DocRecon, ErpDoc, ErpLine, Event, LedgerLine, Material, User
+from ...db.models import DocAlloc, DocRecon, ErpDoc, ErpLine, LedgerLine, Material, User
 from ...platform.common import D
 from ...platform.k3cloud import K3Error
 from ...platform.policies import has_perm, require_perm
 from ...platform.queries import (
     doc_source_scopes,
     downstream_docs_by_ll_lines,
+    effective_reversed_event_ids,
     list_period_closes,
     live_alloc_by_erp_line,
     managed_recon_doc_ids,
+    tl_non_history_doc_ids,
 )
 from ..ledger import api as ledger_api
 from ..recon import api as recon_api
@@ -121,6 +123,23 @@ async def docs_summary(
     }
 
 
+def _chunks(items: list, size: int = 500):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def _id_in_expr(col, ids: list[int]):
+    if len(ids) <= 500:
+        return col.in_(ids)
+    return or_(*(col.in_(batch) for batch in _chunks(ids, 500)))
+
+
+def _id_not_in_expr(col, ids: list[int]):
+    if len(ids) <= 500:
+        return col.not_in(ids)
+    return and_(*(col.not_in(batch) for batch in _chunks(ids, 500)))
+
+
 @router.get("/erp/docs")
 async def list_docs(
     doc_type: str = "",
@@ -144,6 +163,7 @@ async def list_docs(
     biz_state: str = "",
     src_scope: str = "",
     exclude_history_src: bool = False,
+    compact: bool = False,
     page: int | None = None,
     page_size: int = 500,
     user: User = Depends(current_user),
@@ -158,8 +178,11 @@ async def list_docs(
     approved_expr = and_(ErpDoc.erp_doc_status == "C", not_cancelled)
     if exclude_cancelled:
         stmt = stmt.where(not_cancelled)
-    closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
-    if exclude_closed:
+    closed_periods: set[str] | None = None
+    is_tl_query_early = doc_type == "TL" or (biz_state or "").strip().upper() in ("UNALLOC", "RETURN_WORK", "PENDING_RECEIVE")
+    if exclude_closed or not (compact and is_tl_query_early):
+        closed_periods = {p for p, info in (await list_period_closes(db)).items() if info.get("closed")}
+    if exclude_closed and closed_periods:
         # 只在配单列表分页前排除已关账月份，金蝶单据查询仍可追溯历史。
         for month in closed_periods:
             y, mo = map(int, month.split("-"))
@@ -227,30 +250,50 @@ async def list_docs(
         if unbound_only or biz_filter == "UNBOUND":
             by_mat_codes = by_mat_codes.where(ErpLine.id.not_in(bound_erp))
         stmt = stmt.where(ErpDoc.id.in_(by_mat_codes))
+
+    reversed_ids: set[int] | None = None
+
+    async def _get_reversed_ids() -> set[int]:
+        nonlocal reversed_ids
+        if reversed_ids is None:
+            reversed_ids = await effective_reversed_event_ids(db)
+        return reversed_ids
+
+    def _has_remainder_expr(rev_ids: set[int]):
+        live_cond = DocAlloc.event_id.not_in(rev_ids) if rev_ids else true()
+        alloc_agg = (
+            select(
+                DocAlloc.erp_line_id.label("erp_line_id"),
+                func.round(func.sum(DocAlloc.qty), 3).label("alloc_qty"),
+            )
+            .where(live_cond)
+            .group_by(DocAlloc.erp_line_id)
+            .subquery()
+        )
+        return (
+            select(ErpLine.doc_id)
+            .outerjoin(alloc_agg, alloc_agg.c.erp_line_id == ErpLine.id)
+            .where(
+                ErpLine.doc_id == ErpDoc.id,
+                ErpLine.qty > 0,
+                ErpLine.qty > func.coalesce(alloc_agg.c.alloc_qty, 0),
+            )
+            .exists()
+        )
+
     if biz_filter == "UNBOUND":
         has_unbound = select(ErpLine.doc_id).where(ErpLine.qty > 0, ErpLine.id.not_in(bound_erp))
         stmt = stmt.where(ErpDoc.doc_type.in_(("LL", "AB")), ErpDoc.id.in_(has_unbound))
     elif biz_filter == "UNALLOC":
-        stmt = stmt.where(ErpDoc.doc_type == "TL")
+        rev_ids = await _get_reversed_ids()
+        stmt = stmt.where(ErpDoc.doc_type == "TL", _has_remainder_expr(rev_ids))
     elif biz_filter == "RETURN_WORK":
         # 按行判断余量，与 live_alloc_by_erp_line 一致：仅生效的冲销会释放分摊。
-        # 在分页前筛选，保留未审核和历史源单供试算或手动选择。
-        reversed_event = select(Event.id).where(
-            Event.reverses_id == DocAlloc.event_id,
-            Event.etype == "REVERSAL",
-            Event.status == "EFFECTIVE",
-        ).exists()
-        allocated = (
-            select(func.coalesce(func.round(func.sum(DocAlloc.qty), 3), 0))
-            .where(DocAlloc.erp_line_id == ErpLine.id, ~reversed_event)
-            .scalar_subquery()
-        )
-        has_remainder = select(ErpLine.id).where(
-            ErpLine.doc_id == ErpDoc.id, ErpLine.qty > 0, ErpLine.qty > allocated,
-        ).exists()
+        # 使用单次非相关分组聚合替代多层嵌套相关子查询，保留未审核和历史源单供试算或手动选择。
+        rev_ids = await _get_reversed_ids()
         stmt = stmt.where(
             ErpDoc.doc_type == "TL",
-            or_(has_remainder, and_(approved_expr, ErpDoc.received.is_(False))),
+            or_(_has_remainder_expr(rev_ids), and_(approved_expr, ErpDoc.received.is_(False))),
         )
     elif biz_filter == "PENDING_RECEIVE":
         stmt = stmt.where(ErpDoc.doc_type == "TL", approved_expr, ErpDoc.received.is_(False))
@@ -287,13 +330,41 @@ async def list_docs(
     page_num = max(1, page or 1)
     size = min(max(page_size, 1), 1000)
     scope_filter = (src_scope or "").strip().upper()
+    is_tl_only = doc_type == "TL" or biz_filter in ("UNALLOC", "RETURN_WORK", "PENDING_RECEIVE")
     needs_post_filter = bool(scope_filter or exclude_history_src or biz_filter == "UNALLOC")
+
+    def _empty_resp():
+        if paginated:
+            return {"items": [], "total": 0, "page": page_num, "page_size": size}
+        return []
+
+    # 对纯 TL 查询将 exclude_history_src / src_scope=HISTORY / UNALLOC 下推到分页前的精确 ID 过滤，
+    # 避免把数千张默认隐藏的历史源单全部加载并序列化后再在 Python 丢弃。
+    if is_tl_only and needs_post_filter:
+        if exclude_history_src and scope_filter == "HISTORY":
+            return _empty_resp()
+        rev_ids = await _get_reversed_ids()
+        non_hist_ids = await tl_non_history_doc_ids(db, reversed_ids=rev_ids)
+        if scope_filter == "HISTORY":
+            if non_hist_ids:
+                stmt = stmt.where(_id_not_in_expr(ErpDoc.id, sorted(non_hist_ids)))
+            if biz_filter != "UNALLOC":
+                needs_post_filter = False
+        elif exclude_history_src or biz_filter == "UNALLOC" or scope_filter in ("MANAGED", "MIXED", "NONE"):
+            if not non_hist_ids:
+                return _empty_resp()
+            stmt = stmt.where(_id_in_expr(ErpDoc.id, sorted(non_hist_ids)))
+            if not scope_filter and biz_filter != "UNALLOC":
+                needs_post_filter = False
+
     ordered_stmt = stmt.order_by(ErpDoc.id.desc())
     total: int | None = None
 
     if not needs_post_filter:
         if paginated:
-            total = int((await db.scalar(select(func.count()).select_from(stmt.subquery()))) or 0)
+            total = int((await db.scalar(stmt.with_only_columns(func.count(ErpDoc.id)).order_by(None))) or 0)
+            if total == 0:
+                return _empty_resp()
             docs = list((await db.scalars(ordered_stmt.offset((page_num - 1) * size).limit(size))).all())
         elif mat_code_list:
             docs = list((await db.scalars(ordered_stmt)).all())
@@ -305,12 +376,30 @@ async def list_docs(
     lines_map: dict[int, list[ErpLine]] = defaultdict(list)
     if docs:
         dids = [d.id for d in docs]
-        for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(dids)).order_by(ErpLine.line_no, ErpLine.id))).all():
-            lines_map[ln.doc_id].append(ln)
+        for batch in _chunks(dids):
+            for ln in (
+                await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(batch)).order_by(ErpLine.line_no, ErpLine.id))
+            ).all():
+                lines_map[ln.doc_id].append(ln)
 
     dispose_lines = [ln for d in docs if d.doc_type == "TL" for ln in lines_map.get(d.id, [])]
-    alloc_map = await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines]) if dispose_lines else {}
-    scopes = await doc_source_scopes(db, docs, lines_map, alloc_map) if docs else {}
+    alloc_map = (
+        await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines], reversed_ids=reversed_ids)
+        if dispose_lines else {}
+    )
+    include_hist_base = (not compact) or (not exclude_history_src)
+    scopes = (
+        await doc_source_scopes(
+            db,
+            docs,
+            lines_map,
+            alloc_map,
+            include_ledgers=not compact,
+            include_history_baseline=include_hist_base,
+            reversed_ids=reversed_ids,
+        )
+        if docs else {}
+    )
 
     if needs_post_filter:
         filtered: list[ErpDoc] = []
@@ -349,27 +438,30 @@ async def list_docs(
 
     all_lines = [ln for d in docs for ln in lines_map.get(d.id, [])]
     mat_ids = sorted({ln.material_id for ln in all_lines})
-    materials_by_id = (
-        {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()}
-        if mat_ids else {}
-    )
-    line_ids = [ln.id for ln in all_lines]
+    materials_by_id: dict[int, Material] = {}
+    if mat_ids:
+        for batch in _chunks(mat_ids):
+            for m in (await db.scalars(select(Material).where(Material.id.in_(batch)))).all():
+                materials_by_id[m.id] = m
+    # 领用行仅绑定出库单（LL / AB），对 TL 退库单跳过无效的 LedgerLine.erp_line_id IN 查询。
+    ll_line_ids = [ln.id for ln in ll_lines]
     bound_lines: dict[int, list[dict]] = defaultdict(list)
-    if line_ids:
-        for elid, lid, code, req_id in (
-            await db.execute(
-                select(LedgerLine.erp_line_id, LedgerLine.id, LedgerLine.code, LedgerLine.requisition_id)
-                .where(LedgerLine.erp_line_id.in_(line_ids), LedgerLine.level == 1)
-                .order_by(LedgerLine.id)
-            )
-        ).all():
-            if elid is not None:
-                bound_lines[int(elid)].append({"id": lid, "code": code, "requisition_id": req_id})
-    uid_set = {d.received_by for d in docs if d.received_by}
-    user_names = (
-        dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
-        if uid_set else {}
-    )
+    if ll_line_ids:
+        for batch in _chunks(ll_line_ids):
+            for elid, lid, code, req_id in (
+                await db.execute(
+                    select(LedgerLine.erp_line_id, LedgerLine.id, LedgerLine.code, LedgerLine.requisition_id)
+                    .where(LedgerLine.erp_line_id.in_(batch), LedgerLine.level == 1)
+                    .order_by(LedgerLine.id)
+                )
+            ).all():
+                if elid is not None:
+                    bound_lines[int(elid)].append({"id": lid, "code": code, "requisition_id": req_id})
+    user_names: dict[int, str] = {}
+    if not compact:
+        uid_set = {d.received_by for d in docs if d.received_by}
+        if uid_set:
+            user_names = dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all())
     managed_ids = set(await db.scalars(
         managed_recon_doc_ids().where(ErpLine.doc_id.in_(ll_docs))
     )) if ll_docs else set()
@@ -391,6 +483,7 @@ async def list_docs(
             materials_by_id=materials_by_id,
             bound_lines=bound_lines,
             closed_periods=closed_periods,
+            compact=compact,
         )
         for d in docs
     ]

@@ -2,13 +2,14 @@
 from collections import defaultdict
 from decimal import Decimal
 
-from sqlalchemy import delete as sql_delete, func, select
+from sqlalchemy import delete as sql_delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core.errors import BizError
 from ....db.models import DocAlloc, ErpDoc, ErpLine, Event, LedgerLine, User
 from ....platform.common import D, close_todos
 from ....platform.policies import require_perm
+from ....platform.queries import effective_reversed_event_ids
 from ...recon import api as recon_api
 
 
@@ -23,13 +24,7 @@ async def delete_allocs_by_events(db: AsyncSession, event_ids: list[int]) -> int
 
 
 async def _reversed_ids(db: AsyncSession) -> set[int]:
-    return set(
-        (
-            await db.scalars(
-                select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE")
-            )
-        ).all()
-    )
+    return await effective_reversed_event_ids(db)
 
 
 async def _allocated(db: AsyncSession, *, erp_line_id: int | None = None, event_id: int | None = None) -> Decimal:
@@ -45,41 +40,45 @@ async def _allocated(db: AsyncSession, *, erp_line_id: int | None = None, event_
     return D(await db.scalar(q))
 
 
-async def _effective_return_events(db: AsyncSession, etype: str | None = None) -> list[Event]:
-    """查询有效的待核销退库事件（含良品退库 RETURN 与整件报废退库 SCRAP/WHOLE）。"""
-    reversed_ids = await _reversed_ids(db)
+async def pending_events(
+    db: AsyncSession,
+    etype: str | None = None,
+    *,
+    reversed_ids: set[int] | None = None,
+) -> list[dict]:
+    """返回尚未摊满退库单（其他入库单）的退库事件（良品退库 + 报废退库）。
+
+    在 SQL 层直接通过 LEFT JOIN 聚合 doc_alloc 排除已核销完毕的历史事件，避免全量加载历史 ORM 对象。
+    """
+    if reversed_ids is None:
+        reversed_ids = await _reversed_ids(db)
     types = (etype,) if etype else ("RETURN", "SCRAP")
-    evs = (
-        await db.scalars(
-            select(Event)
-            .where(Event.etype.in_(types), Event.status == "EFFECTIVE")
-            .order_by(Event.created_at, Event.id)
+    alloc_subq = (
+        select(
+            DocAlloc.event_id.label("event_id"),
+            func.round(func.sum(DocAlloc.qty), 3).label("alloc_qty"),
         )
-    ).all()
-    out: list[Event] = []
-    for e in evs:
-        if e.id in reversed_ids:
-            continue
-        if e.etype == "SCRAP" and e.scrap_mode != "WHOLE":
-            continue
-        out.append(e)
-    return out
-
-
-async def pending_events(db: AsyncSession, etype: str | None = None) -> list[dict]:
-    """返回尚未摊满退库单（其他入库单）的退库事件（良品退库 + 报废退库）。"""
-    events = await _effective_return_events(db, etype)
-    if not events:
-        return []
-    # 首页汇总和退库明细都要读取整个池子。按事件批量汇总，保留原事件顺序和单条余量。
-    allocated = dict((await db.execute(
-        select(DocAlloc.event_id, func.sum(DocAlloc.qty))
-        .where(DocAlloc.event_id.in_([e.id for e in events]))
         .group_by(DocAlloc.event_id)
-    )).all())
-    out = []
-    for e in events:
-        rest = D(e.qty) - D(allocated.get(e.id, 0))
+        .subquery()
+    )
+    alloc_expr = func.coalesce(alloc_subq.c.alloc_qty, 0)
+    stmt = (
+        select(Event, alloc_expr.label("alloc_qty"))
+        .outerjoin(alloc_subq, alloc_subq.c.event_id == Event.id)
+        .where(
+            Event.etype.in_(types),
+            Event.status == "EFFECTIVE",
+            or_(Event.etype != "SCRAP", Event.scrap_mode == "WHOLE"),
+            Event.qty > alloc_expr,
+        )
+        .order_by(Event.created_at, Event.id)
+    )
+    if reversed_ids:
+        stmt = stmt.where(Event.id.not_in(reversed_ids))
+    rows = (await db.execute(stmt)).all()
+    out: list[dict] = []
+    for e, alloc_q in rows:
+        rest = D(e.qty) - D(alloc_q)
         if rest > 0:
             out.append({"event": e, "rest": rest})
     return out

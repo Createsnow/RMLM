@@ -1,4 +1,16 @@
-import { toMilli } from '../../disposalFlow.js'
+import { docQtyStats, toMilli } from '../../disposalFlow.js'
+
+export function normalizeReturnDoc(d) {
+  const lines = d.lines || []
+  const sources = d.src_bill_nos || []
+  return {
+    ...d,
+    lines,
+    allocState: docQtyStats(d).allocState,
+    sourceNos: sources.join('、') || '—',
+    searchText: [d.no, d.remark, ...sources, ...lines.flatMap(l => [l.material_code, l.material, l.spec])].join(' ').toLowerCase()
+  }
+}
 
 export function pendingEvents(records) {
   return records.filter(e => !e.reversed && toMilli(e.rest) > 0)

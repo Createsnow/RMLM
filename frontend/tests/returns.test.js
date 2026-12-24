@@ -2,10 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { legacyWarehouseLocation, positiveRouteId, returnEventId, returnView } from '../src/components/warehouse/navigation.js'
 import {
-  allocationReceipt, awaitingReceipt, groupReturnEvents, pendingEvents, returnDate,
+  allocationReceipt, awaitingReceipt, groupReturnEvents, normalizeReturnDoc, pendingEvents, returnDate,
   returnGroupKey, returnSelection, setReturnSelection
 } from '../src/components/warehouse/returnWork.js'
-import { simulateAllocation } from '../src/disposalFlow.js'
+import { countMatchedEvents, countMatchedEventsIndexed, indexEventsByMaterial, simulateAllocation } from '../src/disposalFlow.js'
 
 const event = (id, extra = {}) => ({ event_id: id, material_code: 'M1', source_doc: 'LL1', rest: '0.300', ...extra })
 const records = [event(71), event(72), event(73, { reversed: true }), event(74, { rest: '0' }), event(75)]
@@ -128,4 +128,39 @@ test('部分核销回执按业务事件对应服务端实际数量，不用单�
   const receipt = allocationReceipt(doc, result, false, false, [event(71), event(72, { code: 'RM2', unit: '米' })])
   assert.deepEqual(receipt.details, [{ event_id: 72, allocated: '3.000', remaining: '2.000', code: 'RM2', unit: '米' }])
   assert.deepEqual(receipt.leftover, [])
+})
+
+test('物料预索引单据匹配统计与全量遍历结果完全一致，并跳过已摊满行', () => {
+  const events = [
+    event(1, { material_code: 'M1', source_doc: 'LL1', source_erp_entry_id: 101 }),
+    event(2, { material_code: 'M1', source_doc: 'LL1', source_erp_entry_id: 999 }),
+    event(3, { material_code: 'M1', source_doc: 'LL2', source_erp_entry_id: 202 }),
+    event(4, { material_code: 'M2', source_doc: 'LL3' }),
+    event(5, { material_code: 'M3', source_doc: 'LL1' })
+  ]
+  const docs = [
+    {
+      id: 1,
+      lines: [
+        { id: 11, material_code: 'M1', src_bill_no: 'LL1', src_entry_id: 101, qty: '2', unallocated_qty: '1' },
+        { id: 12, material_code: 'M1', src_bill_no: 'LL9', qty: '1', unallocated_qty: '0' },
+        { id: 13, material_code: 'M2', src_bill_no: 'LL9', qty: '3', unallocated_qty: '1.5' }
+      ]
+    },
+    {
+      id: 2,
+      lines: [
+        { id: 21, material_code: 'M1', src_bill_no: 'LL1', src_entry_id: 101, qty: '1', unallocated_qty: '0' },
+        { id: 22, material_code: 'M1', src_bill_no: 'LL2', qty: '1', unallocated_qty: '0.5' }
+      ]
+    }
+  ]
+  const index = indexEventsByMaterial(events)
+  for (const d of docs) {
+    assert.deepEqual(countMatchedEventsIndexed(d, index), countMatchedEvents(d, events))
+  }
+  const normalized = normalizeReturnDoc({ ...doc, src_bill_nos: ['LL1'], remark: '测试备注' })
+  assert.equal(normalized.allocState, 'PARTIAL')
+  assert.equal(normalized.sourceNos, 'LL1')
+  assert.ok(normalized.searchText.includes('tl12') && normalized.searchText.includes('ll1'))
 })

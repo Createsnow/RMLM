@@ -63,12 +63,16 @@ export const unbindErpBatch = (line_ids, reason = '') => api.post('/api/erp/unbi
 export const listErpSuggestions = () => api.get('/api/erp/suggestions')
 
 export const listErpDocs = ({
+  doc_id = null,
   line_id = null,
   doc_type = '',
   doc_types = '',
   erp_bill_type = '',
   erp_approved = '',
   biz_state = '',
+  src_scope = '',
+  exclude_history_src = false,
+  compact = false,
   unbound_only = false,
   exclude_cancelled = false,
   exclude_closed = false,
@@ -82,12 +86,16 @@ export const listErpDocs = ({
   page_size = null
 } = {}) => {
   const params = new URLSearchParams()
+  if (doc_id != null) params.set('doc_id', String(doc_id))
   if (line_id != null) params.set('line_id', String(line_id))
   if (doc_type) params.set('doc_type', doc_type)
   if (doc_types) params.set('doc_types', doc_types)
   if (erp_bill_type) params.set('erp_bill_type', erp_bill_type)
   if (erp_approved) params.set('erp_approved', erp_approved)
   if (biz_state) params.set('biz_state', biz_state)
+  if (src_scope) params.set('src_scope', src_scope)
+  if (exclude_history_src) params.set('exclude_history_src', 'true')
+  if (compact) params.set('compact', 'true')
   if (exact_no) params.set('exact_no', exact_no)
   if (no_contains) params.set('no_contains', no_contains)
   if (unbound_only) params.set('unbound_only', 'true')

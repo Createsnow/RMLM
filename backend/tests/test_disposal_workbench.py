@@ -156,3 +156,97 @@ def test_return_work_receipt_approval_and_effective_reversal(org, ref):
     org.ok(org.post("admin", f"/api/reversals/{reversal['id']}/decide", {"approve": True}))
     reopened = org.ok(org.get("keeper", url))
     assert [(d["id"], d["unallocated_qty"]) for d in reopened] == [(tl["id"], "0.1")]
+
+
+def test_return_work_compact_and_history_scope_sql_pushdown(org, ref):
+    """退库核销在管/历史源单下推筛选与 compact 轻量响应：准确区分 MANAGED/MIXED/NONE/HISTORY 及 API_REF 边界。"""
+    import asyncio
+    from app import db as dbmod
+    from app.db.models import ErpDoc, HistoryLine
+
+    line = issue(org, ref, qty=10)
+    ll_no = line["_doc"]["no"]
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/return", {"qty": 4}))
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/return", {"qty": 2}))
+    # 残料按损耗清零，不应出现在 /api/returns/pending
+    p = org.photo("a1")
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/scrap", {"mode": "RESIDUE", "qty": 1, "photos": [p]}))
+    pending = org.ok(org.get("keeper", "/api/returns/pending"))
+    assert len(pending) == 2
+
+    # 1. 在管源单、无源单、混合源单、纯历史源单（含历史基线）、以及未绑定 API_REF 源单
+    d_managed = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 2, "src_bill_no": ll_no}])
+    d_none = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1}])
+    d_mixed = erp_doc(org, "TL", [
+        {"material_code": "M-CABLE", "qty": 1, "src_bill_no": ll_no},
+        {"material_code": "M-CABLE", "qty": 1, "src_bill_no": "QTCK-OLD-MIX"},
+    ])
+    d_hist1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1, "src_bill_no": "QTCK-OLD-01"}])
+    d_hist2 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1, "src_bill_no": "QTCK-OLD-02"}])
+    ll_api_ref = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
+    d_api_ref_hist = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1, "src_bill_no": ll_api_ref["no"]}])
+    # 历史源单被手工分摊后应转为在管，不再属于 HISTORY
+    d_hist_alloc = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 3, "src_bill_no": "QTCK-OLD-ALLOC"}])
+    org.ok(org.post("keeper", "/api/returns/allocate", {
+        "erp_doc_id": d_hist_alloc["id"],
+        "event_ids": [pending[1]["event_id"]],
+    }))
+    # 核销完其中一条事件后，pending 仅剩 1 条
+    assert [e["event_id"] for e in org.ok(org.get("keeper", "/api/returns/pending"))] == [pending[0]["event_id"]]
+
+    admin_id = ref.user("admin")
+
+    async def mark_ref_and_history():
+        async with dbmod.SessionLocal() as db:
+            ref_doc = await db.get(ErpDoc, ll_api_ref["id"])
+            ref_doc.source = "API_REF"
+            db.add(HistoryLine(
+                batch="B1", row_no=1, doc_no="QTCK-OLD-01",
+                project_code="PDJ001", project_source="ERP", imported_by=admin_id,
+            ))
+            await db.commit()
+
+    asyncio.run(mark_ref_and_history())
+
+    # 首屏在管查询（exclude_history_src=true&compact=true）
+    managed_res = org.ok(org.get(
+        "keeper",
+        "/api/erp/docs?doc_type=TL&biz_state=RETURN_WORK&exclude_history_src=true&compact=true&page=1&page_size=50",
+    ))
+    expected_managed = {d_managed["id"], d_none["id"], d_mixed["id"], d_hist_alloc["id"]}
+    assert managed_res["total"] == len(expected_managed)
+    assert {d["id"] for d in managed_res["items"]} == expected_managed
+    # compact 响应保留工作台所需字段且省略重字段 src_ledger_lines
+    sample = next(d for d in managed_res["items"] if d["id"] == d_managed["id"])
+    assert sample["src_scope"] == "MANAGED" and sample["history_source_only"] is False
+    assert sample["unallocated_qty"] == "2" and "recon_state" not in sample
+    assert "src_ledger_lines" not in sample["lines"][0] and sample["lines"][0]["src_line_no"] == 1
+
+    # 历史源单分页按需查询（src_scope=HISTORY&compact=true）
+    hist_p1 = org.ok(org.get(
+        "keeper",
+        "/api/erp/docs?doc_type=TL&biz_state=RETURN_WORK&src_scope=HISTORY&compact=true&page=1&page_size=2",
+    ))
+    hist_p2 = org.ok(org.get(
+        "keeper",
+        "/api/erp/docs?doc_type=TL&biz_state=RETURN_WORK&src_scope=HISTORY&compact=true&page=2&page_size=2",
+    ))
+    expected_hist = {d_hist1["id"], d_hist2["id"], d_api_ref_hist["id"]}
+    assert hist_p1["total"] == hist_p2["total"] == len(expected_hist)
+    assert {d["id"] for d in hist_p1["items"] + hist_p2["items"]} == expected_hist
+    h1_out = next(d for d in hist_p1["items"] + hist_p2["items"] if d["id"] == d_hist1["id"])
+    assert h1_out["history_source_only"] is True and h1_out["in_history_baseline"] is True
+
+    # 互斥参数返回空
+    conflict = org.ok(org.get(
+        "keeper",
+        "/api/erp/docs?doc_type=TL&biz_state=RETURN_WORK&exclude_history_src=true&src_scope=HISTORY&page=1&page_size=10",
+    ))
+    assert conflict["total"] == 0 and conflict["items"] == []
+
+    # 待收货分页 + 关键字检索覆盖历史源单
+    recv_q = org.ok(org.get(
+        "keeper",
+        "/api/erp/docs?doc_type=TL&biz_state=PENDING_RECEIVE&compact=true&q=QTCK-OLD-01&page=1&page_size=50",
+    ))
+    assert recv_q["total"] == 1 and recv_q["items"][0]["id"] == d_hist1["id"]

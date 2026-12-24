@@ -210,7 +210,7 @@ const syncTime = computed(() => {
 const syncWarning = computed(() => !!syncStatus.value.last_result?.errors?.length)
 
 async function refresh() {
-  if (isIssue && !canOpen.value) return
+  if (!canOpen.value) return
   loading.value = true
   try {
     const tasks = [workRef.value?.load()]

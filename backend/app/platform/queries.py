@@ -4,9 +4,9 @@ from collections.abc import Iterable
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Select, case, func, or_, select, true
+from sqlalchemy import Select, and_, case, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import noload
+from sqlalchemy.orm import aliased, noload
 
 from ..db.models import DocAlloc, ErpDoc, ErpLine, Event, HistoryLine, LedgerLine, Material, ReqItem, Requisition, User
 from .common import D, kv_get, kv_list, kv_set, period_of, qs
@@ -131,26 +131,61 @@ async def dict_changes_store(db: AsyncSession) -> dict:
 
 
 # ------------------------------------------------------------------ 金蝶源单动态绑定查询
-async def live_alloc_by_erp_line(db: AsyncSession, erp_line_ids: list[int]) -> dict[int, Decimal]:
+def _chunks(items: list, size: int = 500):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+async def effective_reversed_event_ids(db: AsyncSession) -> set[int]:
+    """查询全部已生效冲销所指向的原事件 ID 集合（单次查出供同请求内复用）。"""
+    return {
+        int(rid)
+        for rid in (
+            await db.scalars(
+                select(Event.reverses_id).where(
+                    Event.etype == "REVERSAL",
+                    Event.status == "EFFECTIVE",
+                    Event.reverses_id.is_not(None),
+                )
+            )
+        ).all()
+    }
+
+
+async def live_alloc_by_erp_line(
+    db: AsyncSession,
+    erp_line_ids: list[int],
+    *,
+    reversed_ids: set[int] | None = None,
+) -> dict[int, Decimal]:
     """按单据行汇总有效分摊数量（排除已生效冲销的退库/报废事件）。"""
     uniq = sorted({int(i) for i in erp_line_ids if i})
     if not uniq:
         return {}
-    reversed_ids = set(
-        (await db.scalars(select(Event.reverses_id).where(Event.etype == "REVERSAL", Event.status == "EFFECTIVE"))).all()
-    )
+    if reversed_ids is None:
+        reversed_ids = await effective_reversed_event_ids(db)
     live = DocAlloc.event_id.not_in(reversed_ids) if reversed_ids else true()
-    rows = (
-        await db.execute(
-            select(DocAlloc.erp_line_id, func.coalesce(func.sum(DocAlloc.qty), 0))
-            .where(DocAlloc.erp_line_id.in_(uniq), live)
-            .group_by(DocAlloc.erp_line_id)
-        )
-    ).all()
-    return {int(lid): D(total) for lid, total in rows}
+    out: dict[int, Decimal] = {}
+    for batch in _chunks(uniq):
+        rows = (
+            await db.execute(
+                select(DocAlloc.erp_line_id, func.coalesce(func.sum(DocAlloc.qty), 0))
+                .where(DocAlloc.erp_line_id.in_(batch), live)
+                .group_by(DocAlloc.erp_line_id)
+            )
+        ).all()
+        for lid, total in rows:
+            out[int(lid)] = D(total)
+    return out
 
 
-async def resolve_erp_line_sources(db: AsyncSession, lines: list[ErpLine]) -> dict[int, dict]:
+async def resolve_erp_line_sources(
+    db: AsyncSession,
+    lines: list[ErpLine],
+    *,
+    include_ledgers: bool = True,
+    include_history_baseline: bool = True,
+) -> dict[int, dict]:
     """动态解析退废单据行（TL / BF）与源领料单（LL / AB）、领用台账行及历史基线的绑定关系。
 
     返回 {erp_line.id: {...}}：
@@ -164,75 +199,158 @@ async def resolve_erp_line_sources(db: AsyncSession, lines: list[ErpLine]) -> di
     src_nos = sorted({(ln.src_bill_no or "").strip() for ln in lines if ln.src_bill_no and ln.src_bill_no.strip()})
     src_entry_ids = sorted({int(ln.src_entry_id) for ln in lines if ln.src_entry_id})
 
-    src_docs_by_no: dict[str, ErpDoc] = {}
-    src_docs_by_id: dict[int, ErpDoc] = {}
+    # 标量列读取源单头（id, no, doc_type, source），避免加载完整 ORM 对象。
+    src_docs_by_no: dict[str, tuple[int, str, str, str]] = {}
+    src_docs_by_id: dict[int, tuple[int, str, str, str]] = {}
     if src_nos:
-        for d in (await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.no.in_(src_nos)))).all():
-            src_docs_by_no[d.no] = d
-            src_docs_by_id[d.id] = d
-
-    conds = []
-    if src_entry_ids:
-        conds.append(ErpLine.erp_entry_id.in_(src_entry_ids))
-    if src_docs_by_id:
-        conds.append(ErpLine.doc_id.in_(list(src_docs_by_id)))
-
-    src_lines_by_entry: dict[int, list[ErpLine]] = defaultdict(list)
-    src_lines_by_doc_mat: dict[tuple[int, int], list[ErpLine]] = defaultdict(list)
-    candidate_src_line_ids: set[int] = set()
-    if conds:
-        extra_doc_ids: set[int] = set()
-        fetched_src_lines = list((await db.scalars(select(ErpLine).where(or_(*conds)).order_by(ErpLine.line_no, ErpLine.id))).all())
-        for sl in fetched_src_lines:
-            if sl.doc_id not in src_docs_by_id:
-                extra_doc_ids.add(sl.doc_id)
-        if extra_doc_ids:
-            for d in (await db.scalars(select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.id.in_(list(extra_doc_ids))))).all():
-                src_docs_by_id[d.id] = d
-                src_docs_by_no.setdefault(d.no, d)
-        for sl in fetched_src_lines:
-            sdoc = src_docs_by_id.get(sl.doc_id)
-            if not sdoc or sdoc.doc_type not in ("LL", "AB"):
-                continue
-            if sl.erp_entry_id:
-                src_lines_by_entry[int(sl.erp_entry_id)].append(sl)
-            src_lines_by_doc_mat[(sl.doc_id, sl.material_id)].append(sl)
-            candidate_src_line_ids.add(sl.id)
-
-    hist_check_nos = [
-        no for no in src_nos
-        if (no not in src_docs_by_no) or (src_docs_by_no[no].source == "API_REF")
-    ]
-    history_nos: set[str] = set()
-    if hist_check_nos:
-        history_nos = set(
-            (await db.scalars(select(HistoryLine.doc_no).where(HistoryLine.doc_no.in_(hist_check_nos)).distinct())).all()
-        )
-
-    ledger_by_erp_line: dict[int, list[LedgerLine]] = defaultdict(list)
-    holder_ids: set[int] = set()
-    if candidate_src_line_ids:
-        roots = list(
-            (
-                await db.scalars(
-                    select(LedgerLine)
-                    .options(noload(LedgerLine.events))
-                    .where(
-                        LedgerLine.erp_line_id.in_(list(candidate_src_line_ids)),
-                        LedgerLine.level == 1,
-                        LedgerLine.voided.is_(False),
-                    )
-                    .order_by(LedgerLine.id)
+        for batch in _chunks(src_nos):
+            for did, no, dtype, source in (
+                await db.execute(
+                    select(ErpDoc.id, ErpDoc.no, ErpDoc.doc_type, ErpDoc.source).where(ErpDoc.no.in_(batch))
                 )
-            ).all()
-        )
-        for ll in roots:
-            ledger_by_erp_line[int(ll.erp_line_id)].append(ll)
-            holder_ids.add(ll.holder_id)
-    user_names = (
-        dict((await db.execute(select(User.id, User.name).where(User.id.in_(list(holder_ids))))).all())
-        if holder_ids else {}
-    )
+            ).all():
+                rec = (int(did), str(no), str(dtype), str(source))
+                src_docs_by_no[rec[1]] = rec
+                src_docs_by_id[rec[0]] = rec
+
+    # 拆分跨列 OR 查询为两步精准索引查询：
+    # 1) 优先按 erp_entry_id 查分录（走 ix_erp_line_erp_entry_id）；
+    # 2) 仅对未命中 src_entry_id 但命中 src_docs_by_no 的单据，再按 doc_id 兜底查询（走 ux_erp_line_doc_line）。
+    src_lines_by_entry: dict[int, list[tuple[int, int, int, int, int | None]]] = defaultdict(list)
+    src_lines_by_doc_mat: dict[tuple[int, int], list[tuple[int, int, int, int, int | None]]] = defaultdict(list)
+    candidate_src_line_doc: dict[int, int] = {}
+
+    if src_entry_ids:
+        entry_rows: list[tuple[int, int, int, int, int | None]] = []
+        for batch in _chunks(src_entry_ids):
+            for lid, doc_id, line_no, mat_id, entry_id in (
+                await db.execute(
+                    select(ErpLine.id, ErpLine.doc_id, ErpLine.line_no, ErpLine.material_id, ErpLine.erp_entry_id)
+                    .where(ErpLine.erp_entry_id.in_(batch))
+                )
+            ).all():
+                entry_rows.append((int(lid), int(doc_id), int(line_no), int(mat_id), int(entry_id) if entry_id else None))
+        entry_rows.sort(key=lambda r: (r[2], r[0]))
+        extra_doc_ids = sorted({r[1] for r in entry_rows if r[1] not in src_docs_by_id})
+        if extra_doc_ids:
+            for batch in _chunks(extra_doc_ids):
+                for did, no, dtype, source in (
+                    await db.execute(
+                        select(ErpDoc.id, ErpDoc.no, ErpDoc.doc_type, ErpDoc.source).where(ErpDoc.id.in_(batch))
+                    )
+                ).all():
+                    rec = (int(did), str(no), str(dtype), str(source))
+                    src_docs_by_id[rec[0]] = rec
+                    src_docs_by_no.setdefault(rec[1], rec)
+        for sl in entry_rows:
+            sdoc = src_docs_by_id.get(sl[1])
+            if not sdoc or sdoc[2] not in ("LL", "AB"):
+                continue
+            if sl[4]:
+                src_lines_by_entry[sl[4]].append(sl)
+            src_lines_by_doc_mat[(sl[1], sl[3])].append(sl)
+            candidate_src_line_doc[sl[0]] = sl[1]
+
+    fallback_doc_ids = sorted({
+        src_docs_by_no[s_no][0]
+        for ln in lines
+        for s_no in ((ln.src_bill_no or "").strip(),)
+        if s_no
+        and s_no in src_docs_by_no
+        and src_docs_by_no[s_no][2] in ("LL", "AB")
+        and not (ln.src_entry_id and int(ln.src_entry_id) in src_lines_by_entry)
+    })
+    if fallback_doc_ids:
+        doc_rows: list[tuple[int, int, int, int, int | None]] = []
+        for batch in _chunks(fallback_doc_ids):
+            for lid, doc_id, line_no, mat_id, entry_id in (
+                await db.execute(
+                    select(ErpLine.id, ErpLine.doc_id, ErpLine.line_no, ErpLine.material_id, ErpLine.erp_entry_id)
+                    .where(ErpLine.doc_id.in_(batch))
+                )
+            ).all():
+                doc_rows.append((int(lid), int(doc_id), int(line_no), int(mat_id), int(entry_id) if entry_id else None))
+        doc_rows.sort(key=lambda r: (r[2], r[0]))
+        seen_in_doc_mat: set[int] = set(candidate_src_line_doc)
+        for sl in doc_rows:
+            if sl[0] not in seen_in_doc_mat:
+                src_lines_by_doc_mat[(sl[1], sl[3])].append(sl)
+                candidate_src_line_doc[sl[0]] = sl[1]
+                seen_in_doc_mat.add(sl[0])
+        for key in src_lines_by_doc_mat:
+            if len(src_lines_by_doc_mat[key]) > 1:
+                src_lines_by_doc_mat[key].sort(key=lambda r: (r[2], r[0]))
+
+    history_nos: set[str] = set()
+    if include_history_baseline:
+        hist_check_nos = [
+            no for no in src_nos
+            if (no not in src_docs_by_no) or (src_docs_by_no[no][3] == "API_REF")
+        ]
+        if hist_check_nos:
+            for batch in _chunks(hist_check_nos):
+                history_nos.update(
+                    (await db.scalars(select(HistoryLine.doc_no).where(HistoryLine.doc_no.in_(batch)).distinct())).all()
+                )
+
+    ledger_by_erp_line: dict[int, list[tuple[int, str, int, int | None]]] = defaultdict(list)
+    bound_api_ref_lines: set[int] = set()
+    user_names: dict[int, str] = {}
+    if include_ledgers:
+        cand_ids = sorted(candidate_src_line_doc)
+        if cand_ids:
+            holder_ids: set[int] = set()
+            roots: list[tuple[int, int, str, int, int | None]] = []
+            for batch in _chunks(cand_ids):
+                for lid, elid, code, holder_id, issued_by in (
+                    await db.execute(
+                        select(
+                            LedgerLine.id,
+                            LedgerLine.erp_line_id,
+                            LedgerLine.code,
+                            LedgerLine.holder_id,
+                            LedgerLine.issued_by,
+                        ).where(
+                            LedgerLine.erp_line_id.in_(batch),
+                            LedgerLine.level == 1,
+                            LedgerLine.voided.is_(False),
+                        )
+                    )
+                ).all():
+                    if elid is not None:
+                        roots.append((int(lid), int(elid), str(code), int(holder_id), int(issued_by) if issued_by else None))
+                        holder_ids.add(int(holder_id))
+            roots.sort(key=lambda r: r[0])
+            for lid, elid, code, holder_id, issued_by in roots:
+                ledger_by_erp_line[elid].append((lid, code, holder_id, issued_by))
+            if holder_ids:
+                for batch in _chunks(sorted(holder_ids)):
+                    user_names.update(
+                        (await db.execute(select(User.id, User.name).where(User.id.in_(batch)))).all()
+                    )
+    else:
+        # 轻量模式无需返回 src_ledger_lines，但仍须检查 API_REF 源单行是否已绑定，以保持 MANAGED/HISTORY 判定严格一致。
+        api_ref_line_ids = sorted({
+            sl_id for sl_id, sl_doc_id in candidate_src_line_doc.items()
+            if src_docs_by_id.get(sl_doc_id) and src_docs_by_id[sl_doc_id][3] == "API_REF"
+        })
+        if api_ref_line_ids:
+            for batch in _chunks(api_ref_line_ids):
+                bound_api_ref_lines.update(
+                    int(elid)
+                    for elid in (
+                        await db.scalars(
+                            select(LedgerLine.erp_line_id)
+                            .where(
+                                LedgerLine.erp_line_id.in_(batch),
+                                LedgerLine.level == 1,
+                                LedgerLine.voided.is_(False),
+                            )
+                            .distinct()
+                        )
+                    ).all()
+                    if elid is not None
+                )
 
     out: dict[int, dict] = {}
     for ln in lines:
@@ -240,61 +358,66 @@ async def resolve_erp_line_sources(db: AsyncSession, lines: list[ErpLine]) -> di
         s_type = (ln.src_bill_type or "").strip() or None
         s_entry = int(ln.src_entry_id) if ln.src_entry_id else None
         s_doc = src_docs_by_no.get(s_no) if s_no else None
-        s_line: ErpLine | None = None
+        s_line: tuple[int, int, int, int, int | None] | None = None
 
         if s_entry and s_entry in src_lines_by_entry:
             cands = src_lines_by_entry[s_entry]
             if s_doc is not None:
-                same_doc = [c for c in cands if c.doc_id == s_doc.id]
+                same_doc = [c for c in cands if c[1] == s_doc[0]]
                 s_line = same_doc[0] if same_doc else cands[0]
             else:
                 s_line = cands[0]
-                s_doc = src_docs_by_id.get(s_line.doc_id)
+                s_doc = src_docs_by_id.get(s_line[1])
 
         matched_erp_line_ids: list[int] = []
         if s_line is not None:
-            matched_erp_line_ids = [s_line.id]
+            matched_erp_line_ids = [s_line[0]]
         elif s_doc is not None:
-            mat_lines = src_lines_by_doc_mat.get((s_doc.id, ln.material_id), [])
+            mat_lines = src_lines_by_doc_mat.get((s_doc[0], ln.material_id), [])
             if len(mat_lines) == 1:
                 s_line = mat_lines[0]
-            matched_erp_line_ids = [c.id for c in mat_lines]
+            matched_erp_line_ids = [c[0] for c in mat_lines]
 
         ledgers: list[dict] = []
-        seen_lid: set[int] = set()
-        for elid in matched_erp_line_ids:
-            for ll in ledger_by_erp_line.get(elid, []):
-                if ll.id in seen_lid:
-                    continue
-                seen_lid.add(ll.id)
-                ledgers.append({
-                    "id": ll.id,
-                    "code": ll.code,
-                    "holder_id": ll.holder_id,
-                    "holder": user_names.get(ll.holder_id),
-                    "issued_by": ll.issued_by,
-                })
+        has_bound_ledger = False
+        if include_ledgers:
+            seen_lid: set[int] = set()
+            for elid in matched_erp_line_ids:
+                for lid, code, holder_id, issued_by in ledger_by_erp_line.get(elid, []):
+                    if lid in seen_lid:
+                        continue
+                    seen_lid.add(lid)
+                    ledgers.append({
+                        "id": lid,
+                        "code": code,
+                        "holder_id": holder_id,
+                        "holder": user_names.get(holder_id),
+                        "issued_by": issued_by,
+                    })
+            has_bound_ledger = bool(ledgers)
+        else:
+            has_bound_ledger = any(elid in bound_api_ref_lines for elid in matched_erp_line_ids)
 
         if not s_no and s_doc is None:
             scope = "NONE"
-        elif s_doc is not None and (s_doc.source != "API_REF" or bool(ledgers)):
+        elif s_doc is not None and (s_doc[3] != "API_REF" or has_bound_ledger):
             scope = "MANAGED"
         else:
             scope = "HISTORY"
 
-        resolved_no = s_doc.no if s_doc else s_no
+        resolved_no = s_doc[1] if s_doc else s_no
         out[ln.id] = {
             "src_bill_type": s_type,
-            "src_bill_no": s_no or (s_doc.no if s_doc else None),
+            "src_bill_no": s_no or (s_doc[1] if s_doc else None),
             "src_entry_id": s_entry,
             "src_scope": scope,
             "src_doc_synced": s_doc is not None,
-            "src_doc_source": s_doc.source if s_doc else None,
+            "src_doc_source": s_doc[3] if s_doc else None,
             "in_history_baseline": bool(scope == "HISTORY" and resolved_no and resolved_no in history_nos),
-            "src_doc_id": s_doc.id if s_doc else None,
+            "src_doc_id": s_doc[0] if s_doc else None,
             "src_doc_no": resolved_no,
-            "src_erp_line_id": s_line.id if s_line else None,
-            "src_line_no": s_line.line_no if s_line else None,
+            "src_erp_line_id": s_line[0] if s_line else None,
+            "src_line_no": s_line[2] if s_line else None,
             "ledger_lines": ledgers,
         }
     return out
@@ -305,6 +428,10 @@ async def doc_source_scopes(
     docs: list[ErpDoc],
     lines_map: dict[int, list[ErpLine]] | None = None,
     alloc_by_line: dict[int, Decimal] | None = None,
+    *,
+    include_ledgers: bool = True,
+    include_history_baseline: bool = True,
+    reversed_ids: set[int] | None = None,
 ) -> dict[int, dict]:
     """按单据汇总动态源单归属范围（MANAGED / HISTORY / MIXED / NONE）。
     - 对超窗口按单补拉的 LL / AB（source='API_REF'）：尚未绑定任何未作废一级领用行时 history_source_only=True，
@@ -317,31 +444,46 @@ async def doc_source_scopes(
     ref_ll_ids = [d.id for d in docs if d.doc_type in ("LL", "AB") and d.source == "API_REF"]
     bound_ref_ll_ids: set[int] = set()
     if ref_ll_ids:
-        bound_ref_ll_ids = set(
-            (
-                await db.scalars(
-                    select(ErpLine.doc_id)
-                    .join(LedgerLine, LedgerLine.erp_line_id == ErpLine.id)
-                    .where(
-                        ErpLine.doc_id.in_(ref_ll_ids),
-                        LedgerLine.level == 1,
-                        LedgerLine.voided.is_(False),
+        for batch in _chunks(ref_ll_ids):
+            bound_ref_ll_ids.update(
+                (
+                    await db.scalars(
+                        select(ErpLine.doc_id)
+                        .join(LedgerLine, LedgerLine.erp_line_id == ErpLine.id)
+                        .where(
+                            ErpLine.doc_id.in_(batch),
+                            LedgerLine.level == 1,
+                            LedgerLine.voided.is_(False),
+                        )
+                        .distinct()
                     )
-                    .distinct()
-                )
-            ).all()
-        )
+                ).all()
+            )
     if lines_map is None:
         lines_map = defaultdict(list)
         if dispose_docs:
             dids = [d.id for d in dispose_docs]
-            for ln in (await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(dids)).order_by(ErpLine.line_no, ErpLine.id))).all():
-                lines_map[ln.doc_id].append(ln)
+            for batch in _chunks(dids):
+                for ln in (
+                    await db.scalars(select(ErpLine).where(ErpLine.doc_id.in_(batch)).order_by(ErpLine.line_no, ErpLine.id))
+                ).all():
+                    lines_map[ln.doc_id].append(ln)
 
     dispose_lines = [ln for d in dispose_docs for ln in lines_map.get(d.id, [])]
-    line_sources = await resolve_erp_line_sources(db, dispose_lines) if dispose_lines else {}
+    line_sources = (
+        await resolve_erp_line_sources(
+            db,
+            dispose_lines,
+            include_ledgers=include_ledgers,
+            include_history_baseline=include_history_baseline,
+        )
+        if dispose_lines else {}
+    )
     if alloc_by_line is None:
-        alloc_by_line = await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines]) if dispose_lines else {}
+        alloc_by_line = (
+            await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines], reversed_ids=reversed_ids)
+            if dispose_lines else {}
+        )
 
     out: dict[int, dict] = {}
     for d in docs:
@@ -403,6 +545,168 @@ async def doc_source_scopes(
             "line_sources": d_line_sources,
         }
     return out
+
+
+async def tl_non_history_doc_ids(
+    db: AsyncSession,
+    *,
+    reversed_ids: set[int] | None = None,
+) -> set[int]:
+    """精确查出全部非纯历史源单（history_source_only=False）的 TL 退库单 ID 集合。
+
+    口径与 doc_source_scopes 严格等价，用于在分页前直接排除海量纯历史源单（或仅分页查询历史源单），
+    避免全量加载历史退库单 ORM 对象与关联表。
+    """
+    if reversed_ids is None:
+        reversed_ids = await effective_reversed_event_ids(db)
+    live_cond = DocAlloc.event_id.not_in(reversed_ids) if reversed_ids else true()
+    SrcDoc = aliased(ErpDoc)
+    SrcLine = aliased(ErpLine)
+
+    non_hist: set[int] = set()
+
+    # 1. 已有有效分摊的 TL 单据（必定非纯历史）
+    non_hist.update(
+        int(did)
+        for did in (
+            await db.scalars(
+                select(ErpLine.doc_id)
+                .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                .join(DocAlloc, DocAlloc.erp_line_id == ErpLine.id)
+                .where(ErpDoc.doc_type == "TL", DocAlloc.qty > 0, live_cond)
+                .distinct()
+            )
+        ).all()
+    )
+
+    # 2. 存在非零明细按源单号命中非 API_REF 源单
+    non_hist.update(
+        int(did)
+        for did in (
+            await db.scalars(
+                select(ErpLine.doc_id)
+                .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                .join(SrcDoc, SrcDoc.no == func.trim(ErpLine.src_bill_no))
+                .where(ErpDoc.doc_type == "TL", ErpLine.qty != 0, SrcDoc.source != "API_REF")
+                .distinct()
+            )
+        ).all()
+    )
+
+    # 3. 存在非零明细无有效源单号（或未按号命中但按分录内码命中非 API_REF 出库单）
+    #    注意：仅当 src_bill_no 为空且未按分录内码命中 API_REF 时才是 NONE；若命中 API_REF 交由步骤 5 精确复核。
+    non_hist.update(
+        int(did)
+        for did in (
+            await db.scalars(
+                select(ErpLine.doc_id)
+                .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                .join(SrcLine, SrcLine.erp_entry_id == ErpLine.src_entry_id)
+                .join(SrcDoc, SrcDoc.id == SrcLine.doc_id)
+                .where(
+                    ErpDoc.doc_type == "TL",
+                    ErpLine.qty != 0,
+                    ErpLine.src_entry_id.is_not(None),
+                    SrcDoc.doc_type.in_(("LL", "AB")),
+                    SrcDoc.source != "API_REF",
+                )
+                .distinct()
+            )
+        ).all()
+    )
+
+    # 无源单号的活跃行：先排除那些按 src_entry_id 指向 API_REF 出库单的极少数边界行（交步骤 5 精确复核）
+    points_to_api_ref_entry = (
+        select(SrcLine.id)
+        .join(SrcDoc, SrcDoc.id == SrcLine.doc_id)
+        .where(
+            SrcLine.erp_entry_id == ErpLine.src_entry_id,
+            SrcDoc.doc_type.in_(("LL", "AB")),
+            SrcDoc.source == "API_REF",
+        )
+        .exists()
+    )
+    non_hist.update(
+        int(did)
+        for did in (
+            await db.scalars(
+                select(ErpLine.doc_id)
+                .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                .where(
+                    ErpDoc.doc_type == "TL",
+                    ErpLine.qty != 0,
+                    or_(ErpLine.src_bill_no.is_(None), func.trim(ErpLine.src_bill_no) == ""),
+                    or_(ErpLine.src_entry_id.is_(None), ~points_to_api_ref_entry),
+                )
+                .distinct()
+            )
+        ).all()
+    )
+
+    # 4. 全部明细行数量均为 0（或无明细行）的 TL 单据：无活跃行，history_source_only=False
+    has_active_line = select(ErpLine.id).where(ErpLine.doc_id == ErpDoc.id, ErpLine.qty != 0).exists()
+    non_hist.update(
+        int(did)
+        for did in (
+            await db.scalars(select(ErpDoc.id).where(ErpDoc.doc_type == "TL", ~has_active_line))
+        ).all()
+    )
+
+    # 5. 边界复核：命中已绑定一级台账的 API_REF 源单的 TL 单据（极少数，逐单交 doc_source_scopes 精确判定）
+    api_ref_tl_ids: set[int] = set()
+    api_ref_tl_ids.update(
+        int(did)
+        for did in (
+            await db.scalars(
+                select(ErpLine.doc_id)
+                .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                .join(SrcDoc, SrcDoc.no == func.trim(ErpLine.src_bill_no))
+                .where(ErpDoc.doc_type == "TL", ErpLine.qty != 0, SrcDoc.source == "API_REF")
+                .distinct()
+            )
+        ).all()
+    )
+    api_ref_tl_ids.update(
+        int(did)
+        for did in (
+            await db.scalars(
+                select(ErpLine.doc_id)
+                .join(ErpDoc, ErpDoc.id == ErpLine.doc_id)
+                .join(SrcLine, SrcLine.erp_entry_id == ErpLine.src_entry_id)
+                .join(SrcDoc, SrcDoc.id == SrcLine.doc_id)
+                .where(
+                    ErpDoc.doc_type == "TL",
+                    ErpLine.qty != 0,
+                    ErpLine.src_entry_id.is_not(None),
+                    SrcDoc.doc_type.in_(("LL", "AB")),
+                    SrcDoc.source == "API_REF",
+                )
+                .distinct()
+            )
+        ).all()
+    )
+    api_ref_tl_ids -= non_hist
+    if api_ref_tl_ids:
+        ref_docs = list(
+            (
+                await db.scalars(
+                    select(ErpDoc).options(noload(ErpDoc.lines)).where(ErpDoc.id.in_(sorted(api_ref_tl_ids)))
+                )
+            ).all()
+        )
+        if ref_docs:
+            ref_scopes = await doc_source_scopes(
+                db,
+                ref_docs,
+                include_ledgers=False,
+                include_history_baseline=False,
+                reversed_ids=reversed_ids,
+            )
+            for did, sc in ref_scopes.items():
+                if not sc["history_source_only"]:
+                    non_hist.add(did)
+
+    return non_hist
 
 
 async def downstream_docs_by_ll_lines(

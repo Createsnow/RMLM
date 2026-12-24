@@ -14,7 +14,7 @@ from ...core import clock
 from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, Project, User
 from ...platform.common import D, period_of
 from ...platform.policies import require_perm
-from ...platform.queries import doc_source_scopes, live_alloc_by_erp_line
+from ...platform.queries import doc_source_scopes, effective_reversed_event_ids, live_alloc_by_erp_line
 from .services import disposal
 
 router = APIRouter(prefix="/api")
@@ -129,7 +129,8 @@ async def disposal_summary(user: User = Depends(current_user), db: AsyncSession 
     require_perm(user, "disposal:view")
     now = clock.now()
 
-    all_pending = await disposal.pending_events(db)
+    reversed_ids = await effective_reversed_event_ids(db)
+    all_pending = await disposal.pending_events(db, reversed_ids=reversed_ids)
     good_pending = [it for it in all_pending if it["event"].etype == "RETURN"]
     scrap_pending = [it for it in all_pending if it["event"].etype == "SCRAP"]
     ret_overdue = sum(1 for it in all_pending if it["event"].created_at and _is_overdue_diff(it["event"].created_at, now))
@@ -143,8 +144,19 @@ async def disposal_summary(user: User = Depends(current_user), db: AsyncSession 
         )
         for ln in all_lines:
             lines_map[ln.doc_id].append(ln)
-    alloc_map = await live_alloc_by_erp_line(db, [ln.id for ln in all_lines]) if all_lines else {}
-    scopes = await doc_source_scopes(db, tl_docs, lines_map, alloc_map) if tl_docs else {}
+    alloc_map = await live_alloc_by_erp_line(db, [ln.id for ln in all_lines], reversed_ids=reversed_ids) if all_lines else {}
+    scopes = (
+        await doc_source_scopes(
+            db,
+            tl_docs,
+            lines_map,
+            alloc_map,
+            include_ledgers=False,
+            include_history_baseline=False,
+            reversed_ids=reversed_ids,
+        )
+        if tl_docs else {}
+    )
 
     ret_unalloc_docs = 0
     ret_unalloc_approved = 0
