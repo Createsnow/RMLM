@@ -78,8 +78,6 @@ class Settings:
         self.jwt_hours: int = _int("RMLM_JWT_HOURS", 12)
         # 设为 1 时系统管理员也不可为本人解冻。冲销始终禁止自审，不受此开关影响。
         self.strict_sod: bool = _env("RMLM_STRICT_SOD", "0") == "1"
-        # 开单数量允许超出申请数量的比例（%）：0 = 不允许超出（默认）；如光缆裁长常略多于申请，可设 5 / 10
-        self.over_issue_pct: int = _int("RMLM_OVER_ISSUE_PCT", 0)
 
         # ---------- 照片 / 静态文件
         self.photo_dir: Path = Path(_env("RMLM_PHOTO_DIR", "./data/photos")).resolve()

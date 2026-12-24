@@ -36,26 +36,26 @@ async def _pending_sign_by_barcode(db: AsyncSession, user: User, code: str) -> L
     mat = await db.scalar(select(Material).where(Material.code == bc.material_code))
     if mat is None:
         return None
-    q = select(LedgerLine).where(
-        LedgerLine.signed.is_(False), LedgerLine.voided.is_(False), LedgerLine.material_id == mat.id
+    q = (
+        select(LedgerLine, ErpLine)
+        .join(ErpLine, ErpLine.id == LedgerLine.erp_line_id)
+        .where(LedgerLine.signed.is_(False), LedgerLine.voided.is_(False), LedgerLine.material_id == mat.id)
     )
+    if bc.out_doc_no:
+        q = q.join(ErpLine.doc).where(ErpDoc.no == bc.out_doc_no)
     if is_admin(user):
         q = q.order_by(LedgerLine.holder_id != user.id, LedgerLine.id)
     else:
         q = q.where(LedgerLine.holder_id == user.id).order_by(LedgerLine.id)
-    cands = list((await db.scalars(q)).all())
-    if bc.out_doc_no:
-        docs = {
-            l.id: await db.scalar(
-                select(ErpDoc.no).join(ErpLine, ErpLine.doc_id == ErpDoc.id).where(ErpLine.id == l.erp_line_id)
-            )
-            for l in cands
-            if l.erp_line_id
-        }
-        cands = [l for l in cands if docs.get(l.id) == bc.out_doc_no]
-    if not cands:
-        raise BizError(f"条码 {code}（物料 {bc.material_code}）不在你名下的待签收物料里")
-    return cands[0]
+    first_mismatch = None
+    for line, erp in await db.execute(q):
+        mismatch = lineops.sign_mismatch(line, erp)
+        if not mismatch:
+            return line
+        first_mismatch = first_mismatch or mismatch
+    if first_mismatch:
+        raise BizError(first_mismatch)
+    raise BizError(f"条码 {code}（物料 {bc.material_code}）不在你名下的待签收物料里")
 
 
 async def _done(db: AsyncSession, user: User, line: LedgerLine, extra: dict | None = None) -> dict:

@@ -77,7 +77,7 @@ test('多张出库单分批配齐，数量按千分位计算', () => {
   const result = reviewPlan(req, rows)
   assert.equal(result.error, '')
   assert.equal(result.finished, 1)
-  assert.equal(result.extra, false)
+  assert.equal(result.totals.get(1), 300)
 })
 
 test('同一出库行匹配多个申请、同物料多明细、作废单均不预选', () => {
@@ -90,13 +90,61 @@ test('同一出库行匹配多个申请、同物料多明细、作废单均不�
   assert.ok(reviewPlan(req, [row, row]).error)
 })
 
-test('配置允许的小幅超开须人工选择，开齐后不能继续追加', () => {
+test('不接受旧配置的超开额度，逐项按待开数量限制单行及合计数量', () => {
   const extra = [line(10, '0.100'), line(11, '0.210')]
   assert.deepEqual(safeMatches(req, extra, new Set()), [])
-  assert.equal(reviewPlan(req, extra).extra, true)
-  assert.equal(reviewPlan(req, extra).error, '')
-  assert.ok(reviewPlan(req, [line(10, '0.311')]).error)
-  assert.ok(reviewPlan(req, [line(10, '0.300'), line(11, '0.001')]).error)
+  assert.match(reviewPlan(req, extra).error, /超过待开数量 0\.01 米/)
+  assert.match(reviewPlan(req, [line(10, '0.301')]).error, /超过待开数量 0\.001 米/)
+  const overflow = reviewPlan(req, [line(10, '0.300'), line(11, '0.001'), line(12, '0.002')])
+  assert.match(overflow.error, /超过待开数量 0\.003 米/)
+  assert.equal(overflow.totals.get(1), 303)
+  assert.equal(overflow.finished, 0)
+})
+
+test('候选合计计入有歧义的行和之前勾选的行，超量时不按顺序截取', () => {
+  const rows = [line(1, '0.2'), line(2, '0.15')]
+  assert.deepEqual(safeMatches(req, rows, new Set([2])), [])
+  const exact = [line(1, '0.1'), line(2, '0.2')]
+  assert.deepEqual(safeMatches(req, exact, new Set([2])), [exact[0]])
+  assert.deepEqual(safeMatches(req, exact, new Set(), [line(3, '0.001')]), [])
+})
+
+test('手工选单仅以同编码和有效数量配对，项目、备注可供核对且不影响分批', () => {
+  const doc = { id: 5, no: 'LL-5', remark: 'REQ-OTHER', erp_approved: true }
+  const row = { id: 10, qty: '0.2', material_code: 'M1', project_code: 'P-OTHER' }
+  const pair = pairFor(doc, row, 1)
+  assert.equal(pair.erp_project_code, 'P-OTHER')
+  assert.equal(pair.erp_remark, 'REQ-OTHER')
+  const result = reviewPlan({ ...req, project: 'P1', no: 'REQ-1' }, [pair])
+  assert.equal(result.error, '')
+  assert.equal(result.totals.get(1), 200)
+  assert.equal(result.finished, 0)
+  const mismatch = { ...pair, material_code: 'M2' }
+  assert.match(reviewPlan(req, [mismatch]).error, /物料编码不符/)
+  assert.deepEqual(safeMatches(req, [mismatch], new Set()), [])
+  for (const qty of [0, -1, '0.0001', '0.1001', NaN, Infinity, null, '', true]) {
+    const invalid = { ...pair, qty }
+    assert.match(reviewPlan(req, [invalid]).error, /出库数量无效/)
+    assert.deepEqual(safeMatches(req, [invalid], new Set()), [])
+    assert.deepEqual(availableLines({ ...doc, lines: [{ ...row, qty }] }), [])
+  }
+})
+
+test('同编码多项手选与其他物料分别核算，不能借用其他项的剩余额度', () => {
+  const order = { items: [item, { ...item, id: 2, remaining_qty: '0.1' },
+    { ...item, id: 3, material_code: 'M2', unit: '只', remaining_qty: '10' }] }
+  const pairs = [
+    line(10, '0.2'),
+    { ...line(11, '0.1'), req_item_id: 2 },
+    { ...line(12, '6'), req_item_id: 3, material_code: 'M2' },
+    { ...line(13, '4'), req_item_id: 3, material_code: 'M2' }
+  ]
+  const result = reviewPlan(order, pairs)
+  assert.equal(result.error, '')
+  assert.equal(result.finished, 2)
+  assert.deepEqual([...result.totals], [[1, 200], [2, 100], [3, 10000]])
+  assert.match(reviewPlan(order, [...pairs, { ...line(14, '0.001'), req_item_id: 2 }]).error, /0\.001 米/)
+  assert.match(reviewPlan(order, [...pairs, { ...line(15, '1'), req_item_id: 3, material_code: 'M2' }]).error, /1 只/)
 })
 
 test('切回出库时不重新勾选已取消的行，也不沿用失效或已变化的选项', () => {

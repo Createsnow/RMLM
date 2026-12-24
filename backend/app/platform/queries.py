@@ -1,9 +1,10 @@
 """跨业务域共用的纯只读基础查询（L1），用于消除平级服务模块之间的循环引用。"""
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Select, func, or_, select, true
+from sqlalchemy import Select, case, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
@@ -59,23 +60,53 @@ async def set_period_close(
     return data
 
 
-async def issued_qty(db: AsyncSession, item: ReqItem) -> Decimal:
-    """申请明细已开单数量：绑定到的金蝶领料单行数量合计（一单行多码拆分行只计一次）。"""
-    erp_ids = set(
-        (
-            await db.scalars(
-                select(LedgerLine.erp_line_id).where(
-                    LedgerLine.req_item_id == item.id,
-                    LedgerLine.level == 1,
-                    LedgerLine.erp_line_id.is_not(None),
-                )
-            )
-        ).all()
+def issued_totals(rows: Iterable[tuple[int, int, Decimal, Decimal | None]]) -> dict[int, Decimal]:
+    """同一出库行的多码领用量先合计，再与金蝶行量取大值。同步调减不能释放仍在台账的额度。"""
+    by_line: dict[tuple[int, int], Decimal] = defaultdict(Decimal)
+    erp_qty: dict[int, Decimal] = {}
+    for item_id, line_id, qty, current in rows:
+        by_line[item_id, line_id] += D(qty)
+        erp_qty[line_id] = D(current)
+    totals: dict[int, Decimal] = defaultdict(Decimal)
+    for (item_id, line_id), qty in by_line.items():
+        totals[item_id] += max(qty, erp_qty[line_id])
+    return dict(totals)
+
+
+async def issued_quantities(db: AsyncSession, item_ids: list[int], *, lock: bool = False) -> dict[int, Decimal]:
+    if not item_ids:
+        return {}
+    stmt = (
+        select(LedgerLine.req_item_id, LedgerLine.erp_line_id, LedgerLine.qty, ErpLine.qty)
+        .outerjoin(ErpLine, ErpLine.id == LedgerLine.erp_line_id)
+        .where(LedgerLine.req_item_id.in_(item_ids), LedgerLine.level == 1, LedgerLine.erp_line_id.is_not(None))
     )
-    if not erp_ids:
-        return D(0)
-    qtys = (await db.scalars(select(ErpLine.qty).where(ErpLine.id.in_(erp_ids)))).all()
-    return sum((D(q) for q in qtys), D(0))
+    # 写入时申请已锁定，使用当前读避免重复读快照漏算刚提交的其他分批。
+    if lock:
+        stmt = stmt.with_for_update(read=True)
+    return issued_totals((await db.execute(stmt)).tuples())
+
+
+async def issued_qty(db: AsyncSession, item: ReqItem, *, lock: bool = False) -> Decimal:
+    return (await issued_quantities(db, [item.id], lock=lock)).get(item.id, D(0))
+
+
+def pending_issue_request_ids() -> Select:
+    """待开队列与 issued_totals 保持相同的分录去重和占用量口径。"""
+    bindings = (
+        select(LedgerLine.req_item_id, LedgerLine.erp_line_id, func.sum(LedgerLine.qty).label("bound_qty"))
+        .where(LedgerLine.level == 1, LedgerLine.erp_line_id.is_not(None))
+        .group_by(LedgerLine.req_item_id, LedgerLine.erp_line_id)
+        .subquery()
+    )
+    used = case((ErpLine.qty > bindings.c.bound_qty, ErpLine.qty), else_=bindings.c.bound_qty)
+    return (
+        select(ReqItem.req_id)
+        .outerjoin(bindings, bindings.c.req_item_id == ReqItem.id)
+        .outerjoin(ErpLine, ErpLine.id == bindings.c.erp_line_id)
+        .group_by(ReqItem.req_id, ReqItem.id, ReqItem.qty)
+        .having(func.round(func.coalesce(func.sum(used), 0), 3) < ReqItem.qty)
+    )
 
 
 async def req_issue_done(db: AsyncSession, req: Requisition) -> bool:

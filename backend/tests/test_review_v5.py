@@ -1,4 +1,4 @@
-"""第五轮（2026-11-25 业务答复"都按建议"）：登录与权限、定时任务单步失败不连坐、超量开单比例。"""
+"""第五轮回归：登录与权限、定时任务单步失败不连坐、开单数量上限。"""
 import asyncio
 from datetime import datetime, timedelta
 
@@ -132,9 +132,8 @@ def test_tick_step_failure_does_not_roll_back_other_steps(org, ref, monkeypatch)
     asyncio.run(_verify())
 
 
-# ------------------------------------------------------------------ 14 超量开单比例（默认 0 = 不允许超出）
-def test_over_issue_tolerance_configurable(org, ref, monkeypatch):
-    monkeypatch.setattr(settings, "over_issue_pct", 10)
+# ------------------------------------------------------------------ 14 分批开单以申请数量为上限
+def test_issue_limit_is_requested_quantity(org, ref):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
@@ -142,7 +141,11 @@ def test_over_issue_tolerance_configurable(org, ref, monkeypatch):
     too_much = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 12}])
     r = org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": too_much["lines"][0]["id"]})
     assert r.status_code == 400
-    ok = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 11}])
+    ok = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}])
+    stale = {"req_item_id": item, "erp_line_id": ok["lines"][0]["id"], "expected_qty": "9"}
+    for route, payload in [("bind", stale), ("bind-batch", {"items": [stale]})]:
+        failed = org.post("keeper", f"/api/erp/{route}", payload)
+        assert failed.status_code == 400 and "重新选单" in failed.text
     org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": ok["lines"][0]["id"]}))
 
 

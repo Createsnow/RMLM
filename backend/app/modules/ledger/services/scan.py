@@ -31,7 +31,10 @@ def _default_line(db: AsyncSession, line: LedgerLine, viewer: User, c) -> dict:
 async def _brief(db: AsyncSession, viewer: User, line: LedgerLine, c, format_line: LineFormatter | None = None) -> dict:
     res = (format_line or _default_line)(db, line, viewer, c)
     d = await res if inspect.isawaitable(res) else res
-    d["can_sign"] = (not line.signed) and (line.holder_id == viewer.id or is_admin(viewer)) and not line.locked and not line.voided
+    d["can_sign"] = (
+        not line.signed and (line.holder_id == viewer.id or is_admin(viewer))
+        and not line.locked and not line.voided and not d.get("sign_mismatch")
+    )
     return d
 
 
@@ -142,6 +145,8 @@ async def _wms(db: AsyncSession, viewer: User, bc, format_line: LineFormatter | 
         calcs = await ledger.load(db, lines)
         for l in lines:
             d = await _brief(db, viewer, l, calcs[l.id], format_line)
+            if d.get("sign_mismatch"):
+                continue
             d["action"] = "sign"
             d["qty_match"] = D(bc.qty) == D(l.qty)
             cands.append(d)

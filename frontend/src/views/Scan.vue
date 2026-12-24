@@ -40,14 +40,15 @@
           <div class="grow-min">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <span class="mono" style="font-weight: 700; color: var(--ink)">{{ d.docNo }}</span>
-              <el-tag size="small" type="warning" effect="plain">待签 {{ d.lines.length }} 行</el-tag>
+              <el-tag v-if="d.lines.length > d.mismatches" size="small" type="warning" effect="plain">待签 {{ d.lines.length - d.mismatches }} 行</el-tag>
+              <el-tag v-if="d.mismatches" size="small" type="danger" effect="plain">待核对 {{ d.mismatches }} 行</el-tag>
               <el-tag v-if="!d.approved" size="small" type="info" effect="plain">金蝶未审</el-tag>
             </div>
             <div class="muted" style="margin-top: 3px">
               {{ d.lines[0].material }} × {{ d.lines[0].qty }} {{ d.lines[0].unit }}<template v-if="d.lines.length > 1"> 等 {{ d.lines.length }} 项</template>
             </div>
           </div>
-          <el-button size="small" type="primary" plain @click.stop="onScan(d.docNo)">{{ t(d.approved ? 'scan.open' : 'scan.view') }} ›</el-button>
+          <el-button size="small" type="primary" plain @click.stop="onScan(d.docNo)">{{ t(d.approved && d.lines.length > d.mismatches ? 'scan.open' : 'scan.view') }} ›</el-button>
         </div>
       </div>
     </div>
@@ -74,8 +75,8 @@
       </div>
       <div v-for="r in res.rows" :key="r.line_no" class="doc-row">
         <!-- 一张出库明细可能对应多条领用行，合计与实际勾选数量分别展示。 -->
-        <div v-if="r.lines.length !== 1 || +r.qty !== +r.lines[0].qty" class="rh">
-          <b>{{ t('scan.line', { number: r.line_no }) }}</b> {{ r.material_code }} {{ r.material }} · {{ r.qty }} {{ r.unit }}
+        <div v-if="r.lines.length !== 1 || +r.qty !== +r.lines[0].qty || r.lines[0].sign_mismatch" class="rh">
+          <b><template v-if="r.lines[0]?.sign_mismatch">金蝶 </template>{{ t('scan.line', { number: r.line_no }) }}</b> {{ r.material_code }} {{ r.material }} · {{ r.qty }} {{ r.unit }}
         </div>
         <div v-if="!r.lines.length" class="muted">没有可见的领用行</div>
         <div v-for="l in r.lines" :key="l.id" class="sign-line" :class="{ picked: selectedIds.includes(l.id) }">
@@ -85,19 +86,21 @@
             <div class="grow-min">
               <div class="line-title">
                 <span class="muted">{{ t('scan.line', { number: r.line_no }) }}</span>
-                <b>{{ r.material }}</b><b>{{ l.qty }} {{ l.unit }}</b>
+                <b>{{ l.sign_mismatch ? l.material : r.material }}</b><b>{{ l.qty }} {{ l.unit }}</b>
               </div>
               <div class="line-meta muted">
-                <span class="mono">{{ r.material_code }}</span>
+                <span class="mono">{{ l.sign_mismatch ? l.material_code : r.material_code }}</span>
                 <router-link :to="`${p}/line/${l.id}`" class="mono" @click.stop>{{ l.code }}</router-link>
                 <span>{{ l.holder }}</span>
                 <span v-if="!mobile || l.signed">{{ t('scan.balance', { qty: l.balance, unit: l.unit }) }}</span>
                 <span v-if="l.signed && l.status === 'S1'">{{ l.status_name }}</span>
               </div>
+              <div v-if="l.sign_mismatch" class="line-meta sign-warning">{{ l.sign_mismatch }}</div>
             </div>
           </div>
           <div class="line-actions">
             <el-tag v-if="l.locked" type="danger" size="small">{{ t('scan.locked') }}</el-tag>
+            <el-tag v-else-if="l.sign_mismatch" type="danger" size="small">待核对</el-tag>
             <el-tag v-else-if="l.signed && l.status === 'S1'" type="success" size="small">{{ t('scan.signed') }}</el-tag>
             <el-tag v-else :type="STATUS_TYPE[l.status]" size="small">{{ l.status_name }}</el-tag>
             <el-button v-if="l.can_sign" size="small" type="primary" plain :disabled="!res.doc.erp_approved || scanning" @click="openSign(l)">{{ t('scan.single') }}</el-button>
@@ -169,10 +172,11 @@ const pendingSignDocs = computed(() => {
   for (const l of mineLines.value) {
     if (l.signed || l.voided || !l.erp_doc_no) continue
     if (!byDoc.has(l.erp_doc_no)) {
-      byDoc.set(l.erp_doc_no, { docNo: l.erp_doc_no, approved: l.erp_approved !== false, lines: [] })
+      byDoc.set(l.erp_doc_no, { docNo: l.erp_doc_no, approved: l.erp_approved !== false, lines: [], mismatches: 0 })
     }
     const g = byDoc.get(l.erp_doc_no)
     g.lines.push(l)
+    if (l.sign_mismatch) g.mismatches++
     if (l.erp_approved === false) g.approved = false
   }
   return [...byDoc.values()]
@@ -295,6 +299,7 @@ function openSign(l, code = '') {
 .line-title, .line-meta { flex-wrap: wrap; gap: 3px 10px; }
 .line-title { font-size: 14px; }
 .line-meta { margin-top: 4px; }
+.sign-warning { color: var(--bad); font-size: 13px; }
 .line-actions { flex-shrink: 0; }
 .line-actions .el-button { min-width: 72px; height: 28px; }
 @media (max-width: 820px) {

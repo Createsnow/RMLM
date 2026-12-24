@@ -136,6 +136,36 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     assert rec["erp_doc_no"] == "QTCK-0002" and rec["check_status"] == "QTY_MISMATCH"
 
 
+def test_reduced_erp_line_does_not_free_issued_quantity_until_unbound(org, ref, reader):
+    """申请 10 已开 6，金蝶将 6 改为 2 时不能自动补 8，也不能手工超开。"""
+    req = _claimed_req(org, ref, qty=10)
+    item_id = req["items"][0]["id"]
+    original = _ll("LL-ORI", req["no"], [{"material_code": "M-CABLE", "qty": 6}])
+    reader.rows = [original]
+    assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 1
+    line = _line_of(item_id)
+
+    original["lines"][0]["qty"] = 2
+    reader.rows = [original, _ll("LL-EXTRA", req["no"], [{"material_code": "M-CABLE", "qty": 8}])]
+    assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0
+    queue = "/api/requisitions?scope=issue&pending_only=true"
+    item = org.ok(org.get("keeper", queue))[0]["items"][0]
+    assert (item["issued_qty"], item["remaining_qty"], item["max_remaining_qty"]) == ("6", "4", "4")
+    assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
+    doc = org.ok(org.get("keeper", "/api/erp/docs?exact_no=LL-EXTRA"))[0]
+    result = org.post("keeper", "/api/erp/bind", {"req_item_id": item_id, "erp_line_id": doc["lines"][0]["id"]})
+    assert result.status_code == 400 and "超过" in result.json()["detail"]
+
+    # 只补足可开量时应移出队列。撤销旧绑定后才能释放原先占用的 6。
+    extra = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}])
+    org.ok(org.post("keeper", "/api/erp/bind-batch", {"items": [
+        {"req_item_id": item_id, "erp_line_id": extra["lines"][0]["id"], "expected_qty": "4"}
+    ]}))
+    assert org.ok(org.get("keeper", queue)) == []
+    org.ok(org.post("keeper", f"/api/erp/unbind/{line.id}", {"reason": "金蝶改量"}))
+    assert org.ok(org.get("keeper", queue))[0]["items"][0]["remaining_qty"] == "6"
+
+
 def test_waits_for_approval_and_claim_before_binding_existing_doc(org, ref, reader):
     pending = make_req(org, ref)
     reader.rows = [_ll("QTCK-0003", pending["no"], [{"material_code": "M-CABLE", "qty": 10}])]

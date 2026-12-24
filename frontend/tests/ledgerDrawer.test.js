@@ -9,6 +9,17 @@ const line = {
   actions: { consume: true, return: true, scrap: true, transfer: true }
 }
 
+test('金蝶改量后，待签收行提示核对，保留经办人的撤绑入口', () => {
+  const pending = { status: 'S0', signed: false, holder_id: 3, erp_approved: true,
+    sign_mismatch: '数量异常（配单 6，当前 8）', actions: { sign: false } }
+  const flow = describeLineFlow(pending, { id: 3 })
+  assert.equal(flow.steps[1].status, 'error')
+  assert.equal(flow.primaryAction, null)
+  assert.equal(flow.detailGuide, pending.sign_mismatch)
+  const keeper = describeLineFlow({ ...pending, actions: { unbind: true } }, { id: 4 })
+  assert.equal(keeper.primaryAction.key, 'unbind')
+})
+
 test('勾选办理指引仅在台账出现，区分单行办理和多行统一去向', () => {
   const selection = LEDGER_SCENARIOS.filter(item => item.ledgerOnly)
   assert.deepEqual(selection.map(item => item.action), ['办理所选物料'])

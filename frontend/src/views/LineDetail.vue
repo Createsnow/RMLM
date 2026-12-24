@@ -66,7 +66,7 @@
           </button>
         </template>
       </div>
-      <div v-if="l.locked || l.status === 'VOID' || (l.status === 'S0' && l.erp_approved === false)" class="notice danger">
+      <div v-if="l.locked || l.status === 'VOID' || (l.status === 'S0' && (l.sign_mismatch || l.erp_approved === false))" class="notice danger">
         <el-icon><Warning /></el-icon><span>{{ flow.detailTitle }}。{{ flow.detailGuide }}</span>
       </div>
       <div v-else-if="l.status === 'S6'" class="notice">

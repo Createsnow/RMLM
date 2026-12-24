@@ -1,6 +1,5 @@
 """领料申请输出序列化。"""
 from collections import defaultdict
-from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,11 +7,11 @@ from sqlalchemy.orm import noload
 
 from ...api.serial import s
 from ...core import clock
-from ...core.config import settings
 from ...db.models import Delegate, ErpDoc, ErpLine, Event, LedgerLine, Material, Project, Requisition, User
 from ...platform.common import D
 from ...platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
 from ...platform.policies import has_perm, is_admin
+from ...platform.queries import issued_totals
 from .services import requisition as reqsvc
 
 
@@ -37,7 +36,6 @@ async def req_out(
     p = ctx["projs"][r.project_id] if ctx is not None else await db.get(Project, r.project_id)
     has_lines = (r.id in ctx["reqs_with_lines"]) if ctx is not None else await reqsvc.has_lines(db, r)
     can_unbind_perm = viewer is not None and has_perm(viewer, "issue:unbind")
-    over_pct = Decimal(settings.over_issue_pct)
 
     d = {
         "id": r.id, "no": r.no, "user_id": r.user_id, "user": await users(r.user_id), "created_by_id": r.created_by,
@@ -95,15 +93,13 @@ async def req_out(
                     )
                 ).all()
             )
-        seen_erp_ids: set[int] = set()
-        issued = D(0)
+        bindings = []
         line_rows = []
         for l in lines:
             eln = await get_erp_line(l.erp_line_id)
             doc = await get_erp_doc(eln.doc_id) if eln else None
-            if eln and eln.id not in seen_erp_ids:
-                seen_erp_ids.add(eln.id)
-                issued += D(eln.qty)
+            if l.erp_line_id:
+                bindings.append((it.id, l.erp_line_id, l.qty, eln.qty if eln else None))
             if can_unbind_perm and l.level == 1 and not l.signed and not l.voided:
                 if ctx is not None:
                     has_ev = l.id in ctx["lines_with_events"]
@@ -183,7 +179,7 @@ async def req_out(
                 })
 
         item_qty = D(it.qty)
-        item_limit = D(item_qty * (1 + over_pct / 100))
+        issued = issued_totals(bindings).get(it.id, D(0))
         item_done = issued >= item_qty
         if item_done:
             issued_item_count += 1
@@ -192,14 +188,13 @@ async def req_out(
             if issued > 0:
                 partial_item_count += 1
         remaining = D(0) if item_done else max(D(0), item_qty - issued)
-        max_remaining = D(0) if item_done else max(D(0), item_limit - issued)
 
         d["items"].append({
             "id": it.id, "material_id": m.id, "material_code": m.code, "material": m.name,
             "spec": m.spec, "unit": m.unit, "qty": s(it.qty), "unit_price": s(m.unit_price),
             "issued_qty": s(issued),
             "remaining_qty": s(remaining),
-            "max_remaining_qty": s(max_remaining),
+            "max_remaining_qty": s(remaining),  # 兼容旧客户端，累计上限固定为申请量
             "issue_done": item_done,
             "lines": line_rows,
         })

@@ -2,6 +2,7 @@
 import calendar
 from collections import defaultdict
 from datetime import date
+from decimal import Decimal
 import io
 import re
 
@@ -548,6 +549,7 @@ async def suggestions(user: User = Depends(current_user), db: AsyncSession = Dep
 class BindIn(BaseModel):
     req_item_id: int
     erp_line_id: int
+    expected_qty: Decimal | None = None  # 选单时看到的数量，旧客户端可省略
 
 
 class BindBatchIn(BaseModel):
@@ -556,7 +558,7 @@ class BindBatchIn(BaseModel):
 
 @router.post("/erp/bind")
 async def bind(body: BindIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    line = await erpsvc.bind(db, user, body.req_item_id, body.erp_line_id)
+    line = await erpsvc.bind(db, user, body.req_item_id, body.erp_line_id, expected_qty=body.expected_qty)
     await recon_api.run(db)
     return await ledger_api.line_out(db, line, user)
 
@@ -564,7 +566,8 @@ async def bind(body: BindIn, user: User = Depends(current_user), db: AsyncSessio
 @router.post("/erp/bind-batch")
 async def bind_batch(body: BindBatchIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     pairs = [(x.req_item_id, x.erp_line_id) for x in body.items]
-    lines = await erpsvc.bind_batch(db, user, pairs)
+    expected = {x.erp_line_id: x.expected_qty for x in body.items if x.expected_qty is not None}
+    lines = await erpsvc.bind_batch(db, user, pairs, expected_qtys=expected)
     await recon_api.run(db)
     return {"count": len(lines), "lines": [await ledger_api.line_out(db, l, user) for l in lines]}
 

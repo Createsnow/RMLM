@@ -2,9 +2,14 @@
 1. 整单批量签收：一单 5 行仍是 5 条台账行、5 个码；一人领整单时可一次确认多行（同一套校验，整笔成功或整笔不生效）；
 2. 去向增加 D08 委外加工、D09 展会 / 出差（不扣结存，只改位置，临时位置可填自定义文本）、D10 外部送样（扣结存）。
 """
+import asyncio
 from datetime import timedelta
 
+import pytest
+
+from app import db as dbmod
 from app.core import clock
+from app.db.models import ErpLine
 
 from .helpers import erp_doc, issue, make_req
 from .test_wms import fake  # noqa: F401  仓储模拟服务 fixture
@@ -79,6 +84,52 @@ def test_batch_sign_is_all_or_nothing(org, ref):
     assert r.status_code == 400
 
 
+async def _change_entry(entry_id, *, qty=None, material_id=None):
+    async with dbmod.SessionLocal() as db:
+        entry = await db.get(ErpLine, entry_id)
+        if qty is not None:
+            entry.qty = qty
+        if material_id is not None:
+            entry.material_id = material_id
+        await db.commit()
+
+
+@pytest.mark.parametrize("qty, reason", [(5.125, "配单 5，当前 5.125"), (0, "配单 5，当前 0"), (None, "物料")])
+def test_sign_rechecks_bound_entry_and_blocks_entire_batch(org, ref, qty, reason, fake):  # noqa: F811
+    req = _req(org, ref, "a1", [("M-CABLE", 10), ("M-MPO", 5)])
+    doc, ids = _issue_doc(org, ref, [req])
+
+    # 模拟配单后的镜像变化。金蝶删除行会将其数量置零，物料不同则模拟存量异常数据。
+    new_mat = ref.material("M-CABLE") if qty is None else None
+    asyncio.run(_change_entry(doc["lines"][1]["id"], qty=qty, material_id=new_mat))
+    scan = org.ok(org.get("a1", f"/api/scan/{doc['no']}"))
+    assert scan["to_sign"] == 1 and not scan["rows"][1]["lines"][0]["can_sign"]
+    fake.add("WMS-OLD", "M-MPO", 5, out_doc_no=doc["no"])
+    fake.codes["WMS-OLD"]["out_line_no"] = 2
+    assert not org.ok(org.get("a1", "/api/scan/WMS-OLD"))["candidates"]
+
+    single = org.post("a1", f"/api/lines/{ids[1]}/sign", {"photos": [org.photo("a1")]})
+    for response in (single, _batch(org, "a1", ids), org.get("a1", "/api/lines/by-code/WMS-OLD")):
+        assert response.status_code == 400, response.text
+        detail = response.json()["detail"]
+        assert "第 2 行" in detail and reason in detail and "领料对账员" in detail
+    for lid in ids:
+        line = org.ok(org.get("a1", f"/api/lines/{lid}"))
+        assert not line["signed"] and not line["events"]
+        if lid == ids[1]:
+            assert not line["actions"]["sign"] and reason in line["sign_mismatch"]
+
+
+def test_barcode_skips_first_mismatched_entry(org, ref, fake):  # noqa: F811
+    req = _req(org, ref, "a1", [("M-CABLE", 10), ("M-CABLE", 5)])
+    doc, ids = _issue_doc(org, ref, [req])
+    asyncio.run(_change_entry(doc["lines"][0]["id"], qty=0))
+    fake.add("WMS-NEXT", "M-CABLE", 5, out_doc_no=doc["no"])
+    fake.codes["WMS-NEXT"]["out_line_no"] = None
+    assert org.ok(org.get("a1", "/api/lines/by-code/WMS-NEXT"))["id"] == ids[1]
+    assert "不在你名下" in org.get("a2", "/api/lines/by-code/WMS-NEXT").json()["detail"]
+
+
 def test_batch_sign_with_wms_assigns_codes_by_material(org, ref, fake):  # noqa: F811
     req = _req(org, ref, "a1", [("M-CABLE", 10), ("M-MPO", 5)])
     doc, ids = _issue_doc(org, ref, [req])
@@ -96,6 +147,7 @@ def test_batch_sign_with_wms_assigns_codes_by_material(org, ref, fake):  # noqa:
     res = org.ok(_batch(org, "a1", ids, ["C-1", "P-1", "C-2"]))
     assert res["signed"] == 3  # 光缆一行出了 2 个码 → 分成 2 条行
     assert sorted(l["code"] for l in res["lines"]) == ["C-1", "C-2", "P-1"]
+    assert not any(l.get("sign_mismatch") for l in res["lines"])
     org.ok(org.post("keeper", "/api/recon/run"))
     rec = next(d for d in org.ok(org.get("keeper", "/api/recon/docs")) if d["erp_doc_no"] == doc["no"])
     assert rec["issue_count"] == 0 and rec["qty_ok"] is True

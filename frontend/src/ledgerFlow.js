@@ -190,8 +190,9 @@ export function buildLifecycleSteps(line) {
   let s2Status = 'done'
   let s2Desc = line.level === 2 ? '随拆分自动生效' : '已签收确认'
   if (st === 'S0') {
-    s2Status = line.erp_approved === false ? 'error' : 'active'
-    s2Desc = line.erp_approved === false ? '等金蝶审核后签收' : `待 ${line.holder} 本人签收`
+    s2Status = line.sign_mismatch || line.erp_approved === false ? 'error' : 'active'
+    s2Desc = line.sign_mismatch ? '待核对出库行'
+      : line.erp_approved === false ? '等金蝶审核后签收' : `待 ${line.holder} 本人签收`
   } else if (st === 'VOID') {
     s2Status = line.signed ? 'done' : 'wait'
     s2Desc = line.signed ? '已签收' : '未签收'
@@ -422,6 +423,19 @@ export function describeLineFlow(line, user, hasPermFn = () => false, { ledgerDr
 
   // 2. S0 待签收
   if (st === 'S0') {
+    if (line.sign_mismatch) {
+      return {
+        ...base,
+        urgency: 'waiting',
+        needsMyAction: false,
+        priority: 62,
+        ownerLabel: '待领料对账员核对',
+        shortNext: '出库行与配单不一致，暂不能签收',
+        detailTitle: '请核对出库行',
+        detailGuide: line.sign_mismatch,
+        primaryAction: a.unbind ? { key: 'unbind', label: '撤销绑定', type: 'danger', plain: true } : null
+      }
+    }
     if (line.erp_approved === false) {
       const cancelled = line.erp_cancel_status === 'B'
       return {

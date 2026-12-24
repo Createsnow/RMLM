@@ -570,6 +570,7 @@ function buildDotStatus(row) {
   if (row.status === 'S5') return { label: '超期未结案', tone: 'danger' }
   if (row.status === 'S0') {
     if (row.erp_cancel_status === 'B') return { label: '金蝶已作废', tone: 'danger' }
+    if (row.sign_mismatch) return { label: '待核对出库行', tone: 'danger' }
     if (row.erp_approved === false) return { label: '金蝶未审核', tone: 'warning' }
     return { label: '待签收', tone: 'warning' }
   }

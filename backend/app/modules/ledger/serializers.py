@@ -172,6 +172,9 @@ async def line_out(
                 d["erp_approved"] = doc.erp_approved
                 d["erp_doc_status"] = doc.erp_doc_status
                 d["erp_cancel_status"] = doc.erp_cancel_status
+                if mismatch := lineops.sign_mismatch(line, ln):
+                    d["sign_mismatch"] = mismatch
+                    actions_out["sign"] = False
     if not full:
         return d
     down_items = []

@@ -320,7 +320,7 @@ async function load(follow) {
   }
 }
 
-async function save(write, req = r.value) {
+async function save(write, req = r.value, recheckSelection = false) {
   if (saving.value || phase.value !== 'ready') return
   const follow = { id: req.id, index: requests.value.indexOf(req) }
   saving.value = true
@@ -330,8 +330,10 @@ async function save(write, req = r.value) {
     emit('changed')
   } catch (error) {
     // 提交可能已在服务端完成，网络异常时重新核对，避免重复绑定。
-    if (!error.status) {
-      ElMessage.warning('未能确认操作结果，正在重新加载待开单申请')
+    if (!error.status || recheckSelection) {
+      if (!error.status) ElMessage.warning('未能确认操作结果，正在重新加载待开单申请')
+      // 提交前金蝶可能已改量或失效。失败时按最新数据恢复有效勾选，避免再次提交旧数量。
+      if (recheckSelection && r.value?.id === req.id) draft = captureDraft()
       await load()
     }
   } finally {
@@ -375,12 +377,14 @@ async function bind(all = false) {
     const message = '将绑定以下申请的全部明确匹配行，共 ' + pairs.length + ' 行。' + batchNos.value.join('、')
       + (waiting ? '。含未审核单据，审核生效后才能签收。' : '')
     if (!await confirmAction(message, '批量绑定我接的申请', '确认绑定')) return
-  } else if (review.value.extra && !await confirmAction('所选数量超过待开量，在允许上限内。请核对物料数量。', '确认超开', '确认绑定')) return
+  }
   await save(async () => {
-    const result = await bindErpBatch(pairs.map(({ req_item_id, erp_line_id }) => ({ req_item_id, erp_line_id })))
+    const result = await bindErpBatch(pairs.map(({ req_item_id, erp_line_id, qty }) => ({
+      req_item_id, erp_line_id, expected_qty: qty
+    })))
     source.value = null
     ElMessage.success('已绑定 ' + result.count + ' 行' + (waiting ? '，未审核单据待金蝶审核后签收' : ''))
-  })
+  }, r.value, true)
 }
 
 async function doReturn(req) {
@@ -567,7 +571,7 @@ defineExpose({ load, focusReq, openUnboundDocs })
                   </th>
                   <th>申请项次</th>
                   <th class="code-cell">物料编码</th>
-                  <th title="本次候选的金蝶出库行">ERP 行号</th>
+                  <th title="本次候选的金蝶出库行">ERP 行号 / 编码</th>
                   <th class="num">申请数量</th>
                   <th>物料名称 / 规格</th>
                   <th class="num">已开数量</th>
@@ -588,8 +592,9 @@ defineExpose({ load, focusReq, openUnboundDocs })
                   </td>
                   <td class="erpnos">
                     <span v-for="pair in pairs" :key="pair.erp_line_id"
-                      :title="pair.erp_doc_no + ' #' + (pair.erp_line_no ?? '—') + ' · ' + fmtQty(pair.qty) + ' ' + item.unit">
-                      {{ documents.length > 1 ? pair.erp_doc_no + ' #' : '' }}{{ pair.erp_line_no ?? '—' }}
+                      :title="pair.erp_doc_no + ' #' + (pair.erp_line_no ?? '—') + ' · ' + fmtQty(pair.qty) + ' ' + item.unit
+                        + ' · 项目 ' + (pair.erp_project_code || '—') + ' · 备注 ' + (pair.erp_remark || '—')">
+                      {{ documents.length > 1 ? pair.erp_doc_no + ' ' : '' }}#{{ pair.erp_line_no ?? '—' }} · {{ pair.material_code }}
                     </span>
                     <template v-if="!pairs.length">—</template>
                   </td>
@@ -605,9 +610,9 @@ defineExpose({ load, focusReq, openUnboundDocs })
                   </td>
                   <td class="result">
                     <span v-if="!outstanding(item)" class="status muted"><el-icon><Check /></el-icon>已开齐</span>
-                    <span v-else-if="planned(item) === toMilli(item.remaining_qty)" class="status ok"><el-icon><CircleCheck /></el-icon>数量一致</span>
-                    <span v-else-if="planned(item) > toMilli(item.remaining_qty)" class="status warn">超出待开量</span>
-                    <span v-else-if="planned(item)" class="status warn">还差 {{ fromMilli(toMilli(item.remaining_qty) - planned(item)) }} {{ item.unit }}</span>
+                    <span v-else-if="planned(item) === toMilli(item.remaining_qty)" class="status ok"><el-icon><CircleCheck /></el-icon>本次可开齐</span>
+                    <span v-else-if="planned(item) > toMilli(item.remaining_qty)" class="status danger">超出 {{ fromMilli(planned(item) - toMilli(item.remaining_qty)) }} {{ item.unit }}</span>
+                    <span v-else-if="planned(item)" class="status ok">可分批，剩余 {{ fromMilli(toMilli(item.remaining_qty) - planned(item)) }} {{ item.unit }}</span>
                     <span v-else-if="locked || pairs.length || !canPick" class="muted">{{ pairs.length && !locked ? '未勾选' : '待开单' }}</span>
                     <button v-else class="link" @click="choose(item.material_code)">选单配对</button>
                   </td>
@@ -648,7 +653,10 @@ defineExpose({ load, focusReq, openUnboundDocs })
         </template>
         <template v-else-if="tab === 'items'">
           <span v-if="review.error" class="danger">{{ review.error }}</span>
-          <span v-else>已选 <strong class="blue">{{ selected.length }}</strong> 行 <span class="muted summary">本次可开齐 {{ review.finished }} 项</span></span>
+          <span v-else>已选 <strong class="blue">{{ selected.length }}</strong> 行
+            <span v-if="review.finished" class="muted summary">本次可开齐 {{ review.finished }} 项</span>
+            <span v-if="review.totals.size > review.finished" class="muted summary">分批开单 {{ review.totals.size - review.finished }} 项</span>
+          </span>
           <span class="spacer"></span>
           <button class="btn" @click="copyOutstanding" title="复制申请号、使用人、项目、客户代码和待开物料，便于在金蝶开单">
             <el-icon><CopyDocument /></el-icon>复制待开明细

@@ -22,6 +22,7 @@ const stopReason = computed(() => {
   const l = props.line
   if (l.voided || l.status === 'VOID') return '已作废，仅供追溯'
   if (l.locked) return '该行已锁定 · ' + (l.lock_reason || '待核查')
+  if (l.sign_mismatch) return l.sign_mismatch
   if (l.status === 'S0' && l.erp_approved === false) {
     return l.erp_cancel_status === 'B' ? '金蝶出库单已作废，不能签收' : '金蝶审核未生效，暂不能签收'
   }

@@ -4,13 +4,14 @@ from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from ....core import clock
 from ....core.dicts import HOLD_DESTS, OUT_DESTS, USE_DESTS
 from ....core.errors import BizError, forbid
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, Todo, User
 from ....platform import wms
-from ....platform.common import D, add_months, add_todo, close_todo, close_todos, dict_codes, new_code, new_line_no, notify, users_with_role
+from ....platform.common import D, add_months, add_todo, close_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs, users_with_role
 from ....platform.hooks import register_manager_changed_hook
 from ....platform.policies import active_delegates, default_approver, has_perm, is_admin, proxy_check, require_perm, roles_with_perm
 from ....platform.queries import period_closed
@@ -74,16 +75,40 @@ def _check_qty(qty, balance: Decimal) -> Decimal:
 
 
 # ------------------------------------------------------------------ 签收
+def sign_mismatch(line: LedgerLine, erp: ErpLine) -> str | None:
+    """仅比较签收前的整行。仓储多码签收会把一行拆成多条已签行。"""
+    if line.signed:
+        return None
+    if erp.material_id != line.material_id:
+        reason = "物料与配单时不一致"
+    elif D(erp.qty) <= 0 or D(erp.qty) != D(line.qty):
+        reason = f"数量异常（配单 {qs(line.qty)}，当前 {qs(erp.qty)}）"
+    else:
+        return None
+    return f"金蝶出库单第 {erp.line_no} 行{reason}，暂不能签收，请联系领料对账员核对"
+
+
 async def _sign_precheck(db: AsyncSession, line: LedgerLine, op: User) -> tuple[ErpLine, ErpDoc]:
     await _guard(db, line, need_signed=False)
     if line.signed:
         raise BizError(f"{line.code} 已签收")
     if op.id != line.holder_id and not is_admin(op):
         raise forbid("签收必须由使用人本人操作，不允许代录")
-    erp = await db.get(ErpLine, line.erp_line_id) if line.erp_line_id else None
-    doc = await db.get(ErpDoc, erp.doc_id) if erp else None
-    if not erp or not doc or not doc.erp_approved:
+    # 用锁定读获取最新的单头与分录，避免复用旧快照或在校验后被同步任务改量。
+    query = (
+        select(ErpLine, ErpDoc).join(ErpLine.doc).options(noload(ErpDoc.lines))
+        .where(ErpLine.id == line.erp_line_id)
+        .with_for_update(read=True).execution_options(populate_existing=True)
+    )
+    bound = (await db.execute(query)).one_or_none()
+    if bound is None:
+        raise BizError("找不到绑定的金蝶出库行，暂不能签收，请联系领料对账员核对")
+    erp, doc = bound
+    if not doc.erp_approved:
         raise BizError("金蝶单据尚未审核或已作废，审核生效后才能签收")
+    mismatch = sign_mismatch(line, erp)
+    if mismatch:
+        raise BizError(mismatch)
     return erp, doc
 
 
