@@ -95,19 +95,14 @@ export function returnEntries(items, groups) {
   return rows
 }
 
-// 出库字段每种物料只展示一次。逐行差额使用本单计入量，汇总直接采用物料快照。
-export function pairRows(items, groups, compact) {
-  const amounts = (qty, allocated) => ({ qty, allocated, delta: qtyDiff(qty, allocated) })
-  if (compact) {
-    return items.map(({ material, index }) => ({
-      material, index, count: material.in_refs?.length || 0,
-      lines: [amounts(material.in_qty, material.allocated_qty)]
-    }))
-  }
+// 出库字段每种物料只展示一次，退库按分录逐行对齐，差额使用本单计入量。
+export function pairRows(items, groups) {
   const byIndex = new Map(items.map(item => [item.index, []]))
   for (const entry of returnEntries(items, groups)) {
     const { line, ref } = entry
-    byIndex.get(line.index)?.push({ ...entry, ...amounts(ref.qty, ref.allocated_qty) })
+    byIndex.get(line.index)?.push({
+      ...entry, qty: ref.qty, allocated: ref.allocated_qty, delta: qtyDiff(ref.qty, ref.allocated_qty)
+    })
   }
   return items.map(({ material, index }) => {
     const lines = byIndex.get(index)
@@ -148,28 +143,7 @@ export function returnCheck(material, ref) {
 
 export const returnWarning = (material, ref) => returnCheck(material, ref).warning
 
-export function quantityChecks(material) {
-  return [
-    ['金蝶出库', '绑定领用', material.out_qty, material.bound_qty],
-    ['登记退库', '本单核销', material.reg_return_qty, material.allocated_qty],
-    ['计入合计', '本单核销', material.in_qty, material.allocated_qty]
-  ].map(([left, right, a, b]) => ({ left, right, a, b, diff: qtyDiff(a, b) }))
-}
-
-const reasons = {
-  ERP_INVALID: '有关联单据未审核或已作废，请核对金蝶单据状态。',
-  MAT_MISMATCH: '出库单中找不到同编码物料，请核对退库行的物料编码。',
-  OVER_RETURN: '计入本单的退库量超过出库量，请检查是否重复退库或关联错误。',
-  SRC_MISMATCH: '退库来源未匹配本单，请核对原单行量、来源及分摊记录。',
-  UNBOUND: '出库量尚未绑定领用，请核对出库配单。',
-  RETURN_NO_DOC: '登记退库量大于本单核销量，请核对退库单和核销记录。',
-  UNALLOCATED: '计入本单的退库量大于本单核销量，请核对退库核销记录。',
-  QTY_MISMATCH: '请核对出库绑定和退库核销记录。',
-  IN_USE: '数量核对一致，仍有在制结存。',
-  MATCHED: '出库与绑定、登记退库与核销、退库计入与核销均一致。'
-}
-
-// 提示文字与“查看异常行”必须指向同一条原始退库分录。
+// 详情逐料定位异常时优先未审核、来源、数量分录。
 export function issueRef(material) {
   const refs = material.in_refs || []
   return refs.find(ref => ref.erp_approved === false)
@@ -184,22 +158,4 @@ export function detailIssues({ issues, groups }) {
     for (const line of doc.lines) byRef.set(line.ref, { doc, line })
   }
   return issues.map(({ material }) => byRef.get(issueRef(material))).filter(Boolean)
-}
-
-export function explainMaterial(material, ref = issueRef(material)) {
-  const reason = reasons[material.status] || material.status_name
-  if (!ref) return reason
-  const line = ref.doc_no + ' 第 ' + ref.line_no + ' 行'
-  if (ref.erp_approved === false) return line + '未审核或已作废。' + reason
-  const unit = material.unit ? ' ' + material.unit : ''
-  if (ref.src_matched === false) {
-    const amounts = isSplitReturn(ref)
-      ? '原行 ' + ref.doc_line_qty + unit + '，计入 ' + ref.qty + unit + '，核销 ' + (ref.allocated_qty ?? '—') + unit + '。'
-      : ''
-    return line + '来源为' + (ref.src_bill_no || '空') + '。' + amounts + reason
-  }
-  const diff = qtyDiff(ref.qty, ref.allocated_qty)
-  if (diff === null || diff === '0') return line + returnWarning(material, ref) + '。' + reason
-  return line + '计入 ' + ref.qty + unit + '，核销 ' + ref.allocated_qty + unit + '，相差 ' +
-    diff.replace(/^-/, '') + unit + '。' + (material.status === 'UNALLOCATED' ? '' : reason)
 }

@@ -8,7 +8,7 @@
       </div>
       <div class="p-return">
         <strong>退库与本单核销</strong>
-        <span>{{ compact ? '退库笔数' : '退库单 / 行' }}</span>
+        <span>退库单 / 行</span>
         <span>计入</span><span>核销</span><span title="计入本单 − 本单核销">差额</span><span>核对结论</span>
       </div>
     </div>
@@ -33,15 +33,15 @@
         <span>{{ quantity(m.balance_qty) }}</span>
       </button>
       <div class="p-col">
-        <button v-for="entry in lines" :key="entry.key || 'basis'" type="button" class="p-return"
-          :disabled="!!entry.ref && !entry.doc" :class="{ 'p-warn': entry.issue }"
-          :title="entry.title" @click="open(entry, index, $event.currentTarget)">
+        <button v-for="entry in lines" :key="entry.key || 'empty'" type="button" class="p-return"
+          :disabled="!entry.doc" :class="{ 'p-warn': entry.issue }"
+          :title="entry.title" @click="open(entry, $event.currentTarget)">
           <span class="p-doc">
             <template v-if="entry.ref">
               <code>{{ entry.doc?.doc_no || entry.ref.doc_no || '退库单' }}</code>
               <small> / {{ quantity(entry.ref.line_no) }}</small>
             </template>
-            <template v-else>{{ count ? count + ' 笔退库' : '无退库行' }}</template>
+            <template v-else>无退库行</template>
           </span>
           <b>{{ count ? quantity(entry.qty) : '—' }}<small v-if="!unit && count">{{ m.unit || '单位未填' }}</small></b>
           <span>{{ count ? quantity(entry.allocated) : '—' }}</span>
@@ -63,10 +63,9 @@ const props = defineProps({
   items: { type: Array, required: true },
   groups: { type: Array, required: true },
   activeIndex: Number,
-  compact: Boolean,
   unit: String
 })
-const emit = defineEmits(['select', 'open-material', 'open-basis'])
+const emit = defineEmits(['select', 'open-material'])
 const quantity = value => value == null || value === '' ? '—' : value
 const different = delta => delta != null && delta !== '0'
 const shortStatus = { IN_USE: '在制', MATCHED: '一致', UNALLOCATED: '待核销' }
@@ -76,11 +75,11 @@ function outLabel(m) {
   return (lines.length > 1 ? '同料合计 · ' : '') + '出库行 ' + (lines.join('、') || '—')
 }
 
-// 分录逐行核查，汇总和无退库时才取物料结论。有差额时仍优先提示来源、审核等问题。
+// 分录逐行核查，无退库时取物料结论。有差额时仍优先提示来源、审核等问题。
 function describe(m, entry) {
   if (!entry.ref) return {
     ...entry, label: shortStatus[m.status] || m.status_name || '待核实',
-    issue: isIssue(m), title: '查看核对依据 · ' + (m.status_name || '待核实')
+    issue: isIssue(m), title: m.status_name || '无退库行'
   }
   const { label, warning } = returnCheck(m, entry.ref)
   const missing = !entry.doc
@@ -92,16 +91,15 @@ function describe(m, entry) {
     title: (missing ? '单头缺失' : '查看退库分录') + ' · ' + source + (warning ? ' · ' + warning : '')
   }
 }
-const pairs = computed(() => pairRows(props.items, props.groups, props.compact).map(pair => {
+const pairs = computed(() => pairRows(props.items, props.groups).map(pair => {
   const lines = pair.lines.map(entry => describe(pair.material, entry))
   // 出库未绑定等异常可能没有异常退库分录，不能让整行只显示“一致”。
   const showIssue = isIssue(pair.material) && !lines.some(entry => entry.issue)
   return { ...pair, lines, showIssue }
 }))
 
-function open({ doc, line, ref }, index, trigger) {
+function open({ doc, line }, trigger) {
   if (doc) emit('open-material', { doc, line, trigger })
-  else if (!ref) emit('open-basis', { index, trigger })
 }
 </script>
 

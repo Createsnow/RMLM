@@ -56,7 +56,7 @@ const bills = computed(() => {
 const hover = ref(null)
 const focus = ref(null)
 const preview = computed(() => hover.value ?? focus.value)
-// 悬停或键盘焦点只预览连线，已选物料及下方依据保持一致。
+// 悬停或键盘焦点只预览连线，保持当前选中物料不变。
 function emphasis(index) {
   return {
     current: index === props.activeIndex,

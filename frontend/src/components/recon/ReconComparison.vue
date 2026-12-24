@@ -1,10 +1,10 @@
 <template>
   <div v-if="open" ref="panel" class="comparison">
-    <ReconMaterialPanel v-if="detail" :key="detail.line ? 'receipt' : 'basis'"
+    <ReconMaterialPanel v-if="detail"
       :row="row" :groups="data.groups" :items="data.items" :item="active"
       :doc="detail.doc" :line="detail.line" :only-issues="onlyIssues" :has-next-issue="hasNextIssue"
       :back-label="view === 'map' ? '返回连线' : '返回对照'"
-      @select="openDetail" @open-basis="openBasis" @next-issue="nextDetail" @close="closeDetail" />
+      @select="openDetail" @next-issue="nextDetail" @close="closeDetail" />
     <div v-show="!detail">
       <div class="compare-tools">
         <el-radio-group v-model="view" size="small" aria-label="单据对照方式">
@@ -17,12 +17,7 @@
           </template>
           同字母表示同一物料。感叹号标注异常分录，虚线表示无法定位唯一出库行。
         </el-popover>
-        <el-checkbox v-else v-model="compact" size="small" class="by-material">按物料汇总</el-checkbox>
         <span class="unit">{{ unit ? '单位（' + unit + '）' : '单位按行显示' }}</span>
-        <button type="button" class="basis-btn" :aria-label="'查看' + active.material.material_name + '的核对依据'"
-          @click="openBasis({ index: active.index, trigger: $event.currentTarget })">
-          <ReconMaterialMark :index="active.index" /> 核对依据 <el-icon><ArrowRight /></el-icon>
-        </button>
         <div class="issue-tools">
           <el-checkbox v-model="onlyIssues" size="small" :disabled="!data.issues.length">
             仅看异常物料（{{ data.issues.length }}）
@@ -34,8 +29,7 @@
       </div>
       <ReconConnections v-if="view === 'map'" v-bind="common" :row="row" :folded="folded" :filtered="onlyIssues"
         @toggle="toggle" @select="select" @open-material="openDetail" />
-      <ReconPairs v-else v-bind="common" :compact="compact" @select="select"
-        @open-material="openDetail" @open-basis="openBasis" />
+      <ReconPairs v-else v-bind="common" @select="select" @open-material="openDetail" />
     </div>
   </div>
 </template>
@@ -44,7 +38,6 @@
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { Grid } from '@element-plus/icons-vue'
 import ReconConnections from './ReconConnections.vue'
-import ReconMaterialMark from './ReconMaterialMark.vue'
 import ReconMaterialPanel from './ReconMaterialPanel.vue'
 import ReconPairs from './ReconPairs.vue'
 import { comparisonData, comparisonUnit, detailIssues } from '../../utils/reconCompare'
@@ -52,7 +45,6 @@ import { comparisonData, comparisonUnit, detailIssues } from '../../utils/reconC
 const props = defineProps({ row: { type: Object, required: true }, open: Boolean })
 const panel = ref(null)
 const view = ref('map')
-const compact = ref(false)
 const onlyIssues = ref(false)
 const selected = ref(null)
 const folded = ref(new Set())
@@ -66,11 +58,10 @@ const common = computed(() => ({
 }))
 const nextMaterial = computed(() => data.value.issues.find(item => item.index > active.value.index)
   || data.value.issues[0])
-// 物料依据可覆盖无退库或缺单头的异常，分录详情只能在有原始分录和单头的异常之间切换。
+// 分录详情只在有原始分录和单头的异常之间切换。
 const targets = computed(() => detailIssues(data.value))
-const hasNextIssue = computed(() => detail.value?.line
-  ? targets.value.some(({ line }) => line.ref !== detail.value.line.ref)
-  : data.value.issues.some(item => item.index !== active.value.index))
+const hasNextIssue = computed(() => !!detail.value &&
+  targets.value.some(({ line }) => line.ref !== detail.value.line.ref))
 
 // 刷新后定位同一物料，丢弃旧单头、分录及触发元素的引用。
 watch(() => props.row, (row, before) => {
@@ -110,11 +101,6 @@ async function nextIssue() {
   selectedNode()?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 
-function openBasis({ index, trigger }) {
-  selected.value = index
-  detail.value = { trigger }
-}
-
 function openDetail({ doc, line, trigger }) {
   // 查阅详情不改变列表原有的退库单折叠状态。
   selected.value = line.index
@@ -123,7 +109,6 @@ function openDetail({ doc, line, trigger }) {
 
 function nextDetail() {
   if (!hasNextIssue.value) return
-  if (!detail.value.line) return openBasis(nextMaterial.value)
   openDetail(targets.value.find(({ line }) => line.index > active.value.index) || targets.value[0])
 }
 
@@ -145,28 +130,24 @@ async function closeDetail() {
 .compare-tools :deep(.el-radio-button__inner) { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; }
 .compare-tools :deep(.el-button) { --el-button-text-color: #155bbd; min-height: 30px; }
 .compare-tools :deep(.el-checkbox) { --el-checkbox-text-color: #516681; margin-right: 0; }
-.help, .basis-btn {
+.help {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   min-height: 30px;
   border: 0;
   border-radius: 4px;
   background: none;
-  color: #155bbd;
+  color: #667e99;
   cursor: pointer;
   font: inherit;
-  font-size: 12px;
+  font-size: 16px;
   padding: 0 3px;
 }
-.help { font-size: 16px; color: #667e99; }
-.help:hover, .basis-btn:hover { background: #edf5ff; color: var(--brand); }
-.basis-btn :deep(.material-mark) { min-width: 19px; height: 19px; font-size: 11px; border-radius: 4px; }
+.help:hover { background: #edf5ff; color: var(--brand); }
 .issue-tools { margin-left: auto; }
 .unit { color: #516681; font-size: 12px; }
 @container (max-width: 705px) {
   .issue-tools { width: 100%; justify-content: space-between; }
-  .basis-btn { margin-left: auto; }
 }
 @container (max-width: 620px) {
   .comparison { padding: 0 7px 8px; }
@@ -176,6 +157,5 @@ async function closeDetail() {
 @container (max-width: 390px) {
   .compare-tools :deep(.el-radio-button__inner .el-icon) { display: none; }
   .unit { margin-left: auto; }
-  .basis-btn { margin-left: 0; }
 }
 </style>

@@ -1,8 +1,8 @@
 <template>
-  <section class="material-panel" :aria-label="title" @click.stop @keydown.esc.stop.prevent="emit('close')">
+  <section class="material-panel" aria-label="物料详情" @click.stop @keydown.esc.stop.prevent="emit('close')">
     <div class="split">
       <button class="toggle" type="button" :aria-expanded="showList" @click="toggleList">
-        {{ listTitle }} · {{ countLabel }}{{ onlyIssues ? '（仅异常物料）' : '' }}
+        关联退库分录 · {{ entries.length }} 行{{ onlyIssues ? '（仅异常物料）' : '' }}
         <el-icon><ArrowUp v-if="showList" /><ArrowDown v-else /></el-icon>
       </button>
       <div class="receipt-list" :class="{ expanded: showList }">
@@ -15,10 +15,9 @@
           <span v-if="row.applicants?.length">{{ row.applicants.join('、') }} · </span>
           {{ onlyIssues ? '全单 ' : '' }}{{ row.materials.length }} 种物料 · {{ row.in_docs?.length || 0 }} 张退库单
         </div>
-        <div class="row list-heading"><strong>{{ listTitle }}</strong><span>{{ countLabel }}</span></div>
-        <ReconMaterialEntries v-if="basis" ref="sidebar" outbound :entries="items" :current="item" @select="inspect" />
-        <ReconMaterialEntries v-else ref="sidebar" :entries="entries" :current="line.ref" @select="inspect" />
-        <div v-if="!basis" class="mini-proof">
+        <div class="row list-heading"><strong>关联退库分录</strong><span>{{ entries.length }} 行</span></div>
+        <ReconMaterialEntries ref="sidebar" :entries="entries" :current="line.ref" @select="inspect" />
+        <div class="mini-proof">
           <ReconMaterialFields outbound />
           <ReconMaterialFields :line="line" outbound active />
           <div class="row">
@@ -30,19 +29,18 @@
         </div>
       </div>
 
-      <aside ref="fragment" class="fragment" :aria-label="title">
+      <aside ref="fragment" class="fragment" aria-label="物料详情">
         <header class="row">
-          <strong>{{ title }}</strong>
+          <strong>物料详情</strong>
           <span>出库单
             <router-link v-if="hasPerm('erp:view')" :to="erpLink(row.erp_doc_no)"><code>{{ row.erp_doc_no }}</code></router-link>
             <code v-else>{{ row.erp_doc_no }}</code>
           </span>
-          <button ref="closeButton" type="button" class="quit" :aria-label="'关闭' + title" @click="emit('close')">
+          <button ref="closeButton" type="button" class="quit" aria-label="关闭物料详情" @click="emit('close')">
             <el-icon :size="19"><Close /></el-icon>
           </button>
         </header>
-        <ReconProof v-if="basis" v-bind="item" :row="row" :groups="groups" @open-material="select" />
-        <div v-else aria-live="polite">
+        <div aria-live="polite">
           <ReconMaterialFields />
           <ReconMaterialFields :line="line" active />
           <div class="spec">
@@ -50,7 +48,7 @@
             {{ doc.doc_no }} 第 {{ line.ref.line_no }} 行
           </div>
         </div>
-        <el-tabs v-if="!basis" v-model="tab" class="detail-tabs">
+        <el-tabs v-model="tab" class="detail-tabs">
           <el-tab-pane label="数量核对" name="numbers">
             <ReconMaterialNumbers v-if="tab === 'numbers'" inline :row="row" :doc="doc" :material="material"
               :current="line.ref" :related="related" @select="select" />
@@ -94,33 +92,27 @@ import ReconMaterialEntries from './ReconMaterialEntries.vue'
 import ReconMaterialFields from './ReconMaterialFields.vue'
 import ReconMaterialNumbers from './ReconMaterialNumbers.vue'
 import ReconMaterialTrace from './ReconMaterialTrace.vue'
-import ReconProof from './ReconProof.vue'
 
 const props = defineProps({
   row: { type: Object, required: true },
   groups: { type: Array, required: true },
   items: { type: Array, required: true },
   item: { type: Object, required: true },
-  doc: Object,
-  line: Object,
+  doc: { type: Object, required: true },
+  line: { type: Object, required: true },
   backLabel: { type: String, required: true },
   onlyIssues: Boolean,
   hasNextIssue: Boolean
 })
-const emit = defineEmits(['select', 'open-basis', 'next-issue', 'close'])
+const emit = defineEmits(['select', 'next-issue', 'close'])
 const router = useRouter()
 const tab = ref('numbers')
 const showList = ref(false)
 const sidebar = ref(null)
 const fragment = ref(null)
 const closeButton = ref(null)
-// 物料依据按主单物料定位，查看退库详情时再依赖具体分录。
-const basis = computed(() => !props.line)
-const title = computed(() => basis.value ? '核对依据' : '物料详情')
-const listTitle = computed(() => basis.value ? '出库物料' : '关联退库分录')
-const countLabel = computed(() => basis.value ? props.items.length + ' 种' : entries.value.length + ' 行')
 const material = computed(() => props.item.material)
-const action = computed(() => !basis.value && materialAction(props.row, material.value, hasPerm))
+const action = computed(() => materialAction(props.row, material.value, hasPerm))
 const entries = computed(() => returnEntries(props.items, props.groups).map(entry => ({
   ...entry, warning: entry.doc ? returnWarning(entry.line.material, entry.ref) : '单头缺失'
 })))
@@ -141,8 +133,7 @@ function select({ doc, line }) {
   if (doc) emit('select', { doc, line })
 }
 function inspect(entry) {
-  if (basis.value) emit('open-basis', entry)
-  else select(entry)
+  select(entry)
   showList.value = false
   tab.value = 'numbers'
   nextTick(focusDetail)
@@ -195,7 +186,7 @@ function nextIssue() {
 .fragment header strong { font-size: 16px; color: var(--ink); }
 .fragment header code { color: #145bbf; }
 .spec { margin: 6px 0; }
-.fragment > .proof-body, .detail-tabs { flex: 1; padding-bottom: 14px; }
+.detail-tabs { flex: 1; padding-bottom: 14px; }
 .detail-tabs :deep(.el-tabs__item) { padding-inline: 9px; font-size: 13px; }
 .detail-tabs :deep(.el-tabs__item.is-active) { font-weight: 600; color: #145bbf; }
 .detail-tabs :deep(.el-tabs__nav-wrap::after) { height: 1px; }

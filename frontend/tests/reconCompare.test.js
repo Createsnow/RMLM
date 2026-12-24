@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canOpenDoc, comparisonData, comparisonTotals, comparisonUnit, detailIssues, explainMaterial, hasComparison,
-  isIssue, issueRef, materialMark, missingReturnLines, pairRows, qtyDiff, qtySum, quantityChecks, returnCheck,
+import { canOpenDoc, comparisonData, comparisonTotals, comparisonUnit, detailIssues, hasComparison,
+  isIssue, issueRef, materialMark, missingReturnLines, pairRows, qtyDiff, qtySum, returnCheck,
   returnEntries, returnWarning, sourceLabel } from '../src/utils/reconCompare.js'
 
 const matched = { status: 'MATCHED', in_out_doc: true, out_line_nos: [3], in_refs: [] }
@@ -47,14 +47,14 @@ test('两种视图按筛选后的可见物料判断单位，缺单位时逐行�
   assert.equal(comparisonUnit([]), '')
 })
 
-test('逐行对照按出库物料分组，退库按单头和行号排序，切换汇总不重复出库或跨单分摊量', () => {
+test('逐行对照按出库物料分组，退库按单头和行号排序，跨单分摊保留本单计入差额', () => {
   const split = { ...ref, line_no: 1, qty: '0.11', allocated_qty: '0.1', doc_line_qty: '8', src_matched: false }
   const row = {
     materials: [matched, { ...issue, in_refs: [...issue.in_refs, split], in_qty: '30.11', allocated_qty: '26.1' }],
     in_docs: [{ doc_id: 8 }, { doc_id: 15 }]
   }
   const { items, groups } = comparisonData(row, true)
-  const pairs = pairRows(items, groups, false)
+  const pairs = pairRows(items, groups)
   assert.equal(pairs.length, 1)
   assert.equal(pairs[0].material, row.materials[1])
   assert.equal(pairs[0].index, 1)
@@ -63,19 +63,16 @@ test('逐行对照按出库物料分组，退库按单头和行号排序，切�
   assert.equal(pairs[0].lines[1].line, groups[1].lines[0])
   assert.equal(pairs[0].lines[1].ref, split)
   assert.equal(pairs[0].lines[1].doc, groups[1])
-  const [summary] = pairRows(items, groups, true)
-  assert.equal(summary.count, 3)
-  assert.deepEqual(summary.lines, [{ qty: '30.11', allocated: '26.1', delta: '4.01' }])
 })
 
-test('缺单头保留快照且不关联同号单据，无退库物料依然有一行可核对', () => {
+test('缺单头保留快照且不关联同号单据，无退库物料保留占位行', () => {
   const missing = { ...ref, doc_id: 99, allocated_qty: null }
   const row = {
     materials: [matched, { ...issue, in_refs: [missing, ref] }],
     in_docs: [{ doc_id: 15, doc_no: ref.doc_no }]
   }
   const { items, groups } = comparisonData(row, false)
-  const [empty, pair] = pairRows(items, groups, false)
+  const [empty, pair] = pairRows(items, groups)
   assert.equal(empty.count, 0)
   assert.deepEqual(empty.lines, [{}])
   assert.equal(pair.count, 2)
@@ -86,7 +83,6 @@ test('缺单头保留快照且不关联同号单据，无退库物料依然有�
   assert.equal(missingReturnLines(items, groups)[0].ref, missing)
   assert.equal(returnEntries(items, groups)[1].ref, missing)
   assert.deepEqual(returnEntries([items[0]], groups), [])
-  assert.equal(pairRows(items, groups, true)[1].count, 2)
 })
 
 test('右侧详情只跳到有单头且能定位的异常原行，保留原物料序号', () => {
@@ -131,25 +127,16 @@ test('按物料筛查保留多次退库、原索引、单据完整汇总和原�
   assert.equal(comparisonData({ materials: [matched] }, true).items.length, 1)
 })
 
-test('按出库与绑定、登记与核销、计入与核销分别核对，提示指向差异分录', () => {
-  assert.deepEqual(quantityChecks(issue).map(p => p.diff), ['0', '0', '4'])
-  assert.match(explainMaterial(issue), /TL15 第 2 行计入 12 件，核销 8 件，相差 4 件/)
+test('同料多行与跨单来源文案准确识别，数量一致时仍保留来源异常', () => {
   assert.equal(sourceLabel(issue, ref), '出库行 3')
   assert.equal(sourceLabel({ ...issue, out_line_nos: [3, 5] }, ref), '同料合计')
   assert.equal(sourceLabel({ ...issue, in_out_doc: false }, ref), '无同料行')
-})
-
-test('跨单原行量 30 只计入 10，数量一致时仍保留来源异常', () => {
   const cross = { ...ref, src_matched: false, src_bill_no: 'LL99', doc_line_qty: '30', qty: '10', allocated_qty: '10' }
   const m = { ...issue, status: 'SRC_MISMATCH', reg_return_qty: '10', in_qty: '10', allocated_qty: '10', in_refs: [cross] }
   assert.equal(isIssue(m), true)
   assert.equal(sourceLabel(m, cross), '跨单分摊')
   assert.equal(sourceLabel(m, { ...cross, src_bill_no: null }), '缺源单')
-  assert.deepEqual(quantityChecks(m).map(p => p.diff), ['0', '0', '0'])
-  assert.match(explainMaterial(m), /LL99/)
-  assert.match(explainMaterial(m), /原行 30 件，计入 10 件，核销 10 件/)
   assert.equal(returnWarning(m, cross), '源单不符')
-  assert.doesNotMatch(explainMaterial(m), /相差/)
 })
 
 test('物料标记按主单原序生成，超过 Z 继续编号，筛选不重排', () => {
