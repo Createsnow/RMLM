@@ -348,7 +348,7 @@
                   <template v-for="row in group.rows" :key="row.id">
                     <tr v-show="!foldedPeriods.has(group.period)" class="entry" :data-record="row.id"
                       :class="{
-                        'can-expand': expandableIds.has(row.id), open: expandedIds.has(row.id),
+                        'can-expand': expandableIds.has(row.id), open: expandedIds.has(row.id), linked: hasComparison(row),
                         selected: selectedIds.has(row.id), focused: row.id === recordId || row.id === activeIssueId
                       }" @click="onDocClick(row, $event)">
                       <td v-if="canClose" class="center" @click.stop>
@@ -506,8 +506,7 @@
                     <tr v-show="expandedIds.has(row.id) && !foldedPeriods.has(group.period)" class="expansion">
                       <td :colspan="columnCount">
                         <div class="expansion-content">
-                          <ReconComparison v-if="hasComparison(row)" :row="row" :open="expandedIds.has(row.id)"
-                            @open-material="materialDetail = $event" />
+                          <ReconComparison v-if="hasComparison(row)" :row="row" :open="expandedIds.has(row.id)" />
                           <ReconDocExpansion v-else-if="expandedIds.has(row.id)" :row="row" @open-material="materialDetail = $event" />
                         </div>
                       </td>
@@ -1521,10 +1520,13 @@ useRefresh(() => {
 .bad { color: var(--bad); }
 .selected-count { color: var(--brand); }
 .matrix-scroll {
+  container-type: inline-size;
   overflow: auto;
   max-height: max(540px, calc(100dvh - 112px));
   scroll-padding: 40px 120px 0 0;
 }
+/* 展开区横向固定，聚焦退库行和详情时无须让出操作列宽度。 */
+.matrix-scroll:has(.entry.linked + .expansion:focus-within) { scroll-padding-right: 0; }
 .period-bar { background: #eff4fb; }
 .period-bar progress { width: 78px; height: 6px; accent-color: var(--ok); }
 .period-toggle, .ledger .plain {
@@ -1582,6 +1584,18 @@ useRefresh(() => {
 .ledger .entry.open td { border-bottom-color: #cfe0f9; }
 .ledger .group-td, .ledger .expansion > td { padding: 0; }
 .ledger .expansion > td { border-bottom: 2px solid #cbdefb; }
+.entry.open.linked td { border-top: 1px solid #91b8ec; }
+.entry.open.linked td:first-child { position: sticky; left: 0; background: var(--row-bg); }
+.entry.open.linked td:last-child { border-right: 1px solid #91b8ec; }
+.entry.open.linked + .expansion > td { border-bottom: 0; padding-bottom: 5px; }
+.entry.open.linked + .expansion .expansion-content {
+  box-sizing: border-box;
+  width: min(100cqw, 100%);
+  border: 1px solid #91b8ec;
+  border-top: 0;
+  border-left: 3px solid var(--brand);
+  border-radius: 0 0 6px 6px;
+}
 .expansion-content, .period-bar {
   --doc-indent: clamp(14px, 4cqw, 52px);
   width: min(calc(100cqw - 2px), 100%);

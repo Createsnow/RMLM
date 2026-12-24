@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canOpenDoc, comparisonData, explainMaterial, hasComparison, isIssue, issueRef,
+import { canOpenDoc, comparisonData, comparisonTotals, detailIssues, explainMaterial, hasComparison, isIssue, issueRef,
   materialMark, qtyDiff, qtySum, quantityChecks, returnCheck, returnWarning, sourceLabel } from '../src/utils/reconCompare.js'
 
 const matched = { status: 'MATCHED', in_out_doc: true, out_line_nos: [3], in_refs: [] }
@@ -21,6 +21,35 @@ test('按接口十进制精度展示差额，缺失或无效数量不作为零',
   assert.equal(qtySum(['20', undefined]), null)
   assert.equal(qtyDiff('0', null), null)
   assert.equal(qtyDiff('0', ''), null)
+})
+
+test('列表合计按物料及本单计入量汇总，多次退库与跨单分摊不重复计量', () => {
+  const other = { ...matched, unit: '件 ', out_qty: '3.1', consumed_qty: '1.6',
+    in_qty: '1.5', allocated_qty: '1.5', in_refs: [{ ...ref, qty: '1.5', doc_line_qty: '10' }] }
+  const row = { materials: [{ ...issue, consumed_qty: '0.1' }, other] }
+  assert.deepEqual(comparisonTotals(comparisonData(row, false).items), {
+    unit: '件', outgoing: '83.1', consumed: '1.7', incoming: '31.5', allocated: '27.5', diff: '4'
+  })
+  other.unit = '箱'
+  assert.equal(comparisonTotals(comparisonData(row, false).items), null)
+  assert.equal(comparisonTotals(comparisonData(row, true).items).incoming, '30')
+  assert.equal(comparisonTotals([{ material: matched }]), null)
+  assert.equal(comparisonTotals([{ material: { ...issue, allocated_qty: null } }]).diff, null)
+})
+
+test('右侧详情只跳到有单头且能定位的异常原行，保留原物料序号', () => {
+  const row = {
+    materials: [matched, { ...issue, in_refs: [] }, { ...issue, in_refs: [{ ...ref, doc_id: 99 }] }, issue],
+    in_docs: [{ doc_id: '15' }, { doc_id: 8 }]
+  }
+  for (const filtered of [false, true]) {
+    const data = comparisonData(row, filtered)
+    const entries = detailIssues(data)
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].line.index, 3)
+    assert.equal(entries[0].line.ref, ref)
+    assert.equal(entries[0].doc, data.groups[0])
+  }
 })
 
 test('在制且无退库仍能核对，孤立退库沿用原有分录', () => {

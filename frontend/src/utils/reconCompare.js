@@ -54,6 +54,19 @@ export function comparisonData(row, onlyIssues) {
   }
 }
 
+// 每种物料只计一次，按筛选后的可见物料汇总。不同单位或单位缺失时仅显示行量。
+export function comparisonTotals(items) {
+  const unit = items[0]?.material.unit?.trim()
+  if (!unit || items.some(({ material }) => material.unit?.trim() !== unit)) return null
+  const sum = field => qtySum(items.map(({ material }) => material[field]))
+  const incoming = sum('in_qty')
+  const allocated = sum('allocated_qty')
+  return {
+    unit, outgoing: sum('out_qty'), consumed: sum('consumed_qty'),
+    incoming, allocated, diff: qtyDiff(incoming, allocated)
+  }
+}
+
 function isSplitReturn(ref) {
   if (ref.src_matched !== false || !ref.src_bill_no?.trim()) return false
   const diff = qtyDiff(ref.doc_line_qty, ref.qty)
@@ -114,6 +127,15 @@ export function issueRef(material) {
   return refs.find(ref => ref.erp_approved === false)
     || refs.find(ref => ref.src_matched === false)
     || refs.find(ref => returnWarning(material, ref))
+}
+
+// 详情逐料定位异常。仅有出库异常或缺少对应退库单头时，仍可在主列表核查。
+export function detailIssues({ issues, groups }) {
+  const byRef = new Map()
+  for (const doc of groups) {
+    for (const line of doc.lines) byRef.set(line.ref, { doc, line })
+  }
+  return issues.map(({ material }) => byRef.get(issueRef(material))).filter(Boolean)
 }
 
 export function explainMaterial(material, ref = issueRef(material)) {
