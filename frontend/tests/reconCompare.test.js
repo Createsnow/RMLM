@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canOpenDoc, comparisonData, comparisonTotals, detailIssues, explainMaterial, hasComparison, isIssue, issueRef,
-  materialMark, qtyDiff, qtySum, quantityChecks, returnCheck, returnWarning, sourceLabel } from '../src/utils/reconCompare.js'
+import { canOpenDoc, comparisonData, comparisonTotals, comparisonUnit, detailIssues, explainMaterial, hasComparison,
+  isIssue, issueRef, materialMark, missingReturnLines, pairRows, qtyDiff, qtySum, quantityChecks, returnCheck,
+  returnEntries, returnWarning, sourceLabel } from '../src/utils/reconCompare.js'
 
 const matched = { status: 'MATCHED', in_out_doc: true, out_line_nos: [3], in_refs: [] }
 const ref = { doc_id: 15, doc_no: 'TL15', line_no: 2, qty: '12', allocated_qty: '8', doc_line_qty: '12', src_matched: true }
@@ -35,6 +36,57 @@ test('列表合计按物料及本单计入量汇总，多次退库与跨单分�
   assert.equal(comparisonTotals(comparisonData(row, true).items).incoming, '30')
   assert.equal(comparisonTotals([{ material: matched }]), null)
   assert.equal(comparisonTotals([{ material: { ...issue, allocated_qty: null } }]).diff, null)
+})
+
+test('两种视图按筛选后的可见物料判断单位，缺单位时逐行显示', () => {
+  const row = { materials: [issue, { ...matched, unit: '箱' }] }
+  assert.equal(comparisonUnit(comparisonData(row, false).items), '')
+  assert.equal(comparisonUnit(comparisonData(row, true).items), '件')
+  assert.equal(comparisonUnit([{ material: issue }, { material: matched }]), '')
+  assert.equal(comparisonUnit([{ material: { ...issue, unit: ' 件 ' } }]), '件')
+  assert.equal(comparisonUnit([]), '')
+})
+
+test('逐行对照按出库物料分组，退库按单头和行号排序，切换汇总不重复出库或跨单分摊量', () => {
+  const split = { ...ref, line_no: 1, qty: '0.11', allocated_qty: '0.1', doc_line_qty: '8', src_matched: false }
+  const row = {
+    materials: [matched, { ...issue, in_refs: [...issue.in_refs, split], in_qty: '30.11', allocated_qty: '26.1' }],
+    in_docs: [{ doc_id: 8 }, { doc_id: 15 }]
+  }
+  const { items, groups } = comparisonData(row, true)
+  const pairs = pairRows(items, groups, false)
+  assert.equal(pairs.length, 1)
+  assert.equal(pairs[0].material, row.materials[1])
+  assert.equal(pairs[0].index, 1)
+  assert.equal(pairs[0].count, 3)
+  assert.deepEqual(pairs[0].lines.map(l => l.delta), ['0', '0.01', '4'])
+  assert.equal(pairs[0].lines[1].line, groups[1].lines[0])
+  assert.equal(pairs[0].lines[1].ref, split)
+  assert.equal(pairs[0].lines[1].doc, groups[1])
+  const [summary] = pairRows(items, groups, true)
+  assert.equal(summary.count, 3)
+  assert.deepEqual(summary.lines, [{ qty: '30.11', allocated: '26.1', delta: '4.01' }])
+})
+
+test('缺单头保留快照且不关联同号单据，无退库物料依然有一行可核对', () => {
+  const missing = { ...ref, doc_id: 99, allocated_qty: null }
+  const row = {
+    materials: [matched, { ...issue, in_refs: [missing, ref] }],
+    in_docs: [{ doc_id: 15, doc_no: ref.doc_no }]
+  }
+  const { items, groups } = comparisonData(row, false)
+  const [empty, pair] = pairRows(items, groups, false)
+  assert.equal(empty.count, 0)
+  assert.deepEqual(empty.lines, [{}])
+  assert.equal(pair.count, 2)
+  assert.equal(pair.lines[0].ref, ref)
+  assert.equal(pair.lines[1].ref, missing)
+  assert.equal(pair.lines[1].doc, undefined)
+  assert.equal(pair.lines[1].delta, null)
+  assert.equal(missingReturnLines(items, groups)[0].ref, missing)
+  assert.equal(returnEntries(items, groups)[1].ref, missing)
+  assert.deepEqual(returnEntries([items[0]], groups), [])
+  assert.equal(pairRows(items, groups, true)[1].count, 2)
 })
 
 test('右侧详情只跳到有单头且能定位的异常原行，保留原物料序号', () => {

@@ -4,7 +4,7 @@ import { Box, RefreshLeft, Link } from '@element-plus/icons-vue'
 import { hasPerm } from '../../store'
 import { businessId } from '../../todoLink'
 import { erpLink, linkTagType } from '../../utils/reconMaterials'
-import { isIssue, materialColor, materialMark, qtyDiff, returnWarning, sourceLabel } from '../../utils/reconCompare'
+import { isIssue, materialColor, materialMark, missingReturnLines, qtyDiff, returnWarning, sourceLabel } from '../../utils/reconCompare'
 import ReconMaterialMark from './ReconMaterialMark.vue'
 
 const props = defineProps({
@@ -14,20 +14,14 @@ const props = defineProps({
   activeIndex: Number,
   filtered: Boolean,
   folded: { type: Set, required: true },
-  totals: Object
+  unit: String
 })
 const emit = defineEmits(['select', 'toggle', 'open-material'])
-const hasFolded = computed(() => props.groups.some(doc => props.folded.has(doc.doc_id)))
 const different = diff => diff != null && diff !== '0'
 const quantity = value => value == null || value === '' ? '—' : value
 const refKey = r => r.doc_id + '-' + r.line_no
-const issueCount = computed(() => props.items.filter(({ material }) => isIssue(material)).length)
 const entryCount = computed(() => props.items.reduce((sum, { material }) => sum + (material.in_refs?.length || 0), 0))
-const missing = computed(() => {
-  const linked = new Set(props.groups.flatMap(doc => doc.lines.map(line => line.ref)))
-  return props.items.flatMap(({ material, index }) => (material.in_refs || [])
-    .filter(r => !linked.has(r)).map(r => ({ material, index, r })))
-})
+const missing = computed(() => missingReturnLines(props.items, props.groups))
 function statusText(m) {
   if (!m.in_out_doc) return '无出库行'
   if (m.status === 'UNALLOCATED') return '待核销'
@@ -227,17 +221,11 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
             <span class="mat-name">{{ m.material_name || '未填写名称' }}</span>
             <b class="num">
               {{ m.in_out_doc ? quantity(m.out_qty) : '—' }}
-              <small v-if="!totals">{{ m.unit || '单位未填' }}</small>
+              <small v-if="!unit">{{ m.unit || '单位未填' }}</small>
             </b>
             <span class="num extra">{{ quantity(m.consumed_qty) }}</span>
             <span class="result"><span class="tag" :class="{ using: m.status === 'IN_USE' }">{{ statusText(m) }}</span></span>
           </button>
-        </div>
-        <div class="columns foot">
-          <span>{{ filtered ? '筛选小计' : '出库合计' }}</span>
-          <b class="num">{{ quantity(totals?.outgoing) }}</b>
-          <b class="num extra">{{ quantity(totals?.consumed) }}</b>
-          <span class="result" :class="{ bad: issueCount }">{{ issueCount }} 种异常</span>
         </div>
       </div>
       <div class="middle" aria-hidden="true"><el-icon><Connection /></el-icon></div>
@@ -251,7 +239,7 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
           <span class="num">核销</span><span class="result">核查</span>
         </div>
         <div class="returns">
-          <div v-for="{ doc, rows, unit } in bills" :key="doc.doc_id" class="bill">
+          <div v-for="{ doc, rows, unit: billUnit } in bills" :key="doc.doc_id" class="bill">
             <div class="bill-head">
               <button type="button" class="bill-toggle" :aria-expanded="!folded.has(doc.doc_id)"
                 :aria-label="(folded.has(doc.doc_id) ? '展开' : '收起') + '退库单 ' + doc.doc_no + '，' + (doc.link_status_name || '待核实')"
@@ -268,9 +256,9 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
                 title="查看退库原单"><el-icon><Link /></el-icon></router-link>
             </div>
             <div v-if="folded.has(doc.doc_id)" class="bill-totals">
-              <span v-if="!unit">请按行核对单位</span>
+              <span v-if="!billUnit">请按行核对单位</span>
               <template v-else>
-                <span>{{ filtered ? '筛选前小计' : '退库单小计' }}（{{ unit }}）</span>
+                <span>{{ filtered ? '筛选前小计' : '退库单小计' }}（{{ billUnit }}）</span>
                 <span>计入 <b>{{ quantity(doc.qty) }}</b></span>
                 <span>核销 <b>{{ quantity(doc.allocated_qty) }}</b></span>
                 <span :class="{ bad: +doc.unallocated_qty > 0 }">待核销 <b>{{ quantity(doc.unallocated_qty) }}</b></span>
@@ -294,7 +282,7 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
                 <span class="mat-name">{{ line.material.material_name || '未填写名称' }}</span>
                 <b class="num">
                   {{ quantity(line.ref.qty) }}
-                  <small v-if="!totals">{{ line.material.unit || '单位未填' }}</small>
+                  <small v-if="!unit">{{ line.material.unit || '单位未填' }}</small>
                 </b>
                 <b class="num" :class="{ bad: different(diff) }">{{ quantity(line.ref.allocated_qty) }}</b>
                 <span class="result"><span class="tag">{{ warning || '✓ 一致' }}</span></span>
@@ -303,7 +291,7 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
             </template>
           </div>
           <!-- 只有分录没有单头时仅能核对物料，不能借用同号单据打开详情。 -->
-          <button v-for="{ material: m, index, r } in missing" :key="refKey(r)" type="button"
+          <button v-for="{ material: m, index, ref: r } in missing" :key="refKey(r)" type="button"
             class="columns missing ambiguous alert" :data-end="index" :data-key="refKey(r)"
             :style="{ '--track': materialColor(index) }" :class="emphasis(index)" :aria-pressed="index === activeIndex"
             @pointerenter="point($event, index)" @pointerleave="hover = null"
@@ -313,26 +301,13 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
               <code>{{ m.material_code || '—' }}</code>
             </span>
             <span class="mat-name">{{ m.material_name || '未填写名称' }}<small>{{ r.doc_no }} 第 {{ r.line_no }} 行</small></span>
-            <b class="num">{{ quantity(r.qty) }}<small v-if="!totals">{{ m.unit || '单位未填' }}</small></b>
+            <b class="num">{{ quantity(r.qty) }}<small v-if="!unit">{{ m.unit || '单位未填' }}</small></b>
             <b class="num">{{ quantity(r.allocated_qty) }}</b>
             <span class="result"><span class="tag">单头缺失</span></span>
           </button>
           <div v-if="!bills.length && !missing.length" class="empty">{{ filtered ? '所选物料无关联退库行' : '暂无关联退库单' }}</div>
         </div>
-        <div class="columns foot">
-          <span>{{ filtered ? '筛选小计' : '退库合计' }}</span>
-          <b class="num">{{ quantity(totals?.incoming) }}</b>
-          <b class="num allocated">{{ quantity(totals?.allocated) }}</b>
-          <span class="result" :class="{ bad: different(totals?.diff) }">
-            {{ totals?.diff == null ? '—' : '差 ' + totals.diff + ' ' + totals.unit }}
-          </span>
-        </div>
       </div>
-    </div>
-    <div class="legend">
-      <span><b>A</b>同字母为同一物料</span><span><b class="notice">!</b>异常分录</span>
-      <span class="dashes">未定位到唯一出库行</span>
-      <span class="formula">{{ hasFolded ? '合计包含已收起的分录' : '退库差额 = 计入本单 − 本单核销' }}</span>
     </div>
   </div>
 </template>
@@ -379,12 +354,12 @@ watch([() => props.items, bills, () => Array.from(props.folded)], () => {
 .incoming { --columns: minmax(0, 1.12fr) minmax(0, 1fr) 14% 11% 17%; }
 .outnodes, .returns { flex: 1; }
 .middle { text-align: center; color: #7588a3; padding-top: 10px; font-size: 17px; }
-.bank-title, .bank-title strong, .bill-head, .bill-toggle, .bill-totals, .identity, .legend {
+.bank-title, .bank-title strong, .bill-head, .bill-toggle, .bill-totals, .identity {
   display: flex;
   align-items: center;
   gap: 5px 8px;
 }
-.bank-title, .bill-toggle, .bill-totals, .legend { flex-wrap: wrap; color: var(--sub); font-size: 12px; }
+.bank-title, .bill-toggle, .bill-totals { flex-wrap: wrap; color: var(--sub); font-size: 12px; }
 .bank-title { min-height: 37px; padding: 8px var(--pad); background: #edf5ff; }
 .incoming .bank-title { background: #f3effd; }
 .bank-title strong { color: #155bbd; font-size: 13px; gap: 5px; }
@@ -412,7 +387,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--brand); outline
   line-height: 1.4;
 }
 .columns > *, .identity code { min-width: 0; }
-.col-head, .foot { color: var(--sub); background: #f7f9fc; font-size: 12px; }
+.col-head { color: var(--sub); background: #f7f9fc; font-size: 12px; }
 .col-head > :first-child { padding-left: 28px; }
 .num, .result { text-align: right; }
 .num { font-variant-numeric: tabular-nums; }
@@ -446,15 +421,6 @@ small { display: block; color: var(--sub); font-weight: 400; font-size: 11px; }
 .bill-head a:hover { color: var(--brand); }
 .bill-totals { padding: 7px var(--pad); justify-content: space-between; background: #fdfcff; }
 .empty { text-align: center; padding: 18px 6px; color: var(--sub); }
-.foot { border-color: #dae3ee; min-height: 33px; font-weight: 500; color: var(--ink); }
-.foot > :first-child { grid-column: span 2; }
-.foot .num { font-size: 13px; }
-.legend { padding-top: 9px; gap: 5px 14px; }
-.legend span { display: inline-flex; align-items: center; gap: 6px; }
-.legend b { width: 16px; text-align: center; font: bold 12px/16px Arial, sans-serif; color: var(--brand); background: var(--brand-soft); border-radius: 3px; }
-.legend .notice { color: white; background: var(--issue); border-radius: 50%; }
-.legend .dashes::before { content: ''; width: 16px; border-top: 2px dashed; }
-.formula { margin-left: auto; }
 @container (max-width: 930px) {
   .flow { grid-template-columns: 42% 9% 49%; }
   .outgoing { --columns: minmax(0, 1.12fr) minmax(0, 1fr) 55px 65px; }
@@ -471,7 +437,6 @@ small { display: block; color: var(--sub); font-weight: 400; font-size: 11px; }
 @container (max-width: 629px) {
   .flow { display: flex; flex-direction: column; gap: 12px; padding-left: 30px; }
   .middle { display: none; }
-  .formula { margin-left: 0; }
 }
 @container (max-width: 365px) {
   .flow { padding-left: 26px; }
@@ -485,10 +450,9 @@ small { display: block; color: var(--sub); font-weight: 400; font-size: 11px; }
 @container (max-width: 315px) {
   .outgoing, .incoming { --columns: minmax(0, 1.1fr) minmax(0, 1fr) 52px; }
   .col-head .result, .col-head .num:nth-child(4) { display: none; }
-  .incoming button .num:nth-child(4), .foot .allocated { grid-column: 3; grid-row: 2; font-size: 12px; }
-  .incoming button .num:nth-child(4)::before, .foot .allocated::before { content: '核销 '; font-weight: 400; color: var(--sub); }
+  .incoming button .num:nth-child(4) { grid-column: 3; grid-row: 2; font-size: 12px; }
+  .incoming button .num:nth-child(4)::before { content: '核销 '; font-weight: 400; color: var(--sub); }
   .columns .result { grid-column: 1 / 3; grid-row: 2; text-align: left; padding-left: 25px; }
-  .foot .result { padding-left: 0; }
 }
 @media (pointer: coarse) {
   button.columns, .bill-toggle { min-height: 44px; }

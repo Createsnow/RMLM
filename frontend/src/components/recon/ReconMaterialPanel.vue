@@ -1,8 +1,8 @@
 <template>
-  <section class="material-panel" aria-label="退库分录与物料详情" @click.stop @keydown.esc.stop.prevent="emit('close')">
+  <section class="material-panel" :aria-label="title" @click.stop @keydown.esc.stop.prevent="emit('close')">
     <div class="split">
       <button class="toggle" type="button" :aria-expanded="showList" @click="toggleList">
-        关联退库分录 · {{ entries.length }} 行{{ onlyIssues ? '（仅异常物料）' : '' }}
+        {{ listTitle }} · {{ countLabel }}{{ onlyIssues ? '（仅异常物料）' : '' }}
         <el-icon><ArrowUp v-if="showList" /><ArrowDown v-else /></el-icon>
       </button>
       <div class="receipt-list" :class="{ expanded: showList }">
@@ -15,9 +15,10 @@
           <span v-if="row.applicants?.length">{{ row.applicants.join('、') }} · </span>
           {{ onlyIssues ? '全单 ' : '' }}{{ row.materials.length }} 种物料 · {{ row.in_docs?.length || 0 }} 张退库单
         </div>
-        <div class="row list-heading"><strong>关联退库分录</strong><span>{{ entries.length }} 行</span></div>
-        <ReconMaterialEntries ref="sidebar" :entries="entries" :current="line.ref" @select="inspect" />
-        <div class="proof">
+        <div class="row list-heading"><strong>{{ listTitle }}</strong><span>{{ countLabel }}</span></div>
+        <ReconMaterialEntries v-if="basis" ref="sidebar" outbound :entries="items" :current="item" @select="inspect" />
+        <ReconMaterialEntries v-else ref="sidebar" :entries="entries" :current="line.ref" @select="inspect" />
+        <div v-if="!basis" class="mini-proof">
           <ReconMaterialFields outbound />
           <ReconMaterialFields :line="line" outbound active />
           <div class="row">
@@ -29,18 +30,19 @@
         </div>
       </div>
 
-      <aside ref="fragment" class="fragment" aria-label="物料详情">
+      <aside ref="fragment" class="fragment" :aria-label="title">
         <header class="row">
-          <strong>物料详情</strong>
+          <strong>{{ title }}</strong>
           <span>出库单
             <router-link v-if="hasPerm('erp:view')" :to="erpLink(row.erp_doc_no)"><code>{{ row.erp_doc_no }}</code></router-link>
             <code v-else>{{ row.erp_doc_no }}</code>
           </span>
-          <button ref="closeButton" type="button" class="quit" aria-label="关闭详情" @click="emit('close')">
+          <button ref="closeButton" type="button" class="quit" :aria-label="'关闭' + title" @click="emit('close')">
             <el-icon :size="19"><Close /></el-icon>
           </button>
         </header>
-        <div aria-live="polite">
+        <ReconProof v-if="basis" v-bind="item" :row="row" :groups="groups" @open-material="select" />
+        <div v-else aria-live="polite">
           <ReconMaterialFields />
           <ReconMaterialFields :line="line" active />
           <div class="spec">
@@ -48,7 +50,7 @@
             {{ doc.doc_no }} 第 {{ line.ref.line_no }} 行
           </div>
         </div>
-        <el-tabs v-model="tab" class="detail-tabs">
+        <el-tabs v-if="!basis" v-model="tab" class="detail-tabs">
           <el-tab-pane label="数量核对" name="numbers">
             <ReconMaterialNumbers v-if="tab === 'numbers'" inline :row="row" :doc="doc" :material="material"
               :current="line.ref" :related="related" @select="select" />
@@ -68,7 +70,7 @@
           </el-tab-pane>
         </el-tabs>
         <footer class="row">
-          <el-button size="small" @click="emit('close')"><el-icon><ArrowLeft /></el-icon>返回连线</el-button>
+          <el-button size="small" @click="emit('close')"><el-icon><ArrowLeft /></el-icon>{{ backLabel }}</el-button>
           <el-button v-if="action" size="small" type="primary" :plain="hasNextIssue" @click="router.push(action.to)">
             {{ action.label }}
           </el-button>
@@ -87,48 +89,42 @@ import { useRouter } from 'vue-router'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Box, Close } from '@element-plus/icons-vue'
 import { hasPerm } from '../../store'
 import { erpLink, materialAction } from '../../utils/reconMaterials'
-import { returnWarning } from '../../utils/reconCompare'
+import { returnEntries, returnWarning } from '../../utils/reconCompare'
 import ReconMaterialEntries from './ReconMaterialEntries.vue'
 import ReconMaterialFields from './ReconMaterialFields.vue'
 import ReconMaterialNumbers from './ReconMaterialNumbers.vue'
 import ReconMaterialTrace from './ReconMaterialTrace.vue'
+import ReconProof from './ReconProof.vue'
 
 const props = defineProps({
   row: { type: Object, required: true },
   groups: { type: Array, required: true },
   items: { type: Array, required: true },
-  doc: { type: Object, required: true },
-  line: { type: Object, required: true },
+  item: { type: Object, required: true },
+  doc: Object,
+  line: Object,
+  backLabel: { type: String, required: true },
   onlyIssues: Boolean,
   hasNextIssue: Boolean
 })
-const emit = defineEmits(['select', 'next-issue', 'close'])
+const emit = defineEmits(['select', 'open-basis', 'next-issue', 'close'])
 const router = useRouter()
 const tab = ref('numbers')
 const showList = ref(false)
 const sidebar = ref(null)
 const fragment = ref(null)
 const closeButton = ref(null)
-const material = computed(() => props.line.material)
-const action = computed(() => materialAction(props.row, material.value, hasPerm))
-
-// 两处列表与同料切换均传回主单上的原分录。缺单头只展示快照，不能凭单号补配。
-const entries = computed(() => {
-  const rows = props.groups.flatMap(doc => doc.lines.map(line => ({
-    doc, line, ref: line.ref, key: doc.doc_id + '-' + line.ref.line_no,
-    warning: returnWarning(line.material, line.ref)
-  })))
-  const linked = new Set(rows.map(row => row.ref))
-  for (const { material, index } of props.items) {
-    for (const [i, ref] of (material.in_refs || []).entries()) {
-      if (!linked.has(ref)) {
-        rows.push({ line: { material, index, ref }, ref, key: 'missing-' + index + '-' + i, warning: '单头缺失' })
-      }
-    }
-  }
-  return rows
-})
-const related = computed(() => entries.value.filter(entry => entry.line.index === props.line.index))
+// 物料依据按主单物料定位，查看退库详情时再依赖具体分录。
+const basis = computed(() => !props.line)
+const title = computed(() => basis.value ? '核对依据' : '物料详情')
+const listTitle = computed(() => basis.value ? '出库物料' : '关联退库分录')
+const countLabel = computed(() => basis.value ? props.items.length + ' 种' : entries.value.length + ' 行')
+const material = computed(() => props.item.material)
+const action = computed(() => !basis.value && materialAction(props.row, material.value, hasPerm))
+const entries = computed(() => returnEntries(props.items, props.groups).map(entry => ({
+  ...entry, warning: entry.doc ? returnWarning(entry.line.material, entry.ref) : '单头缺失'
+})))
+const related = computed(() => entries.value.filter(entry => entry.line.index === props.item.index))
 
 function focusDetail() {
   closeButton.value?.focus({ preventScroll: true })
@@ -145,7 +141,8 @@ function select({ doc, line }) {
   if (doc) emit('select', { doc, line })
 }
 function inspect(entry) {
-  select(entry)
+  if (basis.value) emit('open-basis', entry)
+  else select(entry)
   showList.value = false
   tab.value = 'numbers'
   nextTick(focusDetail)
@@ -181,8 +178,8 @@ function nextIssue() {
 .summary { margin: 7px 0 12px; }
 .list-heading { padding: 8px; color: #6046ac; background: #f2effc; justify-content: space-between; }
 .list-heading strong { font-size: 13px; }
-.proof { margin-top: 10px; padding-top: 6px; border-top: 1px solid var(--line); }
-.proof .row { margin-top: 8px; }
+.mini-proof { margin-top: 10px; padding-top: 6px; border-top: 1px solid var(--line); }
+.mini-proof .row { margin-top: 8px; }
 .fragment {
   display: flex;
   flex-direction: column;
@@ -198,7 +195,7 @@ function nextIssue() {
 .fragment header strong { font-size: 16px; color: var(--ink); }
 .fragment header code { color: #145bbf; }
 .spec { margin: 6px 0; }
-.detail-tabs { flex: 1; padding-bottom: 14px; }
+.fragment > .proof-body, .detail-tabs { flex: 1; padding-bottom: 14px; }
 .detail-tabs :deep(.el-tabs__item) { padding-inline: 9px; font-size: 13px; }
 .detail-tabs :deep(.el-tabs__item.is-active) { font-weight: 600; color: #145bbf; }
 .detail-tabs :deep(.el-tabs__nav-wrap::after) { height: 1px; }

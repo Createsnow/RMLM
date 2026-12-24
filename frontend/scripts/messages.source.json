@@ -394,6 +394,181 @@
     "en-US": "Sign for issued materials; scan to log use, hold, and transfer",
     "vi-VN": "Ký nhận vật tư; quét mã ghi nhận sử dụng, lưu tạm và bàn giao"
   },
+  "scan.batch": {
+    "zh-CN": "批量签收",
+    "en-US": "Sign in bulk",
+    "vi-VN": "Ký nhận hàng loạt"
+  },
+  "scan.single": {
+    "zh-CN": "单行签收",
+    "en-US": "Sign for line",
+    "vi-VN": "Ký nhận dòng"
+  },
+  "scan.all": {
+    "zh-CN": "全选",
+    "en-US": "Select all",
+    "vi-VN": "Chọn tất cả"
+  },
+  "scan.selected": {
+    "zh-CN": "已选 {count} / {total} 行",
+    "en-US": "{count} / {total} selected",
+    "vi-VN": "Đã chọn {count} / {total} dòng"
+  },
+  "scan.pendingList": {
+    "zh-CN": "待签列表",
+    "en-US": "Pending receipts",
+    "vi-VN": "Danh sách chờ ký"
+  },
+  "scan.pendingHint": {
+    "zh-CN": "选择单据后可逐行或批量签收",
+    "en-US": "Select a document to sign for individual lines or several at once",
+    "vi-VN": "Chọn phiếu để ký nhận từng dòng hoặc nhiều dòng cùng lúc"
+  },
+  "scan.guide": {
+    "zh-CN": "列出该单各领用行，金蝶审核生效后可逐行签收或勾选多行批量签收。",
+    "en-US": "View the issue lines on this document. Once Kingdee approval takes effect, you can sign for one line or select several to sign for together.",
+    "vi-VN": "Xem các dòng lĩnh vật tư trên phiếu. Khi phê duyệt trên Kingdee có hiệu lực, bạn có thể ký nhận từng dòng hoặc chọn nhiều dòng để ký nhận cùng lúc."
+  },
+  "scan.pending": {
+    "zh-CN": "待我签收 {count} 行",
+    "en-US": "Awaiting my signature ({count})",
+    "vi-VN": "Chờ tôi ký nhận {count} dòng"
+  },
+  "scan.line": {
+    "zh-CN": "第 {number} 行",
+    "en-US": "Line {number}",
+    "vi-VN": "Dòng {number}"
+  },
+  "scan.review": {
+    "zh-CN": "本次签收 {count} 行",
+    "en-US": "Lines to sign for ({count})",
+    "vi-VN": "Ký nhận {count} dòng lần này"
+  },
+  "scan.codes": {
+    "zh-CN": "扫描所选实物的仓储条码",
+    "en-US": "Scan the warehouse barcodes on the selected items",
+    "vi-VN": "Quét mã vạch kho trên các vật tư đã chọn"
+  },
+  "scan.codeHint": {
+    "zh-CN": "每行条码合计须等于本行数量",
+    "en-US": "For each line, the scanned total must match the line quantity",
+    "vi-VN": "Tổng số lượng đã quét trên mỗi dòng phải bằng số lượng của dòng đó"
+  },
+  "scan.photo": {
+    "zh-CN": "现场照片（必拍，所选实物同框）",
+    "en-US": "Photo required. Include all selected items in one shot.",
+    "vi-VN": "Bắt buộc chụp tại chỗ tất cả vật tư đã chọn trong cùng một ảnh."
+  },
+  "scan.back": {
+    "zh-CN": "返回修改",
+    "en-US": "Back to edit",
+    "vi-VN": "Quay lại sửa"
+  },
+  "scan.submit": {
+    "zh-CN": "确认签收 {count} 行",
+    "en-US": "Confirm receipt ({count})",
+    "vi-VN": "Xác nhận ký {count} dòng"
+  },
+  "scan.success": {
+    "zh-CN": "已签收 {count} 条领用行",
+    "en-US": "Issue lines signed for ({count})",
+    "vi-VN": "Đã ký nhận {count} dòng vật tư"
+  },
+  "scan.remaining": {
+    "zh-CN": "本单还有 {count} 行可签收",
+    "en-US": "You can still sign for {count} lines on this document",
+    "vi-VN": "Bạn còn có thể ký nhận {count} dòng trên phiếu này"
+  },
+  "scan.complete": {
+    "zh-CN": "本单暂无其他可签收行",
+    "en-US": "No other lines are available for you to sign for on this document",
+    "vi-VN": "Hiện không còn dòng nào khác bạn có thể ký nhận trên phiếu này"
+  },
+  "scan.signed": {
+    "zh-CN": "已签收",
+    "en-US": "Received",
+    "vi-VN": "Đã ký nhận"
+  },
+  "scan.locked": {
+    "zh-CN": "已锁定",
+    "en-US": "Locked",
+    "vi-VN": "Đã khóa"
+  },
+  "scan.invalidQty": {
+    "zh-CN": "条码 {code} 的数量必须大于 0",
+    "en-US": "The quantity for barcode {code} must be greater than zero",
+    "vi-VN": "Số lượng của mã vạch {code} phải lớn hơn 0"
+  },
+  "scan.wrongDoc": {
+    "zh-CN": "条码 {code} 不属于本张出库单",
+    "en-US": "Barcode {code} does not belong to this issue document",
+    "vi-VN": "Mã vạch {code} không thuộc phiếu xuất kho này"
+  },
+  "scan.unmatched": {
+    "zh-CN": "条码 {code} 不属于本次所选行",
+    "en-US": "Barcode {code} does not match any selected line",
+    "vi-VN": "Mã vạch {code} không khớp với dòng nào đã chọn"
+  },
+  "scan.ambiguous": {
+    "zh-CN": "条码 {code} 对应多行同种物料，无法区分，请逐行签收",
+    "en-US": "Barcode {code} matches several lines for the same material. Sign for each line separately.",
+    "vi-VN": "Mã vạch {code} khớp với nhiều dòng cùng loại vật tư. Vui lòng ký nhận từng dòng."
+  },
+  "scan.over": {
+    "zh-CN": "条码数量超过第 {number} 行的待签数量",
+    "en-US": "The scanned quantity exceeds the quantity pending receipt on line {number}",
+    "vi-VN": "Số lượng đã quét vượt quá số lượng chờ ký nhận ở dòng {number}"
+  },
+  "scan.busy": {
+    "zh-CN": "正在核对仓储条码",
+    "en-US": "Checking warehouse barcodes",
+    "vi-VN": "Đang kiểm tra mã vạch kho"
+  },
+  "scan.empty": {
+    "zh-CN": "暂无待签收的领料单",
+    "en-US": "No issue documents are awaiting your signature",
+    "vi-VN": "Không có phiếu lĩnh vật tư chờ ký nhận"
+  },
+  "scan.refreshFailed": {
+    "zh-CN": "刷新失败，请重新查询",
+    "en-US": "Refresh failed. Please search again.",
+    "vi-VN": "Không thể làm mới. Vui lòng tra cứu lại."
+  },
+  "scan.scanned": {
+    "zh-CN": "已扫 {qty} / {total}",
+    "en-US": "Scanned {qty} / {total}",
+    "vi-VN": "Đã quét {qty} / {total}"
+  },
+  "scan.view": {
+    "zh-CN": "查看详情",
+    "en-US": "View details",
+    "vi-VN": "Xem chi tiết"
+  },
+  "scan.open": {
+    "zh-CN": "打开签收",
+    "en-US": "Open to sign",
+    "vi-VN": "Mở để ký nhận"
+  },
+  "scan.shortInput": {
+    "zh-CN": "扫描或输入单号、条码",
+    "en-US": "Scan or enter a document no. or barcode",
+    "vi-VN": "Quét hoặc nhập số phiếu, mã vạch"
+  },
+  "scan.balance": {
+    "zh-CN": "结存 {qty} {unit}",
+    "en-US": "Balance {qty} {unit}",
+    "vi-VN": "Tồn {qty} {unit}"
+  },
+  "scan.submitFail": {
+    "zh-CN": "签收请求失败，请刷新单据核实状态",
+    "en-US": "The receipt request failed. Refresh the document to check its status.",
+    "vi-VN": "Yêu cầu ký nhận thất bại. Vui lòng làm mới phiếu để kiểm tra trạng thái."
+  },
+  "scan.retry": {
+    "zh-CN": "重新加载",
+    "en-US": "Reload",
+    "vi-VN": "Tải lại"
+  },
   "menu.reqs.name": {
     "zh-CN": "领料申请",
     "en-US": "Requisitions",

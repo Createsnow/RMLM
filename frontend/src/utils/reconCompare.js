@@ -54,10 +54,16 @@ export function comparisonData(row, onlyIssues) {
   }
 }
 
+// 只有筛选后的全部物料单位一致时才在工具栏统一标注。
+export function comparisonUnit(items) {
+  const unit = items[0]?.material.unit?.trim()
+  return unit && items.every(({ material }) => material.unit?.trim() === unit) ? unit : ''
+}
+
 // 每种物料只计一次，按筛选后的可见物料汇总。不同单位或单位缺失时仅显示行量。
 export function comparisonTotals(items) {
-  const unit = items[0]?.material.unit?.trim()
-  if (!unit || items.some(({ material }) => material.unit?.trim() !== unit)) return null
+  const unit = comparisonUnit(items)
+  if (!unit) return null
   const sum = field => qtySum(items.map(({ material }) => material[field]))
   const incoming = sum('in_qty')
   const allocated = sum('allocated_qty')
@@ -65,6 +71,48 @@ export function comparisonTotals(items) {
     unit, outgoing: sum('out_qty'), consumed: sum('consumed_qty'),
     incoming, allocated, diff: qtyDiff(incoming, allocated)
   }
+}
+
+// 各视图共用单头匹配结果。缺单头的快照排在已挂接的分录之后，不凭单号补配。
+export function missingReturnLines(items, groups) {
+  const linked = new Set(groups.flatMap(doc => doc.lines.map(line => line.ref)))
+  return items.flatMap(({ material, index }) => (material.in_refs || [])
+    .filter(ref => !linked.has(ref)).map(ref => ({ material, index, ref })))
+}
+
+export function returnEntries(items, groups) {
+  const visible = new Set(items.map(item => item.index))
+  const rows = []
+  for (const doc of groups) {
+    for (const line of doc.lines) {
+      if (!visible.has(line.index)) continue
+      rows.push({ doc, line, ref: line.ref, key: doc.doc_id + '-' + line.ref.line_no })
+    }
+  }
+  for (const [i, line] of missingReturnLines(items, groups).entries()) {
+    rows.push({ line, ref: line.ref, key: 'missing-' + line.index + '-' + i })
+  }
+  return rows
+}
+
+// 出库字段每种物料只展示一次。逐行差额使用本单计入量，汇总直接采用物料快照。
+export function pairRows(items, groups, compact) {
+  const amounts = (qty, allocated) => ({ qty, allocated, delta: qtyDiff(qty, allocated) })
+  if (compact) {
+    return items.map(({ material, index }) => ({
+      material, index, count: material.in_refs?.length || 0,
+      lines: [amounts(material.in_qty, material.allocated_qty)]
+    }))
+  }
+  const byIndex = new Map(items.map(item => [item.index, []]))
+  for (const entry of returnEntries(items, groups)) {
+    const { line, ref } = entry
+    byIndex.get(line.index)?.push({ ...entry, ...amounts(ref.qty, ref.allocated_qty) })
+  }
+  return items.map(({ material, index }) => {
+    const lines = byIndex.get(index)
+    return { material, index, count: lines.length, lines: lines.length ? lines : [{}] }
+  })
 }
 
 function isSplitReturn(ref) {
