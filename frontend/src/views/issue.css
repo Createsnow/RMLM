@@ -1,0 +1,243 @@
+/* 仅出库配单页使用，严格隔离在 .issue-workspace 下，不影响退库核销与未绑出库单。 */
+.issue-workspace {
+  --blue: #1b65d4;
+  --ok: #0c7a52;
+  --warn: #b45d00;
+  --muted: #5d7088;
+  --ink: #15253c;
+  --line: #e4ebf4;
+}
+.issue-workspace .heading {
+  gap: 11px;
+  padding-bottom: clamp(10px, 2.6vh - 10px, 14px);
+}
+.issue-workspace .issue-mark {
+  display: grid;
+  place-items: center;
+  width: 35px;
+  height: 35px;
+  border-radius: 10px;
+  flex: none;
+  color: #fff;
+  background: linear-gradient(140deg, #347ef6, #1953c5);
+  box-shadow: 0 3px 8px #1b65d42b;
+}
+.issue-workspace .pending-count {
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: #edf4ff;
+  border: 1px solid #c7defd;
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 500;
+}
+.issue-workspace .pending-count b {
+  font-size: 13px;
+  color: var(--blue);
+}
+.issue-workspace .work {
+  border-radius: 13px;
+  box-shadow: 0 4px 18px #1a3b6808;
+}
+
+/* 左栏：保留原有搜索与 4 阶段分组数据，升级 UI 并收紧为单行列表（申请号 / 料数 / 匹配单数 / 状态） */
+.issue-workspace .split {
+  grid-template-columns: clamp(332px, 28%, 392px) minmax(0, 1fr);
+}
+.issue-workspace .issue-queue {
+  background: #f7f9fd;
+}
+.issue-workspace .issue-queue .tools {
+  background: #fff;
+  padding: 13px 12px 11px;
+  gap: 9px;
+}
+.issue-workspace .issue-queue .search {
+  height: 35px;
+  border-radius: 8px;
+  border-color: #d7e1ee;
+  background: #f9fbfd;
+}
+.issue-workspace .issue-queue .search:focus-within {
+  background: #fff;
+  border-color: #6d9ff5;
+}
+.issue-workspace .issue-queue .filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #edf2f8;
+  border: 1px solid #e1e8f2;
+}
+.issue-workspace .issue-queue .filters button {
+  padding: 5px 2px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #546780;
+  gap: 3px;
+}
+.issue-workspace .issue-queue .filters button span {
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #54678014;
+  color: inherit;
+}
+.issue-workspace .issue-queue .filters button[aria-pressed=true] {
+  background: #fff;
+  color: var(--blue);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #18366418;
+}
+.issue-workspace .issue-queue .filters button[aria-pressed=true] span {
+  background: #e9f2ff;
+  color: var(--blue);
+}
+.issue-workspace .issue-queue .scroll {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.issue-workspace .issue-queue .row {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #e3eaf3;
+  background: #fff;
+  transition: border-color .12s, background .12s, box-shadow .12s;
+}
+.issue-workspace .issue-queue .row:hover {
+  border-color: #b4d0fa;
+  background: #fafcff;
+}
+.issue-workspace .issue-queue .row.selected {
+  background: #eef5ff;
+  border-color: #79aef8;
+  box-shadow: 0 2px 8px #1b65d414;
+}
+.issue-workspace .issue-queue .row.selected::before {
+  top: 7px;
+  bottom: 7px;
+  width: 3.5px;
+  border-radius: 0 4px 4px 0;
+}
+
+/* 左栏单行四要素布局：申请号 | 料数 | 匹配单数 | 状态 */
+.issue-workspace .issue-queue .req-one-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.issue-workspace .issue-queue .req-one-line .req-no {
+  font-family: Consolas, "SFMono-Regular", Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.issue-workspace .issue-queue .row.selected .req-no {
+  color: var(--blue);
+}
+.issue-workspace .issue-queue .q-chip {
+  flex: none;
+  font-size: 11.5px;
+  line-height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid #e0e7f1;
+  background: #f3f6fb;
+  color: #556880;
+  white-space: nowrap;
+}
+.issue-workspace .issue-queue .q-chip.ok {
+  background: #e6f6ef;
+  border-color: #b6e6d3;
+  color: #0c7a52;
+  font-weight: 600;
+}
+.issue-workspace .issue-queue .q-chip.warn {
+  background: #fff5e2;
+  border-color: #f3d59a;
+  color: #ad5a00;
+  font-weight: 600;
+}
+.issue-workspace .issue-queue .q-stage {
+  flex: none;
+  font-size: 11.5px;
+  line-height: 20px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.issue-workspace .issue-queue .q-stage.warn { background: #fff3dc; color: #ad5a00; }
+.issue-workspace .issue-queue .q-stage.blue { background: #e8f1ff; color: var(--blue); }
+.issue-workspace .issue-queue .q-stage.purple { background: #f2ebff; color: #6e45be; }
+.issue-workspace .issue-queue .q-stage.muted { background: #edf1f6; color: #60728a; }
+
+/* 右栏：元信息卡片、提示条、双栏映射与底栏 */
+.issue-workspace .detail-scroll {
+  padding: 18px clamp(16px, 1.8vw, 24px) 16px;
+}
+.issue-workspace .meta {
+  background: #f7f9fd;
+  border: 1px solid #e4ebf4;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  gap: 10px 16px;
+}
+.issue-workspace .meta small {
+  font-size: 11.5px;
+  margin-bottom: 2px;
+}
+.issue-workspace .meta b {
+  font-size: 13px;
+  font-weight: 600;
+}
+.issue-workspace .subtabs {
+  height: 42px;
+  margin: 8px 0 12px;
+  gap: 20px;
+}
+.issue-workspace .work .action {
+  min-height: 60px;
+  padding: 11px clamp(16px, 1.8vw, 24px);
+}
+.issue-workspace .action .primary {
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+@container warehouse (max-width: 1120px) {
+  .issue-workspace .split {
+    grid-template-columns: 308px minmax(0, 1fr);
+  }
+  .issue-workspace .issue-queue .row {
+    padding: 8px 9px;
+  }
+  .issue-workspace .issue-queue .req-one-line {
+    gap: 4px;
+  }
+}
+@container warehouse (max-width: 845px) {
+  .issue-workspace .split {
+    display: flex;
+    flex-direction: column;
+  }
+}
+@container warehouse (max-width: 660px) {
+  .issue-workspace .issue-mark {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+  }
+}

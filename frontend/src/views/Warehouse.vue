@@ -1,11 +1,18 @@
 <template>
-  <div class="wh-page" :class="{ 'return-workspace': !isIssue }">
+  <div class="wh-page" :class="{ 'return-workspace': !isIssue, 'issue-workspace': isIssue && !isUnbound }">
     <header class="heading" :class="{ 'issue-heading': isIssue }">
       <span v-if="!isIssue" class="return-mark" aria-hidden="true">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
              stroke-linecap="round" stroke-linejoin="round">
           <path d="m3 7 9-5 9 5-9 5zM3 7v10l9 5 4-2m-4 2V12M7.5 4.5l9 5M21 7v4"/>
           <path d="M17.6 13.3 15 16l2.6 2.7M15 16h4.2c2.2 0 2.8 1.5 2.8 3v1"/>
+        </svg>
+      </span>
+      <span v-else-if="!isUnbound" class="issue-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+             stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
+          <path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>
         </svg>
       </span>
       <h1>{{ !isIssue ? '退库核销' : isUnbound ? '未绑定出库单' : '出库配单' }}</h1>
@@ -145,6 +152,7 @@ import { positiveRouteId, returnEventId, returnView } from '../components/wareho
 import Issue from './Issue.vue'
 import Returns from './Returns.vue'
 import './warehouse.css'
+import './issue.css'
 import './returns.css'
 
 const route = useRoute()

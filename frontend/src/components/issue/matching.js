@@ -19,11 +19,16 @@ export function pairFor(doc, line, itemId) {
     erp_line_no: line.line_no,
     erp_doc_no: doc.no,
     erp_doc_id: doc.id,
+    erp_doc_date: doc.doc_date,
+    erp_doc_status_name: doc.erp_doc_status_name,
     erp_project_code: line.project_code,
     erp_remark: doc.remark,
     erp_cancel_status: doc.erp_cancel_status,
     erp_approved: doc.erp_approved,
     material_code: line.material_code,
+    material: line.material,
+    spec: line.spec,
+    unit: line.unit,
     qty: line.qty
   }
 }
@@ -116,4 +121,103 @@ export function reviewPlan(req, pairs) {
     if (excess > 0 && !error) error = item.material_code + ' 超过待开数量 ' + fromMilli(excess) + ' ' + item.unit + '，请调整勾选'
   }
   return { totals, error, finished }
+}
+
+// 区分「同一出库行命中多份不同申请」与「仅命中同一申请内的同料号多项次」。
+export function multiReqLines(suggestions) {
+  const reqsByLine = new Map()
+  for (const row of suggestions) {
+    if (!reqsByLine.has(row.erp_line_id)) reqsByLine.set(row.erp_line_id, new Set())
+    reqsByLine.get(row.erp_line_id).add(row.req_id)
+  }
+  const shared = new Set()
+  for (const [lineId, reqIds] of reqsByLine) {
+    if (reqIds.size > 1) shared.add(lineId)
+  }
+  return shared
+}
+
+// 将后端候选建议去重整理为右栏出库单池。同一出库行若对应申请内多条同料号项次，只保留一行并默认指向首个未开齐项次。
+export function buildCandidateOptions(req, rows, sharedAcrossReqs = new Set()) {
+  if (!req || !rows?.length) return []
+  const byCode = new Map()
+  for (const item of req.items.filter(outstanding)) {
+    if (!byCode.has(item.material_code)) byCode.set(item.material_code, [])
+    byCode.get(item.material_code).push(item)
+  }
+  const seen = new Set()
+  const out = []
+  for (const row of rows) {
+    if (seen.has(row.erp_line_id) || row.erp_cancel_status === 'B' || !validQty(row.qty)) continue
+    const targets = byCode.get(row.material_code)
+    if (!targets?.length) continue
+    const target = targets.find(item => item.id === row.req_item_id) || targets[0]
+    seen.add(row.erp_line_id)
+    out.push({
+      ...row,
+      req_item_id: target.id,
+      is_shared: sharedAcrossReqs.has(row.erp_line_id)
+    })
+  }
+  return out
+}
+
+// 统计每份申请在左栏展示的「匹配单数」以及是否存在需人工裁决的冲突/超量候选。
+export function reqMatchStats(req, rows, ambiguous = new Set()) {
+  const candidates = buildCandidateOptions(req, rows)
+  const docs = new Set(candidates.map(row => row.erp_doc_id))
+  const safe = safeMatches(req, rows || [], ambiguous)
+  return {
+    docCount: docs.size,
+    lineCount: candidates.length,
+    safeCount: safe.length,
+    needsReview: candidates.length > 0 && safe.length < candidates.length
+  }
+}
+
+// 将右栏候选出库行按金蝶单据聚合为单据卡片，组内按行号升序排列。
+export function groupOptionsByDoc(options) {
+  const map = new Map()
+  for (const pair of options || []) {
+    let group = map.get(pair.erp_doc_id)
+    if (!group) {
+      group = {
+        erp_doc_id: pair.erp_doc_id,
+        erp_doc_no: pair.erp_doc_no,
+        erp_doc_date: pair.erp_doc_date || '',
+        erp_approved: Boolean(pair.erp_approved),
+        erp_doc_status_name: pair.erp_doc_status_name || (pair.erp_approved ? '已审核' : '未审核'),
+        erp_cancel_status: pair.erp_cancel_status,
+        erp_remark: pair.erp_remark || '',
+        is_manual: Boolean(pair.is_manual),
+        lines: []
+      }
+      map.set(pair.erp_doc_id, group)
+    }
+    group.lines.push(pair)
+  }
+  for (const group of map.values()) {
+    group.lines.sort((a, b) => (a.erp_line_no ?? 0) - (b.erp_line_no ?? 0) || a.erp_line_id - b.erp_line_id)
+  }
+  return [...map.values()]
+}
+
+// 存在备注匹配单据但因业务安全规则未自动预选时，给出明确原因提示。
+export function conflictNotice(req, rows, ambiguous = new Set(), sharedAcrossReqs = new Set()) {
+  if (!req || !rows?.length) return ''
+  const candidates = buildCandidateOptions(req, rows, sharedAcrossReqs)
+  if (!candidates.length) return ''
+  const safe = safeMatches(req, rows, ambiguous)
+  if (safe.length === candidates.length) return ''
+  const byCode = new Map()
+  for (const item of req.items.filter(outstanding)) {
+    if (!byCode.has(item.material_code)) byCode.set(item.material_code, [])
+    byCode.get(item.material_code).push(item)
+  }
+  const hasDupCode = candidates.some(row => (byCode.get(row.material_code)?.length || 0) > 1)
+  if (hasDupCode) return '本申请存在同料号多项次，系统未自动预选，请为对应出库行指定归属项次并勾选。'
+  if (candidates.some(row => sharedAcrossReqs.has(row.erp_line_id))) {
+    return '部分候选出库行同时关联多份申请，系统未自动预选，请核对单据备注后手工勾选。'
+  }
+  return '备注匹配的多张出库单候选合计超出待开数量，系统未自动预选，请手工勾选需绑定的单据行。'
 }

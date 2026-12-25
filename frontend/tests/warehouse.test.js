@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ambiguousLines, availableLines, pairFor, restoreChecked, restoreManualRows, reviewPlan, safeMatches } from '../src/components/issue/matching.js'
+import {
+  ambiguousLines, availableLines, buildCandidateOptions, conflictNotice, groupOptionsByDoc,
+  multiReqLines, pairFor, reqMatchStats, restoreChecked, restoreManualRows, reviewPlan, safeMatches
+} from '../src/components/issue/matching.js'
 import { filterForRequest, issueGroups, issueProgress, issueStage } from '../src/components/issue/queue.js'
 import { simulateAllocation } from '../src/disposalFlow.js'
 import { visit } from '../src/tabList.js'
@@ -207,4 +210,67 @@ test('仅有在管待收单据时默认打开待收货，用户指定的目标�
   assert.equal(returnView({ view: 'receive', doc: '5' }, { pendingEvents: 1 }), 'receive')
   assert.equal(returnView({}, { pendingEvents: 2, pendingReceive: 3 }), 'pending')
   assert.equal(returnView({}, { pendingEvents: 0, pendingReceive: 0 }), 'pending')
+})
+
+test('单/多物料对单/多单据候选去重、按单分组、左栏匹配单数统计与冲突提示', () => {
+  const reqMulti = {
+    items: [
+      { id: 1, material_code: 'M1', material: '光缆', unit: '米', remaining_qty: '10' },
+      { id: 2, material_code: 'M2', material: '跳线', unit: '根', remaining_qty: '5' }
+    ]
+  }
+  const rows = [
+    { req_id: 100, req_item_id: 1, erp_doc_id: 20, erp_doc_no: 'LL-20', erp_line_id: 201, erp_line_no: 2, material_code: 'M1', qty: '6', erp_approved: true },
+    { req_id: 100, req_item_id: 1, erp_doc_id: 21, erp_doc_no: 'LL-21', erp_line_id: 211, erp_line_no: 1, material_code: 'M1', qty: '4', erp_approved: false },
+    { req_id: 100, req_item_id: 2, erp_doc_id: 20, erp_doc_no: 'LL-20', erp_line_id: 202, erp_line_no: 1, material_code: 'M2', qty: '5', erp_approved: true }
+  ]
+  const amb = ambiguousLines(rows)
+  const stats = reqMatchStats(reqMulti, rows, amb)
+  assert.deepEqual(stats, { docCount: 2, lineCount: 3, safeCount: 3, needsReview: false })
+
+  const options = buildCandidateOptions(reqMulti, rows, multiReqLines(rows))
+  const grouped = groupOptionsByDoc(options)
+  assert.deepEqual(grouped.map(d => d.erp_doc_no), ['LL-20', 'LL-21'])
+  assert.deepEqual(grouped[0].lines.map(l => l.erp_line_no), [1, 2])
+  assert.equal(conflictNotice(reqMulti, rows, amb, multiReqLines(rows)), '')
+
+  // 同料号多项次：同一 erp_line_id 去重为 1 行候选，不误标为跨申请共享，提示人工指定项次
+  const dupReq = {
+    items: [
+      { id: 11, material_code: 'M1', material: '线束', unit: '条', remaining_qty: '10' },
+      { id: 12, material_code: 'M1', material: '线束', unit: '条', remaining_qty: '5' }
+    ]
+  }
+  const dupRows = [
+    { req_id: 200, req_item_id: 11, erp_doc_id: 30, erp_doc_no: 'LL-30', erp_line_id: 301, erp_line_no: 1, material_code: 'M1', qty: '10', erp_approved: true },
+    { req_id: 200, req_item_id: 12, erp_doc_id: 30, erp_doc_no: 'LL-30', erp_line_id: 301, erp_line_no: 1, material_code: 'M1', qty: '10', erp_approved: true }
+  ]
+  const dupAmb = ambiguousLines(dupRows)
+  const dupShared = multiReqLines(dupRows)
+  assert.equal(dupShared.size, 0)
+  const dupOpts = buildCandidateOptions(dupReq, dupRows, dupShared)
+  assert.equal(dupOpts.length, 1)
+  assert.equal(dupOpts[0].is_shared, false)
+  assert.equal(reqMatchStats(dupReq, dupRows, dupAmb).needsReview, true)
+  assert.match(conflictNotice(dupReq, dupRows, dupAmb, dupShared), /同料号多项次/)
+
+  // 跨多张申请共享同一出库行：标记 is_shared 且给明确提示
+  const crossRows = [
+    { req_id: 300, req_item_id: 1, erp_doc_id: 40, erp_doc_no: 'LL-40', erp_line_id: 401, erp_line_no: 1, material_code: 'M1', qty: '5', erp_approved: true },
+    { req_id: 301, req_item_id: 9, erp_doc_id: 40, erp_doc_no: 'LL-40', erp_line_id: 401, erp_line_no: 1, material_code: 'M1', qty: '5', erp_approved: true }
+  ]
+  const crossShared = multiReqLines(crossRows)
+  assert.equal(crossShared.has(401), true)
+  const crossOpts = buildCandidateOptions(reqMulti, [crossRows[0]], crossShared)
+  assert.equal(crossOpts[0].is_shared, true)
+  assert.match(conflictNotice(reqMulti, [crossRows[0]], ambiguousLines(crossRows), crossShared), /同时关联多份申请/)
+
+  // 候选合计超量：保留全部单据候选供手工勾选，同时标记 needsReview 与超量提示
+  const overRows = [
+    { req_id: 100, req_item_id: 1, erp_doc_id: 50, erp_doc_no: 'LL-50', erp_line_id: 501, erp_line_no: 1, material_code: 'M1', qty: '7', erp_approved: true },
+    { req_id: 100, req_item_id: 1, erp_doc_id: 51, erp_doc_no: 'LL-51', erp_line_id: 511, erp_line_no: 1, material_code: 'M1', qty: '6', erp_approved: true }
+  ]
+  const overStats = reqMatchStats(reqMulti, overRows, ambiguousLines(overRows))
+  assert.deepEqual(overStats, { docCount: 2, lineCount: 2, safeCount: 0, needsReview: true })
+  assert.match(conflictNotice(reqMulti, overRows, ambiguousLines(overRows), multiReqLines(overRows)), /超出待开数量/)
 })
