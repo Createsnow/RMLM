@@ -51,6 +51,77 @@ function selectRow(row, checked) {
     selected.value = selected.value.filter(r => r.id !== row.id)
   }
 }
+
+// 严格按当前阶段单一展示：审核中 → 待开单 → 已开单/未开齐 → 待签收 → 已完成（另保留已驳回/已退单/已撤回）。
+function statusInfo(row) {
+  if (row.status === 'PENDING') {
+    return {
+      label: '审核中',
+      type: 'warning',
+      effect: 'light',
+      tip: row.approver ? `待 ${row.approver} 审核` : '等待审核'
+    }
+  }
+  if (row.status === 'REJECTED') {
+    return {
+      label: '已驳回',
+      type: 'danger',
+      effect: 'light',
+      tip: row.decision_note ? `驳回原因：${row.decision_note}` : '审核已驳回'
+    }
+  }
+  if (row.status === 'RETURNED') {
+    return {
+      label: '已退单',
+      type: 'danger',
+      effect: 'plain',
+      tip: row.return_note ? `退单原因：${row.return_note}` : '领料对账员已退单'
+    }
+  }
+  if (row.status === 'CANCELLED') {
+    return { label: '已撤回', type: 'info', effect: 'light', tip: '申请已撤回' }
+  }
+  if (row.status === 'APPROVED') {
+    if (!row.has_lines) {
+      return {
+        label: '待开单',
+        type: 'primary',
+        effect: 'plain',
+        tip: row.issue_claimed_by ? `${row.issue_claimed_by} 已接单开单中` : '已审核通过，待专员接单开单'
+      }
+    }
+    if (!row.issue_done) {
+      const issued = row.issued_item_count ?? 0
+      const total = row.total_item_count ?? row.items?.length ?? 0
+      return {
+        label: '已开单/未开齐',
+        type: 'warning',
+        effect: 'plain',
+        tip: `已开齐 ${issued}/${total} 项物料`
+      }
+    }
+    if (row.unsigned_line_count > 0) {
+      return {
+        label: '待签收',
+        type: 'primary',
+        effect: 'light',
+        tip: `全部物料已开齐，尚有 ${row.unsigned_line_count} 行待使用人签收`
+      }
+    }
+    return {
+      label: '已完成',
+      type: 'success',
+      effect: 'light',
+      tip: row.bound_docs?.length ? `全部物料已开齐并签收（${row.bound_docs.length} 单）` : '全部物料已开齐并签收'
+    }
+  }
+  return {
+    label: REQ_STATUS[row.status]?.[0] || row.status,
+    type: REQ_STATUS[row.status]?.[1] || 'info',
+    effect: 'light',
+    tip: ''
+  }
+}
 </script>
 
 <template>
@@ -84,13 +155,12 @@ function selectRow(row, checked) {
               </button>
             </th>
             <th scope="col" class="col-no">申请号</th>
-            <th scope="col" class="col-status">审批状态</th>
-            <th scope="col" class="col-progress">开单进度</th>
             <th scope="col" class="col-project">项目</th>
-            <th scope="col" class="col-user">使用人</th>
             <th scope="col" class="col-customer">客户代码</th>
             <th scope="col" class="col-reason">领料原因</th>
+            <th scope="col" class="col-user">使用人</th>
             <th scope="col" class="col-approver">审核人</th>
+            <th scope="col" class="col-status">状态</th>
             <th scope="col" class="col-time">提交时间</th>
             <th scope="col" class="col-actions">操作</th>
           </tr>
@@ -134,41 +204,11 @@ function selectRow(row, checked) {
                   >长{{ row.long_cycle_months }}月</el-tag>
                 </div>
               </td>
-              <td class="col-status">
-                <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">
-                  {{ REQ_STATUS[row.status]?.[0] || row.status }}
-                </el-tag>
-              </td>
-              <td class="col-progress">
-                <div class="progress-cell num">
-                  <el-tag v-if="row.has_lines && row.issue_done" size="small" type="success" effect="plain">
-                    已开齐<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }}单</template>
-                  </el-tag>
-                  <el-tag v-else-if="row.has_lines" size="small" type="warning" effect="plain">
-                    部分 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items?.length ?? 0 }}
-                  </el-tag>
-                  <span v-else-if="row.status === 'APPROVED'" class="muted">
-                    {{ row.issue_claimed_by ? row.issue_claimed_by + ' 开单中' : '待专员接单' }}
-                  </span>
-                  <span v-else class="muted">—</span>
-                  <router-link
-                    v-if="row.unsigned_line_count"
-                    class="unsigned-link"
-                    :to="{ path: '/ledger', query: { scope: 'visible', status: 'S0', q: row.no } }"
-                    @click.stop
-                  >待签 {{ row.unsigned_line_count }} 行 ›</router-link>
-                </div>
-              </td>
               <td class="col-project">
                 <div class="proj-cell" :title="[row.project, row.project_name].filter(Boolean).join(' ')">
                   <span class="mono proj-code">{{ row.project }}</span>
                   <span v-if="row.project_name" class="proj-name">{{ row.project_name }}</span>
                 </div>
-              </td>
-              <td class="col-user">
-                <span :title="row.created_by && row.created_by !== row.user ? `${row.created_by} 代申请` : (row.user || '')">
-                  {{ row.user || '—' }}
-                </span>
               </td>
               <td class="col-customer">
                 <span class="mono muted ellipsis" :title="row.customer_code || ''">{{ row.customer_code || '—' }}</span>
@@ -178,7 +218,22 @@ function selectRow(row, checked) {
                   {{ dictName('REASON', row.reason_code) || '—' }}
                 </span>
               </td>
+              <td class="col-user">
+                <span :title="row.created_by && row.created_by !== row.user ? `${row.created_by} 代申请` : (row.user || '')">
+                  {{ row.user || '—' }}
+                </span>
+              </td>
               <td class="col-approver">{{ row.approver || '—' }}</td>
+              <td class="col-status">
+                <el-tag
+                  :type="statusInfo(row).type"
+                  :effect="statusInfo(row).effect"
+                  size="small"
+                  :title="statusInfo(row).tip"
+                >
+                  {{ statusInfo(row).label }}
+                </el-tag>
+              </td>
               <td class="col-time"><span class="muted num">{{ row.created_at }}</span></td>
               <td class="col-actions" @click.stop>
                 <div class="actions"><slot name="actions" :row="row" /></div>
@@ -186,7 +241,7 @@ function selectRow(row, checked) {
             </tr>
 
             <tr v-if="expanded.has(row.id)" class="expand-row">
-              <td colspan="12">
+              <td colspan="11">
                 <div class="expand-box">
                   <div class="sub-table-wrap">
                     <table class="sub-table" :aria-label="row.no + ' 物料明细'">
@@ -256,7 +311,7 @@ function selectRow(row, checked) {
 }
 .req-table {
   width: 100%;
-  min-width: 1120px;
+  min-width: 1020px;
   border-collapse: collapse;
   text-align: left;
 }
@@ -309,13 +364,6 @@ input:disabled {
   padding-inline: 4px;
   text-align: center;
 }
-.col-status {
-  width: 88px;
-}
-.col-user,
-.col-approver {
-  width: 82px;
-}
 .col-customer {
   width: 96px;
   max-width: 112px;
@@ -323,6 +371,13 @@ input:disabled {
 .col-reason {
   width: 118px;
   max-width: 136px;
+}
+.col-user,
+.col-approver {
+  width: 82px;
+}
+.col-status {
+  width: 112px;
 }
 .col-time {
   width: 144px;
@@ -357,8 +412,7 @@ thead th.col-actions {
   opacity: 0.4;
   cursor: not-allowed;
 }
-.no-cell,
-.progress-cell {
+.no-cell {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -367,15 +421,11 @@ thead th.col-actions {
   font-weight: 600;
   color: var(--ink);
 }
-.unsigned-link {
-  font-size: 12px;
-  white-space: nowrap;
-}
 .proj-cell {
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: 210px;
+  max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
