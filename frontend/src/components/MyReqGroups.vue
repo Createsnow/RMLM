@@ -184,13 +184,6 @@ function selectRow(row, checked) {
             <tr v-if="expanded.has(row.id)" class="expand-row">
               <td colspan="12">
                 <div class="expand-box">
-                  <div class="expand-head">
-                    <b>申请物料明细（共 {{ row.items?.length || 0 }} 项）</b>
-                    <div class="expand-meta muted">
-                      <span v-if="row.expected_return">预计归还日：<span class="num">{{ row.expected_return }}</span></span>
-                      <span>备注：{{ row.remark || '—' }}</span>
-                    </div>
-                  </div>
                   <div class="sub-table-wrap">
                     <table class="sub-table" :aria-label="row.no + ' 物料明细'">
                       <thead>
@@ -417,22 +410,7 @@ thead th.col-actions {
   border-bottom: 1px solid var(--line);
 }
 .expand-box {
-  padding: 12px 18px 14px 48px;
-}
-.expand-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-  margin-bottom: 8px;
-  font-size: 12.5px;
-}
-.expand-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 16px;
+  padding: 10px 16px 12px 76px;
 }
 .sub-table-wrap {
   border: 1px solid var(--line);
