@@ -4,235 +4,514 @@ import { REQ_STATUS, dictName } from '../utils'
 
 const props = defineProps({
   rows: { type: Array, required: true },
-  loading: Boolean,
-  batchDeleting: Boolean
+  loading: Boolean
 })
-const emit = defineEmits(['detail', 'batch-remove'])
+const emit = defineEmits(['detail'])
 const selected = defineModel({ type: Array, required: true })
+
 const selectable = computed(() => props.rows.filter(row => row.can_delete))
 const selectedIds = computed(() => new Set(selected.value.map(row => row.id)))
-const allSelected = computed(() => selectable.value.length > 0 && selectedIds.value.size === selectable.value.length)
-const expanded = ref(new Set())
+const selectedCount = computed(() => selectable.value.filter(row => selectedIds.value.has(row.id)).length)
+const allSelected = computed(() => selectable.value.length > 0 && selectedCount.value === selectable.value.length)
 
-// 勾选只针对整张申请，收起明细不影响选择。切换筛选结果时默认展开首单。
+const expanded = ref(new Set())
+const allExpanded = computed(() => props.rows.length > 0 && props.rows.every(row => expanded.value.has(row.id)))
+const totalItemCount = computed(() => props.rows.reduce((sum, row) => sum + (row.items?.length || 0), 0))
+
+// 默认全部收起；从详情返回重载同一批申请时保留手动展开位置，切换筛选/数据源时重置为全部收起。
 watch(() => props.rows, (rows, previous) => {
-  // 从详情返回时会重新取数，同一批申请保留原来的展开位置。
   if (previous?.length === rows.length && rows.every((row, index) => row.id === previous[index].id)) return
-  expanded.value = new Set(rows.length ? [rows[0].id] : [])
+  expanded.value = new Set()
 }, { immediate: true })
 
 function toggleExpanded(id) {
-  if (expanded.value.has(id)) expanded.value.delete(id)
-  else expanded.value.add(id)
+  const next = new Set(expanded.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expanded.value = next
+}
+
+function toggleExpandAll() {
+  expanded.value = allExpanded.value ? new Set() : new Set(props.rows.map(row => row.id))
+}
+
+function selectAll(checked) {
+  selected.value = checked ? [...selectable.value] : []
 }
 
 function selectRow(row, checked) {
   if (!row.can_delete) return
-  selected.value = checked ? [...selected.value, row] : selected.value.filter(r => r.id !== row.id)
+  if (checked) {
+    if (!selectedIds.value.has(row.id)) selected.value = [...selected.value, row]
+  } else {
+    selected.value = selected.value.filter(r => r.id !== row.id)
+  }
 }
 </script>
 
 <template>
-  <div v-loading="loading" class="my-reqs">
-    <div class="selection">
-      <label>
-        <input
-          type="checkbox"
-          :disabled="!selectable.length"
-          :checked="allSelected"
-          :indeterminate="!!selected.length && !allSelected"
-          @change="selected = $event.target.checked ? selectable : []"
-        >
-        全选可删除申请
-      </label>
-      <template v-if="selected.length">
-        <span>已选择 <b>{{ selected.length }}</b> 条可删除申请</span>
-        <el-button size="small" link type="primary" class="clear" @click="selected = []">取消选择</el-button>
-        <el-button size="small" type="danger" :loading="batchDeleting" @click="emit('batch-remove')">
-          批量删除所选申请
-        </el-button>
-      </template>
-      <span v-else>共 {{ rows.length }} 条申请</span>
+  <div v-loading="loading" class="table-card my-reqs">
+    <div class="table-scroll">
+      <table class="req-table" aria-label="我的领料申请">
+        <thead>
+          <tr>
+            <th scope="col" class="col-sel">
+              <input
+                type="checkbox"
+                aria-label="全选可删除申请"
+                title="全选可删除申请"
+                :disabled="!selectable.length"
+                :checked="allSelected"
+                :indeterminate="selectedCount > 0 && !allSelected"
+                @change="selectAll($event.target.checked)"
+              >
+            </th>
+            <th scope="col" class="col-exp">
+              <button
+                type="button"
+                class="toggle"
+                :disabled="!rows.length"
+                :aria-expanded="allExpanded"
+                :aria-label="allExpanded ? '收起全部明细' : '展开全部明细'"
+                :title="allExpanded ? '收起全部明细' : '展开全部明细'"
+                @click="toggleExpandAll"
+              >
+                <el-icon :size="14"><ArrowDown v-if="allExpanded" /><ArrowRight v-else /></el-icon>
+              </button>
+            </th>
+            <th scope="col" class="col-no">申请号</th>
+            <th scope="col" class="col-status">审批状态</th>
+            <th scope="col" class="col-progress">开单进度</th>
+            <th scope="col" class="col-project">项目</th>
+            <th scope="col" class="col-user">使用人</th>
+            <th scope="col" class="col-customer">客户代码</th>
+            <th scope="col" class="col-reason">领料原因</th>
+            <th scope="col" class="col-approver">审核人</th>
+            <th scope="col" class="col-time">提交时间</th>
+            <th scope="col" class="col-actions">操作</th>
+          </tr>
+        </thead>
+        <tbody v-if="rows.length">
+          <template v-for="row in rows" :key="row.id">
+            <tr
+              class="req-row"
+              :class="{ selected: selectedIds.has(row.id), open: expanded.has(row.id) }"
+              @click="emit('detail', row)"
+            >
+              <td class="col-sel" @click.stop>
+                <input
+                  type="checkbox"
+                  :aria-label="'选择 ' + row.no"
+                  :disabled="!row.can_delete"
+                  :checked="selectedIds.has(row.id)"
+                  @change="selectRow(row, $event.target.checked)"
+                >
+              </td>
+              <td class="col-exp" @click.stop>
+                <button
+                  type="button"
+                  class="toggle"
+                  :aria-label="(expanded.has(row.id) ? '收起' : '展开') + ' ' + row.no"
+                  :aria-expanded="expanded.has(row.id)"
+                  :title="expanded.has(row.id) ? '收起物料明细' : '展开物料明细'"
+                  @click="toggleExpanded(row.id)"
+                >
+                  <el-icon :size="14"><ArrowDown v-if="expanded.has(row.id)" /><ArrowRight v-else /></el-icon>
+                </button>
+              </td>
+              <td class="col-no">
+                <div class="no-cell">
+                  <router-link :to="'/req/' + row.id" class="mono req-no" @click.stop>{{ row.no }}</router-link>
+                  <el-tag
+                    v-if="row.long_cycle"
+                    size="small"
+                    effect="plain"
+                    :title="`长周期 ${row.long_cycle_months} 个月`"
+                  >长{{ row.long_cycle_months }}月</el-tag>
+                </div>
+              </td>
+              <td class="col-status">
+                <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">
+                  {{ REQ_STATUS[row.status]?.[0] || row.status }}
+                </el-tag>
+              </td>
+              <td class="col-progress">
+                <div class="progress-cell num">
+                  <el-tag v-if="row.has_lines && row.issue_done" size="small" type="success" effect="plain">
+                    已开齐<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }}单</template>
+                  </el-tag>
+                  <el-tag v-else-if="row.has_lines" size="small" type="warning" effect="plain">
+                    部分 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items?.length ?? 0 }}
+                  </el-tag>
+                  <span v-else-if="row.status === 'APPROVED'" class="muted">
+                    {{ row.issue_claimed_by ? row.issue_claimed_by + ' 开单中' : '待专员接单' }}
+                  </span>
+                  <span v-else class="muted">—</span>
+                  <router-link
+                    v-if="row.unsigned_line_count"
+                    class="unsigned-link"
+                    :to="{ path: '/ledger', query: { scope: 'visible', status: 'S0', q: row.no } }"
+                    @click.stop
+                  >待签 {{ row.unsigned_line_count }} 行 ›</router-link>
+                </div>
+              </td>
+              <td class="col-project">
+                <div class="proj-cell" :title="[row.project, row.project_name].filter(Boolean).join(' ')">
+                  <span class="mono proj-code">{{ row.project }}</span>
+                  <span v-if="row.project_name" class="proj-name">{{ row.project_name }}</span>
+                </div>
+              </td>
+              <td class="col-user">
+                <span :title="row.created_by && row.created_by !== row.user ? `${row.created_by} 代申请` : (row.user || '')">
+                  {{ row.user || '—' }}
+                </span>
+              </td>
+              <td class="col-customer">
+                <span class="mono muted ellipsis" :title="row.customer_code || ''">{{ row.customer_code || '—' }}</span>
+              </td>
+              <td class="col-reason">
+                <span class="ellipsis" :title="dictName('REASON', row.reason_code) || ''">
+                  {{ dictName('REASON', row.reason_code) || '—' }}
+                </span>
+              </td>
+              <td class="col-approver">{{ row.approver || '—' }}</td>
+              <td class="col-time"><span class="muted num">{{ row.created_at }}</span></td>
+              <td class="col-actions" @click.stop>
+                <div class="actions"><slot name="actions" :row="row" /></div>
+              </td>
+            </tr>
+
+            <tr v-if="expanded.has(row.id)" class="expand-row">
+              <td colspan="12">
+                <div class="expand-box">
+                  <div class="expand-head">
+                    <b>申请物料明细（共 {{ row.items?.length || 0 }} 项）</b>
+                    <div class="expand-meta muted">
+                      <span v-if="row.expected_return">预计归还日：<span class="num">{{ row.expected_return }}</span></span>
+                      <span>备注：{{ row.remark || '—' }}</span>
+                    </div>
+                  </div>
+                  <div class="sub-table-wrap">
+                    <table class="sub-table" :aria-label="row.no + ' 物料明细'">
+                      <thead>
+                        <tr>
+                          <th class="sub-index">序号</th>
+                          <th class="sub-code">物料编码</th>
+                          <th class="sub-material">物料名称</th>
+                          <th>规格型号</th>
+                          <th class="sub-unit">单位</th>
+                          <th class="sub-qty">申请数量</th>
+                          <th class="sub-qty">已开数量</th>
+                          <th class="sub-qty">待开数量</th>
+                          <th class="sub-state">开单状态</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="(it, index) in row.items || []" :key="it.id">
+                          <td class="sub-index">{{ index + 1 }}</td>
+                          <td class="mono sub-code">{{ it.material_code }}</td>
+                          <td>{{ it.material }}</td>
+                          <td class="sub-spec">{{ it.spec || '—' }}</td>
+                          <td class="sub-unit">{{ it.unit }}</td>
+                          <td class="sub-qty"><b>{{ it.qty }}</b></td>
+                          <td class="sub-qty">{{ it.issued_qty ?? 0 }}</td>
+                          <td class="sub-qty" :class="{ pending: row.status === 'APPROVED' && +it.remaining_qty > 0 }">
+                            {{ row.status === 'APPROVED' ? (it.remaining_qty ?? '—') : '—' }}
+                          </td>
+                          <td class="sub-state">
+                            <el-tag v-if="it.issue_done" type="success" size="small" effect="plain">已开齐</el-tag>
+                            <el-tag v-else-if="+it.issued_qty > 0" type="warning" size="small" effect="plain">部分已开</el-tag>
+                            <el-tag v-else type="info" size="small" effect="plain">未开单</el-tag>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
     </div>
 
-    <section
-      v-for="row in rows" :key="row.id" class="req-group" :aria-label="row.no"
-      :class="{ selected: selectedIds.has(row.id), open: expanded.has(row.id) }"
-    >
-      <header class="req-head" @click="emit('detail', row)">
-        <button
-          type="button" class="toggle"
-          :aria-label="(expanded.has(row.id) ? '收起' : '展开') + ' ' + row.no"
-          :aria-expanded="expanded.has(row.id)"
-          @click.stop="toggleExpanded(row.id)"
-        >
-          <el-icon :size="14"><ArrowDown v-if="expanded.has(row.id)" /><ArrowRight v-else /></el-icon>
-        </button>
-        <input
-          type="checkbox" :aria-label="'选择 ' + row.no" :disabled="!row.can_delete"
-          :checked="selectedIds.has(row.id)" @click.stop @change="selectRow(row, $event.target.checked)"
-        >
-        <div class="head-line">
-          <div class="identity">
-            <router-link :to="'/req/' + row.id" class="mono req-no" @click.stop>{{ row.no }}</router-link>
-            <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">
-              {{ REQ_STATUS[row.status]?.[0] || row.status }}
-            </el-tag>
-            <span class="project"><span class="mono">{{ row.project }}</span>{{ row.project_name }}</span>
-            <el-tag v-if="row.long_cycle" size="small" effect="plain">长周期 {{ row.long_cycle_months }} 个月</el-tag>
-          </div>
-          <div class="progress num">
-            <span v-if="expanded.has(row.id) || !row.items.length">物料 {{ row.items.length }} 项</span>
-            <span v-else class="summary" :title="row.items.map(i => i.material + '×' + i.qty + i.unit).join('，')">
-              {{ row.items[0].material }} × {{ row.items[0].qty }} {{ row.items[0].unit }}
-              <template v-if="row.items.length > 1"> 等 {{ row.items.length }} 项</template>
-            </span>
-            <span v-if="row.has_lines && row.issue_done" class="done">
-              已开齐<template v-if="row.bound_docs?.length"> · {{ row.bound_docs.length }} 单</template>
-            </span>
-            <span v-else-if="row.has_lines" class="pending">
-              已开齐 {{ row.issued_item_count ?? 0 }}/{{ row.total_item_count ?? row.items.length }} 项
-            </span>
-            <span v-else-if="row.status === 'APPROVED'">
-              {{ row.issue_claimed_by ? row.issue_claimed_by + ' 开单中' : '待专员接单' }}
-            </span>
-            <router-link
-              v-if="row.unsigned_line_count"
-              :to="{ path: '/ledger', query: { scope: 'visible', status: 'S0', q: row.no } }"
-              @click.stop
-            >待签收 {{ row.unsigned_line_count }} 行 ›</router-link>
-          </div>
-        </div>
-        <div class="head-line">
-          <div class="meta">
-            <span>使用人 <b>{{ row.user || '—' }}</b></span>
-            <span>审核人 <b>{{ row.approver || '—' }}</b></span>
-            <span>客户代码 <b>{{ row.customer_code || '—' }}</b></span>
-            <span>领料原因 <b>{{ dictName('REASON', row.reason_code) || '—' }}</b></span>
-            <span>提交时间 <b class="num">{{ row.created_at }}</b></span>
-          </div>
-          <div class="actions" @click.stop><slot name="actions" :row="row" /></div>
-        </div>
-      </header>
+    <div v-if="!loading && !rows.length" class="empty-wrap">
+      <el-empty description="暂无领料申请" :image-size="60" />
+    </div>
 
-      <div v-if="expanded.has(row.id)" class="items-scroll">
-        <table :aria-label="row.no + ' 物料明细'">
-          <thead>
-            <tr>
-              <th class="index">序号</th>
-              <th class="code">物料编码</th>
-              <th class="material">物料名称</th>
-              <th>规格型号</th>
-              <th class="unit">单位</th>
-              <th class="qty">申请数量</th>
-              <th class="qty">已开数量</th>
-              <th class="qty">待开数量</th>
-              <th class="state">开单状态</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(it, index) in row.items" :key="it.id">
-              <td class="index">{{ index + 1 }}</td>
-              <td class="mono code">{{ it.material_code }}</td>
-              <td>{{ it.material }}</td>
-              <td class="spec">{{ it.spec || '—' }}</td>
-              <td class="unit">{{ it.unit }}</td>
-              <td class="qty"><b>{{ it.qty }}</b></td>
-              <td class="qty">{{ it.issued_qty ?? 0 }}</td>
-              <td class="qty" :class="{ pending: row.status === 'APPROVED' && +it.remaining_qty > 0 }">
-                {{ row.status === 'APPROVED' ? (it.remaining_qty ?? '—') : '—' }}
-              </td>
-              <td class="state">
-                <el-tag v-if="it.issue_done" type="success" size="small">已开齐</el-tag>
-                <el-tag v-else-if="+it.issued_qty > 0" type="warning" size="small">部分已开</el-tag>
-                <el-tag v-else type="info" size="small">未开单</el-tag>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-    <el-empty v-if="!loading && !rows.length" description="暂无领料申请" :image-size="60" />
+    <footer v-if="rows.length" class="table-foot">
+      <span class="num">共 <b>{{ rows.length }}</b> 条申请 · 合计 <b>{{ totalItemCount }}</b> 项物料明细</span>
+      <el-button size="small" link type="primary" @click="toggleExpandAll">
+        {{ allExpanded ? '收起全部明细' : '展开全部明细' }}
+      </el-button>
+    </footer>
   </div>
 </template>
 
 <style scoped>
-.my-reqs { container-type: inline-size; min-height: 120px; margin-top: -8px; font-size: 13px; line-height: 1.5; }
-.selection, .selection label, .head-line, .identity, .progress, .meta, .actions {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px;
+.my-reqs {
+  min-height: 120px;
+  font-size: 13px;
+  line-height: 1.45;
 }
-.selection { min-height: 39px; padding: 6px 10px 6px 39px; color: var(--ink2); font-size: 12px; }
-.selection label { gap: 8px; cursor: pointer; }
-.selection .clear { margin-left: auto; }
-.selection .el-button + .el-button { margin-left: 0; }
-input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--brand); cursor: pointer; }
-input:disabled { cursor: not-allowed; }
-.req-group {
-  --head-gap: 8px;
-  overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--surface); overflow-wrap: anywhere;
-}
-.req-group + .req-group { margin-top: 10px; }
-.req-group.selected { border-color: var(--brand); }
-.req-head {
-  display: grid; grid-template-columns: 22px 14px minmax(0, 1fr); gap: 4px var(--head-gap);
-  align-items: center; padding: 8px 15px 7px 8px; cursor: pointer;
-}
-.open .req-head { background: #f4f7fb; }
-.selected .req-head, .req-head:hover { background: var(--brand-soft); }
-.toggle {
-  display: grid; place-items: center; height: 24px; padding: 0; border: none;
-  background: none; color: var(--ink2); cursor: pointer;
-}
-.toggle:hover, .req-no:hover { color: var(--brand); }
-.head-line { grid-column: 3; justify-content: space-between; min-height: 23px; }
-.identity, .progress { column-gap: 10px; min-width: 0; }
-.req-no { font-size: 16px; font-weight: 700; color: var(--ink); }
-.project { font-weight: 600; }
-.project .mono { margin-right: 6px; color: #53667f; font-weight: 400; }
-.progress { color: #53667f; font-size: 12.5px; }
-.progress > * + *::before { content: '·'; margin-right: 10px; color: var(--ink2); }
-.summary { max-width: 36em; }
-.done { color: var(--ok); }
-.pending { color: var(--warn); }
-.meta { font-size: 12px; color: var(--ink2); }
-.meta span + span { padding-left: 12px; border-left: 1px solid var(--line); }
-.meta b { font-weight: 400; color: var(--ink); }
-.actions { margin-left: auto; }
-.actions :deep(.el-button) { margin: 0; padding: 0; min-height: 23px; font-size: 12.5px; }
-.actions :deep(.el-button--default), .actions :deep(.el-button--primary) { color: var(--brand); }
-.actions :deep(.el-button:hover) { text-decoration: underline; }
-.req-group :deep(.el-tag--success) { color: var(--ok); }
-.req-group :deep(.el-tag--warning) { color: var(--warn); }
-.req-group :deep(.el-tag--info) { color: var(--ink2); }
-.req-group :deep(.el-tag--danger) { color: var(--bad); }
-.items-scroll {
-  /* 跳过组头左内边距、展开按钮和勾选框，与申请号共用左边线。 */
-  margin-inline-start: calc(8px + 22px + 14px + 2 * var(--head-gap));
+.table-scroll {
   overflow-x: auto;
 }
-table { border-collapse: collapse; table-layout: fixed; width: 100%; min-width: 680px; }
-th, td { padding: 5px 10px; text-align: left; border-top: 1px solid var(--line); }
-th { font-size: 12px; height: 32px; color: #53667f; font-weight: 600; white-space: nowrap; }
-td { height: 39px; }
-tbody tr:hover { background: var(--surface-sub); }
-.index { width: 38px; padding-left: 0; color: var(--ink2); font-size: 12px; }
-.code { width: 14%; color: #53667f; }
-.material { width: 16%; }
-.spec { color: var(--ink2); font-size: 12.5px; }
-.unit { width: 6%; text-align: center; }
-.qty { width: 10%; text-align: right; font-variant-numeric: tabular-nums; }
-.state { width: 12%; text-align: center; }
-@container (max-width: 960px) {
-  .req-group { --head-gap: 6px; }
-  .req-head { padding-right: 10px; }
-  .selection { padding-left: 37px; }
-  .req-no { font-size: 15px; }
-  .meta, .progress, .identity { column-gap: 6px; }
-  .meta span + span { padding-left: 6px; }
-  .progress > * + *::before { margin-right: 6px; }
-  table { min-width: 650px; }
-  th, td { padding: 4px 6px; }
-  .index { width: 32px; }
+.req-table {
+  width: 100%;
+  min-width: 1120px;
+  border-collapse: collapse;
+  text-align: left;
+}
+.req-table thead th {
+  padding: 10px;
+  background: #f8fafd;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-bottom: 1px solid #edf1f7;
+}
+.req-row {
+  --row-bg: var(--surface);
+  cursor: pointer;
+  transition: background-color 0.12s;
+}
+.req-row.open {
+  --row-bg: #f4f7fb;
+}
+.req-row.selected,
+.req-row:hover {
+  --row-bg: #f5f9ff;
+}
+.req-row td {
+  padding: 10px;
+  background: var(--row-bg);
+  border-bottom: 1px solid #edf1f7;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+input:disabled {
+  cursor: not-allowed;
+}
+.col-sel {
+  width: 40px;
+  padding-inline: 8px;
+  text-align: center;
+}
+.col-exp {
+  width: 36px;
+  padding-inline: 4px;
+  text-align: center;
+}
+.col-status {
+  width: 88px;
+}
+.col-user,
+.col-approver {
+  width: 82px;
+}
+.col-customer {
+  width: 96px;
+  max-width: 112px;
+}
+.col-reason {
+  width: 118px;
+  max-width: 136px;
+}
+.col-time {
+  width: 144px;
+}
+.col-actions {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  box-shadow: -8px 0 12px -10px rgba(11, 25, 44, 0.18);
+}
+thead th.col-actions {
+  z-index: 2;
+  background: #f8fafd;
+}
+.toggle {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink2);
+  cursor: pointer;
+}
+.toggle:hover:not(:disabled) {
+  color: var(--brand);
+  background: rgba(27, 101, 212, 0.08);
+}
+.toggle:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.no-cell,
+.progress-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.req-no {
+  font-weight: 600;
+  color: var(--brand);
+}
+.unsigned-link {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.proj-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.proj-code {
+  flex-shrink: 0;
+  color: var(--ink2);
+}
+.proj-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  color: var(--ink);
+}
+.ellipsis {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.actions :deep(.el-button) {
+  margin: 0;
+  padding: 0;
+  min-height: 22px;
+  font-size: 12.5px;
+}
+.expand-row td {
+  padding: 0;
+  background: var(--surface-sub);
+  border-bottom: 1px solid var(--line);
+}
+.expand-box {
+  padding: 12px 18px 14px 48px;
+}
+.expand-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+.expand-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.sub-table-wrap {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.sub-table {
+  width: 100%;
+  min-width: 680px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12.5px;
+}
+.sub-table th,
+.sub-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-top: 1px solid var(--line-soft);
+}
+.sub-table thead th {
+  border-top: none;
+  background: var(--surface-sub);
+  color: #53667f;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sub-table tbody tr:hover {
+  background: var(--surface-sub);
+}
+.sub-index {
+  width: 44px;
+  color: var(--ink2);
+  font-size: 12px;
+}
+.sub-code {
+  width: 14%;
+  color: #53667f;
+}
+.sub-material {
+  width: 17%;
+}
+.sub-spec {
+  color: var(--ink2);
+}
+.sub-unit {
+  width: 6%;
+  text-align: center;
+}
+.sub-qty {
+  width: 10%;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.sub-qty.pending {
+  color: var(--warn);
+  font-weight: 600;
+}
+.sub-state {
+  width: 11%;
+  text-align: center;
+}
+.empty-wrap {
+  padding: 18px 0;
+}
+.table-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-sub);
+  font-size: 12px;
+  color: var(--ink2);
+}
+.table-foot b {
+  color: var(--ink);
 }
 </style>

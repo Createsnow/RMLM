@@ -44,22 +44,20 @@
       </el-input>
     </div>
 
-    <div v-if="!mobile && scope === 'all' && selectedReqs.length" class="batch-bar">
+    <div v-if="!mobile && selectedReqs.length" class="batch-bar">
       <span>已选择 <b>{{ selectedReqs.length }}</b> 条可删除申请</span>
       <span class="grow" />
       <el-button size="small" @click="clearSelection">取消选择</el-button>
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemove">批量删除所选申请</el-button>
     </div>
 
-    <!-- 仅电脑端「我的申请」按整单分组，操作和可见范围共用。 -->
+    <!-- 电脑端「我的申请」统一列主表（默认收起，点击展开物料明细），操作和可见范围共用。 -->
     <MyReqGroups
       v-if="!mobile && scope === 'mine'"
       v-model="selectedReqs"
       :rows="filteredRows"
       :loading="loading"
-      :batch-deleting="batchDeleting"
       @detail="openDetail"
-      @batch-remove="batchRemove"
     >
       <template #actions="{ row }">
         <ReqListActions :row="row" v-on="rowActions" />
