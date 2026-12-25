@@ -6,7 +6,6 @@ const props = defineProps({
   rows: { type: Array, required: true },
   loading: Boolean
 })
-const emit = defineEmits(['detail'])
 const selected = defineModel({ type: Array, required: true })
 
 const selectable = computed(() => props.rows.filter(row => row.can_delete))
@@ -29,6 +28,11 @@ function toggleExpanded(id) {
   if (next.has(id)) next.delete(id)
   else next.add(id)
   expanded.value = next
+}
+
+function onRowClick(row, event) {
+  if (event.target.closest('button, a, input, label') || window.getSelection()?.toString()) return
+  toggleExpanded(row.id)
 }
 
 function toggleExpandAll() {
@@ -96,7 +100,7 @@ function selectRow(row, checked) {
             <tr
               class="req-row"
               :class="{ selected: selectedIds.has(row.id), open: expanded.has(row.id) }"
-              @click="emit('detail', row)"
+              @click="onRowClick(row, $event)"
             >
               <td class="col-sel" @click.stop>
                 <input
@@ -107,21 +111,21 @@ function selectRow(row, checked) {
                   @change="selectRow(row, $event.target.checked)"
                 >
               </td>
-              <td class="col-exp" @click.stop>
+              <td class="col-exp">
                 <button
                   type="button"
                   class="toggle"
                   :aria-label="(expanded.has(row.id) ? '收起' : '展开') + ' ' + row.no"
                   :aria-expanded="expanded.has(row.id)"
                   :title="expanded.has(row.id) ? '收起物料明细' : '展开物料明细'"
-                  @click="toggleExpanded(row.id)"
+                  @click.stop="toggleExpanded(row.id)"
                 >
                   <el-icon :size="14"><ArrowDown v-if="expanded.has(row.id)" /><ArrowRight v-else /></el-icon>
                 </button>
               </td>
               <td class="col-no">
                 <div class="no-cell">
-                  <router-link :to="'/req/' + row.id" class="mono req-no" @click.stop>{{ row.no }}</router-link>
+                  <span class="mono req-no">{{ row.no }}</span>
                   <el-tag
                     v-if="row.long_cycle"
                     size="small"
@@ -361,7 +365,7 @@ thead th.col-actions {
 }
 .req-no {
   font-weight: 600;
-  color: var(--brand);
+  color: var(--ink);
 }
 .unsigned-link {
   font-size: 12px;

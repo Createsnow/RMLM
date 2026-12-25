@@ -51,13 +51,12 @@
       <el-button type="danger" size="small" :loading="batchDeleting" @click="batchRemove">批量删除所选申请</el-button>
     </div>
 
-    <!-- 电脑端「我的申请」统一列主表（默认收起，点击展开物料明细），操作和可见范围共用。 -->
+    <!-- 电脑端「我的申请」统一列主表（默认收起，点击单行展开物料明细），操作和可见范围共用。 -->
     <MyReqGroups
       v-if="!mobile && scope === 'mine'"
       v-model="selectedReqs"
       :rows="filteredRows"
       :loading="loading"
-      @detail="openDetail"
     >
       <template #actions="{ row }">
         <ReqListActions :row="row" v-on="rowActions" />
