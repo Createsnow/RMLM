@@ -589,7 +589,7 @@ defineExpose({ load, focusReq, openUnboundDocs })
         <div class="top-r1">
           <h2 class="mono req-title" title="点击复制申请号" @click="copy(r.no)">{{ r.no }}</h2>
           <span class="tag" :class="tone(r)">{{ !owned(r) && r.issue_claimed_by ? r.issue_claimed_by + ' 已接单' : badge(r) }}</span>
-          <span class="top-summary">待开 {{ left.length }}/{{ r.items.length }} 项 · 已加入 {{ documents.length }} 张出库单</span>
+          <span class="top-summary">未开齐 {{ left.length }}/{{ r.items.length }} 项 · 已加入 {{ documents.length }} 张出库单</span>
           <button v-if="r.bound_docs.length" type="button" class="bound-pill"
             :class="{ on: tab === 'bound' }" @click="tab = tab === 'bound' ? 'items' : 'bound'">
             已绑 {{ r.bound_docs.length }} 单
@@ -737,8 +737,8 @@ defineExpose({ load, focusReq, openUnboundDocs })
           <span v-if="review.error" class="danger">{{ review.error }}</span>
           <span v-else-if="selected.length" class="foot-summary">
             本次绑定 <strong class="blue mono">{{ selected.length }}</strong> 行（来自 <strong>{{ selectedDocCount }}</strong> 张单）
-            <span v-if="review.finished" class="tag ok">开齐 {{ review.finished }} 项</span>
-            <span v-if="review.totals.size > review.finished" class="tag blue">分批 {{ review.totals.size - review.finished }} 项</span>
+            <span v-if="review.finished" class="tag ok">本次开齐 {{ review.finished }} 项</span>
+            <span v-if="review.totals.size > review.finished" class="tag warn">未开齐 {{ review.totals.size - review.finished }} 项</span>
           </span>
           <span v-else class="muted">请先添加并勾选右侧出库单分录行</span>
           <span class="spacer"></span>

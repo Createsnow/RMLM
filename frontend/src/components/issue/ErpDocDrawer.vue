@@ -4,6 +4,13 @@ import { listErpDocs } from '../../apis/requisitions'
 import { fmtQty, fromMilli, toMilli } from '../../disposalFlow'
 import { availableLines, outstanding, references } from './matching'
 
+const COLORS = ['#1b65d4', '#0d8a6a', '#7c4dff', '#d97706', '#0284c7', '#be185d', '#0f766e', '#6d28d9']
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+
+function letterOf(index) {
+  return index < LETTERS.length ? LETTERS[index] : LETTERS[index % LETTERS.length] + Math.floor(index / LETTERS.length)
+}
+
 const props = defineProps({
   open: Boolean,
   req: { type: Object, required: true },
@@ -28,7 +35,13 @@ const retry = ref(0)
 const docs = ref([])
 
 const openItems = computed(() =>
-  props.req.items.map((item, index) => ({ ...item, position: index + 1 })).filter(outstanding)
+  props.req.items
+    .map((item, index) => ({
+      ...item,
+      letter: letterOf(index),
+      color: COLORS[index % COLORS.length]
+    }))
+    .filter(outstanding)
 )
 
 const byCode = computed(() => {
@@ -113,39 +126,53 @@ watch([() => props.open, () => props.req?.id, search, page, retry], ([isOpen, re
 const documents = computed(() => {
   const totalOpen = openItems.value.length || 1
   const list = docs.value.map(doc => {
-    const lines = availableLines(doc).filter(line => !props.focusLine || line.id === props.focusLine)
-    const matching = lines.filter(line => byCode.value.has(line.material_code))
-    const others = lines.filter(line => !byCode.value.has(line.material_code))
-    const hitCount = new Set(matching.map(line => line.material_code)).size
+    const avail = availableLines(doc).filter(line => !props.focusLine || line.id === props.focusLine)
+    const matchingIds = new Set(avail.filter(line => byCode.value.has(line.material_code)).map(line => line.id))
+    const sortedLines = (doc.lines || [])
+      .filter(line => !props.focusLine || line.id === props.focusLine)
+      .slice()
+      .sort((a, b) => (a.line_no ?? 0) - (b.line_no ?? 0) || a.id - b.id)
+    const allLines = sortedLines.map(line => ({
+      ...line,
+      status: computeLineStatus(doc, line, matchingIds)
+    }))
+    const hitCount = new Set(avail.filter(line => matchingIds.has(line.id)).map(line => line.material_code)).size
     return {
       ...doc,
-      matching,
-      others,
+      allLines,
+      matchingCount: matchingIds.size,
       hitCount,
       hitPct: Math.min(100, Math.round(hitCount * 100 / totalOpen)),
       matched: references(doc, props.req)
     }
   })
   return list
-    .filter(doc => doc.matching.length || doc.others.length)
+    .filter(doc => doc.allLines.length > 0)
     .sort((a, b) => Number(b.matched) - Number(a.matched) || b.hitCount - a.hitCount)
 })
 
-function fitBadge(doc, line) {
+function computeLineStatus(doc, line, matchingIds) {
+  if (line.bound_line) {
+    return { isMatch: false, letter: '', color: '', text: '已绑定', tone: 'muted' }
+  }
+  if (!matchingIds.has(line.id)) {
+    const inReq = props.req.items.some(i => i.material_code === line.material_code)
+    return { isMatch: false, letter: '', color: '', text: inReq ? '已开齐' : '非本申请料', tone: 'muted' }
+  }
   const targets = byCode.value.get(line.material_code) || []
-  if (!targets.length) return { text: '编码不符', tone: 'muted' }
-  if (targets.length > 1) return { text: `匹配 ${targets.length} 个序号`, tone: 'warn' }
+  if (targets.length > 1) {
+    return { isMatch: true, letter: '', color: '', text: `匹配 ${targets.map(t => t.letter).join('/')}`, tone: 'warn' }
+  }
   const target = targets[0]
-  const added = props.addedDocIds.has(doc.id)
-  if (added && props.selectedLineIds.has(line.id)) {
-    return { text: `已绑 → 序号${target.position}`, tone: 'ok' }
+  if (props.addedDocIds.has(doc.id) && props.selectedLineIds.has(line.id)) {
+    return { isMatch: true, letter: target.letter, color: target.color, text: '已选', tone: 'ok' }
   }
   const planned = props.review?.totals?.get(target.id) || 0
   const gap = toMilli(target.remaining_qty) - planned
   const qty = toMilli(line.qty)
-  if (qty === gap) return { text: `恰好补齐 序号${target.position}`, tone: 'ok' }
-  if (qty < gap) return { text: `可补 序号${target.position}（差${fromMilli(gap)}）`, tone: 'blue' }
-  return { text: `将超 序号${target.position}（余${fromMilli(Math.max(0, gap))}）`, tone: 'warn' }
+  if (qty === gap) return { isMatch: true, letter: target.letter, color: target.color, text: '恰好补齐', tone: 'ok' }
+  if (qty < gap) return { isMatch: true, letter: target.letter, color: target.color, text: '可补', tone: 'blue' }
+  return { isMatch: true, letter: target.letter, color: target.color, text: '超余量', tone: 'warn' }
 }
 
 function toggleDoc(doc) {
@@ -159,7 +186,7 @@ function toggleDoc(doc) {
     <header class="drawer-hd">
       <div>
         <strong>添加金蝶出库单</strong>
-        <small>左侧申请物料实时可见 · 点「加入配单」即刻连线</small>
+        <small>左侧申请物料实时可见 · 完整显示每单全部物料行</small>
       </div>
       <button type="button" class="close-btn" :disabled="syncing" @click="emit('close')">
         完成 <el-icon :size="13"><Close /></el-icon>
@@ -190,7 +217,7 @@ function toggleDoc(doc) {
         <button type="button" class="link" @click="retry++">重新加载</button>
       </div>
       <div v-else-if="!loading && !documents.length" class="drawer-empty">
-        <p>未找到与本申请待开物料一致的可绑定出库单</p>
+        <p>未找到与本申请物料编码一致的可绑定出库单</p>
         <small v-if="canSync && !focusLine">若单据尚未同步，请输入完整金蝶出库单号后点「按单号同步」。</small>
       </div>
 
@@ -203,53 +230,48 @@ function toggleDoc(doc) {
           </span>
           <span v-if="doc.matched" class="pill blue">备注匹配</span>
           <span class="spacer"></span>
-          <span v-if="doc.hitCount" class="muted hit-txt">命中 {{ doc.hitCount }} 料</span>
-          <span v-if="doc.hitCount" class="match-meter" title="覆盖本申请待开物料比例">
+          <span class="muted hit-txt">命中 {{ doc.matchingCount }}/{{ doc.allLines.length }} 行</span>
+          <span v-if="doc.hitCount" class="match-meter" title="覆盖本申请未开齐物料比例">
             <i :style="{ width: doc.hitPct + '%' }"></i>
           </span>
-          <button v-if="doc.matching.length" type="button" class="pick-doc-btn"
+          <button v-if="doc.matchingCount" type="button" class="pick-doc-btn"
             :class="{ added: addedDocIds.has(doc.id) }" :disabled="syncing" @click="toggleDoc(doc)">
             {{ addedDocIds.has(doc.id) ? '已加入 · 移出' : '＋ 加入配单' }}
           </button>
         </header>
+
         <div v-if="doc.remark || doc.doc_date" class="lib-sub">
           <span class="truncate" :title="doc.remark || '未填写备注'">{{ doc.remark || '未填写备注' }}</span>
           <span v-if="doc.doc_date" class="mono">{{ doc.doc_date }}</span>
         </div>
 
+        <div class="lib-thead lib-grid">
+          <span>物料编码（名称 / 规格）</span>
+          <span class="unit-h">单位</span>
+          <span class="num-h">数量</span>
+        </div>
+
         <div class="lib-lines">
-          <div v-for="line in doc.matching" :key="line.id" class="lib-row">
+          <div v-for="line in doc.allLines" :key="line.id" class="lib-row lib-grid"
+            :class="{ irrelevant: !line.status.isMatch }">
             <div class="lib-info">
               <div class="lib-r1">
-                <span class="seq-sub mono">行{{ line.line_no ?? '—' }}</span>
-                <b class="mono code-txt">{{ line.material_code }}</b>
+                <b class="mono code-txt truncate" :title="line.material_code">{{ line.material_code }}</b>
+                <span v-if="line.status.letter" class="mini-letter"
+                  :style="{ background: line.status.color }">
+                  {{ line.status.letter }}
+                </span>
+                <span class="pill sm-pill" :class="line.status.tone">
+                  {{ line.status.text }}
+                </span>
               </div>
-              <div class="lib-r2 truncate" :title="[line.material, line.spec].filter(Boolean).join(' · ')">
-                {{ line.material }}<template v-if="line.spec"> · {{ line.spec }}</template>
+              <div class="lib-r2 truncate" :title="[line.material, line.spec].filter(Boolean).join(' / ')">
+                {{ line.material }}<template v-if="line.spec"> / {{ line.spec }}</template>
               </div>
             </div>
-            <span class="pill" :class="fitBadge(doc, line).tone">{{ fitBadge(doc, line).text }}</span>
-            <b class="mono qty-txt">{{ fmtQty(line.qty) }} {{ line.unit }}</b>
+            <span class="unit-cell">{{ line.unit }}</span>
+            <b class="mono qty-txt">{{ fmtQty(line.qty) }}</b>
           </div>
-
-          <details v-if="doc.others.length" class="lib-others" :open="!doc.matching.length">
-            <summary>另含 {{ doc.others.length }} 行非本申请待开物料（已自动忽略）</summary>
-            <div v-for="line in doc.others" :key="line.id" class="lib-row irrelevant">
-              <div class="lib-info">
-                <div class="lib-r1">
-                  <span class="seq-sub mono">行{{ line.line_no ?? '—' }}</span>
-                  <span class="mono">{{ line.material_code }}</span>
-                </div>
-                <div class="lib-r2 truncate">
-                  {{ line.material }}<template v-if="line.spec"> · {{ line.spec }}</template>
-                </div>
-              </div>
-              <span class="pill muted">
-                {{ req.items.some(i => i.material_code === line.material_code) ? '已开齐' : '编码不符' }}
-              </span>
-              <span class="mono muted">{{ fmtQty(line.qty) }} {{ line.unit }}</span>
-            </div>
-          </details>
         </div>
       </article>
     </div>
@@ -267,7 +289,7 @@ function toggleDoc(doc) {
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(460px, 51%);
+  width: min(440px, 44%);
   z-index: 25;
   background: #fff;
   border-left: 1px solid #d5e0ee;
@@ -437,7 +459,7 @@ function toggleDoc(doc) {
   font-size: 11.5px;
 }
 .match-meter {
-  width: 42px;
+  width: 40px;
   height: 4px;
   border-radius: 99px;
   background: #e5ecf5;
@@ -485,38 +507,54 @@ function toggleDoc(doc) {
   justify-content: space-between;
   gap: 8px;
 }
+.lib-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px 56px;
+  align-items: center;
+  gap: 8px;
+}
+.lib-thead {
+  padding: 6px 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: #f8fafd;
+  border-bottom: 1px solid #edf2f8;
+}
+.unit-h { text-align: center; white-space: nowrap; }
+.num-h { text-align: right; white-space: nowrap; }
+.unit-cell { text-align: center; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .lib-row {
   padding: 8px 11px;
   border-top: 1px solid #eef2f8;
-  display: flex;
-  align-items: center;
-  gap: 8px;
   font-size: 12px;
 }
-.lib-row:first-child {
-  border-top: 0;
-}
-.lib-row.irrelevant {
-  opacity: .56;
-}
-.lib-info {
-  flex: 1;
-  min-width: 0;
-}
+.lib-row:first-child { border-top: 0; }
+.lib-row.irrelevant { opacity: .56; }
+.lib-info { min-width: 0; }
 .lib-r1 {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
-}
-.seq-sub {
-  font-size: 11px;
-  color: #7e8fa5;
-  flex: none;
 }
 .code-txt {
   font-size: 12.5px;
   color: var(--ink);
+}
+.mini-letter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  flex: none;
 }
 .lib-r2 {
   font-size: 11.5px;
@@ -524,17 +562,10 @@ function toggleDoc(doc) {
   margin-top: 2px;
 }
 .qty-txt {
-  font-size: 12.5px;
+  text-align: right;
+  font-size: 13px;
   color: var(--ink);
-  flex: none;
-}
-.lib-others summary {
-  cursor: pointer;
-  padding: 6px 11px;
-  font-size: 11.5px;
-  color: #7c8da3;
-  background: #fafcfe;
-  border-top: 1px solid #eef2f8;
+  white-space: nowrap;
 }
 .drawer-foot {
   padding: 8px 14px;
@@ -554,14 +585,19 @@ function toggleDoc(doc) {
   white-space: nowrap;
   flex: none;
 }
+.pill.sm-pill {
+  font-size: 11px;
+  line-height: 17px;
+  padding: 0 5px;
+}
 .pill.blue { background: #edf4ff; color: var(--blue); }
 .pill.ok { background: #e6f6ef; color: #0c7a52; }
 .pill.warn { background: #fff5e3; color: #ad5a00; }
 .pill.muted { background: #f1f4f9; color: var(--muted); }
 
-@container warehouse (max-width: 940px) {
+@container warehouse (max-width: 1020px) {
   .erp-drawer {
-    width: min(440px, 86%);
+    width: min(440px, 84%);
   }
 }
 @container warehouse (max-width: 660px) {
