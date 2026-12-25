@@ -221,3 +221,58 @@ export function conflictNotice(req, rows, ambiguous = new Set(), sharedAcrossReq
   }
   return '备注匹配的多张出库单候选合计超出待开数量，系统未自动预选，请手工勾选需绑定的单据行。'
 }
+
+// 方案 1-A 右表「绑后状态」实时预判：展示当前已勾选结果，或在勾选前预判勾选后的凑齐/欠数/超量状态。
+export function lineImpact(req, review, selectedLineIds, pair) {
+  const item = req?.items?.find(row => row.id === pair?.req_item_id)
+  if (!item || !outstanding(item)) return { text: '—', tone: 'muted', diff: 0 }
+  const checked = selectedLineIds?.has(pair.erp_line_id)
+  const rem = toMilli(item.remaining_qty)
+  const current = review?.totals?.get(item.id) || 0
+  const qty = toMilli(pair.qty)
+  const after = checked ? current : current + qty
+  const diff = rem - after
+  if (checked) {
+    if (diff === 0) return { text: '已凑齐', tone: 'ok', diff: 0 }
+    if (diff > 0) return { text: '仍差 ' + fromMilli(diff), tone: 'warn', diff }
+    return { text: '超 ' + fromMilli(-diff), tone: 'bad', diff }
+  }
+  if (diff === 0) return { text: '勾后凑齐', tone: 'ok', diff: 0 }
+  if (diff > 0) return { text: '勾后差 ' + fromMilli(diff), tone: 'blue', diff }
+  return { text: '勾后超 ' + fromMilli(-diff), tone: 'bad', diff }
+}
+
+// 从侧滑选单抽屉点击「加入配单」：将单据内匹配本申请未开齐物料的有效行合入右表，并自动勾选安全不超量的行。
+export function mergeDocIntoOptions(req, doc, existingOptions = [], existingSelected = [], {
+  suggestedLineIds = new Set(),
+  sharedAcrossReqs = new Set(),
+  ambiguous = new Set(),
+  focusLine = null
+} = {}) {
+  if (!req || !doc) return { options: existingOptions, selected: existingSelected, addedCount: 0 }
+  const byCode = new Map()
+  for (const item of req.items.filter(outstanding)) {
+    if (!byCode.has(item.material_code)) byCode.set(item.material_code, [])
+    byCode.get(item.material_code).push(item)
+  }
+  const existingLineIds = new Set(existingOptions.map(row => row.erp_line_id))
+  const newPairs = []
+  for (const line of availableLines(doc)) {
+    if (focusLine && line.id !== focusLine) continue
+    if (existingLineIds.has(line.id)) continue
+    const targets = byCode.get(line.material_code)
+    if (!targets?.length) continue
+    newPairs.push({
+      ...pairFor(doc, line, targets[0].id),
+      is_manual: !suggestedLineIds.has(line.id),
+      is_shared: sharedAcrossReqs.has(line.id)
+    })
+  }
+  if (!newPairs.length) return { options: existingOptions, selected: existingSelected, addedCount: 0 }
+  const autoChecked = safeMatches(req, newPairs, ambiguous, existingSelected)
+  return {
+    options: [...existingOptions, ...newPairs],
+    selected: [...existingSelected, ...autoChecked],
+    addedCount: newPairs.length
+  }
+}

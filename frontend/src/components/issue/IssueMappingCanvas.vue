@@ -1,10 +1,9 @@
 <script setup>
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { fmtQty, fromMilli, toMilli } from '../../disposalFlow'
-import { groupOptionsByDoc, outstanding } from './matching'
+import { groupOptionsByDoc, lineImpact, outstanding } from './matching'
 
 const COLORS = ['#1b65d4', '#0d8a6a', '#7c4dff', '#d97706', '#0284c7', '#be185d', '#0f766e', '#6d28d9']
-const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
 const props = defineProps({
   req: { type: Object, required: true },
@@ -30,19 +29,9 @@ const emit = defineEmits([
 const board = ref(null)
 const wiresSvg = ref(null)
 const edges = shallowRef([])
-const folded = ref(new Set())
 const hoverItem = ref(null)
 const hoverLine = ref(null)
 const pinnedItem = ref(null)
-
-function letterOf(index) {
-  if (index < LETTERS.length) return LETTERS[index]
-  return LETTERS[index % LETTERS.length] + Math.floor(index / LETTERS.length)
-}
-
-function colorOf(index) {
-  return COLORS[index % COLORS.length]
-}
 
 const itemMeta = computed(() => {
   const map = new Map()
@@ -50,8 +39,7 @@ const itemMeta = computed(() => {
     map.set(item.id, {
       item,
       position: index + 1,
-      letter: letterOf(index),
-      color: colorOf(index)
+      color: COLORS[index % COLORS.length]
     })
   })
   return map
@@ -61,8 +49,7 @@ const shownItems = computed(() => {
   const rows = props.req.items.map((item, index) => ({
     item,
     position: index + 1,
-    letter: letterOf(index),
-    color: colorOf(index)
+    color: COLORS[index % COLORS.length]
   }))
   return props.onlyLeft ? rows.filter(({ item }) => outstanding(item)) : rows
 })
@@ -79,7 +66,6 @@ const targetsByCode = computed(() => {
 
 const selectedLineIds = computed(() => new Set(props.selected.map(pair => pair.erp_line_id)))
 const docGroups = computed(() => groupOptionsByDoc(props.options))
-
 const focusItem = computed(() => hoverItem.value ?? pinnedItem.value)
 
 const overflowItems = computed(() => {
@@ -94,16 +80,24 @@ const overflowItems = computed(() => {
 
 const plannedOf = item => props.review.totals.get(item.id) || 0
 
-function barPercents(item) {
-  const total = toMilli(item.qty)
-  if (!total) return { issued: 0, planned: 0 }
-  const issued = toMilli(item.issued_qty)
-  const rem = toMilli(item.remaining_qty)
-  const planned = plannedOf(item)
-  const issuedPct = Math.min(100, Math.round(issued * 100 / total))
-  const plannedPct = Math.min(100 - issuedPct, Math.round(Math.min(planned, rem) * 100 / total))
-  return { issued: issuedPct, planned: plannedPct }
-}
+const tableSummary = computed(() => {
+  let histDone = 0
+  let nowFull = 0
+  let stillGap = 0
+  let over = 0
+  for (const item of props.req.items) {
+    if (!outstanding(item)) {
+      histDone++
+      continue
+    }
+    const rem = toMilli(item.remaining_qty)
+    const planned = plannedOf(item)
+    if (planned > rem) over++
+    else if (planned === rem) nowFull++
+    else stillGap++
+  }
+  return { total: props.req.items.length, histDone, nowFull, stillGap, over }
+})
 
 function isDocAllSelected(doc) {
   return doc.lines.length > 0 && doc.lines.every(line => selectedLineIds.value.has(line.erp_line_id))
@@ -113,11 +107,32 @@ function docSelectedCount(doc) {
   return doc.lines.filter(line => selectedLineIds.value.has(line.erp_line_id)).length
 }
 
-function toggleFold(docId) {
-  const next = new Set(folded.value)
-  if (next.has(docId)) next.delete(docId)
-  else next.add(docId)
-  folded.value = next
+function docHasMultiTarget(doc) {
+  return doc.lines.some(line => (targetsByCode.value.get(line.material_code)?.length || 0) > 1)
+}
+
+function lineMaterialName(pair) {
+  return pair.material || itemMeta.value.get(pair.req_item_id)?.item.material || ''
+}
+
+function lineSpec(pair) {
+  return pair.spec || itemMeta.value.get(pair.req_item_id)?.item.spec || ''
+}
+
+function lineUnit(pair) {
+  return pair.unit || itemMeta.value.get(pair.req_item_id)?.item.unit || ''
+}
+
+function impactOf(pair) {
+  return lineImpact(props.req, props.review, selectedLineIds.value, pair)
+}
+
+function pillWidth(text) {
+  let width = 14
+  for (const ch of String(text || '')) {
+    width += ch.charCodeAt(0) > 127 ? 11.5 : 6.8
+  }
+  return Math.max(38, Math.round(width))
 }
 
 function pinItem(itemId, event) {
@@ -205,10 +220,12 @@ function measure() {
     const rect = el.getBoundingClientRect()
     const x2 = rect.left - bounds.left
     const y2 = rect.top + rect.height / 2 - bounds.top
-    if (x2 <= start.x + 8) continue
-    const bend = (x2 - start.x) * 0.46
+    if (x2 <= start.x + 14) continue
+    const bend = (x2 - start.x) * 0.45
     const checked = selectedLineIds.value.has(lineId)
     const over = checked && overflowItems.value.has(itemId)
+    const qtyLabel = el.dataset.qtyLabel || ''
+    const label = over ? `! ${qtyLabel}` : qtyLabel
     next.push({
       key: `${itemId}-${lineId}`,
       itemId,
@@ -222,6 +239,8 @@ function measure() {
       color: over ? '#c43f33' : start.color,
       checked,
       over,
+      label,
+      pw: pillWidth(label),
       path: `M${start.x},${start.y} C${start.x + bend},${start.y} ${x2 - bend},${y2} ${x2},${y2}`
     })
   }
@@ -237,7 +256,7 @@ function observe() {
   observer?.disconnect()
   if (observer) {
     observer.observe(board.value)
-    for (const node of board.value.querySelectorAll('[data-item-slot], [data-erp-line], .erp-doc-card')) {
+    for (const node of board.value.querySelectorAll('[data-item-slot], [data-erp-line], .tbl-card')) {
       observer.observe(node)
     }
   }
@@ -267,13 +286,12 @@ onDeactivated(stop)
 onBeforeUnmount(stop)
 
 watch(() => props.req.id, () => {
-  folded.value = new Set()
   pinnedItem.value = null
   clearHover()
 })
 
 watch(
-  [shownItems, docGroups, () => props.selected, () => Array.from(folded.value), overflowItems],
+  [shownItems, docGroups, () => props.selected, overflowItems],
   () => { observe() },
   { flush: 'post' }
 )
@@ -281,169 +299,174 @@ watch(
 
 <template>
   <div class="mapping-wrap">
-    <div class="mapping-legend">
-      <div class="legend-items">
-        <span><i class="swatch-solid"></i>实线 = 本次拟绑</span>
-        <span><i class="swatch-dash"></i>虚线 = 候选未选</span>
-        <span><i class="swatch-err"></i>红线 = 超出待开量</span>
-      </div>
-      <span class="legend-tip">悬停或点击物料 / 出库行可高亮映射路径</span>
-    </div>
-
     <div ref="board" class="mapping-board">
       <svg ref="wiresSvg" class="mapping-wires" aria-hidden="true">
         <g v-for="edge in orderedEdges" :key="edge.key" class="wire" :style="{ color: edge.color }"
           :class="{ emph: edge.emph, dimmed: edge.dim, unchecked: !edge.checked }">
           <path :d="edge.path" class="halo" />
-          <path :d="edge.path" class="stroke" :stroke-dasharray="edge.checked ? null : '5 4'" />
+          <path :d="edge.path" class="stroke" :stroke-dasharray="edge.checked ? null : '4 4'" />
           <circle :cx="edge.x1" :cy="edge.y1" :r="edge.emph ? 4 : 3" />
           <circle :cx="edge.x2" :cy="edge.y2" :r="edge.emph ? 4 : 3" />
-          <g v-if="edge.over" class="wire-alert" :transform="`translate(${edge.midX} ${edge.midY})`">
-            <circle r="8.5" /><text y="4">!</text>
+          <g v-if="(edge.checked || edge.emph) && edge.label"
+            class="wire-pill" :transform="`translate(${edge.midX} ${edge.midY})`">
+            <rect :x="-edge.pw / 2" y="-10" :width="edge.pw" height="20" rx="10"
+              :fill="edge.over ? '#c43f33' : edge.checked ? edge.color : '#ffffff'"
+              :stroke="edge.color" stroke-width="1.35" />
+            <text y="4" text-anchor="middle"
+              :fill="edge.checked || edge.over ? '#ffffff' : edge.color">
+              {{ edge.label }}
+            </text>
           </g>
         </g>
       </svg>
 
-      <!-- 左槽：申请物料 -->
-      <div class="bank">
-        <div class="bank-head">
-          <strong>申请物料槽位 · {{ shownItems.length }} 项</strong>
-          <span class="muted">点击锁定聚焦</span>
+      <!-- 左表：申请物料对齐四柱账表 -->
+      <div class="col">
+        <div class="col-caption">
+          <b>① 申请物料表</b>
+          <span>点击行可锁定高亮路径</span>
         </div>
 
-        <div v-if="!shownItems.length" class="bank-empty">当前筛选条件下没有未开齐物料</div>
-        <div v-for="{ item, position, letter, color } in shownItems" :key="item.id"
-          :data-item-slot="item.id"
-          class="mat-slot"
-          :style="{ '--node-color': color }"
-          :class="{
-            over: overflowItems.has(item.id),
-            emph: focusItem === item.id,
-            dimmed: focusItem !== null && focusItem !== item.id
-          }"
-          @pointerenter="onPointerEnterItem($event, item.id)"
-          @pointerleave="clearHover"
-          @click="pinItem(item.id, $event)">
-          <div class="mat-head">
-            <span class="letter-badge" :style="{ background: color }">{{ letter }}</span>
-            <div class="mat-info">
-              <div class="mat-title-row">
-                <span class="mat-title truncate" :title="item.material">#{{ position }} {{ item.material }}</span>
-                <span v-if="!outstanding(item)" class="pill muted"><el-icon><Check /></el-icon>已开齐</span>
-                <span v-else-if="overflowItems.has(item.id)" class="pill bad">
-                  超出 {{ fromMilli(plannedOf(item) - toMilli(item.remaining_qty)) }} {{ item.unit }}
-                </span>
-                <span v-else-if="plannedOf(item) === toMilli(item.remaining_qty)" class="pill ok">
-                  <el-icon><CircleCheck /></el-icon>本次可开齐
-                </span>
-                <span v-else-if="plannedOf(item)" class="pill blue">
-                  分批 · 剩 {{ fromMilli(toMilli(item.remaining_qty) - plannedOf(item)) }} {{ item.unit }}
-                </span>
-                <span v-else class="pill muted">待配 {{ fmtQty(item.remaining_qty) }} {{ item.unit }}</span>
+        <div class="tbl-card">
+          <div class="tbl-thead m-grid">
+            <span>物料编码 / 名称与规格</span>
+            <span class="num-h">申请</span>
+            <span class="num-h">已开</span>
+            <span class="num-h">本次</span>
+            <span class="num-h">剩余</span>
+          </div>
+
+          <div v-if="!shownItems.length" class="tbl-empty">当前筛选下没有未开齐物料</div>
+          <div v-else>
+            <div v-for="{ item, position, color } in shownItems" :key="item.id"
+              :data-item-slot="item.id"
+              class="m-row m-grid"
+              :style="{ '--node-color': color }"
+              :class="{
+                done: !outstanding(item),
+                over: overflowItems.has(item.id),
+                emph: focusItem === item.id,
+                dimmed: focusItem !== null && focusItem !== item.id
+              }"
+              @pointerenter="onPointerEnterItem($event, item.id)"
+              @pointerleave="clearHover"
+              @click="pinItem(item.id, $event)">
+              <div class="m-id">
+                <span class="m-dot" :style="{ background: color }"></span>
+                <div class="m-info">
+                  <div class="m-r1">
+                    <span class="seq-lbl">序号{{ position }}</span>
+                    <button type="button" class="code-btn mono truncate" title="复制物料编码"
+                      @click.stop="emit('copy', item.material_code)">
+                      {{ item.material_code }}
+                    </button>
+                    <span class="unit-lbl">({{ item.unit }})</span>
+                  </div>
+                  <div class="m-r2 truncate" :title="[item.material, item.spec].filter(Boolean).join(' · ')">
+                    {{ item.material }}<template v-if="item.spec"> · {{ item.spec }}</template>
+                  </div>
+                </div>
               </div>
-              <div class="mat-sub">
-                <button type="button" class="code-btn mono" title="复制物料编码" @click.stop="emit('copy', item.material_code)">
-                  {{ item.material_code }}
-                </button>
-                <span v-if="item.spec" class="truncate" :title="item.spec">{{ item.spec }}</span>
-              </div>
+
+              <span class="num mono">{{ fmtQty(item.qty) }}</span>
+              <span class="num sub mono">{{ fmtQty(item.issued_qty) }}</span>
+              <span class="num mono" :class="{
+                bad: overflowItems.has(item.id),
+                plus: !overflowItems.has(item.id) && plannedOf(item) > 0,
+                sub: !plannedOf(item)
+              }">
+                {{ plannedOf(item) ? '+' + fromMilli(plannedOf(item)) : '—' }}
+              </span>
+              <span v-if="!outstanding(item)" class="rem-pill done">已齐</span>
+              <span v-else-if="overflowItems.has(item.id)" class="rem-pill over">
+                超 {{ fromMilli(plannedOf(item) - toMilli(item.remaining_qty)) }}
+              </span>
+              <span v-else-if="plannedOf(item) === toMilli(item.remaining_qty)" class="rem-pill ok">0 ✓</span>
+              <span v-else class="rem-pill gap">
+                欠 {{ fromMilli(toMilli(item.remaining_qty) - plannedOf(item)) }}
+              </span>
             </div>
           </div>
 
-          <div class="qty-strip">
-            <div><small>申请</small><b class="mono">{{ fmtQty(item.qty) }}</b></div>
-            <div><small>已开</small><b class="mono">{{ fmtQty(item.issued_qty) }}</b></div>
-            <div><small>待开</small><b class="mono">{{ fmtQty(item.remaining_qty) }}</b></div>
-            <div>
-              <small>本次拟绑</small>
-              <b class="mono" :class="{ bad: overflowItems.has(item.id), blue: !overflowItems.has(item.id) && plannedOf(item) > 0, muted: !plannedOf(item) }">
-                {{ plannedOf(item) ? '+' + fromMilli(plannedOf(item)) : '0' }} {{ item.unit }}
-              </b>
+          <footer class="tbl-tfoot">
+            <span>共 <b>{{ tableSummary.total }}</b> 项物料</span>
+            <div class="tfoot-stats">
+              <span v-if="tableSummary.histDone">已开齐 {{ tableSummary.histDone }}</span>
+              <span v-if="tableSummary.nowFull" class="st-ok">本次齐 {{ tableSummary.nowFull }}</span>
+              <span v-if="tableSummary.stillGap" class="st-warn">仍欠 {{ tableSummary.stillGap }}</span>
+              <span v-if="tableSummary.over" class="st-bad">超量 {{ tableSummary.over }}</span>
             </div>
-          </div>
-
-          <div class="prog-row">
-            <div class="stack-bar">
-              <i class="seg-issued" :style="{ width: barPercents(item).issued + '%' }"></i>
-              <i class="seg-planned" :style="{ width: barPercents(item).planned + '%', background: overflowItems.has(item.id) ? '#c43f33' : color }"></i>
-            </div>
-            <button v-if="outstanding(item) && !locked && canPick" type="button" class="link pick-btn"
-              @click.stop="emit('choose', item.material_code)">
-              + 选单
-            </button>
-          </div>
+          </footer>
         </div>
       </div>
 
-      <!-- 中缝 -->
-      <div class="gutter" aria-hidden="true">
-        <span class="gutter-chip">映射</span>
-      </div>
+      <!-- 中缝留白：供带数量气泡的流线穿越 -->
+      <div class="gutter" aria-hidden="true"></div>
 
-      <!-- 右池：金蝶出库单卡片 -->
-      <div class="bank">
-        <div class="bank-head">
-          <strong>金蝶出库单池 · {{ docGroups.length }} 张</strong>
-          <div class="head-ops">
-            <button v-if="canRestore && !locked" type="button" class="link" @click="emit('restore')">恢复推荐</button>
-            <button v-if="!locked && canPick" type="button" class="link" @click="emit('choose', '')">+ 追加出库单</button>
-          </div>
+      <!-- 右表：已加入出库单（逐单对齐子表） -->
+      <div class="col">
+        <div class="col-caption">
+          <b>② 已加入出库单（{{ docGroups.length }} 张）</b>
+          <button v-if="canRestore && !locked" type="button" class="link restore-link" @click="emit('restore')">
+            恢复备注匹配
+          </button>
+          <span v-else>点击行勾选 / 取消绑定</span>
         </div>
 
-        <div v-if="!docGroups.length" class="bank-empty">
-          <p>{{ locked ? '当前暂无已匹配的推荐出库单' : '当前暂无已带入的候选出库单' }}</p>
+        <div v-if="!docGroups.length" class="empty-docs">
+          <strong>{{ locked ? '暂无备注匹配出库单' : '还没有添加出库单' }}</strong>
+          <p>{{ locked ? '接单后可从右侧抽屉选择或同步出库单' : '从右侧抽屉选择匹配单据，或按单号实时同步' }}</p>
           <div class="empty-ops">
-            <button v-if="canRestore && !locked" type="button" class="btn" @click="emit('restore')">恢复备注匹配单据</button>
-            <button v-if="!locked && canPick" type="button" class="btn soft-btn" @click="emit('choose', '')">
-              <el-icon><Plus /></el-icon>选择或按单号同步出库单
+            <button v-if="canRestore && !locked" type="button" class="btn" @click="emit('restore')">恢复备注匹配</button>
+            <button v-if="!locked && canPick" type="button" class="btn add-doc-btn" @click="emit('choose', '')">
+              <el-icon><Plus /></el-icon>添加出库单
             </button>
           </div>
         </div>
 
-        <article v-for="doc in docGroups" :key="doc.erp_doc_id" class="erp-doc-card"
-          :class="{ unapproved: !doc.erp_approved }">
-          <header class="doc-head">
-            <div class="doc-r1">
-              <button type="button" class="fold-btn" :aria-expanded="!folded.has(doc.erp_doc_id)"
-                @click="toggleFold(doc.erp_doc_id)">
-                <el-icon :size="13"><ArrowRight v-if="folded.has(doc.erp_doc_id)" /><ArrowDown v-else /></el-icon>
-              </button>
-              <button type="button" class="doc-no mono" title="复制出库单号" @click="emit('copy', doc.erp_doc_no)">
-                {{ doc.erp_doc_no }}
-              </button>
-              <span class="pill" :class="doc.erp_approved ? 'ok' : 'warn'">
-                {{ doc.erp_approved ? '已审核' : doc.erp_doc_status_name }}
-              </span>
-              <span class="pill" :class="doc.is_manual ? 'muted' : 'blue'">
-                {{ doc.is_manual ? '手动选单' : '备注匹配' }}
-              </span>
-              <span class="spacer"></span>
-              <button v-if="!locked && doc.lines.length" type="button" class="link" @click="emit('toggle-doc', doc)">
-                {{ isDocAllSelected(doc) ? '取消整单' : '全选匹配行' }}
-              </button>
-              <button v-if="!locked" type="button" class="remove-doc" title="从本次配单移出" aria-label="移出单据"
-                @click="emit('remove-doc', doc.erp_doc_id)">
-                <el-icon :size="13"><Close /></el-icon>
-              </button>
-            </div>
-            <div class="doc-r2">
-              <span class="truncate" :title="doc.erp_remark || '无备注'">{{ doc.erp_remark || '未填写备注' }}</span>
-              <span v-if="doc.erp_doc_date" class="mono doc-date">{{ doc.erp_doc_date }}</span>
-            </div>
+        <article v-for="doc in docGroups" :key="doc.erp_doc_id" class="tbl-card"
+          :class="{ unapp: !doc.erp_approved, 'has-multi': docHasMultiTarget(doc) }">
+          <header class="doc-bar">
+            <input type="checkbox" :disabled="locked" :checked="isDocAllSelected(doc)"
+              :title="isDocAllSelected(doc) ? '取消全选本单' : '全选本单匹配行'"
+              @change="emit('toggle-doc', doc)" />
+            <button type="button" class="doc-no mono" title="复制出库单号" @click="emit('copy', doc.erp_doc_no)">
+              {{ doc.erp_doc_no }}
+            </button>
+            <span class="audit-dot" :class="{ warn: !doc.erp_approved }">
+              <i></i>{{ doc.erp_approved ? '已审核' : doc.erp_doc_status_name }}
+            </span>
+            <span class="pill" :class="docSelectedCount(doc) === doc.lines.length ? 'ok' : docSelectedCount(doc) ? 'blue' : 'muted'">
+              已选 {{ docSelectedCount(doc) }}/{{ doc.lines.length }} 行
+            </span>
+            <span class="spacer"></span>
+            <span v-if="doc.erp_doc_date" class="doc-date mono" :title="doc.erp_doc_date">
+              {{ doc.erp_doc_date.slice(5) }}
+            </span>
+            <button v-if="!locked" type="button" class="doc-x" title="移出此单" aria-label="移出此单"
+              @click="emit('remove-doc', doc.erp_doc_id)">
+              <el-icon :size="13"><Close /></el-icon>
+            </button>
           </header>
 
-          <div v-if="folded.has(doc.erp_doc_id)" class="doc-folded">
-            <span>已折叠 {{ doc.lines.length }} 行匹配物料（展开显示连线）</span>
-            <strong class="blue">已选 {{ docSelectedCount(doc) }}/{{ doc.lines.length }} 行</strong>
+          <div class="tbl-thead e-grid">
+            <span></span>
+            <span>出库行 / 物料编码与规格</span>
+            <span>对应项</span>
+            <span class="num-h">本行量</span>
+            <span class="num-h">绑后状态</span>
           </div>
-          <div v-else class="doc-lines">
+
+          <div>
             <div v-for="pair in doc.lines" :key="pair.erp_line_id"
               :data-erp-line="pair.erp_line_id"
               :data-target-item="pair.req_item_id"
-              class="erp-line-row"
+              :data-qty-label="`${fmtQty(pair.qty)}${lineUnit(pair)}`"
+              class="e-row e-grid"
               :style="{ '--node-color': itemMeta.get(pair.req_item_id)?.color || '#1b65d4' }"
               :class="{
                 checked: selectedLineIds.has(pair.erp_line_id),
+                over: selectedLineIds.has(pair.erp_line_id) && overflowItems.has(pair.req_item_id),
                 locked,
                 emph: lineEmph(pair),
                 dimmed: lineDimmed(pair)
@@ -453,39 +476,47 @@ watch(
               @click="onLineRowClick(pair, $event)">
               <input type="checkbox" :disabled="locked"
                 :checked="selectedLineIds.has(pair.erp_line_id)"
-                :aria-label="`${doc.erp_doc_no} 第 ${pair.erp_line_no} 行 ${pair.material_code}`"
+                :aria-label="`${doc.erp_doc_no} 行${pair.erp_line_no} ${pair.material_code}`"
                 @change="emit('toggle-line', pair, $event.target.checked)" />
-              <span class="letter-badge mini" :style="{ background: itemMeta.get(pair.req_item_id)?.color || '#1b65d4' }">
-                {{ itemMeta.get(pair.req_item_id)?.letter || '?' }}
+
+              <div class="e-info">
+                <div class="e-r1">
+                  <span class="seq-sub mono">行{{ pair.erp_line_no ?? '—' }}</span>
+                  <b class="mono e-code truncate" :title="pair.material_code">{{ pair.material_code }}</b>
+                  <span v-if="pair.is_shared" class="pill warn" title="该出库行同时匹配其他待开申请，请核对后手动勾选">共用</span>
+                </div>
+                <div class="e-r2 truncate" :title="[lineMaterialName(pair), lineSpec(pair)].filter(Boolean).join(' · ')">
+                  {{ lineMaterialName(pair) }}<template v-if="lineSpec(pair)"> · {{ lineSpec(pair) }}</template>
+                </div>
+              </div>
+
+              <div class="e-target">
+                <select v-if="(targetsByCode.get(pair.material_code)?.length || 0) > 1"
+                  class="target-select" :disabled="locked" :value="pair.req_item_id"
+                  @change="emit('set-target', { pair, itemId: Number($event.target.value) })">
+                  <option v-for="t in targetsByCode.get(pair.material_code)" :key="t.item.id" :value="t.item.id">
+                    序号{{ t.position }} (欠{{ fmtQty(t.item.remaining_qty) }})
+                  </option>
+                </select>
+                <span v-else class="seq-badge"
+                  :style="{ background: itemMeta.get(pair.req_item_id)?.color || '#1b65d4' }">
+                  序号{{ itemMeta.get(pair.req_item_id)?.position || '?' }}
+                </span>
+              </div>
+
+              <span class="num mono" :class="{
+                bad: selectedLineIds.has(pair.erp_line_id) && overflowItems.has(pair.req_item_id),
+                plus: selectedLineIds.has(pair.erp_line_id) && !overflowItems.has(pair.req_item_id)
+              }">
+                {{ fmtQty(pair.qty) }} {{ lineUnit(pair) }}
               </span>
-              <div class="line-main">
-                <div class="line-top">
-                  <span class="mono muted">#{{ pair.erp_line_no ?? '—' }}</span>
-                  <strong class="mono">{{ pair.material_code }}</strong>
-                  <span class="muted truncate">{{ pair.material || itemMeta.get(pair.req_item_id)?.item.material || '' }}</span>
-                  <span v-if="pair.is_shared" class="pill warn" title="该出库行同时匹配其他待开申请，请核对后手动勾选">多单共用</span>
-                </div>
-                <div class="line-sub">
-                  <span>项目 {{ pair.erp_project_code || '—' }}</span>
-                  <select v-if="(targetsByCode.get(pair.material_code)?.length || 0) > 1"
-                    class="target-select" :disabled="locked" :value="pair.req_item_id"
-                    @change="emit('set-target', { pair, itemId: Number($event.target.value) })">
-                    <option v-for="t in targetsByCode.get(pair.material_code)" :key="t.item.id" :value="t.item.id">
-                      → 项次 #{{ t.position }}（待开 {{ fmtQty(t.item.remaining_qty) }} {{ t.item.unit }}）
-                    </option>
-                  </select>
-                </div>
-              </div>
-              <div class="line-qty">
-                <b class="mono" :class="{
-                  bad: selectedLineIds.has(pair.erp_line_id) && overflowItems.has(pair.req_item_id),
-                  blue: selectedLineIds.has(pair.erp_line_id) && !overflowItems.has(pair.req_item_id)
-                }">
-                  {{ fmtQty(pair.qty) }} {{ pair.unit || itemMeta.get(pair.req_item_id)?.item.unit || '' }}
-                </b>
-                <small>{{ selectedLineIds.has(pair.erp_line_id) ? (overflowItems.has(pair.req_item_id) ? '超量' : '已勾选') : locked ? '待接单' : '点击勾选' }}</small>
-              </div>
+
+              <span class="imp-pill" :class="impactOf(pair).tone">{{ impactOf(pair).text }}</span>
             </div>
+          </div>
+
+          <div v-if="doc.erp_remark" class="doc-remark truncate" :title="doc.erp_remark">
+            备注：{{ doc.erp_remark }}
           </div>
         </article>
       </div>
@@ -496,43 +527,12 @@ watch(
 <style scoped>
 .mapping-wrap {
   container-type: inline-size;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
-.mapping-legend {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.legend-items {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-.legend-items span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.swatch-solid, .swatch-dash, .swatch-err {
-  display: inline-block;
-  width: 16px;
-}
-.swatch-solid { height: 2.5px; border-radius: 2px; background: var(--blue); }
-.swatch-dash { border-top: 2px dashed #90a2b8; }
-.swatch-err { height: 2.5px; border-radius: 2px; background: #c43f33; }
-
 .mapping-board {
   position: relative;
   isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(250px, 44%) minmax(46px, 8%) minmax(260px, 48%);
+  grid-template-columns: minmax(290px, 47%) minmax(60px, 8%) minmax(290px, 45%);
   align-items: start;
 }
 .mapping-wires {
@@ -544,246 +544,372 @@ watch(
   z-index: 2;
   overflow: visible;
 }
-.wire { transition: opacity .15s; }
-.wire.dimmed { opacity: .15; }
-.wire .halo { fill: none; stroke: #fff; stroke-width: 5.5; opacity: .88; }
-.wire .stroke { fill: none; stroke: currentColor; stroke-width: 2.2; opacity: .92; }
-.wire.unchecked .stroke { stroke-width: 1.5; opacity: .48; }
-.wire.emph .stroke { stroke-width: 3.2; opacity: 1; }
+.wire { transition: opacity .13s; }
+.wire.dimmed { opacity: .14; }
+.wire .halo { fill: none; stroke: #fff; stroke-width: 5.5; opacity: .9; }
+.wire .stroke { fill: none; stroke: currentColor; stroke-width: 2.1; opacity: .92; }
+.wire.unchecked .stroke { stroke-width: 1.35; opacity: .42; }
+.wire.emph .stroke { stroke-width: 3; opacity: 1; }
 .wire circle { fill: currentColor; }
-.wire-alert circle { fill: #c43f33; stroke: #fff; stroke-width: 1.5; }
-.wire-alert text { fill: #fff; font: 700 12px sans-serif; text-anchor: middle; }
+.wire-pill text {
+  font: 700 11.5px Consolas, "SFMono-Regular", Menlo, sans-serif;
+}
 
-.bank {
+.col {
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
 }
-.bank-head {
-  padding: 7px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: #f6f9fd;
+.col-caption {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.col-caption b {
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.restore-link {
   font-size: 12px;
 }
-.bank-head strong { color: var(--ink); font-size: 12.5px; }
-.head-ops { display: flex; align-items: center; gap: 10px; }
-.gutter { display: flex; justify-content: center; padding-top: 7px; }
-.gutter-chip {
-  font-size: 11.5px;
-  color: var(--muted);
-  padding: 2px 7px;
-  border-radius: 99px;
-  border: 1px solid var(--line);
-  background: #f6f9fd;
-}
 
-.bank-empty {
-  border: 1px dashed #cfdbe9;
-  border-radius: 10px;
-  padding: 28px 16px;
+.tbl-card {
+  border: 1px solid #dfe7f2;
+  border-radius: 11px;
+  background: #fff;
+  overflow: hidden;
+}
+.tbl-card.unapp {
+  border-color: #f0c97a;
+}
+.tbl-thead {
+  display: grid;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: #f6f9fd;
+  border-bottom: 1px solid var(--line);
+}
+.m-grid {
+  grid-template-columns: minmax(0, 1fr) 46px 46px 54px 68px;
+}
+.e-grid {
+  grid-template-columns: 18px minmax(0, 1fr) 54px 64px 74px;
+}
+.tbl-card.has-multi .e-grid {
+  grid-template-columns: 18px minmax(0, 1fr) 104px 62px 72px;
+}
+.num-h {
+  text-align: right;
+  white-space: nowrap;
+}
+.tbl-empty {
+  padding: 28px 14px;
   text-align: center;
   color: var(--muted);
   font-size: 12.5px;
+}
+
+/* 左表：申请物料行 */
+.m-row {
+  display: grid;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 11px;
+  border-top: 1px solid #eef2f8;
+  cursor: pointer;
+  transition: background .12s, opacity .13s, box-shadow .13s;
+}
+.m-row:first-child { border-top: 0; }
+.m-row:hover { background: #f8fbff; }
+.m-row.done { opacity: .66; }
+.m-row.over { background: #fff7f7; }
+.m-row.emph {
+  box-shadow: inset 3px 0 0 var(--node-color, var(--blue));
+  background: #f3f8ff;
+}
+.m-row.dimmed { opacity: .36; }
+
+.m-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.m-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.m-info {
+  flex: 1;
+  min-width: 0;
+}
+.m-r1 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.seq-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #eef3fa;
+  color: #465b75;
+  flex: none;
+}
+.code-btn {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  min-width: 0;
+}
+.code-btn:hover {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.unit-lbl {
+  font-size: 11.5px;
+  color: #7c8da3;
+  flex: none;
+}
+.m-r2 {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.num {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  text-align: right;
+  white-space: nowrap;
+}
+.num.sub { color: #7a8ba2; font-weight: 500; }
+.num.plus { color: var(--blue); font-weight: 700; }
+.num.bad { color: #c43f33; font-weight: 700; }
+
+.rem-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  justify-self: end;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.rem-pill.ok { background: #e6f6ef; color: #0c7a52; }
+.rem-pill.gap { background: #fff4e0; color: #ad5a00; }
+.rem-pill.over { background: #c43f33; color: #fff; }
+.rem-pill.done { background: #f0f3f8; color: #76889e; }
+
+.tbl-tfoot {
+  padding: 7px 11px;
+  border-top: 1px solid var(--line);
+  background: #f8fafd;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.tbl-tfoot b { color: var(--ink); }
+.tfoot-stats {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.st-ok { color: #0c7a52; font-weight: 600; }
+.st-warn { color: #ad5a00; font-weight: 600; }
+.st-bad { color: #c43f33; font-weight: 700; }
+
+/* 右表：出库单卡与子表 */
+.empty-docs {
+  border: 1.5px dashed #cfdbe9;
+  border-radius: 11px;
+  padding: 36px 18px;
+  text-align: center;
+  background: #fafcfe;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }
-.empty-ops { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.soft-btn {
-  background: #eef5ff;
-  border-color: #c1dafd;
+.empty-docs strong { font-size: 14px; color: var(--ink); }
+.empty-docs p { margin: 0; font-size: 12px; color: var(--muted); }
+.empty-ops { margin-top: 8px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.add-doc-btn {
+  background: #edf4ff;
+  border-color: #bfd8fd;
   color: var(--blue);
   font-weight: 600;
 }
 
-.mat-slot {
-  border: 1px solid #dfe7f2;
-  border-radius: 10px;
-  background: #fff;
-  padding: 10px 12px;
-  cursor: pointer;
-  transition: border-color .14s, box-shadow .14s, opacity .14s;
-}
-.mat-slot:hover { border-color: #a6c7fa; }
-.mat-slot.over { border-color: #df6960; background: #fffafa; }
-.mat-slot.emph, .erp-line-row.emph {
-  box-shadow: 0 0 0 2px var(--node-color, var(--blue));
-  border-color: var(--node-color, var(--blue));
-}
-.mat-slot.dimmed, .erp-line-row.dimmed { opacity: .45; }
-
-.mat-head { display: flex; align-items: flex-start; gap: 9px; }
-.letter-badge {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  color: #fff;
-  font-weight: 700;
-  font-size: 12px;
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-.letter-badge.mini { width: 20px; height: 20px; font-size: 11px; }
-.mat-info { flex: 1; min-width: 0; }
-.mat-title-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.mat-title { font-weight: 600; font-size: 13px; color: var(--ink); }
-.mat-sub {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--muted);
-  min-width: 0;
-}
-.code-btn { color: var(--blue); font-weight: 600; font-size: 12px; }
-.code-btn:hover { text-decoration: underline; }
-
-.qty-strip {
-  margin-top: 8px;
-  padding: 6px 9px;
-  border-radius: 8px;
-  background: #f6f9fd;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  font-size: 12px;
-}
-.qty-strip small { font-size: 11px; color: var(--muted); display: block; }
-.qty-strip b { font-size: 12.5px; color: var(--ink); }
-.qty-strip b.blue { color: var(--blue); }
-.qty-strip b.bad, .line-qty b.bad { color: #c43f33; }
-.qty-strip b.muted { color: #8c9db4; }
-
-.prog-row { margin-top: 8px; display: flex; align-items: center; gap: 8px; }
-.stack-bar {
-  flex: 1;
-  height: 6px;
-  border-radius: 99px;
-  background: #e8eef6;
-  overflow: hidden;
-  display: flex;
-}
-.seg-issued { display: block; height: 100%; background: var(--ok); }
-.seg-planned { display: block; height: 100%; transition: width .16s; }
-.pick-btn { font-size: 12px; }
-
-.erp-doc-card {
-  border: 1px solid #dfe7f2;
-  border-radius: 10px;
-  background: #fff;
-  overflow: hidden;
-}
-.erp-doc-card.unapproved { border-color: #f0c26b; }
-.doc-head {
+.doc-bar {
   padding: 8px 11px;
   background: #f6f9fd;
   border-bottom: 1px solid var(--line);
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.erp-doc-card.unapproved .doc-head { background: #fffaf0; }
-.doc-r1 { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; }
-.fold-btn { width: 18px; height: 18px; color: var(--muted); border-radius: 4px; }
-.fold-btn:hover { background: #e8f0fc; color: var(--blue); }
-.doc-no { font-size: 13px; font-weight: 700; color: var(--ink); }
-.doc-no:hover { color: var(--blue); }
-.remove-doc { width: 22px; height: 22px; border-radius: 5px; color: var(--muted); }
-.remove-doc:hover { background: #feecec; color: #c43f33; }
-.doc-r2 {
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-left: 22px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.doc-date { flex: none; }
-
-.doc-folded {
-  padding: 9px 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--muted);
-}
-.erp-line-row {
-  padding: 9px 11px;
-  border-top: 1px solid #eef2f8;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  cursor: pointer;
-  transition: background .12s, opacity .14s;
-}
-.erp-line-row:first-child { border-top: 0; }
-.erp-line-row.locked { cursor: default; }
-.erp-line-row:not(.locked):hover { background: #f6faff; }
-.erp-line-row.checked { background: #eef5ff; }
-.line-main { flex: 1; min-width: 0; }
-.line-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.line-sub {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   flex-wrap: wrap;
-  margin-top: 2px;
+  gap: 7px;
+}
+.tbl-card.unapp .doc-bar { background: #fffbf1; }
+.doc-no {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.doc-no:hover { color: var(--blue); }
+.audit-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--ok);
+}
+.audit-dot i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.audit-dot.warn { color: var(--warn); }
+.doc-date { font-size: 11.5px; color: #7e8fa5; }
+.doc-x {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: #7c8da3;
+}
+.doc-x:hover {
+  background: #feecec;
+  color: #c43f33;
+}
+
+.e-row {
+  display: grid;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 11px;
+  border-top: 1px solid #eef2f8;
+  cursor: pointer;
+  transition: background .12s, opacity .13s, box-shadow .13s;
+}
+.e-row:first-child { border-top: 0; }
+.e-row.locked { cursor: default; }
+.e-row:not(.locked):hover { background: #f6faff; }
+.e-row.checked { background: #eef5ff; }
+.e-row.over { background: #fff4f3; }
+.e-row.emph {
+  box-shadow: inset 3px 0 0 var(--node-color, var(--blue));
+  background: #e9f2ff;
+}
+.e-row.dimmed { opacity: .36; }
+
+.e-info { min-width: 0; }
+.e-r1 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.seq-sub {
+  font-size: 11px;
+  color: #7e8fa5;
+  flex: none;
+}
+.e-code {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  min-width: 0;
+}
+.e-r2 {
   font-size: 11.5px;
   color: var(--muted);
+  margin-top: 2px;
+}
+
+.e-target { min-width: 0; }
+.seq-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
 }
 .target-select {
   height: 24px;
-  padding: 0 6px;
+  width: 100%;
+  padding: 0 5px;
   border-radius: 5px;
   border: 1px solid #cbd7e7;
   background: #fff;
   font-size: 11.5px;
   color: var(--ink);
-  max-width: 100%;
 }
-.line-qty { text-align: right; flex: none; }
-.line-qty b { display: block; font-size: 13px; color: var(--ink); }
-.line-qty b.blue { color: var(--blue); }
-.line-qty small { font-size: 11px; color: var(--muted); }
 
-.pill {
+.imp-pill, .pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  justify-content: center;
   font-size: 11.5px;
   font-weight: 500;
-  padding: 1px 6px;
+  line-height: 20px;
+  padding: 0 6px;
   border-radius: 5px;
-  border: 1px solid transparent;
   white-space: nowrap;
 }
-.pill.blue { background: #edf4ff; color: var(--blue); border-color: #c5ddfd; }
-.pill.ok { background: #e6f6ef; color: #0c7a52; border-color: #b4e6d2; }
-.pill.warn { background: #fff5e3; color: #ad5a00; border-color: #f4d69c; }
-.pill.bad { background: #fef0ef; color: #c43f33; border-color: #f6c2be; font-weight: 600; }
-.pill.muted { background: #f1f4f9; color: var(--muted); border-color: #e0e7f1; }
+.imp-pill { justify-self: end; }
+.imp-pill.blue, .pill.blue { background: #edf4ff; color: var(--blue); }
+.imp-pill.ok, .pill.ok { background: #e6f6ef; color: #0c7a52; font-weight: 600; }
+.imp-pill.warn, .pill.warn { background: #fff4e0; color: #ad5a00; }
+.imp-pill.bad, .pill.bad { background: #feeceb; color: #c43f33; font-weight: 600; }
+.imp-pill.muted, .pill.muted { background: #f1f4f9; color: var(--muted); }
 
-@container (max-width: 760px) {
+.doc-remark {
+  padding: 6px 11px;
+  border-top: 1px solid #eef2f8;
+  background: #fafcfe;
+  font-size: 11.5px;
+  color: #71839a;
+}
+
+@container (max-width: 780px) {
   .mapping-board {
     display: flex;
     flex-direction: column;
     gap: 14px;
   }
-  .mapping-wires, .gutter, .legend-tip { display: none; }
+  .mapping-wires, .gutter { display: none; }
 }
 @container (max-width: 480px) {
-  .qty-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .m-grid { grid-template-columns: minmax(0, 1fr) 38px 38px 46px 56px; }
+  .e-grid, .tbl-card.has-multi .e-grid { grid-template-columns: 18px minmax(0, 1fr) 52px 54px 64px; }
 }
 </style>

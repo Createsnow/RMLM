@@ -2,7 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   ambiguousLines, availableLines, buildCandidateOptions, conflictNotice, groupOptionsByDoc,
-  multiReqLines, pairFor, reqMatchStats, restoreChecked, restoreManualRows, reviewPlan, safeMatches
+  lineImpact, mergeDocIntoOptions, multiReqLines, pairFor, reqMatchStats, restoreChecked,
+  restoreManualRows, reviewPlan, safeMatches
 } from '../src/components/issue/matching.js'
 import { filterForRequest, issueGroups, issueProgress, issueStage } from '../src/components/issue/queue.js'
 import { simulateAllocation } from '../src/disposalFlow.js'
@@ -273,4 +274,59 @@ test('单/多物料对单/多单据候选去重、按单分组、左栏匹配单
   const overStats = reqMatchStats(reqMulti, overRows, ambiguousLines(overRows))
   assert.deepEqual(overStats, { docCount: 2, lineCount: 2, safeCount: 0, needsReview: true })
   assert.match(conflictNotice(reqMulti, overRows, ambiguousLines(overRows), multiReqLines(overRows)), /超出待开数量/)
+})
+
+test('方案1-A 行级绑后状态预判（已凑齐/仍差/超量/勾后预判）与侧滑抽屉安全合单', () => {
+  const order = {
+    items: [
+      { id: 1, material_code: 'M1', material: '模块', spec: '100G', unit: '只', qty: '12', issued_qty: '0', remaining_qty: '12' },
+      { id: 2, material_code: 'M2', material: '电阻', spec: '10K', unit: '颗', qty: '20', issued_qty: '4', remaining_qty: '16' }
+    ]
+  }
+  const doc1 = {
+    id: 101, no: 'QTCK-01', doc_date: '2026-12-25', erp_approved: true, erp_doc_status_name: '已审核',
+    lines: [
+      { id: 1011, line_no: 1, material_code: 'M1', material: '模块', spec: '100G', unit: '只', qty: '8' },
+      { id: 1012, line_no: 2, material_code: 'M2', material: '电阻', spec: '10K', unit: '颗', qty: '12' },
+      { id: 1013, line_no: 3, material_code: 'M9', material: '无关料', spec: '', unit: '个', qty: '5' }
+    ]
+  }
+  const doc2 = {
+    id: 102, no: 'QTCK-02', doc_date: '2026-12-25', erp_approved: true, erp_doc_status_name: '已审核',
+    lines: [
+      { id: 1021, line_no: 1, material_code: 'M1', material: '模块', spec: '100G', unit: '只', qty: '4' },
+      { id: 1022, line_no: 2, material_code: 'M2', material: '电阻', spec: '10K', unit: '颗', qty: '6' }
+    ]
+  }
+
+  // 合入第一张单：忽略无关料 M9，2 条匹配行自动勾选
+  const m1 = mergeDocIntoOptions(order, doc1, [], [])
+  assert.equal(m1.addedCount, 2)
+  assert.deepEqual(m1.options.map(r => r.erp_line_id), [1011, 1012])
+  assert.deepEqual(m1.selected.map(r => r.erp_line_id), [1011, 1012])
+
+  // 合入第二张单：M1(4只)恰好补齐自动勾选；M2(6颗)会超出剩余4颗，进入右表但不自动勾选
+  const m2 = mergeDocIntoOptions(order, doc2, m1.options, m1.selected)
+  assert.equal(m2.addedCount, 2)
+  assert.deepEqual(m2.options.map(r => r.erp_line_id), [1011, 1012, 1021, 1022])
+  assert.deepEqual(m2.selected.map(r => r.erp_line_id), [1011, 1012, 1021])
+
+  // 重复合入同一张单不产生重复行
+  const mDup = mergeDocIntoOptions(order, doc2, m2.options, m2.selected)
+  assert.equal(mDup.addedCount, 0)
+  assert.equal(mDup.options.length, 4)
+
+  // 行级绑后状态预判
+  const rev = reviewPlan(order, m2.selected)
+  const selIds = new Set(m2.selected.map(r => r.erp_line_id))
+  assert.equal(lineImpact(order, rev, selIds, m2.options[0]).text, '已凑齐')
+  assert.equal(lineImpact(order, rev, selIds, m2.options[1]).text, '仍差 4')
+  assert.equal(lineImpact(order, rev, selIds, m2.options[3]).text, '勾后超 2')
+
+  // 强行勾选超量行后，两行 M2 均提示超 2
+  const overSelected = [...m2.selected, m2.options[3]]
+  const overRev = reviewPlan(order, overSelected)
+  const overIds = new Set(overSelected.map(r => r.erp_line_id))
+  assert.equal(lineImpact(order, overRev, overIds, m2.options[3]).text, '超 2')
+  assert.equal(lineImpact(order, overRev, overIds, m2.options[3]).tone, 'bad')
 })

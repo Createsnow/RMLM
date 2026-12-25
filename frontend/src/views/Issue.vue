@@ -6,12 +6,12 @@ import {
   bindErpBatch, claimIssueRequisition, deleteRequisition, fetchErpDoc, formatCascadeHint, listErpDocs,
   listErpSuggestions, listRequisitions, releaseIssueRequisition, returnRequisition
 } from '../apis/requisitions'
-import BatchBindDialog from '../components/issue/BatchBindDialog.vue'
+import ErpDocDrawer from '../components/issue/ErpDocDrawer.vue'
 import IssueMappingCanvas from '../components/issue/IssueMappingCanvas.vue'
 import UnboundDocs from '../components/issue/UnboundDocs.vue'
 import { filterForRequest, issueGroups, issueProgress, issueStage, stageTones } from '../components/issue/queue'
 import {
-  ambiguousLines, buildCandidateOptions, conflictNotice, multiReqLines, outstanding,
+  ambiguousLines, buildCandidateOptions, conflictNotice, mergeDocIntoOptions, multiReqLines, outstanding,
   reqMatchStats, restoreChecked, restoreManualRows, reviewPlan, safeMatches
 } from '../components/issue/matching'
 import { fmtQty } from '../disposalFlow'
@@ -36,7 +36,8 @@ const queue = ref(null)
 const currentId = ref(null)
 const tab = ref('items')
 const onlyLeft = ref(false)
-const dialog = ref(null)
+const drawerOpen = ref(false)
+const drawerKeyword = ref('')
 
 const owned = req => req.issue_claimed_by_id === store.user?.id
 const canBind = req => req.can_bind_issue && owned(req) && hasPerm('issue:bind')
@@ -118,17 +119,10 @@ const selected = ref([])
 const manual = ref(false)
 const review = computed(() => reviewPlan(r.value, selected.value))
 const documents = computed(() => [...new Map(options.value.map(pair => [pair.erp_doc_id, pair])).values()])
+const addedDocIds = computed(() => new Set(options.value.map(pair => pair.erp_doc_id)))
+const selectedLineIds = computed(() => new Set(selected.value.map(pair => pair.erp_line_id)))
 const selectedDocCount = computed(() => new Set(selected.value.map(pair => pair.erp_doc_id)).size)
 const unapproved = computed(() => selected.value.some(pair => !pair.erp_approved))
-
-const modeLabel = computed(() => {
-  if (!r.value) return ''
-  const mCount = r.value.items.length
-  const dCount = documents.value.length
-  const mText = mCount > 1 ? `多物料(${mCount})` : '单物料(1)'
-  if (!dCount) return `${mText} · 待选出库单`
-  return `${mText} ↔ ${dCount > 1 ? `多单据(${dCount}张)` : '单单据(1张)'}`
-})
 
 const conflictHint = computed(() => {
   if (!r.value || locked.value || manual.value || selected.value.length) return ''
@@ -166,7 +160,6 @@ function setOptions(rows, isManual, checkedRows = null, isLocked = locked.value)
   options.value = rows
   selected.value = isLocked ? [] : [...(checkedRows ?? rows)]
   tab.value = 'items'
-  dialog.value = null
 }
 
 function loadRecommendedFor(req) {
@@ -177,7 +170,11 @@ function loadRecommendedFor(req) {
 }
 
 watch(r, (req, previous) => {
-  if (req?.id !== previous?.id) onlyLeft.value = false
+  if (req?.id !== previous?.id) {
+    onlyLeft.value = false
+    drawerOpen.value = false
+    drawerKeyword.value = ''
+  }
   if (source.value?.id !== req?.id) source.value = null
   loadRecommendedFor(req)
 }, { immediate: true })
@@ -196,10 +193,30 @@ function toggleDoc(doc) {
   selected.value = allOn ? others : [...others, ...doc.lines]
 }
 
+function addDocFromDrawer(doc) {
+  if (locked.value || !r.value) return
+  const suggestedLineIds = new Set((suggestionsByReq.value.get(r.value.id) || []).map(row => row.erp_line_id))
+  const merged = mergeDocIntoOptions(r.value, doc, options.value, selected.value, {
+    suggestedLineIds,
+    sharedAcrossReqs: sharedAcrossReqs.value,
+    ambiguous: ambiguous.value,
+    focusLine: source.value?.id === r.value.id ? source.value.lineId : null
+  })
+  if (!merged.addedCount) return
+  source.value = null
+  manual.value = true
+  options.value = merged.options
+  selected.value = merged.selected
+  tab.value = 'items'
+  ElMessage.success(`已加入出库单 ${doc.no}`)
+}
+
 function removeDoc(docId) {
   if (locked.value) return
+  const doc = documents.value.find(d => d.erp_doc_id === docId)
   options.value = options.value.filter(row => row.erp_doc_id !== docId)
   selected.value = selected.value.filter(row => row.erp_doc_id !== docId)
+  if (doc) ElMessage.info(`已移出 ${doc.erp_doc_no}`)
 }
 
 function setLineTarget({ pair, itemId }) {
@@ -232,8 +249,8 @@ function captureDraft() {
 }
 onDeactivated(() => {
   afterLoad = null
-  dialog.value = null
-  if (draft) draft.chooser = null
+  drawerOpen.value = false
+  if (draft) draft.drawer = null
   if (phase.value === 'ready' && !saving.value && r.value) {
     draft = captureDraft()
   }
@@ -263,14 +280,22 @@ function focusReq(id) {
 
 function openUnboundDocs(keyword, lineId = null) {
   if (!canPick.value) return
-  dialog.value = null
+  drawerOpen.value = false
   focusNo.value = keyword
   focusLine.value = lineId
   focusKey.value++
 }
 
-function choose(keyword = '', checked = selected.value) {
-  if (phase.value === 'ready' && !locked.value && canPick.value) dialog.value = { req: r.value, keyword, checked }
+function openDrawer(keyword = '') {
+  if (phase.value !== 'ready' || locked.value || !canPick.value) return
+  tab.value = 'items'
+  drawerKeyword.value = keyword || ''
+  drawerOpen.value = true
+}
+
+function toggleDrawer() {
+  if (drawerOpen.value) drawerOpen.value = false
+  else openDrawer(source.value?.id === r.value?.id ? source.value.no : '')
 }
 
 // 反查时保留来源。若已接单，直接展示这张单的候选行；否则在接单后继续。
@@ -281,32 +306,21 @@ async function fromDoc(id, doc) {
   await nextTick()
   if (r.value?.id !== id) return
   loadRecommendedFor(r.value)
-  if (!locked.value && !options.value.length) choose(doc.no)
+  if (!locked.value && !options.value.length) openDrawer(doc.no)
 }
 
-async function syncForRequest(no, chosen) {
-  const origin = dialog.value
-  if (!origin || !props.canSync || locked.value || origin.req !== r.value || saving.value || !no) return
-  // 单号同步也会触发自动绑定。只在原申请仍可办理时恢复选单，并复核原有勾选。
+async function syncForRequest(no) {
+  const originReq = r.value
+  if (!originReq || !props.canSync || locked.value || saving.value || !no) return
+  // 单号同步也会触发自动绑定。只在原申请仍可办理时恢复侧滑抽屉，并复核原有配单行。
   await save(async () => {
     const doc = await fetchErpDoc(no)
-    if (origin !== dialog.value) return
+    if (originReq !== r.value) return
     if (doc.erp_cancel_status === 'B') ElMessage.warning('该单据已作废，无法绑定')
     else if (doc.doc_type === 'TL') ElMessage.warning('该单据为退库单，无法用于出库配单')
     else ElMessage.success(`已同步 ${doc.no}`)
-    draft = { ...captureDraft(), chooser: { keyword: doc.no, chosen } }
-  }, origin.req)
-}
-
-function applySelection(rows) {
-  source.value = null
-  const suggestedLineIds = new Set((suggestionsByReq.value.get(r.value?.id) || []).map(row => row.erp_line_id))
-  const marked = rows.map(row => ({
-    ...row,
-    is_manual: !suggestedLineIds.has(row.erp_line_id),
-    is_shared: sharedAcrossReqs.value.has(row.erp_line_id)
-  }))
-  setOptions(marked, true, marked)
+    draft = { ...captureDraft(), drawer: { keyword: doc.no } }
+  }, originReq)
 }
 
 async function copy(value) {
@@ -324,7 +338,7 @@ function copyOutstanding() {
 async function reloadManualDocs(previous) {
   if (!previous || !canPick.value) return []
   const rows = previous.manual ? previous.options : []
-  const numbers = [...new Set(rows.concat(previous.chooser?.chosen || []).map(row => row.erp_doc_no))]
+  const numbers = [...new Set(rows.map(row => row.erp_doc_no))]
   const docs = await Promise.all(numbers.map(no =>
     listErpDocs({
       doc_types: 'LL,AB', unbound_only: true, exclude_cancelled: true, exclude_closed: true, exact_no: no
@@ -349,7 +363,7 @@ async function load(follow) {
   const active = r.value
   const index = requests.value.indexOf(active)
   phase.value = 'loading'
-  dialog.value = null
+  drawerOpen.value = false
   try {
     const [reqs, rows, manualDocs] = await Promise.all([
       listRequisitions({ scope: 'issue', pending_only: true }),
@@ -378,7 +392,7 @@ async function load(follow) {
           }))
           manual.value = true
         } else {
-          // 保留用户切换过的同料号目标项次，避免切回页签时还原到默认首个项次。
+          // 保留用户切换过的同料号目标序号，避免切回页签时还原到默认首个序号。
           const validTargets = new Map(r.value.items.filter(outstanding).map(item => [item.id, item.material_code]))
           const savedTargetByLine = new Map(previous.checked.map(row => [row.erp_line_id, row.req_item_id]))
           options.value = options.value.map(row => {
@@ -393,11 +407,8 @@ async function load(follow) {
       }
     }
     phase.value = 'ready'
-    if (previous?.chooser && previous.id === r.value?.id && props.mode === 'pending' && !locked.value) {
-      const { keyword, chosen } = previous.chooser
-      const checked = restoreManualRows(chosen, manualDocs, r.value.items)
-      if (checked.length !== chosen.length) ElMessage.warning('部分勾选行已变化或无法核实，请重新核对')
-      choose(keyword, checked)
+    if (previous?.drawer && previous.id === r.value?.id && props.mode === 'pending' && !locked.value) {
+      openDrawer(previous.drawer.keyword)
     }
     version.value++
     emit('stats', { pendingReqs: pending.value.length })
@@ -455,7 +466,7 @@ async function claim(req) {
     await claimIssueRequisition(req.id)
     ElMessage.success('已接单 ' + req.no)
   }, req)
-  if (source.value?.id === req.id && r.value?.id === req.id && !options.value.length) choose(source.value.no)
+  if (source.value?.id === req.id && r.value?.id === req.id && !options.value.length) openDrawer(source.value.no)
 }
 
 function release(req) {
@@ -481,6 +492,7 @@ async function bind(all = false) {
       req_item_id, erp_line_id, expected_qty: qty
     })))
     source.value = null
+    drawerOpen.value = false
     ElMessage.success('已绑定 ' + result.count + ' 行' + (waiting ? '，未审核单据待金蝶审核后签收' : ''))
   }, r.value, true)
 }
@@ -571,66 +583,95 @@ defineExpose({ load, focusReq, openUnboundDocs })
       </div>
     </aside>
 
-    <section v-if="r" class="detail">
-      <div class="detail-scroll" :key="r.id">
-        <div class="title-row">
-          <h2 class="mono">{{ r.no }}</h2>
-          <button class="icon copy" title="复制申请号" @click="copy(r.no)"><el-icon><CopyDocument /></el-icon></button>
+    <section v-if="r" class="detail issue-detail">
+      <!-- 极简右栏头部：单号 + 状态 + 关键元数据一行 + 唯一「+ 添加出库单」 + 静默「···」 -->
+      <header class="issue-right-top">
+        <div class="top-r1">
+          <h2 class="mono req-title" title="点击复制申请号" @click="copy(r.no)">{{ r.no }}</h2>
           <span class="tag" :class="tone(r)">{{ !owned(r) && r.issue_claimed_by ? r.issue_claimed_by + ' 已接单' : badge(r) }}</span>
-          <span class="tag blue">{{ modeLabel }}</span>
-          <span class="spacer"></span>
-          <button v-if="!locked && canPick" class="btn soft-pick" @click="choose()">
-            <el-icon><Plus /></el-icon>选择 / 追加出库单
+          <span class="top-summary">待开 {{ left.length }}/{{ r.items.length }} 项 · 已加入 {{ documents.length }} 张出库单</span>
+          <button v-if="r.bound_docs.length" type="button" class="bound-pill"
+            :class="{ on: tab === 'bound' }" @click="tab = tab === 'bound' ? 'items' : 'bound'">
+            已绑 {{ r.bound_docs.length }} 单
           </button>
-          <button class="link" @click="inspect(r.id)">申请详情<el-icon><TopRight /></el-icon></button>
-          <el-dropdown v-if="r.can_release_issue || r.can_return_req || r.can_delete || batchNos.length > 1"
-            trigger="click" placement="bottom-end">
-            <button class="icon outlined" title="更多操作" aria-label="更多操作"><el-icon :size="18"><MoreFilled /></el-icon></button>
+          <span class="spacer"></span>
+          <button v-if="!locked && canPick && tab === 'items'" type="button" class="btn add-doc-top"
+            :class="{ active: drawerOpen }" @click="toggleDrawer">
+            <el-icon><Plus /></el-icon>添加出库单
+          </button>
+          <button v-else-if="tab === 'bound'" type="button" class="btn back-map-btn" @click="tab = 'items'">
+            <el-icon><ArrowLeft /></el-icon>返回配单
+          </button>
+          <el-dropdown trigger="click" placement="bottom-end">
+            <button class="icon more-btn" title="次要操作" aria-label="次要操作">
+              <el-icon :size="17"><MoreFilled /></el-icon>
+            </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item v-if="batchNos.length > 1" @click="bind(true)">批量绑定我接的申请（{{ batchNos.length }}）</el-dropdown-item>
+                <el-dropdown-item @click="onlyLeft = !onlyLeft">
+                  {{ onlyLeft ? '✓ ' : '' }}仅看未开齐物料
+                </el-dropdown-item>
+                <el-dropdown-item @click="copyOutstanding">复制待开物料（开单用）</el-dropdown-item>
+                <el-dropdown-item @click="tab = tab === 'bound' ? 'items' : 'bound'">
+                  {{ tab === 'bound' ? '返回配单映射' : `查看已绑单据（${r.bound_docs.length}）` }}
+                </el-dropdown-item>
+                <el-dropdown-item v-if="batchNos.length > 1" @click="bind(true)">
+                  批量绑定我接的申请（{{ batchNos.length }}）
+                </el-dropdown-item>
+                <el-dropdown-item divided @click="inspect(r.id)">打开申请详情 ↗</el-dropdown-item>
                 <el-dropdown-item v-if="r.can_release_issue" @click="release(r)">释放接单</el-dropdown-item>
                 <el-dropdown-item v-if="r.can_return_req" @click="doReturn(r)">退回申请</el-dropdown-item>
-                <el-dropdown-item v-if="r.can_delete" @click="doDeleteReq(r)"><span class="delete">删除申请</span></el-dropdown-item>
+                <el-dropdown-item v-if="r.can_delete" @click="doDeleteReq(r)">
+                  <span class="delete">删除申请</span>
+                </el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
         </div>
 
-        <div class="meta">
-          <div><small>使用人</small><b>{{ r.user }}</b></div>
-          <div>
-            <small>所属项目</small>
-            <b>{{ r.project_name }} <button v-if="r.project" @click="copy(r.project)" title="复制项目编码">{{ r.project }}</button></b>
-          </div>
-          <div><small>领料原因</small><b>{{ dictName('REASON', r.reason_code) || '—' }}</b></div>
-          <div><small>预计归还</small><b class="mono">{{ r.expected_return || '—' }}</b></div>
-          <div v-if="r.remark || r.customer_code || r.long_cycle" class="meta-note">
-            <span v-if="r.long_cycle" class="tag">长周期 {{ r.long_cycle_months }} 个月</span>
-            <button v-if="r.customer_code" class="tag" title="复制客户代码" @click="copy(r.customer_code)">客户代码 {{ r.customer_code }}</button>
-            <span v-if="r.remark" class="truncate" :title="r.remark">备注：{{ r.remark }}</span>
-          </div>
+        <div class="top-r2">
+          <span>使用人 <b>{{ r.user }}</b></span>
+          <i class="sep-dot"></i>
+          <span>
+            项目 <b>{{ r.project_name || '—' }}</b>
+            <button v-if="r.project" type="button" class="inline-copy mono" title="复制项目编码" @click="copy(r.project)">
+              {{ r.project }}
+            </button>
+          </span>
+          <i class="sep-dot"></i>
+          <span>{{ dictName('REASON', r.reason_code) || '—' }}</span>
+          <i class="sep-dot"></i>
+          <span>归还 <b class="mono">{{ r.expected_return || '—' }}</b></span>
+          <template v-if="r.long_cycle">
+            <i class="sep-dot"></i>
+            <span class="meta-chip">长周期 {{ r.long_cycle_months }} 个月</span>
+          </template>
+          <template v-if="r.customer_code">
+            <i class="sep-dot"></i>
+            <button type="button" class="meta-chip" title="复制客户代码" @click="copy(r.customer_code)">
+              客户 {{ r.customer_code }}
+            </button>
+          </template>
+          <template v-if="r.remark">
+            <i class="sep-dot"></i>
+            <span class="remark-inline truncate" :title="r.remark">{{ r.remark }}</span>
+          </template>
         </div>
+      </header>
 
-        <div v-if="tab === 'items' && suggestionsFailed" class="info caution notice-row">
-          <span>匹配建议加载失败，可重新加载{{ canPick && !locked ? '或手动选择出库单' : '' }}。</span>
+      <div class="detail-scroll" :key="r.id">
+        <div v-if="tab === 'items' && suggestionsFailed" class="alert-strip warn">
+          <span>匹配建议加载失败，可重新加载{{ canPick && !locked ? '或从右侧抽屉选单' : '' }}。</span>
           <button class="link" @click="load()">重新加载</button>
         </div>
-        <div v-else-if="tab === 'items' && source?.id === r.id && !options.length" class="info notice-row">
-          <span>来源出库单 <b class="mono">{{ source.no }}</b>：{{ locked ? '接单后可核对出库行' : '请手动确认需绑定的物料行' }}</span>
+        <div v-else-if="tab === 'items' && source?.id === r.id && !options.length" class="alert-strip blue">
+          <span>来源出库单 <b class="mono">{{ source.no }}</b>：{{ locked ? '接单后可核对出库行' : '请从右侧抽屉确认需绑定的物料行' }}</span>
         </div>
-        <div v-else-if="tab === 'items' && !locked && unapproved" class="info caution notice-row">
+        <div v-else-if="tab === 'items' && !locked && unapproved" class="alert-strip warn">
           <span>当前勾选包含金蝶未审核出库单：可先绑定占位，金蝶审核生效后使用人方可扫码签收。</span>
         </div>
-        <div v-else-if="tab === 'items' && conflictHint" class="info notice-row">
+        <div v-else-if="tab === 'items' && conflictHint" class="alert-strip blue">
           <span>{{ conflictHint }}</span>
-        </div>
-
-        <div class="subtabs">
-          <button :class="{ active: tab === 'items' }" @click="tab = 'items'">配单映射 <span>{{ left.length }}/{{ r.items.length }}</span></button>
-          <button :class="{ active: tab === 'bound' }" @click="tab = 'bound'">已绑单据 <span>{{ r.bound_docs.length }}</span></button>
-          <div class="spacer"></div>
-          <label class="check" v-if="tab === 'items'"><input type="checkbox" v-model="onlyLeft" />仅看未开齐</label>
         </div>
 
         <IssueMappingCanvas v-if="tab === 'items'"
@@ -646,12 +687,16 @@ defineExpose({ load, focusReq, openUnboundDocs })
           @toggle-doc="toggleDoc"
           @remove-doc="removeDoc"
           @set-target="setLineTarget"
-          @choose="choose"
+          @choose="openDrawer"
           @copy="copy"
           @restore="restoreSuggestions" />
 
-        <template v-else>
-          <div class="empty" v-if="!r.bound_docs.length">当前申请还没有关联出库单</div>
+        <div v-else class="bound-pane">
+          <div class="bound-head">
+            <b>历史已绑出库单（{{ r.bound_docs.length }} 张）</b>
+            <button type="button" class="link" @click="tab = 'items'">← 返回配单映射</button>
+          </div>
+          <div class="empty" v-if="!r.bound_docs.length">当前申请还没有历史关联出库单</div>
           <article class="bound" v-for="doc in r.bound_docs" :key="doc.id">
             <div class="line">
               <b class="mono">{{ doc.no }}</b>
@@ -663,59 +708,72 @@ defineExpose({ load, focusReq, openUnboundDocs })
               <button class="link" @click="inspect(r.id)">查看绑定明细<el-icon><TopRight /></el-icon></button>
             </div>
             <div class="line" v-for="line in doc.items" :key="line.line_id">
-              <span class="muted mono">#{{ line.erp_line_no }}</span>
-              <span class="mono">{{ line.material_code }}</span>
-              <span>{{ line.material }}</span>
+              <span class="muted mono">行{{ line.erp_line_no }}</span>
+              <b class="mono">{{ line.material_code }}</b>
+              <span class="muted">{{ line.material }}</span>
               <b class="blue mono">{{ fmtQty(line.qty) }} {{ line.unit }}</b>
               <span class="spacer"></span>
               <span class="tag" :class="line.signed ? 'ok' : ''">{{ line.signed ? '已签收' : '待签收' }}</span>
             </div>
           </article>
-        </template>
+        </div>
       </div>
 
+      <!-- 极简底栏：左侧状态总结 + 右侧唯一主按钮 -->
       <footer class="action">
         <template v-if="r.can_claim_issue">
           <el-icon><InfoFilled /></el-icon>
-          {{ r.issue_claimed_by_id ? r.issue_claimed_by + ' 正在处理这份申请。' : '接单后将由你负责配单。' }}
+          <span>{{ r.issue_claimed_by_id ? r.issue_claimed_by + ' 正在处理这份申请。' : '接单锁定后将由你负责配单。' }}</span>
           <div class="spacer"></div>
-          <button class="primary" @click="claim(r)">{{ r.issue_claimed_by_id ? '接管此单' : '接单并开始配单' }}<el-icon><Right /></el-icon></button>
+          <button class="primary" @click="claim(r)">
+            {{ r.issue_claimed_by_id ? '接管此单' : '接单并开始配单' }}<el-icon><Right /></el-icon>
+          </button>
         </template>
         <template v-else-if="locked">
           <el-icon><Lock /></el-icon>
-          {{ r.issue_claimed_by_id && !owned(r) ? r.issue_claimed_by + ' 正在处理这份申请。' : '当前仅可查看，暂无配单权限。' }}
+          <span>{{ r.issue_claimed_by_id && !owned(r) ? r.issue_claimed_by + ' 正在处理这份申请。' : '当前仅可查看，暂无配单权限。' }}</span>
         </template>
         <template v-else-if="tab === 'items'">
           <span v-if="review.error" class="danger">{{ review.error }}</span>
-          <span v-else>已选 <strong class="blue">{{ selected.length }}</strong> 行
-            <span v-if="selectedDocCount" class="muted summary">覆盖 {{ selectedDocCount }} 张出库单</span>
-            <span v-if="review.finished" class="muted summary">本次可开齐 {{ review.finished }} 项</span>
-            <span v-if="review.totals.size > review.finished" class="muted summary">分批开单 {{ review.totals.size - review.finished }} 项</span>
+          <span v-else-if="selected.length" class="foot-summary">
+            本次绑定 <strong class="blue mono">{{ selected.length }}</strong> 行（来自 <strong>{{ selectedDocCount }}</strong> 张单）
+            <span v-if="review.finished" class="tag ok">开齐 {{ review.finished }} 项</span>
+            <span v-if="review.totals.size > review.finished" class="tag blue">分批 {{ review.totals.size - review.finished }} 项</span>
           </span>
+          <span v-else class="muted">请先添加并勾选右侧出库单分录行</span>
           <span class="spacer"></span>
-          <button class="btn" @click="copyOutstanding" title="复制申请号、使用人、项目、客户代码和待开物料，便于在金蝶开单">
-            <el-icon><CopyDocument /></el-icon>复制待开明细
-          </button>
-          <button v-if="!documents.length && canPick" class="primary" @click="choose(source?.id === r.id ? source.no : '')">
-            <el-icon><Plus /></el-icon>选择出库单
-          </button>
-          <button v-else-if="documents.length" class="primary" @click="bind()" :disabled="!selected.length || !!review.error || saving">
-            <el-icon><Link /></el-icon>确认绑定{{ selected.length ? ' ' + selected.length + ' 行' : '' }}
+          <button class="primary" @click="bind()" :disabled="!selected.length || !!review.error || saving">
+            <el-icon><Link /></el-icon>确认绑定{{ selected.length ? `（${selected.length} 行）` : '' }}
           </button>
         </template>
         <template v-else>
-          <span>还有 {{ left.length }} 项未开齐</span><div class="spacer"></div>
-          <button class="btn" @click="tab = 'items'">继续配单<el-icon><Right /></el-icon></button>
+          <span>还有 {{ left.length }} 项未开齐</span>
+          <div class="spacer"></div>
+          <button class="primary" @click="tab = 'items'">继续配单<el-icon><Right /></el-icon></button>
         </template>
       </footer>
+
+      <!-- 右侧贴边滑出选单抽屉（不遮挡左侧申请物料表） -->
+      <ErpDocDrawer v-if="canPick && !locked"
+        :open="drawerOpen"
+        :req="r"
+        :added-doc-ids="addedDocIds"
+        :selected-line-ids="selectedLineIds"
+        :review="review"
+        :keyword="drawerKeyword"
+        :focus-line="source?.id === r.id ? source.lineId : null"
+        :can-sync="canSync"
+        :syncing="saving"
+        @close="drawerOpen = false"
+        @add-doc="addDocFromDrawer"
+        @remove-doc="removeDoc"
+        @sync="syncForRequest" />
     </section>
+
     <div v-else class="empty">
       <el-icon :size="36"><Box /></el-icon>{{ filtered ? '没有匹配的待开单申请' : '待开单申请已全部处理' }}
       <button v-if="filtered" class="link" @click="clearFilters">清空搜索和筛选</button>
     </div>
-    <BatchBindDialog v-if="dialog" :req="dialog.req" :keyword="dialog.keyword" :focus-line="source?.lineId"
-      :selected="dialog.checked" :ambiguous="ambiguous" @close="dialog = null"
-      :can-sync="canSync" :syncing="saving" @apply="applySelection" @sync="syncForRequest" />
   </div>
   <UnboundDocs v-if="canPick" v-show="mode === 'unbound' && phase === 'ready'"
     :active="mode === 'unbound' && phase === 'ready'" :version="version" :pending="pending"
@@ -726,36 +784,164 @@ defineExpose({ load, focusReq, openUnboundDocs })
 <style scoped>
 .issue-state { grid-column: 1 / -1; align-self: center; }
 .delete { color: var(--el-color-danger); }
-.soft-pick {
-  height: 31px;
-  padding: 0 11px;
-  font-size: 12.5px;
-  background: #edf4ff;
-  border-color: #c2dbfd;
-  color: var(--blue);
-  font-weight: 600;
+.issue-detail {
+  position: relative;
+  overflow: hidden;
 }
-.meta > div { overflow-wrap: anywhere; }
-.meta-note {
-  grid-column: 1 / -1;
+.issue-right-top {
+  padding: 13px var(--pad, 20px) 11px;
+  border-bottom: 1px solid #edf2f8;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: none;
+}
+.top-r1 {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid #e4ebf4;
+}
+.req-title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+.req-title:hover { color: var(--blue); }
+.top-summary {
+  font-size: 12px;
+  color: var(--muted);
+}
+.bound-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: #f1f5fa;
+  color: #4f637c;
+}
+.bound-pill:hover, .bound-pill.on {
+  background: #e6f0ff;
+  color: var(--blue);
+  font-weight: 600;
+}
+.add-doc-top {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  border-radius: 7px;
+  background: #edf4ff;
+  border-color: #bfd8fd;
+  color: var(--blue);
+  font-weight: 600;
+}
+.add-doc-top.active {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+}
+.back-map-btn {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.more-btn {
+  width: 29px;
+  height: 29px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.more-btn:hover {
+  background: #eff4fb;
+  color: var(--ink);
+}
+.top-r2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.top-r2 b {
+  color: var(--ink);
+  font-weight: 500;
+}
+.sep-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #c8d4e3;
+  display: inline-block;
+}
+.inline-copy {
   color: var(--muted);
   font-size: 12px;
+  margin-left: 3px;
 }
-.meta-note button:hover { color: var(--blue); }
-.notice-row {
+.inline-copy:hover {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.meta-chip {
+  font-size: 11.5px;
+  padding: 0 6px;
+  line-height: 19px;
+  border-radius: 5px;
+  background: #f2f5fa;
+  color: #50637c;
+}
+button.meta-chip:hover {
+  background: #e8f1ff;
+  color: var(--blue);
+}
+.remark-inline {
+  max-width: 380px;
+  color: #6b7d94;
+}
+
+.alert-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 13px;
-  margin-top: 0;
-  font-size: 12.5px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+.alert-strip.warn {
+  background: #fff6e6;
+  color: #985000;
+}
+.alert-strip.blue {
+  background: #eff5ff;
+  color: #245094;
+}
+
+.bound-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bound-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--ink);
 }
 .bound .line { flex-wrap: wrap; }
+
+.foot-summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 13px;
+}
 </style>
