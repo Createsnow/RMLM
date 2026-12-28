@@ -70,9 +70,9 @@
     "vi-VN": "Các mục của dòng"
   },
   "drawer.actions": {
-    "zh-CN": "快捷办理",
-    "en-US": "Actions",
-    "vi-VN": "Thao tác"
+    "zh-CN": "流向办理",
+    "en-US": "Flow Actions",
+    "vi-VN": "Xử lý lưu chuyển"
   },
   "drawer.quantity": {
     "zh-CN": "数量收支",
@@ -80,9 +80,9 @@
     "vi-VN": "Số lượng"
   },
   "drawer.timeline": {
-    "zh-CN": "事件流水",
-    "en-US": "Activity",
-    "vi-VN": "Lịch sử"
+    "zh-CN": "流转记录",
+    "en-US": "Flow History",
+    "vi-VN": "Lịch sử lưu chuyển"
   },
   "drawer.trace": {
     "zh-CN": "拆分追溯",

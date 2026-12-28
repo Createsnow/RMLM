@@ -1,25 +1,14 @@
-// 电脑台账抽屉按当前查看行显示页签。退库核销与实验回填可以同时存在。
-export function defaultDrawerTab(line) {
-  if (line.status === 'S6') return 'returns'
-  if (line.status === 'S7' && line.lab_pending?.length) return 'labs'
+import { drawerTodoCount } from './drawerFlow.js'
+
+// 电脑台账抽屉固定保留两个高聚合页签：流向办理（actions）与流转记录（timeline）。
+export function defaultDrawerTab() {
   return 'actions'
 }
 
-export function drawerTabs(line, canViewErp) {
-  const tabs = [
-    { key: 'actions' },
-    { key: 'quantity' },
-    { key: 'timeline', count: line.events?.length }
+export function drawerTabs(line) {
+  const stepCount = (line?.events?.length || 0) + (line ? 1 : 0)
+  return [
+    { key: 'actions', todo: drawerTodoCount(line) },
+    { key: 'timeline', count: stepCount, labPending: line?.lab_pending?.length || 0 }
   ]
-  if (+line.split_out > 0 || line.parent_id || line.children?.length || line.codes?.length > 1 ||
-    line.events?.some(e => e.etype === 'SPLIT_OUT' || e.etype === 'SPLIT_IN')) {
-    tabs.push({ key: 'trace' })
-  }
-  if (line.status === 'S6' || +line.returned > 0 || +line.scrapped > 0 ||
-    (canViewErp && line.erp_downstream_docs?.length)) {
-    tabs.push({ key: 'returns' })
-  }
-  if (line.lab_pending?.length) tabs.push({ key: 'labs', count: line.lab_pending.length })
-  tabs.push({ key: 'archive' })
-  return tabs
 }
