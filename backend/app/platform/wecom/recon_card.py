@@ -70,7 +70,7 @@ WEEKDAY_OPTIONS = [
 
 LINK_PRESETS = [
     {"value": "/recon", "label": "对账关账页（/recon）"},
-    {"value": "/recon?tab=docs", "label": "单据对账页签（/recon?tab=docs）"},
+    {"value": "/recon?tab=docs", "label": "对账页签（/recon?tab=docs）"},
     {"value": "/m/todos", "label": "手机端我的待办（/m/todos）"},
 ]
 

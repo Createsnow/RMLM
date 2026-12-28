@@ -145,7 +145,7 @@ import { ElMessage } from 'element-plus'
 import { hasPerm } from '../store'
 import { tabKeyOf } from '../tabs'
 import { fetchErpDoc, getErpDocSyncStatus, listErpDocs, syncErpDocs } from '../apis/requisitions'
-import { positiveRouteId, returnEventId, returnView } from '../components/warehouse/navigation'
+import { positiveRouteId, positiveRouteIdList, returnEventId, returnReqIds, returnView } from '../components/warehouse/navigation'
 import Issue from './Issue.vue'
 import Returns from './Returns.vue'
 import './warehouse.css'
@@ -174,7 +174,7 @@ const isUnbound = computed(() => isIssue && mode.value === 'unbound')
 const canLookup = computed(() => isIssue ? isUnbound.value && canErp.value : canErp.value || canDispose.value)
 const eventId = computed(() => !isIssue && tabKeyOf(route) === pagePath ? returnEventId(route.query) : null)
 const queueLabel = computed(() => !isIssue ? '选择申请' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
-const showQueue = ref(!isIssue && eventId.value === null)
+const showQueue = ref(!isIssue && eventId.value === null && route.query.req === undefined)
 const guideVisible = ref(false)
 const shortcut = computed(() => !isIssue && mode.value === 'pending'
   ? { name: '待分摊退库单', count: stats.value.unallocDocs } : null)
@@ -265,6 +265,18 @@ async function followLink() {
     showQueue.value = false
     return
   }
+  if (target === 'pending' && route.query.req !== undefined) {
+    const reqIds = returnReqIds(route.query)
+    const docIds = route.query.doc !== undefined ? positiveRouteIdList(route.query.doc) : []
+    const outDoc = typeof route.query.outDoc === 'string' ? route.query.outDoc.trim() : ''
+    const from = typeof route.query.from === 'string' ? route.query.from : ''
+    await router.replace({ path: pagePath, query: { view: target } })
+    await nextTick()
+    if (!active || tabKeyOf(route) !== pagePath) return
+    const matchedCount = await workRef.value?.focusReqs(reqIds, { docIds, outDoc, from })
+    showQueue.value = !matchedCount
+    return
+  }
   if (target === 'pending' && route.query.ledgerLine !== undefined) {
     const lineId = positiveRouteId(route.query.ledgerLine) ?? 0
     showQueue.value = workRef.value?.focusLedgerLine(lineId) !== 1
@@ -275,13 +287,14 @@ async function followLink() {
     showQueue.value = target === 'pending'
     return router.replace({ path: pagePath, query: { view: target } })
   }
+  const from = typeof route.query.from === 'string' ? route.query.from : ''
   if (!doc && !tab) return
   await router.replace({ path: pagePath, query: { view: target } })
   await nextTick()
   if (!active || tabKeyOf(route) !== pagePath || !Number(doc)) return
   showQueue.value = false
   if (target === 'receive') await workRef.value?.openReceiveQueue(Number(doc))
-  else await workRef.value?.focusDoc(Number(doc))
+  else await workRef.value?.focusDoc(Number(doc), { from })
 }
 
 // 新开页签可能在首次挂载后才加入缓存，按激活状态去重，不跳过第一次切回。

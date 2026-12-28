@@ -8,6 +8,7 @@ import {
   awaitingReceipt,
   buildAutoReturnWires,
   groupEventsByRequisition,
+  matchReqGroups,
   multiAllocationReceipt,
   normalizeReturnDoc,
   pendingEvents,
@@ -17,6 +18,7 @@ import {
   sanitizeReturnWires
 } from '../components/warehouse/returnWork'
 import { hasPerm } from '../store'
+import { findTab } from '../tabs'
 import { copyText } from '../utils'
 import ReceiveQueue from '../components/warehouse/ReceiveQueue.vue'
 import ReturnDocDrawer from '../components/warehouse/ReturnDocDrawer.vue'
@@ -50,10 +52,13 @@ const canvasRef = ref(null)
 const search = ref('')
 const filter = ref('全部')
 const ledgerLine = ref(null)
+const reqFocus = ref(null)
+const fromRecon = ref(false)
 const multiMode = ref(false)
 const selectedReqKeys = ref([])
 const joinedDocIdsByScope = ref({})
 const wiresByScope = ref({})
+const reconBackTo = computed(() => findTab('/recon')?.fullPath || '/recon?tab=docs')
 
 const drawerOpen = ref(false)
 const confirmOpen = ref(false)
@@ -106,6 +111,7 @@ const filterBuckets = computed(() => ({
 const visibleReqGroups = computed(() => filterBuckets.value[filter.value] || [])
 
 const activeReqGroups = computed(() => {
+  if (reqFocus.value?.missedAll) return []
   const picked = selectedReqKeys.value.map(k => reqGroupByKey.value.get(k)).filter(Boolean)
   if (picked.length) return picked
   return visibleReqGroups.value.length ? [visibleReqGroups.value[0]] : []
@@ -149,6 +155,7 @@ watch(
 )
 
 watch(visibleReqGroups, list => {
+  if (reqFocus.value?.missedAll) return
   const valid = selectedReqKeys.value.filter(k => reqGroupByKey.value.has(k))
   if (valid.length !== selectedReqKeys.value.length) {
     selectedReqKeys.value = valid
@@ -247,6 +254,7 @@ function selectReqGroup(group) {
   if (props.eventId !== null && (!targetEvent.value || reqGroupKey(targetEvent.value) !== group.key)) {
     emit('clear-event')
   }
+  reqFocus.value = null
   canvasRef.value?.cancelLinking()
   canvasRef.value?.closePopover()
   if (multiMode.value) {
@@ -259,6 +267,7 @@ function selectReqGroup(group) {
 
 function toggleMultiReq(key) {
   if (props.eventId !== null) emit('clear-event')
+  reqFocus.value = null
   const exists = selectedReqKeys.value.includes(key)
   if (exists && selectedReqKeys.value.length === 1) {
     ElMessage.info('至少保留 1 个选中申请')
@@ -290,12 +299,21 @@ function rowTooltip(group) {
 
 function resetFilters() {
   ledgerLine.value = null
+  reqFocus.value = null
   filter.value = '全部'
   search.value = ''
 }
 
+function clearReqFocus() {
+  reqFocus.value = null
+  if (!selectedReqKeys.value.length && visibleReqGroups.value.length) {
+    selectedReqKeys.value = [visibleReqGroups.value[0].key]
+  }
+}
+
 function resetQueue() {
   resetFilters()
+  fromRecon.value = false
   multiMode.value = false
   selectedReqKeys.value = allReqGroups.value.length ? [allReqGroups.value[0].key] : []
   joinedDocIdsByScope.value = {}
@@ -409,6 +427,7 @@ async function load({ afterWrite = false } = {}) {
     extraDocs.value = []
     joinedDocIdsByScope.value = {}
     wiresByScope.value = {}
+    reqFocus.value = null
   }
 
   const pendingTask = api.get('/api/returns/pending')
@@ -418,6 +437,19 @@ async function load({ afterWrite = false } = {}) {
       rows.value = pendingEvents(pending)
       hasLoadedPending.value = true
       if (!afterWrite && props.eventId !== null) focusEvent()
+      else if (!afterWrite && reqFocus.value && !reqFocus.value.invalid) {
+        const { matched, missedIds } = matchReqGroups(allReqGroups.value, reqFocus.value.reqIds)
+        const matchedKeys = matched.map(g => g.key)
+        reqFocus.value = {
+          ...reqFocus.value,
+          matchedKeys,
+          matchedNos: matched.map(g => g.requisitionNo),
+          missedIds,
+          missedAll: !matchedKeys.length
+        }
+        selectedReqKeys.value = matchedKeys
+        multiMode.value = matchedKeys.length > 1
+      }
       emitStats()
     })
     .catch(() => {
@@ -571,7 +603,90 @@ async function openReceiveQueue(id) {
   else ElMessage.info('该退库单暂不需要确认收货')
 }
 
-async function focusDoc(id) {
+async function focusReqs(reqIds, { docIds = [], outDoc = '', from = '' } = {}) {
+  resetFilters()
+  drawerOpen.value = false
+  confirmOpen.value = false
+  receipt.value = null
+  fromRecon.value = from === 'recon'
+
+  const ids = Array.isArray(reqIds) ? reqIds : []
+  if (!ids.length) {
+    reqFocus.value = {
+      reqIds: [],
+      matchedKeys: [],
+      matchedNos: [],
+      missedIds: [],
+      outDoc,
+      from,
+      invalid: true,
+      missedAll: true
+    }
+    multiMode.value = false
+    selectedReqKeys.value = []
+    return 0
+  }
+  if (pendingFailed.value) return 0
+
+  const { matched, missedIds } = matchReqGroups(allReqGroups.value, ids)
+  if (!matched.length) {
+    reqFocus.value = {
+      reqIds: ids,
+      matchedKeys: [],
+      matchedNos: [],
+      missedIds,
+      outDoc,
+      from,
+      invalid: false,
+      missedAll: true
+    }
+    multiMode.value = false
+    selectedReqKeys.value = []
+    return 0
+  }
+
+  const matchedKeys = matched.map(g => g.key)
+  const matchedNos = matched.map(g => g.requisitionNo)
+  reqFocus.value = {
+    reqIds: ids,
+    matchedKeys,
+    matchedNos,
+    missedIds,
+    outDoc,
+    from,
+    invalid: false,
+    missedAll: false
+  }
+  multiMode.value = matchedKeys.length > 1
+  selectedReqKeys.value = matchedKeys
+  await nextTick()
+  queueRef.value?.querySelector('.row.selected')?.scrollIntoView({ block: 'nearest' })
+
+  if (docIds?.length) {
+    const extraTargets = []
+    for (const did of docIds) {
+      let docObj = docById.value.get(did)
+      if (!docObj) docObj = await fetchSingleDoc(did)
+      if (docObj && docObj.allocState !== 'DONE' && docObj.erp_cancel_status !== 'B') {
+        rememberExtraDoc(docObj)
+        extraTargets.push(docObj.id)
+      }
+    }
+    if (extraTargets.length && activeScopeKey.value) {
+      const scope = activeScopeKey.value
+      const baseIds = joinedDocIdsByScope.value[scope] || defaultJoinedIdsFor(activeEvents.value)
+      const merged = [...new Set([...extraTargets, ...baseIds])]
+      joinedDocIdsByScope.value = { ...joinedDocIdsByScope.value, [scope]: merged }
+      const joinedDocs = merged.map(id => docById.value.get(id)).filter(Boolean)
+      wiresByScope.value = { ...wiresByScope.value, [scope]: buildAutoReturnWires(activeEvents.value, joinedDocs) }
+    }
+  }
+  emit('select')
+  return matchedKeys.length
+}
+
+async function focusDoc(id, { from = '' } = {}) {
+  fromRecon.value = from === 'recon'
   let target = docById.value.get(id)
   if (!target) {
     target = await fetchSingleDoc(id)
@@ -624,7 +739,7 @@ onDeactivated(() => {
   alsoReceive.value = false
 })
 
-defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, resetQueue })
+defineExpose({ load, focusDoc, focusReqs, focusLedgerLine, openReceiveQueue, showDocs, resetQueue })
 </script>
 
 <template>
@@ -647,6 +762,25 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
       class="info target-info" role="status">
       <span class="grow">来自领用台账 · {{ filteredRows.length ? '当前领用行匹配 ' + filteredRows.length + ' 条待核销记录' : '该领用行暂无待核销记录' }}</span>
       <button type="button" class="link" @click="resetFilters">查看全部</button>
+    </div>
+    <div v-else-if="mode === 'pending' && reqFocus && !pendingFailed && !pendingLoading"
+      class="info target-info" :class="{ caution: reqFocus.missedAll || reqFocus.missedIds.length }" role="status">
+      <span v-if="reqFocus.missedAll" class="grow">
+        {{ reqFocus.from === 'recon' ? '来自对账 · ' : '' }}
+        <template v-if="reqFocus.invalid">申请单定位参数无效，未自动选中其他无关申请。</template>
+        <template v-else>
+          <template v-if="reqFocus.outDoc">出库单 <b class="mono">{{ reqFocus.outDoc }}</b> 对应的</template>申请当前暂无待核销退库记录（可能已核平或尚未登记退库），未自动选中其他申请。
+        </template>
+      </span>
+      <span v-else class="grow">
+        {{ reqFocus.from === 'recon' ? '来自对账 · ' : '' }}已定位申请
+        <b class="mono">{{ reqFocus.matchedNos.join(' + ') }}</b>
+        <template v-if="reqFocus.matchedKeys.length > 1">（已自动开启多选联核）</template>
+        <template v-if="reqFocus.outDoc"> · 关联出库单 <span class="mono">{{ reqFocus.outDoc }}</span></template>
+        <template v-if="reqFocus.missedIds.length"> · 另有 {{ reqFocus.missedIds.length }} 份关联申请暂无待核退库</template>
+      </span>
+      <button v-if="rows.length" type="button" class="link" @click="clearReqFocus">查看全部</button>
+      <router-link v-if="reqFocus.from === 'recon'" class="link" :to="reconBackTo">返回对账</router-link>
     </div>
 
     <!-- 主工作区：左栏申请号单行队列 + 右栏出库单↔退库单手动连线 -->
@@ -750,8 +884,8 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
               · 仍有 {{ receipt.pendingReceiveDocs.length }} 张待实物收货
               <button type="button" class="link" @click="openReceiveQueue(receipt.pendingReceiveDocs[0].id)">去确认收货</button>
             </template>
-            <router-link v-if="receipt.crossDoc && hasPerm('recon:view')" class="link" style="margin-left:8px;" to="/recon">
-              查看对账台
+            <router-link v-if="(fromRecon || receipt.crossDoc) && hasPerm('recon:view')" class="link" style="margin-left:8px;" :to="reconBackTo">
+              {{ fromRecon ? '返回对账' : '查看对账台' }}
             </router-link>
           </div>
           <button type="button" class="icon" aria-label="关闭回执" @click="receipt = null">
@@ -814,7 +948,14 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
 
       <section v-else class="detail empty">
         <el-icon :size="32"><CircleCheck /></el-icon>
-        <p>{{ rows.length ? '请选择左侧申请查看核销连线' : '当前没有待核销的退库记录' }}</p>
+        <template v-if="reqFocus?.missedAll">
+          <p>{{ reqFocus.invalid ? '申请定位参数无效，请返回对账刷新后重试' : '该单据对应的申请当前暂无待核销的退库记录' }}</p>
+          <div class="empty-actions">
+            <button v-if="rows.length" type="button" class="btn" @click="clearReqFocus">查看全部待核销</button>
+            <router-link v-if="reqFocus.from === 'recon'" class="btn" :to="reconBackTo">返回对账</router-link>
+          </div>
+        </template>
+        <p v-else>{{ rows.length ? '请选择左侧申请查看核销连线' : '当前没有待核销的退库记录' }}</p>
       </section>
     </div>
 
@@ -1027,4 +1168,5 @@ defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, rese
 .confirm-table .num { text-align: right; white-space: nowrap; }
 .confirm-recv { font-size: 13px; color: #2b415e; }
 .confirm-note { margin: 0; font-size: 12px; color: #6d7f96; }
+.empty-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
 </style>

@@ -880,7 +880,7 @@ const diffKindOptions = computed(() => reconStatus.value?.options?.diff_kinds ||
 const roleOptions = computed(() => reconStatus.value?.options?.roles || [])
 const reconLinkPresets = computed(() => reconStatus.value?.options?.link_presets || [
   { value: '/recon', label: '对账关账页（/recon）' },
-  { value: '/recon?tab=diffs', label: '对账差异页签（/recon?tab=diffs）' },
+  { value: '/recon?tab=docs', label: '对账页签（/recon?tab=docs）' },
   { value: '/m/todos', label: '手机端我的待办（/m/todos）' }
 ])
 const erpKindOptions = computed(() => bundle.value?.options?.erp_kinds || [])

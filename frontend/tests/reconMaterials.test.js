@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildReturnGroups, canExpandDoc, unlinkedMaterials, materialKey, materialLocation, checkTagType, linkTagType,
-  relatedReturns, materialAction
+  relatedReturns, materialAction, hasPendingReturnWork, reconReturnsLocation, reconRowDoubleClickTarget
 } from '../src/utils/reconMaterials.js'
 
 test('主出库单只在有关联退库单时可展开，未退库物料仍可从汇总查看', () => {
@@ -135,4 +135,61 @@ test('物料核对与单对单核对使用各自的状态值和原有标签颜�
   assert.equal(linkTagType('MATCH'), 'success')
   assert.equal(linkTagType('UNALLOCATED'), 'warning')
   assert.equal(linkTagType('SRC_MISSING'), 'danger')
+})
+
+test('对账行智能分流双击：按岗位权限与单据待办分流，关账复核员及无待核退库打开抽屉', () => {
+  const permsOf = list => p => list.includes(p)
+  const keeper = permsOf(['recon:view', 'disposal:view', 'issue:view', 'erp:view'])
+  const finance = permsOf(['recon:view', 'recon:view_all', 'recon:close', 'erp:view'])
+
+  // 1. 单申请待核退库：领料对账员跳退库核销并带 req/outDoc/doc，财务打开抽屉
+  const retRow = {
+    doc_type: 'LL', erp_doc_no: 'QTCK-0318', check_status: 'RETURN_NO_DOC',
+    req_ids: [18], in_docs: [{ doc_id: 102, unallocated_qty: '23' }],
+    materials: [{ status: 'RETURN_NO_DOC', reg_return_qty: '25', allocated_qty: '2' }]
+  }
+  assert.equal(hasPendingReturnWork(retRow), true)
+  assert.deepEqual(reconRowDoubleClickTarget(retRow, keeper), {
+    kind: 'route', target: 'returns',
+    to: { path: '/returns', query: { view: 'pending', from: 'recon', req: '18', outDoc: 'QTCK-0318', doc: '102' } }
+  })
+  assert.deepEqual(reconRowDoubleClickTarget(retRow, finance), { kind: 'drawer' })
+
+  // 2. 多申合单 + 源单不符但仍存在未核事件：多 req 逗号拼接，支持自动多选联核
+  const multiRow = {
+    doc_type: 'LL', erp_doc_no: 'QTCK-0411', check_status: 'SRC_MISMATCH',
+    req_ids: [25, 29, 25], in_docs: [{ doc_id: 115, unallocated_qty: '10' }, { doc_id: 118, unallocated_qty: '0' }],
+    materials: [{ status: 'SRC_MISMATCH', reg_return_qty: '12', allocated_qty: '0' }]
+  }
+  assert.deepEqual(reconReturnsLocation(multiRow), {
+    path: '/returns', query: { view: 'pending', from: 'recon', req: '25,29', outDoc: 'QTCK-0411', doc: '115' }
+  })
+  assert.equal(reconRowDoubleClickTarget(multiRow, keeper).target, 'returns')
+
+  // 3. 出库未绑定且无待核退库：有 issue:view + erp:view 分流至出库配单未绑定出库单，否则开抽屉
+  const unboundRow = {
+    doc_type: 'LL', erp_doc_no: 'QTCK-0440', check_status: 'UNBOUND',
+    req_ids: [33], in_docs: [],
+    materials: [{ status: 'UNBOUND', reg_return_qty: '0', allocated_qty: '0' }]
+  }
+  assert.equal(hasPendingReturnWork(unboundRow), false)
+  assert.deepEqual(reconRowDoubleClickTarget(unboundRow, keeper), {
+    kind: 'route', target: 'issue',
+    to: { path: '/issue', query: { view: 'unbound', q: 'QTCK-0440' } }
+  })
+  assert.deepEqual(reconRowDoubleClickTarget(unboundRow, permsOf(['issue:view'])), { kind: 'drawer' })
+
+  // 4. 已对平、在制、或已核平仅源单不符：队列无待核记录，统一打开右侧核对抽屉
+  for (const row of [
+    { doc_type: 'LL', erp_doc_no: 'QTCK-1', check_status: 'MATCHED', req_ids: [12], in_docs: [{ doc_id: 88, unallocated_qty: '0' }], materials: [{ status: 'MATCHED', reg_return_qty: '8', allocated_qty: '8' }] },
+    { doc_type: 'LL', erp_doc_no: 'QTCK-2', check_status: 'IN_USE', req_ids: [8], in_docs: [], materials: [{ status: 'IN_USE', reg_return_qty: '0', allocated_qty: '0' }] },
+    { doc_type: 'LL', erp_doc_no: 'QTCK-3', check_status: 'SRC_MISMATCH', req_ids: [21], in_docs: [{ doc_id: 97, unallocated_qty: '0' }], materials: [{ status: 'SRC_MISMATCH', reg_return_qty: '5', allocated_qty: '5' }] }
+  ]) {
+    assert.equal(hasPendingReturnWork(row), false)
+    assert.deepEqual(reconRowDoubleClickTarget(row, keeper), { kind: 'drawer' })
+  }
+
+  // 5. 物料详情的「去退库核销」按钮在具备 req_ids 时携带申请单精准定位
+  const act = materialAction(retRow, retRow.materials[0], keeper)
+  assert.deepEqual(act.to, { path: '/returns', query: { view: 'pending', req: '18', outDoc: 'QTCK-0318', from: 'recon' } })
 })

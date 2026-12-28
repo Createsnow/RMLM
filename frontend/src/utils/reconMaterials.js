@@ -74,13 +74,83 @@ export function relatedReturns(row, material) {
 
 export const erpLink = q => ({ path: '/erp', query: { q } })
 
+function positiveDecimal(val) {
+  const match = /^([+-]?\d+)(?:\.(\d+))?$/.exec(String(val ?? '').trim())
+  if (!match || match[1].startsWith('-')) return false
+  return /[1-9]/.test(match[1] + (match[2] || ''))
+}
+
+function decimalGt(a, b) {
+  const pa = /^([+-]?\d+)(?:\.(\d+))?$/.exec(String(a ?? '').trim())
+  const pb = /^([+-]?\d+)(?:\.(\d+))?$/.exec(String(b ?? '').trim())
+  if (!pa || !pb) return false
+  const scale = Math.max(pa[2]?.length || 0, pb[2]?.length || 0)
+  const ba = BigInt(pa[1] + (pa[2] || '').padEnd(scale, '0'))
+  const bb = BigInt(pb[1] + (pb[2] || '').padEnd(scale, '0'))
+  return ba > bb
+}
+
+/** 判定该对账单据是否存在待核销退库事项（含未核平退库事件或未摊完关联退库单）。 */
+export function hasPendingReturnWork(row) {
+  if (!row) return false
+  if (['RETURN_NO_DOC', 'UNALLOCATED'].includes(row.check_status)) return true
+  if ((row.materials || []).some(m =>
+    ['RETURN_NO_DOC', 'UNALLOCATED'].includes(m.status) || decimalGt(m.reg_return_qty, m.allocated_qty)
+  )) return true
+  return (row.in_docs || []).some(d => positiveDecimal(d.unallocated_qty))
+}
+
+/** 生成从对账单据跳转至「退库核销」并精准定位申请单（及未摊退库单）的路由目标。 */
+export function reconReturnsLocation(row) {
+  if (!row) return null
+  if (row.doc_type === 'TL') {
+    return row.erp_doc_id
+      ? { path: '/returns', query: { view: 'pending', doc: String(row.erp_doc_id), from: 'recon' } }
+      : null
+  }
+  const reqIds = [...new Set((row.req_ids || []).map(businessId).filter(Boolean))]
+  const unallocDocIds = [...new Set((row.in_docs || [])
+    .filter(d => positiveDecimal(d.unallocated_qty))
+    .map(d => businessId(d.doc_id))
+    .filter(Boolean))]
+  if (!reqIds.length && !unallocDocIds.length) return null
+  const query = { view: 'pending', from: 'recon' }
+  if (reqIds.length) query.req = reqIds.join(',')
+  if (row.erp_doc_no) query.outDoc = row.erp_doc_no
+  if (unallocDocIds.length) query.doc = unallocDocIds.join(',')
+  return { path: '/returns', query }
+}
+
+/** 对账主表行双击智能分流：优先按权限与待办直达对应作业页，其余打开只读物料核对抽屉。 */
+export function reconRowDoubleClickTarget(row, hasPerm) {
+  if (!row) return { kind: 'drawer' }
+  if (hasPendingReturnWork(row) && hasPerm('disposal:view')) {
+    const to = reconReturnsLocation(row)
+    if (to) return { kind: 'route', target: 'returns', to }
+  }
+  if (row.check_status === 'UNBOUND' && row.doc_type !== 'TL' && hasPerm('issue:view') && hasPerm('erp:view')) {
+    return {
+      kind: 'route',
+      target: 'issue',
+      to: { path: '/issue', query: { view: 'unbound', q: row.erp_doc_no } }
+    }
+  }
+  return { kind: 'drawer' }
+}
+
 export function materialAction(doc, mat, hasPerm) {
   if (!mat || !doc) return null
   if (mat.status === 'UNBOUND' && hasPerm('issue:view')) {
     return { label: '去出库配单', to: { path: '/issue', query: { view: 'unbound', q: doc.erp_doc_no } } }
   }
   if (['RETURN_NO_DOC', 'UNALLOCATED'].includes(mat.status) && hasPerm('disposal:view')) {
-    const query = doc.doc_type === 'TL' && doc.erp_doc_id ? { doc: doc.erp_doc_id } : { view: 'pending' }
+    if (doc.doc_type === 'TL' && doc.erp_doc_id) {
+      return { label: '去退库核销', to: { path: '/returns', query: { doc: doc.erp_doc_id } } }
+    }
+    const reqIds = [...new Set((doc.req_ids || []).map(businessId).filter(Boolean))]
+    const query = reqIds.length
+      ? { view: 'pending', req: reqIds.join(','), ...(doc.erp_doc_no ? { outDoc: doc.erp_doc_no } : {}), from: 'recon' }
+      : { view: 'pending' }
     return { label: '去退库核销', to: { path: '/returns', query } }
   }
   if ((mat.status === 'ERP_INVALID' || !mat.ledger_line_ids?.length) && hasPerm('erp:view')) {

@@ -92,6 +92,26 @@ export function reqGroupKey(event) {
   return `misc:${returnGroupKey(event)}`
 }
 
+/** 按申请单主键列表在待核队列中精准匹配分组，保留命中组与未命中主键清单。 */
+export function matchReqGroups(groups, reqIds) {
+  const byId = new Map()
+  for (const g of groups || []) {
+    if (g?.requisitionId != null) byId.set(Number(g.requisitionId), g)
+  }
+  const matched = []
+  const missedIds = []
+  const seen = new Set()
+  for (const rawId of reqIds || []) {
+    const id = Number(rawId)
+    if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue
+    seen.add(id)
+    const hit = byId.get(id)
+    if (hit) matched.push(hit)
+    else missedIds.push(id)
+  }
+  return { matched, missedIds }
+}
+
 export function rankReturnDocs(docs, events) {
   if (!docs?.length || !events?.length) return []
   const index = indexEventsByMaterial(events)

@@ -142,11 +142,11 @@
 
     <!-- 3 个聚焦页签 -->
     <el-tabs v-model="tab" class="page-tabs">
-      <!-- 1. 单据对账与关账 -->
+      <!-- 1. 对账 -->
       <el-tab-pane name="docs">
         <template #label>
           <span class="tab-lbl">
-            单据对账与关账
+            对账
             <span v-if="docsTabBadge" class="tab-badge" :class="canClose ? 'warn' : 'bad'">{{ docsTabBadge }}</span>
           </span>
         </template>
@@ -227,9 +227,6 @@
 
             <el-button v-if="hasFilters" size="small" link type="primary" @click="resetFilters">重置</el-button>
             <div class="list-actions">
-              <el-button v-if="expandableIds.size" size="small" link @click="toggleExpandAll">
-                {{ allExpanded ? '收起全部明细' : '展开全部明细' }}
-              </el-button>
               <span class="count-hint">共 <b>{{ pager.total }}</b> 张单据</span>
             </div>
           </div>
@@ -265,6 +262,9 @@
               <span v-for="check in checks" :key="check.key">
                 {{ check.label }}异常 <b :class="{ bad: check.count }">{{ check.count }}</b>
               </span>
+              <span class="dbl-hint">
+                {{ hasPerm('disposal:view') ? '双击行：待核退库直达退库核销对应申请，其余打开核对抽屉' : '双击行打开右侧物料核对抽屉' }}
+              </span>
               <el-button link size="small" type="primary" :disabled="loading || !issueRows.length" @click="nextIssue">
                 下一张异常单 <el-icon><ArrowRight /></el-icon>
               </el-button>
@@ -272,10 +272,9 @@
                 active-text="按账期分组" @change="foldedPeriods.clear()" />
             </div>
             <div ref="matrixEl" class="matrix-scroll" tabindex="0" role="region" aria-label="对账单据列表">
-              <table class="ledger" aria-label="单据对账与关账">
+              <table class="ledger" aria-label="对账">
                 <colgroup>
                   <col v-if="canClose" class="sel">
-                  <col class="exp">
                   <col class="per">
                   <col class="req-time">
                   <col class="req-number">
@@ -295,12 +294,6 @@
                       <input type="checkbox" aria-label="全选本页可关账单据" title="全选本页可关账单据"
                         :disabled="loading || !selectableDocs.length" :checked="allSelected"
                         :indeterminate="!!selectedDocs.length && !allSelected" @change="selectAll($event.target.checked)">
-                    </th>
-                    <th scope="col" class="center">
-                      <button type="button" class="plain toggle-all" :disabled="!expandableIds.size" :aria-expanded="allExpanded"
-                        :title="allExpanded ? '收起全部明细' : '展开全部明细'" @click="toggleExpandAll">
-                        <el-icon><ArrowDown v-if="allExpanded" /><ArrowRight v-else /></el-icon>
-                      </button>
                     </th>
                     <th scope="col" class="period-heading">
                       <el-select v-if="recordId === null" v-model="periodFilter" class="period-select" :class="{ chosen: periodFilter }"
@@ -348,19 +341,14 @@
                   <template v-for="row in group.rows" :key="row.id">
                     <tr v-show="!foldedPeriods.has(group.period)" class="entry" :data-record="row.id"
                       :class="{
-                        'can-expand': expandableIds.has(row.id), open: expandedIds.has(row.id), linked: hasComparison(row),
-                        selected: selectedIds.has(row.id), focused: row.id === recordId || row.id === activeIssueId
-                      }" @click="onDocClick(row, $event)">
+                        clickable: canOpenDoc(row) || isRouteDblClick(row),
+                        inspecting: detailDrawerOpen && detailDrawerRow?.id === row.id,
+                        selected: selectedIds.has(row.id),
+                        focused: row.id === recordId || row.id === activeIssueId
+                      }" :title="rowDblClickHint(row)" @dblclick="onDocDblClick(row, $event)">
                       <td v-if="canClose" class="center" @click.stop>
                         <input v-model="selectedIds" type="checkbox" :value="row.id"
                           :aria-label="'选择 ' + row.erp_doc_no" :disabled="loading || !row.can_close">
-                      </td>
-                      <td class="center">
-                        <button v-if="expandableIds.has(row.id)" type="button" class="plain doc-toggle"
-                          :aria-expanded="expandedIds.has(row.id)" @click.stop="toggleRowExpand(row)"
-                          :aria-label="(expandedIds.has(row.id) ? '收起 ' : '展开 ') + row.erp_doc_no">
-                          <el-icon :size="14"><ArrowDown v-if="expandedIds.has(row.id)" /><ArrowRight v-else /></el-icon>
-                        </button>
                       </td>
                       <td class="month">{{ row.period }}</td>
                       <td>
@@ -406,8 +394,8 @@
                       </td>
                       <td class="out-cell">
                         <span v-if="row.doc_type === 'TL'" class="subtle">—</span>
-                        <button v-else-if="expandableIds.has(row.id)" type="button" class="plain ref-no doc-no"
-                          :aria-expanded="expandedIds.has(row.id)" @click.stop="toggleRowExpand(row)">{{ row.erp_doc_no }}</button>
+                        <button v-else-if="canOpenDoc(row)" type="button" class="plain ref-no doc-no"
+                          title="查看物料核对抽屉" @click.stop="openDetailDrawer(row)">{{ row.erp_doc_no }}</button>
                         <b v-else class="ref-no">{{ row.erp_doc_no }}</b>
                       </td>
                       <td class="return-cell">
@@ -463,6 +451,13 @@
                       </td>
                       <td class="action-column" @click.stop>
                         <div class="op-row">
+                          <el-button
+                            v-if="canOpenDoc(row)"
+                            size="small"
+                            link
+                            class="detail-op"
+                            @click="openDetailDrawer(row)"
+                          >明细</el-button>
                           <!-- 领料对账员动作 -->
                           <el-button
                             v-if="row.can_claim"
@@ -500,14 +495,6 @@
                             type="warning"
                             @click="openReopen(row)"
                           >{{ row.state === 'CLOSED' ? '撤销关账' : '退回重对' }}</el-button>
-                        </div>
-                      </td>
-                    </tr>
-                    <tr v-show="expandedIds.has(row.id) && !foldedPeriods.has(group.period)" class="expansion">
-                      <td :colspan="columnCount">
-                        <div class="expansion-content">
-                          <ReconComparison v-if="hasComparison(row)" :row="row" :open="expandedIds.has(row.id)" />
-                          <ReconDocExpansion v-else-if="expandedIds.has(row.id)" :row="row" @open-material="materialDetail = $event" />
                         </div>
                       </td>
                     </tr>
@@ -644,6 +631,120 @@
         </div>
       </el-tab-pane>
     </el-tabs>
+
+    <el-drawer
+      v-model="detailDrawerOpen"
+      direction="rtl"
+      size="min(1040px, 94vw)"
+      class="recon-detail-drawer"
+      :append-to-body="true"
+      @opened="drawerReady = true"
+      @closed="onDetailDrawerClosed"
+    >
+      <template #header>
+        <div v-if="detailDrawerRow" class="rd-head">
+          <div class="rd-head-top">
+            <span class="rd-kind">{{ detailDrawerRow.doc_type === 'TL' ? '退库单' : '出库单' }}</span>
+            <router-link
+              v-if="hasPerm('erp:view')"
+              class="rd-doc-no mono"
+              :to="{ path: '/erp', query: { q: detailDrawerRow.erp_doc_no } }"
+              @click="closeDetailDrawer"
+            >{{ detailDrawerRow.erp_doc_no }} ↗</router-link>
+            <strong v-else class="rd-doc-no mono">{{ detailDrawerRow.erp_doc_no }}</strong>
+            <el-tag size="small" :type="checkTagType(detailDrawerRow.check_status)">
+              {{ detailDrawerRow.check_status_name }}
+            </el-tag>
+            <span class="state-tag rd-state" :class="detailDrawerRow.state">{{ detailDrawerRow.state_name }}</span>
+            <span v-if="detailDrawerRow.period_closed" class="rd-lock"><el-icon><Lock /></el-icon> 月度已锁</span>
+            <div class="rd-nav">
+              <el-button-group v-if="docs.length > 1" size="small">
+                <el-button :disabled="drawerIndex <= 0" @click="stepDetailDrawer(-1)">上一张</el-button>
+                <el-button :disabled="drawerIndex < 0 || drawerIndex >= docs.length - 1" @click="stepDetailDrawer(1)">下一张</el-button>
+              </el-button-group>
+              <span v-if="docs.length > 1 && drawerIndex >= 0" class="rd-pos num">{{ drawerIndex + 1 }} / {{ docs.length }}</span>
+              <router-link
+                class="rd-full-link"
+                :to="materialLocation(detailDrawerRow.id, detailDrawerRow.doc_type === 'TL' ? detailDrawerRow.erp_doc_id : 'all')"
+                @click="closeDetailDrawer"
+              >独立整页 ↗</router-link>
+            </div>
+          </div>
+          <div class="rd-meta">
+            <span>账期 <b class="mono">{{ detailDrawerRow.period }}</b></span>
+            <span v-if="detailDrawerRow.req_nos?.length">
+              申请
+              <template v-for="(no, i) in detailDrawerRow.req_nos" :key="no">
+                <template v-if="i > 0">、</template>
+                <router-link v-if="detailDrawerRow.req_ids?.[i]" :to="'/req/' + detailDrawerRow.req_ids[i]" @click="closeDetailDrawer">{{ no }}</router-link>
+                <span v-else class="mono">{{ no }}</span>
+              </template>
+            </span>
+            <span v-if="detailDrawerRow.applicants?.length">申请人 <b>{{ detailDrawerRow.applicants.join('、') }}</b></span>
+            <span>经手 <b>{{ detailDrawerRow.handlers?.join('、') || '待认领' }}</b></span>
+            <span v-if="detailDrawerRow.projects?.length">项目 <b>{{ detailDrawerRow.projects.join('、') }}</b></span>
+          </div>
+        </div>
+      </template>
+
+      <div v-if="detailDrawerRow" class="rd-body">
+        <ReconComparison
+          v-if="hasComparison(detailDrawerRow)"
+          :key="detailDrawerRow.id"
+          :row="detailDrawerRow"
+          :open="drawerReady"
+        />
+        <ReconDocExpansion
+          v-else
+          :key="detailDrawerRow.id"
+          :row="detailDrawerRow"
+          @open-material="materialDetail = $event"
+        />
+      </div>
+
+      <template #footer>
+        <div v-if="detailDrawerRow" class="rd-foot">
+          <div class="rd-foot-left">
+            <el-button
+              v-if="drawerDblTarget.kind === 'route'"
+              size="small"
+              type="primary"
+              plain
+              @click="goDrawerRoute"
+            >
+              {{ drawerDblTarget.target === 'returns' ? '前往退库核销（定位申请）→' : '前往出库配单补绑 →' }}
+            </el-button>
+            <el-button size="small" @click="openTimes(detailDrawerRow)">时间记录与备注</el-button>
+          </div>
+          <div class="rd-foot-right">
+            <el-button v-if="detailDrawerRow.can_claim" size="small" type="primary" plain @click="claimDoc(detailDrawerRow)">认领</el-button>
+            <el-button
+              v-if="detailDrawerRow.can_confirm"
+              size="small"
+              :type="canClose ? 'default' : 'primary'"
+              plain
+              @click="openConfirm(detailDrawerRow)"
+            >确认对账</el-button>
+            <el-button
+              v-if="detailDrawerRow.can_unconfirm && !canClose"
+              size="small"
+              type="warning"
+              plain
+              @click="unconfirmDoc(detailDrawerRow)"
+            >撤回确认</el-button>
+            <el-button v-if="detailDrawerRow.can_close" size="small" type="primary" @click="openCloseSingle(detailDrawerRow)">关账</el-button>
+            <el-button
+              v-if="detailDrawerRow.can_reopen"
+              size="small"
+              type="warning"
+              plain
+              @click="openReopen(detailDrawerRow)"
+            >{{ detailDrawerRow.state === 'CLOSED' ? '撤销关账' : '退回重对' }}</el-button>
+            <el-button size="small" @click="closeDetailDrawer">关闭</el-button>
+          </div>
+        </div>
+      </template>
+    </el-drawer>
 
     <ReconMaterialDialog v-if="materialDetail" :row="materialDetail.row" :doc="materialDetail.doc"
       :line="materialDetail.line" @closed="closeMaterialDetail" />
@@ -812,7 +913,7 @@ import ReconDocExpansion from '../components/recon/ReconDocExpansion.vue'
 import ReconMaterialDialog from '../components/recon/ReconMaterialDialog.vue'
 import ReconComparison from '../components/recon/ReconComparison.vue'
 import { canOpenDoc, hasComparison } from '../utils/reconCompare'
-import { checkTagType, materialLocation } from '../utils/reconMaterials'
+import { checkTagType, materialLocation, reconRowDoubleClickTarget } from '../utils/reconMaterials'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
@@ -903,12 +1004,14 @@ const refreshKey = ref(0)
 const pager = reactive({ page: 1, pageSize: 50, total: 0 })
 let docsSeq = 0
 
-const expandedIds = ref(new Set())
+const detailDrawerId = ref(null)
+const detailDrawerOpen = ref(false)
+const drawerReady = ref(false)
 const selectedIds = ref(new Set())
 
-// 接口按账期和单据 ID 倒序分页。切换分组时保留单据展开和勾选状态。
+// 接口按账期和单据 ID 倒序分页。切换分组时保留勾选状态。
 const matrixEl = ref(null)
-const columnCount = computed(() => canClose.value ? 14 : 13)
+const columnCount = computed(() => canClose.value ? 13 : 12)
 const groupByPeriod = ref(false)
 const foldedPeriods = reactive(new Set())
 const activeIssueId = ref(null)
@@ -961,7 +1064,7 @@ async function nextIssue() {
   const next = rows[(index + 1) % rows.length]
   foldedPeriods.delete(next.period)
   activeIssueId.value = next.id
-  if (expandableIds.value.has(next.id)) expandedIds.value.add(next.id)
+  if (detailDrawerOpen.value && canOpenDoc(next)) detailDrawerId.value = next.id
   await nextTick()
   matrixEl.value?.querySelector(`[data-record="${next.id}"]`)?.scrollIntoView({ block: 'start', inline: 'nearest' })
 }
@@ -980,11 +1083,12 @@ const reopenDlg = reactive({ open: false, row: null, note: '', saving: false })
 const hasFilters = computed(() =>
   Boolean(stateFilter.value || periodFilter.value || checkStatusFilter.value || ownerIdFilter.value || onlyIssues.value || searchQ.value.trim())
 )
-const expandableIds = computed(() => new Set(docs.value.filter(canOpenDoc).map(row => row.id)))
+const detailDrawerRow = computed(() => docs.value.find(row => row.id === detailDrawerId.value) || null)
+const drawerIndex = computed(() => docs.value.findIndex(row => row.id === detailDrawerId.value))
+const drawerDblTarget = computed(() => reconRowDoubleClickTarget(detailDrawerRow.value, hasPerm))
 const mixedUnitIds = computed(() => new Set(docs.value.filter(row =>
   new Set(row.materials?.map(m => m.unit?.trim())).size > 1
 ).map(row => row.id)))
-const allExpanded = computed(() => expandableIds.value.size > 0 && expandedIds.value.size === expandableIds.value.size)
 const selectableDocs = computed(() => canClose.value ? docs.value.filter(row => row.can_close) : [])
 const selectedDocs = computed(() => selectableDocs.value.filter(row => selectedIds.value.has(row.id)))
 const allSelected = computed(() => selectableDocs.value.length > 0 && selectedDocs.value.length === selectableDocs.value.length)
@@ -1030,20 +1134,74 @@ const timeNodes = computed(() => {
   ]
 })
 
-function onDocClick(row, event) {
-  if (event.target.closest('button, a, input, label') || window.getSelection()?.toString()) return
-  toggleRowExpand(row)
+function isRouteDblClick(row) {
+  return reconRowDoubleClickTarget(row, hasPerm).kind === 'route'
 }
 
-function toggleRowExpand(row) {
-  if (!expandableIds.value.has(row.id)) return
-  if (expandedIds.value.has(row.id)) expandedIds.value.delete(row.id)
-  else expandedIds.value.add(row.id)
+function rowDblClickHint(row) {
+  const dest = reconRowDoubleClickTarget(row, hasPerm)
+  if (dest.kind === 'route') {
+    if (dest.target === 'returns') {
+      return row.req_nos?.length
+        ? `双击跳转退库核销（定位 ${row.req_nos.join(' + ')}）`
+        : '双击跳转退库核销'
+    }
+    return `双击跳转出库配单补绑（${row.erp_doc_no}）`
+  }
+  return canOpenDoc(row) ? '双击打开右侧物料核对抽屉' : ''
 }
 
-function toggleExpandAll() {
-  foldedPeriods.clear()
-  expandedIds.value = allExpanded.value ? new Set() : new Set(expandableIds.value)
+function openDetailDrawer(row) {
+  if (!row || !canOpenDoc(row)) return
+  detailDrawerId.value = row.id
+  if (!detailDrawerOpen.value) {
+    drawerReady.value = false
+    detailDrawerOpen.value = true
+  } else {
+    drawerReady.value = true
+  }
+}
+
+function closeDetailDrawer() {
+  detailDrawerOpen.value = false
+}
+
+function onDetailDrawerClosed() {
+  detailDrawerId.value = null
+  drawerReady.value = false
+}
+
+function stepDetailDrawer(delta) {
+  const next = docs.value[drawerIndex.value + delta]
+  if (!next) return
+  if (canOpenDoc(next)) detailDrawerId.value = next.id
+  else {
+    const idx = drawerIndex.value + delta
+    for (let i = idx; i >= 0 && i < docs.value.length; i += delta) {
+      if (canOpenDoc(docs.value[i])) {
+        detailDrawerId.value = docs.value[i].id
+        return
+      }
+    }
+  }
+}
+
+function goDrawerRoute() {
+  const dest = drawerDblTarget.value
+  if (dest.kind !== 'route') return
+  closeDetailDrawer()
+  router.push(dest.to)
+}
+
+function onDocDblClick(row, event) {
+  if (event.target.closest('button, a, input, label, .el-popover, .action-column')) return
+  window.getSelection()?.removeAllRanges?.()
+  const dest = reconRowDoubleClickTarget(row, hasPerm)
+  if (dest.kind === 'route') {
+    router.push(dest.to)
+    return
+  }
+  openDetailDrawer(row)
 }
 
 function selectAll(checked) {
@@ -1144,7 +1302,8 @@ async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
       scope.value = canViewAll.value ? 'all' : (target?.is_unclaimed ? 'unclaimed' : 'mine')
       docs.value = target ? [target] : []
       pager.total = docs.value.length
-      expandedIds.value = new Set(expandableIds.value)
+      if (target && canOpenDoc(target)) openDetailDrawer(target)
+      else closeDetailDrawer()
       clearSelection()
       return
     }
@@ -1163,8 +1322,9 @@ async function loadDocs({ skipSync = false, includeSummary = false } = {}) {
     }
     docs.value = items
     if (!issueRows.value.some(row => row.id === activeIssueId.value)) activeIssueId.value = null
-    // 普通列表初始收起，刷新时保留仍在本页的展开行。待办定位单独展开目标单据。
-    expandedIds.value = new Set([...expandedIds.value].filter(id => expandableIds.value.has(id)))
+    if (detailDrawerId.value !== null && !items.some(row => row.id === detailDrawerId.value)) {
+      closeDetailDrawer()
+    }
     clearSelection()
   } finally {
     if (seq === docsSeq) loading.value = false
@@ -1320,7 +1480,7 @@ function openEntry() {
   scope.value = ['mine', 'unclaimed'].includes(entry.scope) ? entry.scope : (canViewAll.value ? 'all' : 'mine')
   clearFilters()
   clearSelection()
-  expandedIds.value.clear()
+  closeDetailDrawer()
   docs.value = []
   pager.total = 0
   if (tab.value === 'docs' && entry.record !== undefined) {
@@ -1344,7 +1504,8 @@ let returnScroll = null
 onBeforeRouteLeave(to => {
   materialDetail.value = null
   timeDlg.open = false
-  if (to.name === 'recon-materials' || to.path.startsWith('/req/')) {
+  closeDetailDrawer()
+  if (to.name === 'recon-materials' || to.path.startsWith('/req/') || to.path === '/returns' || to.path === '/issue') {
     returnScroll = {
       pageTop: pageEl.value?.parentElement?.scrollTop ?? 0,
       top: matrixEl.value?.scrollTop ?? 0,
@@ -1516,6 +1677,14 @@ useRefresh(() => {
 }
 .matrix-tools strong { color: var(--ink); font-size: 13px; }
 .matrix-tools b { margin-left: 4px; }
+.matrix-tools .dbl-hint {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #edf5ff;
+  border: 1px solid #cce0fc;
+  color: #1c58b3;
+  font-size: 11.5px;
+}
 .matrix-tools .el-button, .period-bar .el-button { margin-left: auto; }
 .bad { color: var(--bad); }
 .selected-count { color: var(--brand); }
@@ -1525,8 +1694,6 @@ useRefresh(() => {
   max-height: max(540px, calc(100dvh - 112px));
   scroll-padding: 40px 120px 0 0;
 }
-/* 展开区横向固定，聚焦退库行和详情时无须让出操作列宽度。 */
-.matrix-scroll:has(.entry.linked + .expansion:focus-within) { scroll-padding-right: 0; }
 .period-bar { background: #eff4fb; }
 .period-bar progress { width: 78px; height: 6px; accent-color: var(--ok); }
 .period-toggle, .ledger .plain {
@@ -1542,27 +1709,26 @@ useRefresh(() => {
 .period-toggle b { font-size: 14px; }
 .lock-mark { color: #5e6b7a; background: #edf1f5; padding: 0 4px; border-radius: 3px; }
 
-/* 统一表头与主单列宽。窄屏仅横向滚动表格，明细按可见区域排版。 */
+/* 统一表头与主单列宽。主表保持扁平不展开，明细通过右侧抽屉或独立页核对。 */
 .ledger {
   width: 100%;
-  min-width: 1315px;
+  min-width: 1290px;
   table-layout: fixed;
   border-spacing: 0;
   font-size: 12.5px;
   text-align: left;
 }
 .ledger .sel { width: 26px; }
-.ledger .exp { width: 22px; }
 .ledger .per { width: 98px; }
 .ledger .req-time { width: 6.4%; }
-.ledger .req-number { width: 9.65%; }
-.ledger .applicant { width: 4.7%; }
-.ledger .out { width: 9.8%; }
-.ledger .ret { width: 8.25%; }
-.ledger .qty { width: 11.65%; }
-.ledger .dates { width: 8.4%; }
+.ledger .req-number { width: 9.75%; }
+.ledger .applicant { width: 4.8%; }
+.ledger .out { width: 9.9%; }
+.ledger .ret { width: 8.35%; }
+.ledger .qty { width: 11.75%; }
+.ledger .dates { width: 8.5%; }
 .ledger .keeper { width: 5.9%; }
-.ledger .check { width: 9.05%; }
+.ledger .check { width: 9.15%; }
 .ledger .state { width: 6.4%; }
 .ledger thead { position: sticky; top: 0; z-index: 4; }
 .ledger th {
@@ -1577,27 +1743,12 @@ useRefresh(() => {
 .ledger td { padding: 7px; overflow-wrap: anywhere; border-bottom: 1px solid #e6ecf3; vertical-align: middle; }
 .ledger .center { padding-inline: 0; text-align: center; }
 .ledger .entry { --row-bg: var(--surface); background: var(--row-bg); }
-.entry.can-expand { cursor: pointer; }
+.entry.clickable { cursor: pointer; }
 .ledger .entry:hover { --row-bg: #f7faff; }
-.ledger .entry.open, .ledger .entry.focused, .ledger .entry.selected { --row-bg: #eff6ff; }
-.entry.open td:first-child, .entry.focused td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
-.ledger .entry.open td { border-bottom-color: #cfe0f9; }
-.ledger .group-td, .ledger .expansion > td { padding: 0; }
-.ledger .expansion > td { border-bottom: 2px solid #cbdefb; }
-.entry.open.linked td { border-top: 1px solid #91b8ec; }
-.entry.open.linked td:first-child { position: sticky; left: 0; background: var(--row-bg); }
-.entry.open.linked td:last-child { border-right: 1px solid #91b8ec; }
-.entry.open.linked + .expansion > td { border-bottom: 0; padding-bottom: 5px; }
-.entry.open.linked + .expansion .expansion-content {
-  box-sizing: border-box;
-  width: min(100cqw, 100%);
-  border: 1px solid #91b8ec;
-  border-top: 0;
-  border-left: 3px solid var(--brand);
-  border-radius: 0 0 6px 6px;
-}
-.expansion-content, .period-bar {
-  --doc-indent: clamp(14px, 4cqw, 52px);
+.ledger .entry.inspecting, .ledger .entry.focused, .ledger .entry.selected { --row-bg: #eff6ff; }
+.entry.inspecting td:first-child, .entry.focused td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
+.ledger .group-td { padding: 0; }
+.period-bar {
   width: min(calc(100cqw - 2px), 100%);
   position: sticky;
   left: 0;
@@ -1610,17 +1761,8 @@ useRefresh(() => {
   accent-color: var(--brand);
   cursor: pointer;
 }
-.ledger input:disabled, .ledger .toggle-all:disabled { cursor: not-allowed; }
-.ledger .doc-toggle, .ledger .toggle-all {
-  display: inline-flex;
-  justify-content: center;
-  align-items: center;
-  color: #667890;
-  width: 22px;
-  height: 30px;
-  vertical-align: middle;
-}
-.ledger .plain:hover, .entry.open .doc-toggle { color: var(--brand); }
+.ledger input:disabled { cursor: not-allowed; }
+.ledger .plain:hover { color: var(--brand); }
 .ledger .period-heading { padding: 4px 6px 4px 4px; }
 .ledger .month { padding-left: 11px; white-space: nowrap; }
 .period-select { width: 88px; vertical-align: middle; }
@@ -1715,6 +1857,7 @@ useRefresh(() => {
 }
 .op-row :deep(.el-button--primary) { color: #1557bb; font-weight: 600; }
 .op-row :deep(.el-button--warning) { color: #b15b06; }
+.op-row :deep(.detail-op) { color: #4f647f; font-weight: 500; }
 .op-row :deep(.el-button:hover) { text-decoration: underline; }
 
 @container (max-width: 1450px) {
@@ -1724,10 +1867,8 @@ useRefresh(() => {
   .op-row { gap: 1px 6px; }
   .ledger .qrow { column-gap: 3px; }
   .verdicts { font-size: 10.8px; gap: 2px; }
-  .ledger .doc-toggle { width: 20px; }
 }
 @container (max-width: 1410px) {
-  .ledger .exp { width: 20px; }
   .ledger .sel { width: 24px; }
   .ledger .per { width: 95px; }
   .op-row { gap: 2px 5px; }
@@ -1752,6 +1893,29 @@ useRefresh(() => {
 }
 
 :deep(.recon-time-dialog) { max-width: calc(100vw - 28px); }
+.rd-head { display: flex; flex-direction: column; gap: 6px; width: 100%; padding-right: 8px; }
+.rd-head-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.rd-kind { font-size: 12px; color: var(--ink2); font-weight: 500; }
+.rd-doc-no { font-size: 15px; font-weight: 700; color: var(--brand); }
+.rd-state { width: auto; padding: 2px 8px; }
+.rd-lock { font-size: 12px; color: #5e6b7a; display: inline-flex; align-items: center; gap: 3px; }
+.rd-nav { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rd-pos { font-size: 12px; color: var(--ink2); }
+.rd-full-link { font-size: 12.5px; color: var(--brand); font-weight: 500; }
+.rd-full-link:hover { text-decoration: underline; }
+.rd-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12px;
+  color: var(--ink2);
+}
+.rd-meta b { color: var(--ink); font-weight: 600; }
+.rd-meta a { color: var(--brand); font-family: Consolas, Menlo, monospace; }
+.rd-meta a:hover { text-decoration: underline; }
+.rd-body { min-height: 220px; }
+.rd-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; width: 100%; }
+.rd-foot-left, .rd-foot-right { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .time-records {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -1774,5 +1938,20 @@ useRefresh(() => {
   .stat-bar { flex-wrap: wrap; }
   .stat-item { flex: 1 1 48%; border-bottom: 1px solid var(--line-soft); }
   .stat-divider { display: none; }
+}
+</style>
+
+<style>
+.recon-detail-drawer .el-drawer__header {
+  margin-bottom: 0;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.recon-detail-drawer .el-drawer__body {
+  padding: 10px 16px 16px;
+}
+.recon-detail-drawer .el-drawer__footer {
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
 }
 </style>

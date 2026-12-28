@@ -1,9 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { legacyWarehouseLocation, positiveRouteId, returnEventId, returnView } from '../src/components/warehouse/navigation.js'
+import {
+  legacyWarehouseLocation, positiveRouteId, positiveRouteIdList, returnEventId, returnReqIds, returnView
+} from '../src/components/warehouse/navigation.js'
 import {
   allocationReceipt, awaitingReceipt, buildAutoReturnWires, groupEventsByRequisition, groupReturnEvents,
-  isWireCrossDoc, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, returnDate,
+  isWireCrossDoc, matchReqGroups, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, returnDate,
   returnGroupKey, returnSelection, reviewReturnWires, sanitizeReturnWires, setReturnSelection
 } from '../src/components/warehouse/returnWork.js'
 import { countMatchedEvents, countMatchedEventsIndexed, indexEventsByMaterial, simulateAllocation } from '../src/disposalFlow.js'
@@ -242,4 +244,33 @@ test('未审退库单阻断提交，刷新后 sanitize 按新余量自动截断�
   )
   assert.equal(receipt.pendingReceiveDocs.length, 1)
   assert.equal(receipt.crossDoc, true)
+})
+
+test('对账跳转退库核销：严格校验单/多申请参数、优先打开待核销页签并准确区分命中与未命中', () => {
+  assert.equal(returnReqIds({}), null)
+  assert.equal(returnReqIds({ view: 'receive', req: '18' }), null)
+  assert.deepEqual(returnReqIds({ req: '18' }), [18])
+  assert.deepEqual(returnReqIds({ req: '25,29,25' }), [25, 29])
+  for (const bad of ['', '0', '-1', '25,0', '25,abc', '25,,29', ['25', '29'], null]) {
+    assert.deepEqual(positiveRouteIdList(bad), [])
+    assert.deepEqual(returnReqIds({ req: bad }), [])
+  }
+  // 即使只有待收货单据，带 req 参数仍优先停留在待核销页签以展示定位结果或防误选提示
+  assert.equal(returnView({ req: '18' }, { pendingEvents: 0, pendingReceive: 2 }), 'pending')
+
+  const groups = groupEventsByRequisition([
+    event(1, { requisition_id: 18, requisition_no: 'REQ-18', source_doc: 'LL-1', rest: '5' }),
+    event(2, { requisition_id: 25, requisition_no: 'REQ-25', source_doc: 'LL-2', rest: '3' })
+  ])
+  const hitOne = matchReqGroups(groups, [18])
+  assert.deepEqual(hitOne.matched.map(g => g.requisitionId), [18])
+  assert.deepEqual(hitOne.missedIds, [])
+
+  const partial = matchReqGroups(groups, [25, 99, 18])
+  assert.deepEqual(partial.matched.map(g => g.requisitionId), [25, 18])
+  assert.deepEqual(partial.missedIds, [99])
+
+  const missAll = matchReqGroups(groups, [99, 100])
+  assert.deepEqual(missAll.matched, [])
+  assert.deepEqual(missAll.missedIds, [99, 100])
 })
