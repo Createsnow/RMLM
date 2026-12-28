@@ -11,17 +11,6 @@
   gap: 11px;
   padding-bottom: clamp(10px, 2.6vh - 10px, 14px);
 }
-.issue-workspace .issue-mark {
-  display: grid;
-  place-items: center;
-  width: 35px;
-  height: 35px;
-  border-radius: 10px;
-  flex: none;
-  color: #fff;
-  background: linear-gradient(140deg, #347ef6, #1953c5);
-  box-shadow: 0 3px 8px #1b65d42b;
-}
 .issue-workspace .pending-count {
   padding: 2px 9px;
   border-radius: 99px;
@@ -213,12 +202,5 @@
   .issue-workspace .split {
     display: flex;
     flex-direction: column;
-  }
-}
-@container warehouse (max-width: 660px) {
-  .issue-workspace .issue-mark {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
   }
 }
