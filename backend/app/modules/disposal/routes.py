@@ -1,6 +1,7 @@
 """退库核销路由（良品退库与报废退库统一核销金蝶退库单 TL / 其他入库单）。"""
 from collections import defaultdict
 from datetime import timedelta
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -11,7 +12,7 @@ from sqlalchemy.orm import noload
 from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
 from ...core import clock
-from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, Project, User
+from ...db.models import ErpDoc, ErpLine, LedgerLine, Material, Project, Requisition, User
 from ...platform.common import D, period_of
 from ...platform.policies import require_perm
 from ...platform.queries import doc_source_scopes, effective_reversed_event_ids, live_alloc_by_erp_line
@@ -45,6 +46,18 @@ async def _pending_out(db: AsyncSession, items: list[dict]) -> list[dict]:
     mats_by_id = {m.id: m for m in (await db.scalars(select(Material).where(Material.id.in_(mat_ids)))).all()} if mat_ids else {}
     proj_ids = {l.project_id for l in lines_by_id.values()}
     proj_by_id = {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(proj_ids)))).all()} if proj_ids else {}
+    req_ids = {l.requisition_id for l in lines_by_id.values() if l.requisition_id}
+    req_by_id = (
+        {
+            r.id: r
+            for r in (
+                await db.scalars(
+                    select(Requisition).options(noload(Requisition.items)).where(Requisition.id.in_(req_ids))
+                )
+            ).all()
+        }
+        if req_ids else {}
+    )
     erp_line_ids = {
         lines_by_id[l.root_id or l.id].erp_line_id
         for l in lines_by_id.values()
@@ -75,6 +88,7 @@ async def _pending_out(db: AsyncSession, items: list[dict]) -> list[dict]:
         line = lines_by_id[e.line_id]
         m = mats_by_id[line.material_id]
         proj = proj_by_id.get(line.project_id)
+        req = req_by_id.get(line.requisition_id)
         root = lines_by_id.get(line.root_id or line.id)
         src = None
         src_line_no = None
@@ -95,6 +109,8 @@ async def _pending_out(db: AsyncSession, items: list[dict]) -> list[dict]:
         out.append({
             "event_id": e.id,
             "line_id": line.id,
+            "requisition_id": line.requisition_id,
+            "requisition_no": req.no if req else None,
             "code": line.code,
             "etype": e.etype,
             "return_kind": "SCRAP" if is_scrap else "GOOD",
@@ -104,6 +120,7 @@ async def _pending_out(db: AsyncSession, items: list[dict]) -> list[dict]:
             "spec": m.spec,
             "unit": m.unit,
             "project_code": proj.code if proj else None,
+            "project_name": proj.name if proj else None,
             "qty": s(e.qty),
             "allocated_qty": s(alloc_qty),
             "rest": s(rest_qty),
@@ -210,8 +227,28 @@ class AllocIn(BaseModel):
     event_ids: list[int]
 
 
+class ManualAllocItem(BaseModel):
+    event_id: int
+    erp_line_id: int
+    qty: Decimal | str | float | int
+
+
+class ManualAllocIn(BaseModel):
+    allocations: list[ManualAllocItem]
+
+
 @router.post("/returns/allocate")
 async def allocate(body: AllocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "disposal:allocate")
     doc = await get_or_404(db, ErpDoc, body.erp_doc_id, "退库单")
     return await disposal.allocate(db, user, doc, body.event_ids, "RET")
+
+
+@router.post("/returns/allocate-manual")
+async def allocate_manual(body: ManualAllocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    require_perm(user, "disposal:allocate")
+    items = [
+        {"event_id": it.event_id, "erp_line_id": it.erp_line_id, "qty": it.qty}
+        for it in body.allocations
+    ]
+    return await disposal.allocate_manual(db, user, items)

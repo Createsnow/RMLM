@@ -2,8 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { legacyWarehouseLocation, positiveRouteId, returnEventId, returnView } from '../src/components/warehouse/navigation.js'
 import {
-  allocationReceipt, awaitingReceipt, groupReturnEvents, normalizeReturnDoc, pendingEvents, returnDate,
-  returnGroupKey, returnSelection, setReturnSelection
+  allocationReceipt, awaitingReceipt, buildAutoReturnWires, groupEventsByRequisition, groupReturnEvents,
+  isWireCrossDoc, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, returnDate,
+  returnGroupKey, returnSelection, reviewReturnWires, sanitizeReturnWires, setReturnSelection
 } from '../src/components/warehouse/returnWork.js'
 import { countMatchedEvents, countMatchedEventsIndexed, indexEventsByMaterial, simulateAllocation } from '../src/disposalFlow.js'
 
@@ -163,4 +164,82 @@ test('物料预索引单据匹配统计与全量遍历结果完全一致，并�
   assert.equal(normalized.allocState, 'PARTIAL')
   assert.equal(normalized.sourceNos, 'LL1')
   assert.ok(normalized.searchText.includes('tl12') && normalized.searchText.includes('ll1'))
+})
+
+test('按申请号归组左栏队列：不包含持有人姓名，内部分组保留出库单边界并汇总状态', () => {
+  const rows = [
+    event(1, { requisition_id: 10, requisition_no: 'REQ-0010', source_doc: 'LL-1', holder: '测试人名甲', rest: '5' }),
+    event(2, { requisition_id: 10, requisition_no: 'REQ-0010', source_doc: 'LL-2', holder: '测试人名乙', rest: '3', overdue_diff: true }),
+    event(3, { requisition_id: 20, requisition_no: 'REQ-0020', source_doc: null, rest: '2' })
+  ]
+  const tl = normalizeReturnDoc({
+    id: 99, no: 'TL-99', erp_approved: true, received: false, src_bill_nos: ['LL-1'],
+    lines: [{ id: 901, line_no: 1, material_code: 'M1', src_bill_no: 'LL-1', qty: '5', unallocated_qty: '5', unit: '个' }]
+  })
+  const groups = groupEventsByRequisition(rows, [tl])
+  assert.equal(groups.length, 2)
+  assert.equal(groups[0].requisitionNo, 'REQ-0010')
+  assert.equal(groups[0].outDocCount, 2)
+  assert.equal(groups[0].eventCount, 2)
+  assert.equal(groups[0].tlCount, 1)
+  assert.equal(groups[0].stage, '超期')
+  assert.equal(groups[0].multi, true)
+  assert.equal(groups[0].searchText.includes('测试人名'), false)
+  assert.equal(groups[1].outboundDocs[0].label, '无源出库单')
+})
+
+test('自动预连线遵循精确源行 > 同源单号 > 无源单同料，不自动跨越显式不同源单', () => {
+  const evA = event(1, { source_doc: 'LL-1', source_erp_entry_id: 11, rest: '5', created_at: '2026-12-01' })
+  const evB = event(2, { source_doc: 'LL-2', source_erp_entry_id: 22, rest: '5', created_at: '2026-12-02' })
+  const tl1 = {
+    id: 1, no: 'TL-1', erp_approved: true,
+    lines: [{ id: 101, line_no: 1, material_code: 'M1', src_bill_no: 'LL-1', src_entry_id: 11, qty: '4', unallocated_qty: '4' }]
+  }
+  const tl2 = {
+    id: 2, no: 'TL-2', erp_approved: true,
+    lines: [{ id: 201, line_no: 1, material_code: 'M1', src_bill_no: 'LL-9', qty: '6', unallocated_qty: '6' }]
+  }
+  const wires = buildAutoReturnWires([evA, evB], [tl1, tl2])
+  // tl1 精确命中 evA 4；tl2 显式标注 LL-9 与 LL-1/LL-2 冲突，不自动跨单连接
+  assert.deepEqual(wires.map(w => [w.eventId, w.erpLineId, w.qtyMilli]), [[1, 101, 4000]])
+
+  // 手动添加跨源单连线后，review 准确标记跨单并汇总拆量
+  const manualWires = [
+    ...wires,
+    { key: '1:201', eventId: 1, erpDocId: 2, erpLineId: 201, qtyMilli: 1000, manual: true },
+    { key: '2:201', eventId: 2, erpDocId: 2, erpLineId: 201, qtyMilli: 5000, manual: true }
+  ]
+  assert.equal(isWireCrossDoc(evA, tl2.lines[0]), true)
+  const rev = reviewReturnWires(manualWires, [evA, evB], [tl1, tl2], { canAllocate: true })
+  assert.equal(rev.canSubmit, true)
+  assert.equal(rev.crossWires.length, 2)
+  assert.equal(rev.manualCount, 2)
+  assert.equal(rev.totalQtyText, '10')
+  assert.equal(rev.plannedByEvent.get(1), 5000)
+  assert.equal(rev.plannedByLine.get(201), 6000)
+})
+
+test('未审退库单阻断提交，刷新后 sanitize 按新余量自动截断并剔除异料/作废单连线', () => {
+  const ev = event(1, { source_doc: 'LL-1', rest: '2.500' })
+  const draftDoc = {
+    id: 3, no: 'TL-DRAFT', erp_approved: false,
+    lines: [{ id: 301, line_no: 1, material_code: 'M1', qty: '3', unallocated_qty: '3' }]
+  }
+  const wires = [{ key: '1:301', eventId: 1, erpDocId: 3, erpLineId: 301, qtyMilli: 3000, manual: true }]
+  const clean = sanitizeReturnWires(wires, [ev], [draftDoc])
+  assert.equal(clean[0].qtyMilli, 2500)
+  const rev = reviewReturnWires(clean, [ev], [draftDoc], { canAllocate: true })
+  assert.equal(rev.canSubmit, false)
+  assert.match(rev.error, /尚未审核/)
+
+  const cancelled = sanitizeReturnWires(clean, [ev], [{ ...draftDoc, erp_cancel_status: 'B' }])
+  assert.deepEqual(cancelled, [])
+
+  const receipt = multiAllocationReceipt(
+    new Map([[1, { id: 1, no: 'TL-1', erp_approved: true, received: false }]]),
+    { allocations: 2, source_matched: 1, cross_doc: true, doc_results: [{ erp_doc_id: 1, erp_doc_no: 'TL-1', allocations: 2, leftover: [], cross_doc: true }], event_results: [] },
+    [], [], [ev]
+  )
+  assert.equal(receipt.pendingReceiveDocs.length, 1)
+  assert.equal(receipt.crossDoc, true)
 })

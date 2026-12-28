@@ -26,10 +26,6 @@
       <span v-if="syncTime" class="last" :class="{ warn: syncWarning }" :title="syncStatus.last_run_at">
         <i class="dot"></i>{{ syncWarning ? '上次同步有异常' : '金蝶同步于' }} {{ syncTime }}
       </span>
-      <div v-if="!isIssue && canOpen && mode === 'pending'" class="return-layout" role="group" aria-label="退库记录展示方式">
-        <button :aria-pressed="!grouped" @click="grouped = false"><el-icon><List /></el-icon>平铺</button>
-        <button :aria-pressed="grouped" @click="grouped = true"><el-icon><Files /></el-icon>按源单分组</button>
-      </div>
       <button v-if="isUnbound" class="btn back-to-requests" @click="switchView('pending')">
         <el-icon><ArrowLeft /></el-icon>返回申请列表
       </button>
@@ -76,7 +72,7 @@
       </div>
       <Issue v-if="isIssue" ref="workRef" :mode="mode" :can-sync="canSync" @mode="switchView" @stats="stats = $event"
              @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
-      <Returns v-else ref="workRef" :mode="mode" :grouped="grouped" :event-id="eventId" @clear-event="clearReturnEvent"
+      <Returns v-else ref="workRef" :mode="mode" :event-id="eventId" :can-sync="canSync" @clear-event="clearReturnEvent"
                @mode="switchView" @stats="stats = $event"
                @select="showQueue = false" @open-fetch="openLookup" @changed="refreshCounts" />
     </section>
@@ -103,10 +99,11 @@
         </template>
         <template v-else>
           <h3>待核销</h3>
-          <p>退库记录默认按源出库单分组，无源单的记录按领用行分组。展开可逐条勾选，勾选组头只选择本组符合筛选条件的记录。折叠或切换为平铺保留勾选。</p>
-          <p>良品和报废共用金蝶其他入库单（TL）。选择已审核生效的退库单，先试算再核销。优先匹配源出库单，同等条件按时间先后分摊。</p>
+          <p>左栏按申请号聚合待核销退库记录；若一张退库单跨越多个申请合并退料，可开启「多选联核」同时勾选多个申请一起核销。</p>
+          <p>右栏左侧按源出库单列出退库明细（含良品与报废），右侧可接入 1 张或多张金蝶退库单（其他入库单 TL）。系统会按同源优先自动预连线，也可点击或拖拽端口手动连线、点击连线胶囊调整分摊量或断开。</p>
+          <p>手动连线强制校验物料编码一致、不超两端余量，且金蝶审核生效后才可提交。跨源单连线会以虚线提示并在对账台标记源单不符。</p>
           <h3>待收货</h3>
-          <p>默认仅核销。整单实物已收到并核对无误后，可同时确认收货，也可稍后在「待收货」中办理。收货与核销分别记录。纯历史来源单默认隐藏，可勾选「包含历史源单」查看。</p>
+          <p>默认仅核销。整单实物已收到并核对无误后，可在确认弹窗勾选同时确认收货，也可稍后在「待收货」中办理。收货与核销分别记录。纯历史来源单默认隐藏，可勾选「包含历史源单」查看。</p>
         </template>
         <el-button v-if="canErp" link type="primary" @click="navigate('/erp')">查看金蝶单据与同步设置</el-button>
       </div>
@@ -176,9 +173,8 @@ const mode = ref(isIssue ? 'pending' : returnView(route.query, stats.value))
 const isUnbound = computed(() => isIssue && mode.value === 'unbound')
 const canLookup = computed(() => isIssue ? isUnbound.value && canErp.value : canErp.value || canDispose.value)
 const eventId = computed(() => !isIssue && tabKeyOf(route) === pagePath ? returnEventId(route.query) : null)
-const queueLabel = computed(() => !isIssue ? '选择退库记录' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
+const queueLabel = computed(() => !isIssue ? '选择申请' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
 const showQueue = ref(!isIssue && eventId.value === null)
-const grouped = ref(true)
 const guideVisible = ref(false)
 const shortcut = computed(() => !isIssue && mode.value === 'pending'
   ? { name: '待分摊退库单', count: stats.value.unallocDocs } : null)

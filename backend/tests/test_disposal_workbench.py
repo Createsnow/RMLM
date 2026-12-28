@@ -250,3 +250,90 @@ def test_return_work_compact_and_history_scope_sql_pushdown(org, ref):
         "/api/erp/docs?doc_type=TL&biz_state=PENDING_RECEIVE&compact=true&q=QTCK-OLD-01&page=1&page_size=50",
     ))
     assert recv_q["total"] == 1 and recv_q["items"][0]["id"] == d_hist1["id"]
+
+
+def test_pending_includes_requisition_and_manual_wire_allocation(org, ref):
+    """待核销返回申请号元数据；显式手动连线支持多出对多退拆量、跨单标记、以及异料/超量/未审原子拦截。"""
+    ln1 = issue(org, ref, qty=10, material="M-CABLE")
+    ln2 = issue(org, ref, qty=6, material="M-CABLE")
+    ln_other = issue(org, ref, qty=5, material="M-MPO")
+
+    org.ok(org.post("a1", f"/api/lines/{ln1['id']}/return", {"qty": 10}))
+    org.ok(org.post("a1", f"/api/lines/{ln2['id']}/return", {"qty": 6}))
+    org.ok(org.post("a1", f"/api/lines/{ln_other['id']}/return", {"qty": 3}))
+
+    pending = org.ok(org.get("keeper", "/api/returns/pending"))
+    ev1 = next(it for it in pending if it["line_id"] == ln1["id"])
+    ev2 = next(it for it in pending if it["line_id"] == ln2["id"])
+    ev_other = next(it for it in pending if it["line_id"] == ln_other["id"])
+
+    assert ev1["requisition_id"] == ln1["_req"]["id"]
+    assert ev1["requisition_no"] == ln1["_req"]["no"]
+    assert ev2["requisition_id"] == ln2["_req"]["id"]
+    assert ev2["requisition_no"] == ln2["_req"]["no"]
+
+    tl1 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 8, "src_bill_no": ln1["_doc"]["no"]}])
+    tl2 = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 8, "src_bill_no": ln2["_doc"]["no"]}])
+    tl_draft = erp_doc(
+        org,
+        "TL",
+        [{"material_code": "M-CABLE", "qty": 4, "src_bill_no": ln1["_doc"]["no"]}],
+        erp_doc_status="A",
+    )
+
+    tl1_ln = tl1["lines"][0]["id"]
+    tl2_ln = tl2["lines"][0]["id"]
+    draft_ln = tl_draft["lines"][0]["id"]
+
+    # 1. 无权限拦截
+    assert org.post("a1", "/api/returns/allocate-manual", {
+        "allocations": [{"event_id": ev1["event_id"], "erp_line_id": tl1_ln, "qty": 2}],
+    }).status_code == 403
+
+    # 2. 异料硬拦截（整批原子回滚，不写入前面合法项）
+    r_mat = org.post("keeper", "/api/returns/allocate-manual", {
+        "allocations": [
+            {"event_id": ev1["event_id"], "erp_line_id": tl1_ln, "qty": 2},
+            {"event_id": ev_other["event_id"], "erp_line_id": tl2_ln, "qty": 1},
+        ],
+    })
+    assert r_mat.status_code == 400 and "物料编码不一致" in r_mat.json()["detail"]
+
+    # 3. 金蝶未审核硬拦截
+    r_draft = org.post("keeper", "/api/returns/allocate-manual", {
+        "allocations": [{"event_id": ev1["event_id"], "erp_line_id": draft_ln, "qty": 2}],
+    })
+    assert r_draft.status_code == 400 and "审核" in r_draft.json()["detail"]
+
+    # 4. 超量硬拦截（合并汇总超过单行余量 8）
+    r_over = org.post("keeper", "/api/returns/allocate-manual", {
+        "allocations": [
+            {"event_id": ev1["event_id"], "erp_line_id": tl1_ln, "qty": 5},
+            {"event_id": ev2["event_id"], "erp_line_id": tl1_ln, "qty": 4},
+        ],
+    })
+    assert r_over.status_code == 400 and "余量不足" in r_over.json()["detail"]
+
+    # 确认以上拦截全部零写入
+    pending_still = org.ok(org.get("keeper", "/api/returns/pending"))
+    assert next(it for it in pending_still if it["event_id"] == ev1["event_id"])["rest"] == "10"
+
+    # 5. 合法手动连线：一次跨 2 张退库单拆量，其中 ev1 跨源单连 2 到 tl2，ev2 同源连 6 到 tl2
+    res = org.ok(org.post("keeper", "/api/returns/allocate-manual", {
+        "allocations": [
+            {"event_id": ev1["event_id"], "erp_line_id": tl1_ln, "qty": 8},
+            {"event_id": ev1["event_id"], "erp_line_id": tl2_ln, "qty": 2},
+            {"event_id": ev2["event_id"], "erp_line_id": tl2_ln, "qty": 6},
+        ],
+    }))
+    assert res["allocations"] == 3
+    assert res["cross_doc"] is True
+    assert res["source_matched"] == 2
+    assert len(res["doc_results"]) == 2
+    by_doc = {d["erp_doc_id"]: d for d in res["doc_results"]}
+    assert by_doc[tl1["id"]]["cross_doc"] is False and by_doc[tl1["id"]]["leftover"] == []
+    assert by_doc[tl2["id"]]["cross_doc"] is True and by_doc[tl2["id"]]["leftover"] == []
+
+    # ev1 与 ev2 全部核平，待核销仅剩 ev_other
+    remaining = org.ok(org.get("keeper", "/api/returns/pending"))
+    assert [it["event_id"] for it in remaining] == [ev_other["event_id"]]

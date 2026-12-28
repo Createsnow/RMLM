@@ -284,7 +284,6 @@ defineExpose({ focus, reset })
                 <router-link v-if="hasPerm('erp:view')" class="link" :to="{ path: '/erp', query: { q: d.no, exact: '1' } }">查看金蝶单据</router-link>
               </div>
               <div class="item" v-for="l in d.lines" :key="l.id">
-                <span class="muted">#{{ l.line_no }}</span>
                 <b>{{ l.material }}</b>
                 <span class="muted">{{ l.material_code }}<template v-if="l.spec"> · {{ l.spec }}</template></span>
                 <span>应收 <b>{{ fmtQty(l.qty) }} {{ l.unit }}</b></span>
@@ -376,7 +375,7 @@ th, .doc .status, .doc .end .link { white-space: normal; word-break: keep-all; }
 .doc.open .expander, .doc.open .expander .el-icon { color: var(--blue); }
 .lines { padding: 8px 4% 12px 6%; background: #f8fafd; white-space: normal; overflow-wrap: anywhere; }
 .source { font-size: 12px; color: #496585; padding: 6px 0; flex-wrap: wrap; }
-.item { display: grid; grid-template-columns: 34px 1.15fr 2.3fr 1fr 1fr; gap: 10px; align-items: center; min-height: 42px; font-size: 13px; }
+.item { display: grid; grid-template-columns: 1.2fr 2.3fr 1fr 1fr; gap: 10px; align-items: center; min-height: 42px; font-size: 13px; }
 .item + .item { border-top: 1px dashed var(--line); }
 .review { overflow: auto; max-height: 55vh; margin-top: 12px; }
 .review article { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; font-size: 13px; }

@@ -1,208 +1,340 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onDeactivated, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { listErpDocs } from '../apis/requisitions'
+import { fmtQty, fromMilli } from '../disposalFlow'
 import {
-  bestEventMatchTier, countMatchedEventsIndexed, fmtQty, indexEventsByMaterial, simulateAllocation, srcScopeMeta
-} from '../disposalFlow'
-import {
-  allocationReceipt, awaitingReceipt, normalizeReturnDoc, pendingEvents, returnDate, returnSelection, setReturnSelection
+  awaitingReceipt,
+  buildAutoReturnWires,
+  groupEventsByRequisition,
+  multiAllocationReceipt,
+  normalizeReturnDoc,
+  pendingEvents,
+  rankReturnDocs,
+  reqGroupKey,
+  reviewReturnWires,
+  sanitizeReturnWires
 } from '../components/warehouse/returnWork'
 import { hasPerm } from '../store'
-import { copyText, dictName } from '../utils'
+import { copyText } from '../utils'
 import ReceiveQueue from '../components/warehouse/ReceiveQueue.vue'
-import ReturnGroups from '../components/warehouse/ReturnGroups.vue'
+import ReturnDocDrawer from '../components/warehouse/ReturnDocDrawer.vue'
+import ReturnMappingCanvas from '../components/warehouse/ReturnMappingCanvas.vue'
 
-const PICKER_PAGE_SIZE = 50
 const props = defineProps({
   mode: { type: String, default: 'pending' },
   grouped: { type: Boolean, default: true },
-  eventId: { type: Number, default: null }
+  eventId: { type: Number, default: null },
+  canSync: Boolean
 })
 const emit = defineEmits(['mode', 'stats', 'changed', 'open-fetch', 'select', 'clear-event'])
+
 const rows = shallowRef([])
 const docs = shallowRef([])
 const extraDocs = shallowRef([])
-const pickerHistoryDocs = shallowRef([])
-const pickerHistoryTotal = ref(0)
-const pickerHistoryPage = ref(0)
-const pickerHistoryLoading = ref(false)
-const pickerHistoryLoaded = ref(false)
-const pickerHistoryError = ref(false)
-const pickerVisibleLimit = ref(PICKER_PAGE_SIZE)
 const pendingLoading = ref(false)
 const docsLoading = ref(false)
 const hasLoadedPending = ref(false)
 const hasLoadedDocs = ref(false)
 const pendingFailed = ref(false)
 const docsFailed = ref(false)
-const loading = computed(() => pendingLoading.value || docsLoading.value)
-const failed = computed(() => pendingFailed.value && docsFailed.value)
 const allocating = ref(false)
 const receiveMounted = ref(props.mode === 'receive')
 const docsRefreshToken = ref(0)
+
 const receiveQueue = ref(null)
-const queue = ref(null)
-const detail = ref(null)
-const receipt = ref(null)
-const query = ref('')
+const queueRef = ref(null)
+const canvasRef = ref(null)
+
+const search = ref('')
+const filter = ref('全部')
 const ledgerLine = ref(null)
-const filter = ref('ALL')
-const checked = ref(new Set())
-const pinnedId = ref(null)
+const multiMode = ref(false)
+const selectedReqKeys = ref([])
+const joinedDocIdsByScope = ref({})
+const wiresByScope = ref({})
+
+const drawerOpen = ref(false)
+const confirmOpen = ref(false)
 const alsoReceive = ref(false)
-const reviewing = ref(false)
-const picking = ref(false)
-const docQuery = ref('')
-const includeHistory = ref(false)
+const receipt = ref(null)
+
+const loading = computed(() => pendingLoading.value || docsLoading.value)
+const failed = computed(() => pendingFailed.value && docsFailed.value)
 const canAllocate = computed(() => hasPerm('disposal:allocate'))
+const canPick = computed(() => hasPerm('disposal:view') || hasPerm('erp:view'))
+const canReceivePerm = computed(() => hasPerm('wh:receive'))
 
 watch(() => props.mode, m => {
   if (m === 'receive') receiveMounted.value = true
 }, { immediate: true })
 
-const filters = [
-  { value: 'ALL', label: '全部' },
-  { value: 'GOOD', label: '良品' },
-  { value: 'SCRAP', label: '报废' },
-  { value: 'OVERDUE', label: '超期' }
-]
-const overdueCount = computed(() => rows.value.filter(e => e.overdue_diff).length)
-const visible = computed(() => {
-  const keyword = query.value.trim().toLowerCase()
-  return rows.value.filter(e => {
-    if (ledgerLine.value !== null && e.line_id !== ledgerLine.value) return false
-    if (filter.value === 'OVERDUE' && !e.overdue_diff) return false
-    if (['GOOD', 'SCRAP'].includes(filter.value) && e.return_kind !== filter.value) return false
-    return !keyword || [e.material, e.material_code, e.spec, e.code, e.holder, e.source_doc, e.project_code, e.return_kind_name]
-      .some(text => String(text || '').toLowerCase().includes(keyword))
-  })
-})
-const selected = computed(() => rows.value.filter(e => checked.value.has(e.event_id)))
-const target = computed(() => props.eventId === null ? undefined : returnSelection(rows.value, checked.value, props.eventId)[0])
-const selectedVisible = computed(() => visible.value.filter(e => checked.value.has(e.event_id)))
-const hiddenCount = computed(() => selected.value.length - selectedVisible.value.length)
-const all = computed(() => visible.value.length > 0 && selectedVisible.value.length === visible.value.length)
-
-function selectRows(events) {
-  checked.value = new Set(events.map(e => e.event_id))
-}
-
-function resetFilters() {
-  ledgerLine.value = null
-  filter.value = 'ALL'
-  query.value = ''
-}
-
-function resetQueue() {
-  resetFilters()
-  checked.value.clear()
-  pinnedId.value = null
-  receipt.value = null
-  alsoReceive.value = false
-  reviewing.value = false
-  picking.value = false
-  receiveQueue.value?.reset()
-  if (detail.value) detail.value.scrollTop = 0
-}
-
-// 一条台账可能对应多次退库。只有唯一一条记录时才预选。
-function focusLedgerLine(id) {
-  resetQueue()
-  ledgerLine.value = id
-  if (visible.value.length === 1) selectRows(visible.value)
-  return visible.value.length
-}
-
-// 同一源单可以有多次退库，待办只定位当前事件，失效时不选替代记录。
-function focusEvent() {
-  resetQueue()
-  if (!target.value) return
-  selectRows([target.value])
-  nextTick(() => queue.value?.querySelector('.row.selected')?.scrollIntoView({ block: 'nearest' }))
-}
-
-watch(() => props.eventId, (id, previous) => {
-  if (id !== null) focusEvent()
-  else if (selected.value.length === 1 && selected.value[0].event_id === previous) selectRows([])
-})
-
 const allDocs = computed(() => {
-  if (!extraDocs.value.length && !pickerHistoryDocs.value.length) return docs.value
+  if (!extraDocs.value.length) return docs.value
   const map = new Map()
   for (const d of docs.value) map.set(d.id, d)
   for (const d of extraDocs.value) if (!map.has(d.id)) map.set(d.id, d)
-  for (const d of pickerHistoryDocs.value) if (!map.has(d.id)) map.set(d.id, d)
   return [...map.values()]
 })
+const docById = computed(() => new Map(allDocs.value.map(d => [d.id, d])))
 const waiting = computed(() => docs.value.filter(awaitingReceipt))
-const unallocated = computed(() => allDocs.value.filter(d => d.allocState !== 'DONE'))
-const managed = computed(() => docs.value.filter(d => d.allocState !== 'DONE' && !d.history_source_only))
+const managedUnalloc = computed(() =>
+  docs.value.filter(d => d.allocState !== 'DONE' && !d.history_source_only && d.erp_cancel_status !== 'B')
+)
 
-// 自动推荐只看在管范围。按物料编码预索引事件，排序结果与关键字过滤分离，输入筛选不重排。
-const eventsIndex = computed(() => indexEventsByMaterial(selected.value.length ? selected.value : rows.value))
-function rankList(list, index) {
-  return list.map(doc => ({ doc, ...countMatchedEventsIndexed(doc, index) }))
-    .sort((a, b) => b.sourceMatched - a.sourceMatched || b.total - a.total ||
-      Number(b.doc.erp_approved) - Number(a.doc.erp_approved) || b.doc.id - a.doc.id)
+const filteredRows = computed(() =>
+  ledgerLine.value === null ? rows.value : rows.value.filter(e => e.line_id === ledgerLine.value)
+)
+
+const allReqGroups = computed(() => groupEventsByRequisition(filteredRows.value, managedUnalloc.value))
+const reqGroupByKey = computed(() => new Map(allReqGroups.value.map(g => [g.key, g])))
+
+const searchedGroups = computed(() => {
+  const kw = search.value.trim().toLowerCase()
+  if (!kw) return allReqGroups.value
+  return allReqGroups.value.filter(g => g.searchText.includes(kw))
+})
+
+const filterBuckets = computed(() => ({
+  全部: searchedGroups.value,
+  多单: searchedGroups.value.filter(g => g.multi),
+  超期: searchedGroups.value.filter(g => g.overdue),
+  待审: searchedGroups.value.filter(g => g.hasUnapprovedOnly)
+}))
+
+const visibleReqGroups = computed(() => filterBuckets.value[filter.value] || [])
+
+const activeReqGroups = computed(() => {
+  const picked = selectedReqKeys.value.map(k => reqGroupByKey.value.get(k)).filter(Boolean)
+  if (picked.length) return picked
+  return visibleReqGroups.value.length ? [visibleReqGroups.value[0]] : []
+})
+
+const activeScopeKey = computed(() => activeReqGroups.value.map(g => g.key).sort().join('+'))
+const activeEvents = computed(() => activeReqGroups.value.flatMap(g => g.events))
+const activeOutboundGroups = computed(() => activeReqGroups.value.flatMap(g => g.outboundDocs))
+
+const targetEvent = computed(() =>
+  props.eventId === null ? null : (rows.value.find(e => e.event_id === props.eventId) || null)
+)
+
+function defaultJoinedIdsFor(events) {
+  const ranked = rankReturnDocs(managedUnalloc.value, events)
+  const sameSrc = ranked.filter(c => c.sourceMatched > 0).map(c => c.doc.id)
+  if (sameSrc.length) return sameSrc
+  return ranked.length ? [ranked[0].doc.id] : []
 }
-const candidates = computed(() => (selected.value.length || picking.value) ? rankList(managed.value, eventsIndex.value) : [])
-const rankedPickerPool = computed(() => {
-  if (!picking.value) return []
-  if (!includeHistory.value) return candidates.value
-  return rankList(unallocated.value, eventsIndex.value)
-})
-const options = computed(() => {
-  const keyword = docQuery.value.trim().toLowerCase()
-  return keyword ? rankedPickerPool.value.filter(({ doc }) => doc.searchText.includes(keyword)) : rankedPickerPool.value
-})
-const displayedOptions = computed(() => options.value.slice(0, pickerVisibleLimit.value))
-const hasMorePickerLocal = computed(() => options.value.length > displayedOptions.value.length)
-const hasMorePickerServer = computed(() => includeHistory.value && pickerHistoryLoaded.value && pickerHistoryDocs.value.length < pickerHistoryTotal.value)
-const doc = computed(() => {
-  if (pinnedId.value != null) return unallocated.value.find(d => d.id === pinnedId.value)
-  return selected.value.length ? candidates.value[0]?.doc : null
-})
-const sameSource = computed(() => rows.value.filter(e => bestEventMatchTier(doc.value, e) <= 1))
-const compatible = computed(() => rows.value.filter(e => bestEventMatchTier(doc.value, e) <= 2))
-const sim = computed(() => simulateAllocation(doc.value, selected.value))
-const tierNames = ['同源单行', '同源单号', '同料跨单', '不匹配']
-const preview = e => sim.value.eventPreviews[e.event_id]
-const remainingEvent = computed(() => sim.value.eventRemains.length === 1
-  ? selected.value.find(e => e.event_id === sim.value.eventRemains[0].event_id)
-  : null)
-const canReceive = computed(() => hasPerm('wh:receive') && awaitingReceipt(doc.value))
-const withReceipt = computed(() => alsoReceive.value && canReceive.value)
-const blocked = computed(() => {
-  if (!canAllocate.value) return '当前仅可查看和试算'
-  if (!selected.value.length) return '请勾选退库记录'
-  if (!doc.value) return '暂无待分摊退库单'
-  if (doc.value.erp_cancel_status === 'B') return '退库单已作废，请更换单据'
-  if (!doc.value.erp_approved) return '金蝶未审核，仅可试算'
-  if (!sim.value.allocCount) return '物料不匹配，请更换单据'
-  return ''
-})
 
-// 整单收货须针对当前试算明确勾选，换单、增减记录、刷新数据后均重新确认。
-watch([selected, doc, () => props.mode], () => {
-  alsoReceive.value = false
-  reviewing.value = false
-  if (props.eventId !== null && (selected.value.length > 1 || selected.value[0] !== target.value)) {
-    emit('clear-event')
+function ensureScopeInitialized(scopeKey, events) {
+  if (!scopeKey || !events.length) return
+  if (!joinedDocIdsByScope.value[scopeKey]) {
+    const ids = defaultJoinedIdsFor(events)
+    joinedDocIdsByScope.value = { ...joinedDocIdsByScope.value, [scopeKey]: ids }
   }
+  if (!wiresByScope.value[scopeKey]) {
+    const joinedDocs = (joinedDocIdsByScope.value[scopeKey] || []).map(id => docById.value.get(id)).filter(Boolean)
+    const wires = buildAutoReturnWires(events, joinedDocs)
+    wiresByScope.value = { ...wiresByScope.value, [scopeKey]: wires }
+  }
+}
+
+watch(
+  [activeScopeKey, activeEvents, hasLoadedDocs, hasLoadedPending, loading],
+  ([scopeKey, events, docsReady, pendingReady, isLoading]) => {
+    if (isLoading || !scopeKey || !events.length || !docsReady || !pendingReady) return
+    ensureScopeInitialized(scopeKey, events)
+  },
+  { immediate: true }
+)
+
+watch(visibleReqGroups, list => {
+  const valid = selectedReqKeys.value.filter(k => reqGroupByKey.value.has(k))
+  if (valid.length !== selectedReqKeys.value.length) {
+    selectedReqKeys.value = valid
+  }
+  if (!selectedReqKeys.value.length && list.length) {
+    selectedReqKeys.value = [list[0].key]
+  }
+}, { immediate: true })
+
+const currentJoinedDocIds = computed(() => joinedDocIdsByScope.value[activeScopeKey.value] || [])
+const currentJoinedDocIdSet = computed(() => new Set(currentJoinedDocIds.value))
+const currentTlDocs = computed(() =>
+  currentJoinedDocIds.value
+    .map(id => docById.value.get(id))
+    .filter(d => d && d.allocState !== 'DONE')
+)
+const currentWires = computed(() => wiresByScope.value[activeScopeKey.value] || [])
+
+const review = computed(() =>
+  reviewReturnWires(currentWires.value, activeEvents.value, currentTlDocs.value, { canAllocate: canAllocate.value })
+)
+
+const canReceiveInConfirm = computed(() => canReceivePerm.value && review.value.receivableDocs.length > 0)
+
+watch([activeScopeKey, currentWires], () => {
+  alsoReceive.value = false
+  confirmOpen.value = false
 })
 
-function approvalStatus(d) {
-  return d.erp_cancel_status === 'B' ? '已作废' : d.erp_approved ? '已审核' : d.erp_doc_status_name || '未审核'
+function setScopeWires(nextWires) {
+  const key = activeScopeKey.value
+  if (!key) return
+  wiresByScope.value = { ...wiresByScope.value, [key]: nextWires }
+}
+
+function setScopeJoinedIds(nextIds) {
+  const key = activeScopeKey.value
+  if (!key) return
+  joinedDocIdsByScope.value = { ...joinedDocIdsByScope.value, [key]: nextIds }
+}
+
+function onAddWire({ eventId, erpDocId, erpLineId, qtyMilli }) {
+  const pairKey = `${eventId}:${erpLineId}`
+  const existing = currentWires.value.filter(w => w.key !== pairKey)
+  setScopeWires([...existing, { key: pairKey, eventId, erpDocId, erpLineId, qtyMilli, manual: true }])
+}
+
+function onUpdateWire({ key, qtyMilli }) {
+  setScopeWires(currentWires.value.map(w => (w.key === key ? { ...w, qtyMilli, manual: true } : w)))
+}
+
+function onRemoveWire(key) {
+  setScopeWires(currentWires.value.filter(w => w.key !== key))
+  ElMessage.success('已断开该连线')
+}
+
+function autoWireCurrent() {
+  if (!activeScopeKey.value) return
+  canvasRef.value?.cancelLinking()
+  canvasRef.value?.closePopover()
+  const wires = buildAutoReturnWires(activeEvents.value, currentTlDocs.value)
+  setScopeWires(wires)
+  ElMessage.success(wires.length ? `已自动连线 ${wires.length} 条（同源优先）` : '当前画布暂无可自动匹配的同物料连线')
+}
+
+function clearCurrentWires() {
+  if (!activeScopeKey.value) return
+  canvasRef.value?.cancelLinking()
+  canvasRef.value?.closePopover()
+  setScopeWires([])
+  ElMessage.info('已清空连线，可点击或拖拽端口手动连线')
 }
 
 function rememberExtraDoc(d) {
   if (!d || docs.value.some(item => item.id === d.id)) return
-  const next = extraDocs.value.filter(item => item.id !== d.id)
-  next.push(d)
-  extraDocs.value = next
+  extraDocs.value = [...extraDocs.value.filter(item => item.id !== d.id), d]
 }
+
+function onAddDocToCanvas(doc) {
+  if (!doc || !activeScopeKey.value) return
+  rememberExtraDoc(doc)
+  if (!currentJoinedDocIds.value.includes(doc.id)) {
+    setScopeJoinedIds([...currentJoinedDocIds.value, doc.id])
+    ElMessage.success(`已加入退库单 ${doc.no}，可手动连线或点击「自动连线」`)
+  }
+}
+
+function onRemoveDocFromCanvas(docId) {
+  if (!activeScopeKey.value) return
+  canvasRef.value?.closePopover()
+  setScopeJoinedIds(currentJoinedDocIds.value.filter(id => id !== docId))
+  setScopeWires(currentWires.value.filter(w => w.erpDocId !== docId))
+}
+
+function selectReqGroup(group) {
+  if (props.eventId !== null && (!targetEvent.value || reqGroupKey(targetEvent.value) !== group.key)) {
+    emit('clear-event')
+  }
+  canvasRef.value?.cancelLinking()
+  canvasRef.value?.closePopover()
+  if (multiMode.value) {
+    toggleMultiReq(group.key)
+    return
+  }
+  selectedReqKeys.value = [group.key]
+  emit('select')
+}
+
+function toggleMultiReq(key) {
+  if (props.eventId !== null) emit('clear-event')
+  const exists = selectedReqKeys.value.includes(key)
+  if (exists && selectedReqKeys.value.length === 1) {
+    ElMessage.info('至少保留 1 个选中申请')
+    return
+  }
+  selectedReqKeys.value = exists
+    ? selectedReqKeys.value.filter(k => k !== key)
+    : [...selectedReqKeys.value, key]
+  emit('select')
+}
+
+function toggleMultiMode() {
+  multiMode.value = !multiMode.value
+  if (!multiMode.value && selectedReqKeys.value.length > 1) {
+    selectedReqKeys.value = [selectedReqKeys.value[0]]
+  }
+  if (multiMode.value && props.eventId !== null) emit('clear-event')
+}
+
+function rowTooltip(group) {
+  return [
+    group.requisitionNo,
+    group.projectCode,
+    `${group.outDocCount} 张出库单`,
+    `${group.eventCount} 条待核退库`,
+    group.tlCount ? `匹配 ${group.tlCount} 张退库单` : '暂无匹配退库单'
+  ].filter(Boolean).join(' · ')
+}
+
+function resetFilters() {
+  ledgerLine.value = null
+  filter.value = '全部'
+  search.value = ''
+}
+
+function resetQueue() {
+  resetFilters()
+  multiMode.value = false
+  selectedReqKeys.value = allReqGroups.value.length ? [allReqGroups.value[0].key] : []
+  joinedDocIdsByScope.value = {}
+  wiresByScope.value = {}
+  receipt.value = null
+  alsoReceive.value = false
+  confirmOpen.value = false
+  drawerOpen.value = false
+  canvasRef.value?.cancelLinking()
+  canvasRef.value?.closePopover()
+  receiveQueue.value?.reset()
+}
+
+function focusLedgerLine(id) {
+  resetQueue()
+  ledgerLine.value = id
+  const matched = rows.value.filter(e => e.line_id === id)
+  if (matched.length) {
+    selectedReqKeys.value = [reqGroupKey(matched[0])]
+  }
+  return matched.length
+}
+
+function focusEvent() {
+  resetFilters()
+  multiMode.value = false
+  drawerOpen.value = false
+  confirmOpen.value = false
+  if (!targetEvent.value) return
+  const key = reqGroupKey(targetEvent.value)
+  selectedReqKeys.value = [key]
+  nextTick(() => {
+    queueRef.value?.querySelector('.row.selected')?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+watch(() => props.eventId, id => {
+  if (id !== null && hasLoadedPending.value) focusEvent()
+})
 
 async function fetchSingleDoc(id) {
   try {
@@ -217,113 +349,6 @@ async function fetchSingleDoc(id) {
   }
 }
 
-let pickerHistSeq = 0
-let pickerSearchTimer = null
-function clearPickerTimer() {
-  if (pickerSearchTimer) {
-    clearTimeout(pickerSearchTimer)
-    pickerSearchTimer = null
-  }
-}
-
-async function loadPickerHistory({ page = 1, reset = false } = {}) {
-  const seq = ++pickerHistSeq
-  pickerHistoryLoading.value = true
-  pickerHistoryError.value = false
-  try {
-    const data = await listErpDocs({
-      doc_type: 'TL',
-      biz_state: 'RETURN_WORK',
-      src_scope: 'HISTORY',
-      compact: true,
-      q: docQuery.value.trim(),
-      page,
-      page_size: PICKER_PAGE_SIZE
-    })
-    if (seq !== pickerHistSeq) return
-    const raw = Array.isArray(data) ? data : (data?.items || [])
-    const normalized = raw.map(normalizeReturnDoc).filter(d => d.allocState !== 'DONE')
-    if (reset || page === 1) {
-      pickerHistoryDocs.value = normalized
-    } else {
-      const merged = new Map(pickerHistoryDocs.value.map(d => [d.id, d]))
-      for (const d of normalized) merged.set(d.id, d)
-      pickerHistoryDocs.value = [...merged.values()]
-    }
-    pickerHistoryPage.value = page
-    pickerHistoryTotal.value = Array.isArray(data) ? normalized.length : Number(data?.total || 0)
-    pickerHistoryLoaded.value = true
-  } catch {
-    if (seq === pickerHistSeq) pickerHistoryError.value = true
-  } finally {
-    if (seq === pickerHistSeq) pickerHistoryLoading.value = false
-  }
-}
-
-async function showMorePickerOptions() {
-  if (hasMorePickerLocal.value) {
-    pickerVisibleLimit.value += PICKER_PAGE_SIZE
-    return
-  }
-  if (hasMorePickerServer.value && !pickerHistoryLoading.value) {
-    await loadPickerHistory({ page: pickerHistoryPage.value + 1, reset: false })
-    pickerVisibleLimit.value += PICKER_PAGE_SIZE
-  }
-}
-
-watch([picking, includeHistory], ([open, hist]) => {
-  clearPickerTimer()
-  pickerVisibleLimit.value = PICKER_PAGE_SIZE
-  if (open && hist) loadPickerHistory({ page: 1, reset: true })
-})
-
-watch(docQuery, () => {
-  pickerVisibleLimit.value = PICKER_PAGE_SIZE
-  clearPickerTimer()
-  if (picking.value && includeHistory.value) {
-    pickerSearchTimer = setTimeout(() => {
-      pickerSearchTimer = null
-      if (picking.value && includeHistory.value) loadPickerHistory({ page: 1, reset: true })
-    }, 250)
-  }
-})
-
-function showDocs() {
-  docQuery.value = ''
-  pickerVisibleLimit.value = PICKER_PAGE_SIZE
-  includeHistory.value = !!doc.value?.history_source_only
-  picking.value = true
-}
-
-function choose(d, fromDoc = false) {
-  if (d.history_source_only) rememberExtraDoc(d)
-  pinnedId.value = d.id
-  picking.value = false
-  if (fromDoc || !selected.value.length) {
-    resetFilters()
-    selectRows(sameSource.value.length ? sameSource.value : compatible.value)
-  }
-  emit('select')
-  if (detail.value) detail.value.scrollTop = 0
-}
-
-function selectMatches(events) {
-  // 锁定当前单据，避免勾选同源或同物料后重新排序而切换到另一张单。
-  pinnedId.value = doc.value.id
-  selectRows(events)
-  emit('select')
-}
-
-async function copyRows() {
-  const lines = selected.value.map(e => [
-    e.material_code, e.material, fmtQty(e.rest) + e.unit, e.return_kind_name,
-    e.source_doc && ('源单 ' + e.source_doc + (e.source_line_no ? ' #' + e.source_line_no : ''))
-  ].filter(Boolean).join(' '))
-  const ok = await copyText(lines.join('\n'))
-  if (ok) ElMessage.success('已复制 ' + lines.length + ' 条退库开单明细')
-  else ElMessage.warning('复制失败')
-}
-
 let version = 0
 function emitStats() {
   if (pendingFailed.value && docsFailed.value) {
@@ -331,7 +356,7 @@ function emitStats() {
     return
   }
   emit('stats', {
-    unallocDocs: hasLoadedDocs.value ? managed.value.length : undefined,
+    unallocDocs: hasLoadedDocs.value ? managedUnalloc.value.length : undefined,
     pendingEvents: hasLoadedPending.value ? rows.value.length : undefined,
     pendingReceive: hasLoadedDocs.value ? waiting.value.filter(d => !d.history_source_only).length : undefined
   })
@@ -355,15 +380,35 @@ async function loadManagedDocs(request) {
   return [...result.values()]
 }
 
+function reconcileCachedScopes() {
+  const nextJoined = {}
+  const nextWires = {}
+  for (const [scopeKey, ids] of Object.entries(joinedDocIdsByScope.value)) {
+    const reqKeys = scopeKey.split('+')
+    const events = reqKeys.flatMap(k => reqGroupByKey.value.get(k)?.events || [])
+    if (!events.length) continue
+    const aliveIds = ids.filter(id => {
+      const d = docById.value.get(id)
+      return d && d.allocState !== 'DONE' && d.erp_cancel_status !== 'B'
+    })
+    nextJoined[scopeKey] = aliveIds
+    if (wiresByScope.value[scopeKey]) {
+      const aliveDocs = aliveIds.map(id => docById.value.get(id)).filter(Boolean)
+      nextWires[scopeKey] = sanitizeReturnWires(wiresByScope.value[scopeKey], events, aliveDocs)
+    }
+  }
+  joinedDocIdsByScope.value = nextJoined
+  wiresByScope.value = nextWires
+}
+
 async function load({ afterWrite = false } = {}) {
   const request = ++version
   pendingLoading.value = true
   docsLoading.value = true
   if (afterWrite) {
-    pickerHistoryLoaded.value = false
-    pickerHistoryDocs.value = []
-    pickerHistoryTotal.value = 0
     extraDocs.value = []
+    joinedDocIdsByScope.value = {}
+    wiresByScope.value = {}
   }
 
   const pendingTask = api.get('/api/returns/pending')
@@ -372,9 +417,7 @@ async function load({ afterWrite = false } = {}) {
       pendingFailed.value = false
       rows.value = pendingEvents(pending)
       hasLoadedPending.value = true
-      // 提交后清理待办地址是异步的，刷新时不能再次勾选刚核销的记录或清掉回执。
       if (!afterWrite && props.eventId !== null) focusEvent()
-      else selectRows(returnSelection(rows.value, checked.value, null))
       emitStats()
     })
     .catch(() => {
@@ -388,24 +431,25 @@ async function load({ afterWrite = false } = {}) {
     })
 
   const docsTask = loadManagedDocs(request)
-    .then(async incoming => {
+    .then(incoming => {
       if (request !== version) return
       docsFailed.value = false
       docs.value = incoming
-      if (pinnedId.value != null && !incoming.some(d => d.id === pinnedId.value)) {
-        const refreshed = await fetchSingleDoc(pinnedId.value)
-        if (request !== version) return
-        if (!refreshed || refreshed.allocState === 'DONE') pinnedId.value = null
-      }
       hasLoadedDocs.value = true
-      if (receipt.value && waiting.value.every(d => d.id !== receipt.value.id)) receipt.value.pendingReceive = false
+      if (receipt.value) {
+        const waitingIds = new Set(waiting.value.map(d => d.id))
+        receipt.value = {
+          ...receipt.value,
+          pendingReceiveDocs: receipt.value.pendingReceiveDocs.filter(d => waitingIds.has(d.id))
+        }
+      }
       docsRefreshToken.value++
       emitStats()
     })
     .catch(() => {
       if (request === version) {
         docsFailed.value = true
-        picking.value = false
+        drawerOpen.value = false
         emitStats()
       }
     })
@@ -414,6 +458,12 @@ async function load({ afterWrite = false } = {}) {
     })
 
   await Promise.allSettled([pendingTask, docsTask])
+  if (request === version && hasLoadedPending.value && hasLoadedDocs.value) {
+    if (!afterWrite) reconcileCachedScopes()
+    if (activeScopeKey.value && activeEvents.value.length) {
+      ensureScopeInitialized(activeScopeKey.value, activeEvents.value)
+    }
+  }
 }
 
 async function refreshAfterWrite() {
@@ -422,50 +472,88 @@ async function refreshAfterWrite() {
 }
 
 function afterReceive(ids) {
-  if (receipt.value && ids.includes(receipt.value.id)) {
-    receipt.value.receivedNow = true
-    receipt.value.pendingReceive = false
-    receipt.value.receiveFailed = false
+  if (receipt.value) {
+    const idSet = new Set(ids)
+    receipt.value = {
+      ...receipt.value,
+      pendingReceiveDocs: receipt.value.pendingReceiveDocs.filter(d => !idSet.has(d.id))
+    }
   }
   return refreshAfterWrite()
 }
 
-async function allocate() {
-  if (!reviewing.value || loading.value || failed.value || allocating.value || blocked.value) return
-  reviewing.value = false
-  const d = doc.value
-  const submitted = selected.value
-  const wantReceive = withReceipt.value
+async function submitManualWires() {
+  if (!confirmOpen.value || loading.value || failed.value || allocating.value || !review.value.canSubmit) return
+  confirmOpen.value = false
+  const plan = review.value
+  const submittedEvents = activeEvents.value.slice()
+  const docsSnapshot = new Map(plan.usedDocs.map(d => [d.id, d]))
+  const wantReceive = alsoReceive.value && canReceiveInConfirm.value
+  const receivableIds = plan.receivableDocs.map(d => d.id)
+
   allocating.value = true
   try {
-    const result = await api.post('/api/returns/allocate', {
-      erp_doc_id: d.id,
-      event_ids: submitted.map(e => e.event_id)
+    const result = await api.post('/api/returns/allocate-manual', {
+      allocations: plan.wires.map(w => ({
+        event_id: w.eventId,
+        erp_line_id: w.erpLineId,
+        qty: w.qty
+      }))
     })
-    let receivedNow = false
-    if (wantReceive && result.allocations > 0) {
+
+    let receivedIds = []
+    let failedReceiveIds = []
+    if (wantReceive && result.allocations > 0 && receivableIds.length) {
       try {
-        await api.post('/api/erp/docs/' + d.id + '/receive', {}, { silent: true })
-        receivedNow = true
+        if (receivableIds.length === 1) {
+          await api.post('/api/erp/docs/' + receivableIds[0] + '/receive', {}, { silent: true })
+        } else {
+          await api.post('/api/erp/docs/receive-batch', { doc_ids: receivableIds }, { silent: true })
+        }
+        receivedIds = receivableIds
       } catch {
-        ElMessage.warning('核销已成功，请在「待收货」中核对并补办收货，无需再次核销')
+        failedReceiveIds = receivableIds
+        ElMessage.warning('核销已成功，但实物收货确认失败，请在「待收货」中补办收货')
       }
     }
-    receipt.value = allocationReceipt(d, result, wantReceive, receivedNow, submitted)
-    if (!result.allocations) ElMessage.warning('退库记录已变化，本次未产生核销，请重新核对')
-    else if (!wantReceive || receivedNow) {
-      ElMessage.success('已核销 ' + result.allocations + ' 笔' + (receivedNow ? '并确认实物收货' : ''))
+
+    receipt.value = multiAllocationReceipt(docsSnapshot, result, receivedIds, failedReceiveIds, submittedEvents)
+    if (!failedReceiveIds.length) {
+      ElMessage.success(
+        `已核销 ${result.allocations} 条连线（${plan.usedDocs.length} 张退库单）` +
+        (receivedIds.length ? '并确认实物收货' : '')
+      )
     }
-    checked.value.clear()
     ledgerLine.value = null
-    pinnedId.value = null
-    if (detail.value) detail.value.scrollTop = 0
+    drawerOpen.value = false
     await refreshAfterWrite()
   } catch (error) {
     if (!error.status) ElMessage.error('核销结果暂时无法确认，请刷新后核对')
   } finally {
     allocating.value = false
   }
+}
+
+async function copyScopeMaterials() {
+  const lines = activeEvents.value.map(e => [
+    e.material_code,
+    e.material,
+    fmtQty(e.rest) + (e.unit || ''),
+    e.return_kind_name,
+    e.source_doc ? '源单 ' + e.source_doc : ''
+  ].filter(Boolean).join(' '))
+  const ok = await copyText(lines.join('\n'))
+  if (ok) ElMessage.success('已复制 ' + lines.length + ' 条待退物料明细')
+  else ElMessage.warning('复制失败')
+}
+
+async function copySimple(text) {
+  const ok = await copyText(text)
+  if (ok) ElMessage.success('已复制 ' + text)
+}
+
+function showDocs() {
+  drawerOpen.value = true
 }
 
 async function openReceiveQueue(id) {
@@ -484,15 +572,37 @@ async function openReceiveQueue(id) {
 }
 
 async function focusDoc(id) {
-  let target = unallocated.value.find(d => d.id === id)
+  let target = docById.value.get(id)
   if (!target) {
-    const fetched = await fetchSingleDoc(id)
-    if (fetched) target = fetched
+    target = await fetchSingleDoc(id)
   }
   if (!target && docsFailed.value) return
-  if (target && target.allocState !== 'DONE' && !target.history_source_only) {
+  if (target && target.allocState !== 'DONE' && target.erp_cancel_status !== 'B') {
     emit('mode', 'pending')
-    choose(target, true)
+    rememberExtraDoc(target)
+    resetFilters()
+    const matSet = new Set((target.lines || []).map(l => l.material_code).filter(Boolean))
+    const srcSet = new Set((target.lines || []).map(l => l.src_bill_no).filter(Boolean))
+    let matchedReqs = allReqGroups.value.filter(g => g.outboundDocs.some(od => od.docNo && srcSet.has(od.docNo)))
+    if (!matchedReqs.length) {
+      matchedReqs = allReqGroups.value.filter(g => g.events.some(e => matSet.has(e.material_code)))
+    }
+    if (matchedReqs.length) {
+      multiMode.value = matchedReqs.length > 1
+      selectedReqKeys.value = matchedReqs.map(g => g.key)
+      await nextTick()
+      const scope = activeScopeKey.value
+      const curIds = joinedDocIdsByScope.value[scope] || []
+      const nextIds = curIds.includes(target.id) ? curIds : [target.id, ...curIds]
+      joinedDocIdsByScope.value = { ...joinedDocIdsByScope.value, [scope]: nextIds }
+      const joinedDocs = nextIds.map(did => docById.value.get(did)).filter(Boolean)
+      wiresByScope.value = { ...wiresByScope.value, [scope]: buildAutoReturnWires(activeEvents.value, joinedDocs) }
+      emit('select')
+    } else if (awaitingReceipt(target)) {
+      await openReceiveQueue(id)
+    } else {
+      ElMessage.info('未找到与该退库单匹配的待核销申请')
+    }
   } else if (target && awaitingReceipt(target)) {
     await openReceiveQueue(id)
   } else if (waiting.value.some(d => d.id === id)) {
@@ -502,501 +612,419 @@ async function focusDoc(id) {
   }
 }
 
+const headerTitle = computed(() => {
+  if (!activeReqGroups.value.length) return ''
+  if (activeReqGroups.value.length === 1) return activeReqGroups.value[0].requisitionNo
+  return `联合核销 ${activeReqGroups.value.length} 个申请`
+})
+
 onDeactivated(() => {
-  clearPickerTimer()
-  picking.value = false
-  reviewing.value = false
+  drawerOpen.value = false
+  confirmOpen.value = false
   alsoReceive.value = false
 })
-onBeforeUnmount(clearPickerTimer)
+
 defineExpose({ load, focusDoc, focusLedgerLine, openReceiveQueue, showDocs, resetQueue })
 </script>
 
 <template>
   <div class="returns" v-loading="allocating">
     <div v-if="failed" class="empty">
-      <span v-if="receipt">最近一次核销 · {{ receipt.no }} 已核销 {{ receipt.count }} 笔</span>
+      <span v-if="receipt">最近一次核销已完成 {{ receipt.count }} 条连线</span>
       退库数据加载失败，请重新加载后核对。
-      <button class="btn" @click="load">重新加载</button>
+      <button type="button" class="btn" @click="load()">重新加载</button>
     </div>
+
     <div v-if="mode === 'pending' && eventId !== null && !pendingFailed && !pendingLoading"
-      class="info target-info" :class="{ caution: !target }" role="status">
-      <span v-if="target" class="grow">
-        来自待办 · 已定位退库记录 #{{ target.event_id }}　{{ target.holder }} · {{ target.material }} {{ fmtQty(target.rest) }} {{ target.unit }}
+      class="info target-info" :class="{ caution: !targetEvent }" role="status">
+      <span v-if="targetEvent" class="grow">
+        来自待办 · 已定位退库物料 <b class="mono">{{ targetEvent.material_code }}</b> · {{ targetEvent.material }}（待核 {{ fmtQty(targetEvent.rest) }} {{ targetEvent.unit }}）
       </span>
-      <span v-else class="grow">该退库记录已处理、已冲销或不在待核销范围内，未勾选其他记录。</span>
+      <span v-else class="grow">该退库记录已处理、已冲销或不在待核销范围内。</span>
       <router-link class="link" to="/todos">返回待办</router-link>
     </div>
-    <div v-else-if="mode === 'pending' && ledgerLine !== null && !pendingFailed && !pendingLoading" class="info target-info" role="status">
-      <span class="grow">来自领用台账 · {{ visible.length ? '当前领用行匹配 ' + visible.length + ' 条待核销记录' : '该领用行暂无匹配记录' }}</span>
-      <button class="link" @click="resetFilters">查看全部</button>
+    <div v-else-if="mode === 'pending' && ledgerLine !== null && !pendingFailed && !pendingLoading"
+      class="info target-info" role="status">
+      <span class="grow">来自领用台账 · {{ filteredRows.length ? '当前领用行匹配 ' + filteredRows.length + ' 条待核销记录' : '该领用行暂无待核销记录' }}</span>
+      <button type="button" class="link" @click="resetFilters">查看全部</button>
     </div>
+
+    <!-- 主工作区：左栏申请号单行队列 + 右栏出库单↔退库单手动连线 -->
     <div v-show="mode === 'pending' && !failed" class="split">
-      <aside class="queue">
+      <aside class="queue return-queue" aria-label="待核销申请列表">
         <div class="tools">
           <label class="search">
-            <el-icon><Search /></el-icon>
-            <input type="search" v-model="query" aria-label="搜索待核销退库记录" placeholder="搜索物料、持有人、源出库单" />
+            <el-icon :size="15"><Search /></el-icon>
+            <input v-model="search" type="search" aria-label="搜索待核销申请"
+              placeholder="搜索申请号、出库单、退库单或物料编码" />
           </label>
-          <div class="filters">
-            <button v-for="f in filters" :key="f.value" :class="{ on: filter === f.value }" :aria-pressed="filter === f.value"
-              @click="filter = f.value">
-              {{ f.label }}<template v-if="f.value === 'OVERDUE'"> {{ overdueCount }}</template>
+          <div class="filters" role="group" aria-label="待核销申请筛选">
+            <button v-for="(list, name) in filterBuckets" :key="name" type="button"
+              :aria-pressed="filter === name" @click="filter = name">
+              {{ name }}<span>{{ list.length }}</span>
             </button>
           </div>
         </div>
-        <div class="all">
-          <label class="check">
-            <input type="checkbox" :checked="all" :disabled="!visible.length" :indeterminate="!all && !!selectedVisible.length"
-              @change="checked = setReturnSelection(checked, visible, $event.target.checked)" />全选当前 {{ visible.length }} 条
-          </label>
-          <button v-if="selected.length" class="link" @click="checked.clear()">清空已选</button>
+
+        <div class="queue-subbar">
+          <span>待核销申请（单行）</span>
+          <button type="button" class="multi-btn" :class="{ on: multiMode }"
+            title="开启后可勾选多个申请号，用于核销跨申请合并开具的一张退库单" @click="toggleMultiMode">
+            <input type="checkbox" :checked="multiMode" tabindex="-1" aria-hidden="true" />
+            <span>多选联核</span>
+          </button>
         </div>
-        <div ref="queue" class="scroll" :class="{ grouped }" v-loading="pendingLoading && !hasLoadedPending">
+
+        <div ref="queueRef" class="scroll" v-loading="pendingLoading && !hasLoadedPending">
           <div v-if="pendingFailed" class="empty">
             待核销记录加载失败，请重试。
-            <button class="btn" @click="load">重新加载</button>
+            <button type="button" class="btn" @click="load()">重新加载</button>
           </div>
-          <ReturnGroups v-else v-model="checked" :events="visible" :grouped="grouped"
-            :filtered="ledgerLine !== null || filter !== 'ALL' || !!query.trim()" />
-          <div v-if="!pendingFailed && !visible.length && hasLoadedPending" class="empty">
-            {{ rows.length ? '没有匹配的退库记录' : '暂无待核销记录' }}
-            <button v-if="rows.length" class="link" @click="resetFilters">清空筛选</button>
+          <template v-else-if="visibleReqGroups.length">
+            <div v-for="group in visibleReqGroups" :key="group.key" class="row"
+              :class="{ selected: activeReqGroups.some(g => g.key === group.key) }"
+              :title="rowTooltip(group)" @click="selectReqGroup(group)">
+              <input v-if="multiMode" type="checkbox" class="req-chk"
+                :checked="selectedReqKeys.includes(group.key)"
+                @click.stop="toggleMultiReq(group.key)" />
+              <span class="req-one-line">
+                <strong class="req-no truncate">{{ group.requisitionNo }}</strong>
+                <span class="q-chip">{{ group.outDocCount }}出</span>
+                <span class="q-chip" :class="group.tlCount ? 'ok' : ''">{{ group.tlCount }}退</span>
+                <span class="q-stage" :class="group.tone">{{ group.stage }}</span>
+              </span>
+            </div>
+          </template>
+          <div v-else-if="hasLoadedPending" class="empty">
+            {{ rows.length ? '没有符合条件的待核销申请' : '暂无待核销退库申请' }}
+            <button v-if="rows.length" type="button" class="link" @click="resetFilters">清空搜索和筛选</button>
           </div>
         </div>
-        <footer class="compact-toolbar">
-          <button class="primary" @click="emit('select')">查看试算（{{ selected.length }} 条）</button>
-        </footer>
       </aside>
 
-      <section class="detail">
-        <div ref="detail" class="detail-scroll">
-          <div class="title-row">
-            <h2>核销明细</h2><span class="tag blue">已选 {{ selected.length }} 条</span>
-            <div class="spacer"></div>
-            <button class="link" @click="copyRows" :disabled="!selected.length">
-              <el-icon :size="15"><CopyDocument /></el-icon>复制开单明细
-            </button>
-          </div>
-          <div v-if="receipt" class="info receipt" :class="{ caution: receipt.leftover.length || receipt.pendingReceive }" role="status">
-            <div class="grow">
-              <b>{{ receipt.no }}</b> 已核销 {{ receipt.count }} 笔，同源 {{ receipt.sourceMatched }} 笔
-              <template v-if="receipt.receivedNow"> · 已确认实物收货</template>
-              <template v-else-if="receipt.pendingReceive">
-                · {{ receipt.receiveFailed ? '收货未确认，请仅补办收货' : '实物待收' }}
-                <button v-if="hasPerm('wh:receive')" class="link" @click="openReceiveQueue(receipt.id)">去确认收货</button>
-              </template>
-              <div v-if="receipt.details.length" class="receipt-lines">
-                <div v-for="r in receipt.details" :key="r.event_id">
-                  {{ r.code }} · 登记 #{{ r.event_id }} · 已核销 {{ fmtQty(r.allocated) }} {{ r.unit }}
-                  <strong v-if="Number(r.remaining) > 0">，仍有 {{ fmtQty(r.remaining) }} {{ r.unit }} 待核销</strong>
-                </div>
-              </div>
-              <small v-if="receipt.leftover.length">
-                退库单剩余待摊 {{ receipt.leftover.map(l => '第' + l.line_no + '行 ' + fmtQty(l.unallocated)).join('，') }}
-                <router-link v-if="hasPerm('recon:view')" class="link" to="/recon">查看对账差异</router-link>
-              </small>
-            </div>
-            <button class="icon" aria-label="关闭核销回执" @click="receipt = null"><el-icon><Close /></el-icon></button>
-          </div>
-          <div v-if="hiddenCount" class="info caution" role="status">
-            <span>有 {{ hiddenCount }} 条已选记录在筛选范围外，仍参与本次试算和复制。</span>
-            <button class="link" @click="selectRows(selectedVisible)">移除这些记录</button>
-          </div>
-          <div v-if="doc" class="suggest" :class="{ caution: !doc.erp_approved }">
-            <span class="symbol"><el-icon :size="21"><Document /></el-icon></span>
-            <div class="grow">
-              <div class="line">
-                <b>{{ pinnedId ? '指定退库单' : '推荐退库单' }}</b>
-                <router-link v-if="hasPerm('erp:view')" :to="{ path: '/erp', query: { q: doc.no, exact: '1' } }">
-                  <b class="bill">{{ doc.no }}</b>
-                </router-link>
-                <b v-else class="bill">{{ doc.no }}</b>
-                <span v-if="doc.erp_approved" class="verified"><el-icon :size="14"><CircleCheck /></el-icon>已审核</span>
-                <span v-else class="warn">{{ approvalStatus(doc) }}</span>
-                <span v-if="doc.history_source_only || doc.src_scope === 'MIXED'" class="tag warn">{{ srcScopeMeta(doc).label }}</span>
-              </div>
-              <small>
-                源出库单 {{ doc.sourceNos }}　·　{{ doc.lines.length }} 行物料　·　
-                <button v-if="canReceive" class="link" @click="openReceiveQueue(doc.id)">实物待收</button>
-                <template v-else>{{ doc.received ? '实物已收' : '实物待收' }}</template>
-              </small>
-            </div>
-            <button class="link change-bill" @click="showDocs"><el-icon :size="15"><Switch /></el-icon>更换单据</button>
-          </div>
-          <details v-if="doc" class="bill-details" :key="doc.id" open>
-            <summary>
-              <el-icon><ArrowDown /></el-icon>
-              <b>退库单明细</b><span class="muted">{{ doc.lines.length }} 行</span>
-              <span class="spacer"></span>
-              <span class="status" :class="sim.leftoverLines.length ? 'warn' : 'ok'">
-                <el-icon><Warning v-if="sim.leftoverLines.length" /><CircleCheck v-else /></el-icon>
-                {{ sim.leftoverLines.length ? '试算后 ' + sim.leftoverLines.length + ' 行仍有余量' : '本次可全部分摊' }}
-              </span>
-            </summary>
-            <table>
-              <thead>
-                <tr><th>物料 / 源单行</th><th class="num">待摊</th><th class="num">本次分摊</th><th class="num">剩余待摊</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="l in doc.lines" :key="l.id">
-                  <td>
-                    <span class="muted">#{{ l.line_no }}</span> <b>{{ l.material }}</b>
-                    <span class="muted">{{ l.material_code }}</span>
-                    <span v-if="l.src_bill_no" class="muted">
-                      <router-link v-if="hasPerm('erp:view')" :to="{ path: '/erp', query: { q: l.src_bill_no, exact: '1' } }">{{ l.src_bill_no }}</router-link>
-                      <template v-else>{{ l.src_bill_no }}</template>
-                      <template v-if="l.src_line_no"> #{{ l.src_line_no }}</template>
-                    </span>
-                  </td>
-                  <td class="num">{{ sim.linePreviews[l.id].before }} {{ l.unit }}</td>
-                  <td class="num blue"><b>{{ sim.linePreviews[l.id].willAlloc }} {{ l.unit }}</b></td>
-                  <td class="num" :class="{ warn: sim.linePreviews[l.id].after }">{{ sim.linePreviews[l.id].after }} {{ l.unit }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </details>
-          <div v-else-if="docsFailed" class="info caution missing">
-            在管退库单加载失败，请重试。
-            <button class="link" @click="load">重新加载</button>
-          </div>
-          <div v-else-if="docsLoading && !hasLoadedDocs" class="info docs-loading" role="status">
-            <el-icon class="is-loading"><Loading /></el-icon>
-            <span>正在加载在管退库单…（左侧待核销记录可先筛选和勾选）</span>
-          </div>
-          <div v-else-if="selected.length" class="info missing">
-            暂无在管待分摊退库单。
-            <button class="link" @click="emit('open-fetch')">按单号查找</button>
-            <router-link v-if="hasPerm('erp:view')" class="link" to="/erp?doc_type=TL">查看金蝶单据</router-link>
-          </div>
-          <div v-else-if="hasLoadedPending || hasLoadedDocs" class="empty">
-            {{ rows.length ? '勾选退库记录后，系统将推荐退库单并试算核销数量。' : '暂无待核销记录' }}
-            <button v-if="managed.length" class="link" @click="showDocs">选择待分摊退库单</button>
-          </div>
-
-          <div v-if="doc || selected.length" class="line sub">
-            <h3>{{ doc ? '退库记录试算' : '已选退库明细' }}</h3><div class="spacer"></div>
-            <div v-if="doc" class="line picks">
-              <button v-if="pinnedId" class="link" @click="pinnedId = null">恢复自动推荐</button>
-              <button class="link" :disabled="!sameSource.length" @click="selectMatches(sameSource)">选同源记录 <b>{{ sameSource.length }}</b></button>
-              <button class="link" :disabled="!compatible.length" @click="selectMatches(compatible)">选同物料 <b>{{ compatible.length }}</b></button>
-            </div>
-          </div>
-          <table v-if="selected.length" class="trial">
-            <thead>
-              <tr>
-                <th>退库物料 / 源单</th><th>持有人 / 登记日</th><th class="num">待核销</th>
-                <template v-if="doc">
-                  <th class="num">本次核销</th><th class="num">剩余待核销</th>
-                  <th class="result" title="同源优先，同级按登记时间分摊">匹配结果 <el-icon><InfoFilled /></el-icon></th>
-                </template>
-                <th aria-label="移出选择"></th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="e in selected" :key="e.event_id">
-                <td>
-                  <div class="line material">
-                    <b :title="[e.material_code, e.spec].filter(Boolean).join(' · ')">{{ e.material }}</b>
-                    <span class="kind" :class="e.return_kind === 'SCRAP' ? 'warn' : 'ok'">{{ e.return_kind === 'SCRAP' ? '报废' : '良品' }}</span>
-                  </div>
-                  <small>
-                    {{ e.source_doc || '无源单' }}<template v-if="e.source_line_no"> #{{ e.source_line_no }}</template> ·
-                    <router-link :to="'/line/' + e.line_id" :title="e.created_at">{{ e.code }}</router-link>
-                    <template v-if="e.scrap_reason"> · {{ dictName('SCRAP_REASON', e.scrap_reason) }}</template>
-                  </small>
-                </td>
-                <td class="holder">{{ e.holder || '—' }}<small :title="e.created_at">{{ returnDate(e.created_at) }}</small></td>
-                <td class="num" data-label="待核销">{{ fmtQty(e.rest) }} {{ e.unit }}</td>
-                <template v-if="doc">
-                  <td class="num blue" data-label="本次核销"><b>{{ preview(e).willAlloc }} {{ e.unit }}</b></td>
-                  <td class="num" data-label="剩余待核销" :class="{ warn: preview(e).after }">{{ preview(e).after }} {{ e.unit }}</td>
-                  <td class="result">
-                    <span class="status" :class="preview(e).tier < 2 ? 'ok' : 'warn'">
-                      <el-icon :size="15"><CircleCheck v-if="preview(e).tier < 2" /><Warning v-else /></el-icon>
-                      {{ tierNames[preview(e).tier] }}
-                    </span>
-                  </td>
-                </template>
-                <td class="remove">
-                  <button class="icon" title="移出已选" :aria-label="'移出 ' + e.material" @click="checked.delete(e.event_id)">
-                    <el-icon><Close /></el-icon>
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-else-if="doc" class="empty">{{ rows.length ? '请勾选退库记录，或选择同源记录试算。' : '暂无待核销记录' }}</div>
-          <div v-if="sim.eventRemains.length" class="info caution remainder" role="status">
-            <el-icon :size="17"><InfoFilled /></el-icon><b>余量提醒</b>
-            <span v-if="remainingEvent">
-              {{ remainingEvent.holder }} {{ returnDate(remainingEvent.created_at) }} 登记的{{ remainingEvent.material }}仍有
-              <strong>{{ preview(remainingEvent).after }} {{ remainingEvent.unit }}</strong> 待核销。
+      <!-- 右栏详情与双向连线工作台 -->
+      <section v-if="activeReqGroups.length" class="detail return-detail">
+        <!-- 极简右栏头部 -->
+        <header class="return-right-top">
+          <div class="top-r1">
+            <h2 class="mono req-title" title="点击复制申请号" @click="copySimple(headerTitle)">{{ headerTitle }}</h2>
+            <span v-if="activeReqGroups.length > 1" class="tag blue">跨申请联核</span>
+            <span v-else-if="activeReqGroups[0].projectCode" class="tag">{{ activeReqGroups[0].projectCode }}</span>
+            <span v-if="review.manualCount" class="tag blue">手动连线 {{ review.manualCount }} 条</span>
+            <span v-else-if="review.wires.length" class="tag ok">同源自动预连</span>
+            <span v-if="review.crossWires.length" class="tag warn">跨源单 {{ review.crossWires.length }} 条</span>
+            <span class="top-summary">
+              {{ activeOutboundGroups.length }} 组出库 · {{ activeEvents.length }} 项待核 · 已接入 {{ currentTlDocs.length }} 张退库单
             </span>
-            <span v-else>{{ sim.eventRemains.length }} 条记录仍有余量，需继续核销。</span>
-          </div>
-          <div v-if="sim.crossDoc || sim.unmatchedSelected.length" class="info caution">
-            {{ sim.crossDoc ? '包含不同源出库单，请核对跨单分摊。' : '' }}
-            {{ sim.unmatchedSelected.length ? sim.unmatchedSelected.length + ' 条物料不匹配，本次不会核销。' : '' }}
-          </div>
-        </div>
-        <footer class="action">
-          <span v-if="blocked" class="warn">{{ blocked }}</span>
-          <span v-else>本次核销 <strong class="blue">{{ sim.allocCount }}</strong> 笔</span>
-          <div class="spacer"></div>
-          <template v-if="canAllocate">
-            <label class="check" v-if="canReceive">
-              <input type="checkbox" v-model="alsoReceive" :disabled="!!blocked || allocating || loading" />
-              <span>同时确认整单实物已收<template v-if="doc.lines.length === 1">（{{ fmtQty(doc.lines[0].qty) }} {{ doc.lines[0].unit }}）</template></span>
-            </label>
-            <button class="primary" :disabled="!!blocked || allocating || loading" @click="reviewing = true">
-              <el-icon :size="17"><Check /></el-icon>{{ withReceipt ? '核销并确认收货' : '仅确认核销' }}
+            <span class="spacer"></span>
+            <button v-if="canAllocate" type="button" class="btn sm-btn"
+              title="按同源优先与先进先出重新自动连线" @click="autoWireCurrent">自动连线</button>
+            <button v-if="canAllocate" type="button" class="btn sm-btn" :disabled="!currentWires.length"
+              @click="clearCurrentWires">清空连线</button>
+            <button v-if="canPick" type="button" class="btn add-doc-top" :class="{ active: drawerOpen }"
+              @click="drawerOpen = !drawerOpen">
+              <el-icon><Plus /></el-icon>添加退库单
             </button>
-          </template>
+            <el-dropdown trigger="click" placement="bottom-end">
+              <button type="button" class="icon more-btn" title="更多操作" aria-label="更多操作">
+                <el-icon :size="17"><MoreFilled /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item @click="copyScopeMaterials">复制待退物料（开单用）</el-dropdown-item>
+                  <el-dropdown-item @click="emit('open-fetch')">按单号查找{{ canSync ? ' / 同步' : '' }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </header>
+
+        <!-- 核销完成回执条 -->
+        <div v-if="receipt" class="info receipt-bar"
+          :class="{ caution: receipt.hasLeftover || receipt.pendingReceiveDocs.length || receipt.hasReceiveFailed }"
+          role="status">
+          <div class="grow">
+            <b>核销完成</b> · 写入 {{ receipt.count }} 条连线（同源 {{ receipt.sourceMatched }} 条），涉及
+            <span class="mono">{{ receipt.docResults.map(d => d.no).join('、') }}</span>
+            <template v-if="receipt.pendingReceiveDocs.length && canReceivePerm">
+              · 仍有 {{ receipt.pendingReceiveDocs.length }} 张待实物收货
+              <button type="button" class="link" @click="openReceiveQueue(receipt.pendingReceiveDocs[0].id)">去确认收货</button>
+            </template>
+            <router-link v-if="receipt.crossDoc && hasPerm('recon:view')" class="link" style="margin-left:8px;" to="/recon">
+              查看对账台
+            </router-link>
+          </div>
+          <button type="button" class="icon" aria-label="关闭回执" @click="receipt = null">
+            <el-icon :size="15"><Close /></el-icon>
+          </button>
+        </div>
+
+        <!-- 双向连线画布 -->
+        <ReturnMappingCanvas
+          ref="canvasRef"
+          :outbound-groups="activeOutboundGroups"
+          :tl-docs="currentTlDocs"
+          :wires="currentWires"
+          :review="review"
+          :multi-req="activeReqGroups.length > 1"
+          :can-allocate="canAllocate"
+          :can-pick="canPick"
+          :highlight-event-id="targetEvent?.event_id ?? null"
+          @add-wire="onAddWire"
+          @update-wire="onUpdateWire"
+          @remove-wire="onRemoveWire"
+          @remove-doc="onRemoveDocFromCanvas"
+          @open-drawer="drawerOpen = true"
+          @copy="copySimple"
+        />
+
+        <!-- 底部极简提交栏 -->
+        <footer class="action return-footer">
+          <div class="foot-stats">
+            <span>连线 <b>{{ review.wires.length }}</b> 条</span>
+            <span>·</span>
+            <span>核销总量 <b>{{ review.totalQtyText }}</b></span>
+            <span>·</span>
+            <span>退库单 <b>{{ review.usedDocs.length }}</b> 张</span>
+            <span v-if="review.crossWires.length" class="tag warn">
+              含 {{ review.crossWires.length }} 条跨源单（对账将标记源单不符）
+            </span>
+          </div>
+          <span class="spacer"></span>
+          <span v-if="review.error" class="foot-block">{{ review.error }}</span>
+          <button type="button" class="primary" :disabled="!review.canSubmit || loading || allocating"
+            @click="confirmOpen = true">
+            确认核销（{{ review.wires.length }} 条连线 · {{ review.usedDocs.length }} 张单）
+          </button>
         </footer>
+
+        <!-- 右侧滑出退库单选单抽屉（不遮挡左子表） -->
+        <ReturnDocDrawer
+          :open="drawerOpen"
+          :events="activeEvents"
+          :managed-docs="managedUnalloc"
+          :joined-doc-ids="currentJoinedDocIdSet"
+          :can-sync="canSync"
+          @close="drawerOpen = false"
+          @add-doc="onAddDocToCanvas"
+          @remove-doc="onRemoveDocFromCanvas"
+          @open-fetch="drawerOpen = false; emit('open-fetch', $event)"
+        />
+      </section>
+
+      <section v-else class="detail empty">
+        <el-icon :size="32"><CircleCheck /></el-icon>
+        <p>{{ rows.length ? '请选择左侧申请查看核销连线' : '当前没有待核销的退库记录' }}</p>
       </section>
     </div>
 
-    <div v-if="mode === 'receive' && docsFailed && !failed" class="empty">
-      退库单数据加载失败，请重新加载后核对。
-      <button class="btn" @click="load">重新加载</button>
-    </div>
-    <ReceiveQueue v-if="receiveMounted" v-show="mode === 'receive' && !docsFailed" ref="receiveQueue" :docs="waiting"
-      :active="mode === 'receive' && !docsFailed" :loading="docsLoading || allocating" :refresh-token="docsRefreshToken"
+    <!-- 待收货页签 -->
+    <ReceiveQueue v-if="receiveMounted" v-show="mode === 'receive'" ref="receiveQueue"
+      :docs="waiting" :active="mode === 'receive'" :loading="docsLoading" :refresh-token="docsRefreshToken"
       @received="afterReceive" />
 
-    <el-dialog v-model="reviewing" class="return-dialog" append-to-body destroy-on-close width="min(560px, 94vw)" top="8vh"
-      :title="withReceipt ? '核销并确认整单收货' : '仅确认核销'">
-      <div v-if="doc" class="review">
-        <div>退库单 <b>{{ doc.no }}</b> · 已选 {{ selected.length }} 条记录</div>
-        <div class="scope" :class="{ warning: withReceipt }">
-          {{ withReceipt ? '请确认整单实物均已收到，包括本次未核销的物料。' : '本次仅核销，不改变实物收货状态。' }}
+    <!-- 提交核销确认弹窗 -->
+    <el-dialog v-model="confirmOpen" class="return-dialog" append-to-body destroy-on-close
+      width="min(640px, 94vw)" top="8vh" title="确认提交退库核销连线">
+      <div class="confirm-body">
+        <div v-if="review.crossWires.length" class="confirm-warn">
+          <el-icon :size="16"><Warning /></el-icon>
+          <span>
+            本次包含 <b>{{ review.crossWires.length }} 条跨源单连线</b>（出库单号与金蝶退库单标注的源出库单不一致），
+            写入后将在对账台标记源单不符。确认继续？
+          </span>
         </div>
-        <div class="review-lines">
-          <table>
-            <thead><tr><th>退库单物料</th><th>本次核销</th><th>整单应收</th></tr></thead>
+
+        <div class="confirm-table-wrap">
+          <table class="confirm-table">
+            <thead>
+              <tr>
+                <th>出库单 · 物料编码</th>
+                <th>退库单</th>
+                <th class="num">核销量</th>
+                <th>校验</th>
+              </tr>
+            </thead>
             <tbody>
-              <tr v-for="l in doc.lines" :key="l.id">
-                <td>#{{ l.line_no }} {{ l.material }}<small>{{ l.material_code }} {{ l.spec }}</small></td>
-                <td><b>{{ sim.linePreviews[l.id].willAlloc }} {{ l.unit }}</b></td>
-                <td>{{ fmtQty(l.qty) }} {{ l.unit }}</td>
+              <tr v-for="w in review.wires" :key="w.key">
+                <td>
+                  <span class="mono">{{ w.ev.source_doc || '无源出库单' }}</span> · <b>{{ w.ev.material_code }}</b>
+                  <small>{{ w.ev.material }}</small>
+                </td>
+                <td class="mono">{{ w.doc.no }}</td>
+                <td class="num mono"><b>{{ fmtQty(w.qty) }}</b> {{ w.ev.unit }}</td>
+                <td>
+                  <span class="tag" :class="w.cross ? 'warn' : 'ok'">{{ w.cross ? '跨源单' : '同源一致' }}</span>
+                </td>
               </tr>
             </tbody>
           </table>
         </div>
-        <div v-if="sim.crossDoc" class="warning">含跨单分摊，请核对源出库单 {{ doc.sourceNos }}。</div>
-        <div v-if="hiddenCount" class="warning">包含筛选范围外的 {{ hiddenCount }} 条记录。</div>
-        <div v-if="sim.unmatchedSelected.length" class="warning">{{ sim.unmatchedSelected.length }} 条记录物料不匹配，本次不会核销。</div>
-        <div v-if="sim.eventRemains.length">{{ sim.eventRemains.length }} 条记录仍有余量，需继续核销。</div>
-      </div>
-      <template #footer>
-        <el-button @click="reviewing = false">返回核对</el-button>
-        <el-button type="primary" :disabled="!!blocked || allocating || loading || failed" @click="allocate">
-          {{ withReceipt ? '确认核销并收货' : '确认核销' }}
-        </el-button>
-      </template>
-    </el-dialog>
 
-    <el-dialog v-model="picking" class="return-dialog" append-to-body title="选择待分摊退库单" width="min(610px, 94vw)" top="8vh">
-      <div class="pick-search">
-        <el-input v-model="docQuery" clearable placeholder="搜索单号、源单号、物料或备注" aria-label="搜索待分摊退库单" />
-        <el-checkbox v-model="includeHistory">包含历史源单</el-checkbox>
+        <label v-if="canReceiveInConfirm" class="check confirm-recv">
+          <input v-model="alsoReceive" type="checkbox" />
+          <span>同时确认所涉 {{ review.receivableDocs.length }} 张退库单的整单实物收货</span>
+        </label>
+        <p class="confirm-note">提交后将原子写入分摊记录、结清已核平退库待办并自动刷新单据对账快照。</p>
       </div>
-      <div class="options" v-loading="(docsLoading && !hasLoadedDocs) || (pickerHistoryLoading && !displayedOptions.length)">
-        <button v-for="{ doc: d, sourceMatched, total } in displayedOptions" :key="d.id" :class="{ current: doc?.id === d.id }"
-          :disabled="loading || allocating" @click="choose(d)">
-          <span>
-            <b>{{ d.no }}</b> <small v-if="d.history_source_only">历史源单</small>
-            <small>源单 {{ d.sourceNos }} · {{ d.lines.length }} 行 · {{ d.doc_date }}</small>
-          </span>
-          <span :class="{ matched: sourceMatched, partial: !sourceMatched && total }">
-            {{ sourceMatched ? '同源 ' + sourceMatched + ' 条' : total ? '同物料 ' + total + ' 条' : '未匹配' }}
-          </span>
-          <span>{{ approvalStatus(d) }}</span>
-          <el-icon><ArrowRight /></el-icon>
-        </button>
-        <div v-if="pickerHistoryError" class="picker-more">
-          <span class="warn">历史源单加载失败</span>
-          <button class="link" @click="loadPickerHistory({ page: Math.max(1, pickerHistoryPage), reset: !pickerHistoryDocs.length })">重试</button>
-        </div>
-        <div v-else-if="hasMorePickerLocal || hasMorePickerServer" class="picker-more">
-          <button class="btn" :disabled="pickerHistoryLoading" @click="showMorePickerOptions">
-            <template v-if="pickerHistoryLoading">正在加载更多…</template>
-            <template v-else-if="hasMorePickerLocal">显示更多（还有 {{ options.length - displayedOptions.length }} 张）</template>
-            <template v-else>继续加载历史源单（已加载 {{ pickerHistoryDocs.length }} / {{ pickerHistoryTotal }} 张）</template>
-          </button>
-        </div>
-        <el-empty v-if="!displayedOptions.length && !docsLoading && !pickerHistoryLoading" description="未找到可分摊的退库单" :image-size="64" />
-      </div>
+
       <template #footer>
-        <el-button @click="picking = false">取消</el-button>
-        <el-button type="primary" plain @click="picking = false; emit('open-fetch', docQuery)">按单号查找</el-button>
+        <el-button :disabled="allocating" @click="confirmOpen = false">返回调整连线</el-button>
+        <el-button type="primary" :loading="allocating" :disabled="!review.canSubmit" @click="submitManualWires">
+          确认写入核销
+        </el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <style scoped>
-.returns { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.target-info { display: flex; margin: 0; border-radius: 0; border-width: 0 0 1px; padding: 10px 20px; overflow-wrap: anywhere; }
-.target-info .link { white-space: nowrap; }
-.review { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; line-height: 1.6; overflow-wrap: anywhere; }
-.review .scope { padding: 9px 12px; border-radius: 7px; background: #f0f6ff; color: #315786; }
-.review .warning { color: #9a5b09; }
-.review .scope.warning { background: #fffbf1; }
-.review-lines { max-height: 42vh; overflow: auto; }
-.review table { width: 100%; border-spacing: 0; font-size: 13px; }
-.review th, .review td { text-align: right; padding: 9px; white-space: nowrap; border-bottom: 1px solid var(--line); }
-.review th { position: sticky; top: 0; background: #f5f8fc; font-weight: 500; }
-.review th:first-child, .review td:first-child { text-align: left; white-space: normal; }
-.review small { display: block; color: var(--ink2); }
-.split { grid-template-columns: clamp(344px, 29%, 413px) minmax(0, 1fr); }
-.queue { background: #f8fafd; }
-.tools { padding: var(--return-gap) 15px 10px; background: white; border: 0; }
-.filters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; background: #f2f5f9; padding: 3px; border-radius: 8px; }
-.filters button { padding: 6px 0; }
-.filters button.on { background: white; box-shadow: 0 1px 4px #273c5b21; color: #1b58da; }
-.all {
-  display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
-  padding: 4px 17px 12px; border-bottom: 1px solid var(--line); background: white;
+.returns { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.target-info {
+  margin: 0; border: 0; border-bottom: 1px solid #d5e6fe; border-radius: 0;
+  padding: 9px 18px; display: flex; align-items: center; gap: 12px; flex: none;
 }
-.grouped { padding: 14px; }
-.queue .compact-toolbar { background: white; border-block: 1px solid var(--line); }
-.queue .primary { width: 100%; }
-.detail { min-width: 0; --pad: clamp(18px, 1.9vw, 32px); }
-.detail-scroll { padding-block: var(--return-gap); }
-.title-row .link { color: #425b7a; }
-.receipt { display: flex; align-items: flex-start; }
-.receipt:not(.caution) { background: #f0f9f6; border-color: #d2eddf; color: #11694f; }
-.missing, .picks, .sub, .material { flex-wrap: wrap; }
-.receipt-lines { margin-top: 5px; max-height: 104px; overflow: auto; line-height: 1.6; }
-.receipt-lines strong { color: #985600; }
-.suggest, .receipt, td, .remainder { overflow-wrap: anywhere; }
-.detail .suggest {
-  margin-top: var(--return-gap); padding: clamp(7px, 4vh - 22px, 15px) 16px;
-  border-radius: 11px 11px 0 0;
+.target-info.caution { border-color: #f3dfb0; }
+.mono {
+  font-family: Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
+  font-variant-numeric: tabular-nums;
 }
-.suggest .symbol { width: 42px; height: 42px; border: 1px solid #dae8ff; color: var(--blue); background: white; }
-.suggest .bill { font-size: 18px; color: #16396c; }
-.suggest a:hover .bill { color: var(--blue); }
-.suggest .verified { padding: 2px 7px; border-radius: 6px; background: #def5ea; }
-.suggest .change-bill {
-  background: white; color: #255ecf; border: 1px solid #cfdef8; border-radius: 7px; padding: 7px 11px;
+
+.queue-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 11px;
+  border-bottom: 1px solid var(--line);
+  background: #f4f7fc;
+  font-size: 11.5px;
+  color: #5c708a;
 }
-.suggest .change-bill:hover { background: #f7faff; border-color: #9ebbf2; text-decoration: none; }
-.bill-details { border: 1px solid #d5e4fc; border-top: 0; border-radius: 0 0 11px 11px; overflow: hidden; }
-.caution + .bill-details { border-color: #fae8bf; }
-summary {
-  cursor: pointer; display: flex; gap: 7px; align-items: center; flex-wrap: wrap; font-size: 13px;
-  padding: clamp(5px, 3vh - 17px, 10px) 17px; list-style: none;
+.multi-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 8px !important;
+  border-radius: 6px;
+  border: 1px solid #d5e0ee !important;
+  background: #fff !important;
+  color: #3f5571 !important;
+  font-size: 11.5px !important;
 }
-summary:hover { background: #fafcff; }
-summary::-webkit-details-marker { display: none; }
-summary > .el-icon { color: #577296; }
-details:not([open]) summary > .el-icon { transform: rotate(-90deg); }
-.bill-details :is(td, th) { padding: clamp(5px, 2.5vh - 13px, 9px) 17px; }
-.bill-details td .muted { font-size: 12px; margin-right: 4px; }
-.bill-details td b { margin-right: 5px; }
-.bill-details tr:last-child td { border-bottom: none; }
-.bill-details .status { font-size: 12px; }
-.sub { margin: var(--return-gap) 0 10px; }
-.sub h3 { font-size: 17px; }
-.sub .picks { margin: 0; gap: 12px; }
-.picks b { background: #eef4ff; border-radius: 5px; padding-inline: 5px; font-size: 12px; line-height: 20px; }
-.detail td.num { font-size: 15px; font-variant-numeric: tabular-nums; }
-.detail td.blue b { font-size: inherit; font-weight: 650; }
-.detail td.blue + td { color: #76869d; }
-.detail td.blue + td.warn { color: #ae5a07; font-weight: 650; }
-.trial td { padding-block: clamp(5px, 3vh - 17px, 11px); }
-.trial small { margin-top: 3px; color: #627692; }
-.trial .material b { font-weight: 600; }
-.trial .result { padding-left: clamp(12px, 2vw, 38px); width: auto; }
-.trial th .el-icon { color: #8496ae; vertical-align: middle; }
-.trial .holder { max-width: 13em; }
-.trial .remove { padding-inline: 0; width: 30px; }
-.remove button { width: 26px; height: 26px; }
-.remove button:hover { color: #be3e30; background: #ffeeea; }
-.remainder {
-  display: flex; align-items: center; gap: 9px; background: #fff8eb; border-color: #f8e6c7; color: #835017;
-  margin-top: var(--return-gap); padding: 9px 13px;
+.multi-btn.on {
+  border-color: #7caef8 !important;
+  background: #eaf2ff !important;
+  color: var(--blue) !important;
+  font-weight: 600;
 }
-.remainder > b { flex: none; }
-.remainder .el-icon { color: #d48217; }
-.pick-search { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-.options { display: grid; gap: 9px; min-height: 70px; max-height: 54vh; overflow: auto; }
-.options button {
-  display: flex; align-items: center; cursor: pointer; background: white; color: var(--ink2);
-  padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; text-align: left;
-  gap: 12px; font-size: 13px; white-space: nowrap;
+.multi-btn input[type="checkbox"] {
+  width: 13px !important;
+  height: 13px !important;
+  pointer-events: none;
 }
-.options button.current, .options button:hover { border-color: #97baf1; background: var(--brand-soft); }
-.options button span:first-child { flex: 1; overflow-wrap: anywhere; white-space: normal; }
-.options b { color: var(--ink); font-size: 14px; }
-.options small { font-size: 12px; }
-.options small:last-child { display: block; margin-top: 5px; }
-.options .matched { color: var(--ok); }
-.options .partial { color: var(--warn); }
-.docs-loading { display: flex; align-items: center; gap: 8px; }
-.picker-more { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 6px 0 2px; }
-@container warehouse (max-width: 1150px) {
-  .split { grid-template-columns: 306px minmax(0, 1fr); }
-  .grouped { padding: 10px; }
-  .detail { --pad: 16px; }
-  .trial :is(th, td) { padding-inline: 6px; }
-  .trial .result, .bill-details :is(td, th) { padding-inline: 10px; }
+.req-chk {
+  width: 15px !important;
+  height: 15px !important;
+  flex: none;
 }
-@container warehouse (max-width: 960px) {
-  .split { grid-template-columns: 284px minmax(0, 1fr); }
-  .detail { --pad: 13px; }
-  .detail .suggest { padding-inline: 10px; }
-  .suggest .bill { font-size: 15px; }
-  .trial .result .el-icon { display: none; }
-  .trial :is(th, td), .trial .result { padding-inline: 4px; font-size: 12px; }
-  .detail td.num { font-size: 14px; }
-  .trial .remove { width: 25px; }
-  .sub .picks { gap: 8px; }
+
+.return-detail { position: relative; overflow: hidden; background: #fbfcfe; }
+.return-right-top {
+  flex: none;
+  padding: 10px clamp(14px, 1.6vw, 20px);
+  border-bottom: 1px solid var(--line);
+  background: #fff;
 }
-@container warehouse (max-width: 660px) {
-  .detail { --pad: 11px; }
-  .detail-scroll .bill-details table, .detail-scroll .trial { display: table; }
-  .detail .suggest { position: relative; display: block; }
-  .suggest .grow > .line { padding-right: 74px; }
-  .suggest .change-bill { position: absolute; top: 8px; right: 8px; padding: 4px 6px; font-size: 12px; }
-  .suggest .change-bill .el-icon, .suggest .verified .el-icon { display: none; }
-  .bill-details summary { padding: 7px 9px; font-size: 12px; gap: 5px; }
-  .sub h3 { font-size: 15px; }
-  .sub button { font-size: 12px; }
-  .remainder { font-size: 12px; align-items: baseline; }
+.top-r1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
-@container warehouse (max-width: 560px) {
-  .target-info { padding: 8px 11px; font-size: 12px; }
-  .bill-details { overflow-x: auto; }
-  /* 在窄屏上允许物料列收窄，保留数量的小数位。 */
-  .detail .detail-scroll .bill-details table tr > :is(th, td):first-child { min-width: 0; width: auto; white-space: normal; }
-  .detail-scroll .bill-details table .num { white-space: normal; overflow-wrap: normal; font-size: 12px; }
-  .detail-scroll .bill-details table th.num { white-space: nowrap; }
-  .detail-scroll .bill-details table td.blue b { margin: 0; font-size: inherit; }
-  .bill-details td .muted:not(:first-child) { display: block; font-size: 11px; }
-  .detail-scroll .trial { display: block; }
-  .detail-scroll .trial thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .trial tbody { display: grid; gap: 8px; }
-  .trial tr {
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center;
-    border: 1px solid var(--line); border-radius: 8px; padding: 8px; gap: 8px 0;
-  }
-  .detail-scroll .trial tr td { padding: 0; border: none; white-space: normal; overflow-wrap: anywhere; }
-  .detail-scroll .trial tr td:first-child { grid-area: 1 / 1 / 2 / 4; min-width: 0; padding-right: 24px; }
-  .trial .remove { grid-area: 1 / 3; justify-self: end; align-self: start; }
-  .trial .holder { grid-area: 3 / 1 / 4 / 3; display: flex; align-items: center; gap: 5px; }
-  .trial .holder small { margin-top: 0; }
-  .trial .result { grid-area: 3 / 3; justify-self: end; }
-  .detail-scroll .trial tr .num { grid-row: 2; text-align: center; background: #f5f8fc; padding-block: 6px; }
-  .trial .num::before { content: attr(data-label); display: block; font-size: 11px; color: var(--ink2); margin-bottom: 3px; }
-  .action .check { order: -1; flex-basis: 100%; max-width: none; }
-  .action .primary { margin-left: auto; }
+.req-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
 }
-@media (max-width: 480px) {
-  .options button { gap: 6px; padding: 10px 8px; flex-wrap: wrap; font-size: 12px; }
-  .options button span:first-child { flex-basis: 100%; }
+.req-title:hover { color: var(--blue); }
+.top-summary { font-size: 12px; color: var(--muted); }
+.sm-btn {
+  height: 30px !important;
+  padding: 0 10px !important;
+  font-size: 12.5px !important;
 }
+.add-doc-top {
+  height: 30px !important;
+  padding: 0 11px !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  background: #edf4ff !important;
+  border-color: #bfd8fd !important;
+  color: var(--blue) !important;
+}
+.add-doc-top.active, .add-doc-top:hover {
+  background: #dfeaff !important;
+  border-color: #7eb0f9 !important;
+}
+.more-btn { width: 30px; height: 30px; }
+
+.receipt-bar {
+  margin: 10px clamp(14px, 1.6vw, 20px) 0 !important;
+  padding: 9px 12px !important;
+  display: flex !important;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  font-size: 12.5px;
+}
+
+.return-footer {
+  padding: 10px clamp(14px, 1.6vw, 20px) !important;
+  min-height: 54px !important;
+  gap: 10px !important;
+}
+.foot-stats {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: #546881;
+}
+.foot-stats b { color: var(--ink); font-size: 13.5px; }
+.foot-block { font-size: 12px; color: #c43f33; font-weight: 500; }
+
+.confirm-body { display: flex; flex-direction: column; gap: 12px; }
+.confirm-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: #fff7e6;
+  border: 1px solid #f4d399;
+  color: #9e5606;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.confirm-table-wrap {
+  max-height: 44vh;
+  overflow: auto;
+  border: 1px solid #e5ebf4;
+  border-radius: 8px;
+}
+.confirm-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.confirm-table th, .confirm-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #edf2f8;
+  text-align: left;
+}
+.confirm-table th { background: #f5f8fc; color: #566881; font-weight: 600; position: sticky; top: 0; }
+.confirm-table tr:last-child td { border-bottom: 0; }
+.confirm-table td small { display: block; color: #6e8097; font-size: 11.5px; margin-top: 2px; }
+.confirm-table .num { text-align: right; white-space: nowrap; }
+.confirm-recv { font-size: 13px; color: #2b415e; }
+.confirm-note { margin: 0; font-size: 12px; color: #6d7f96; }
 </style>
