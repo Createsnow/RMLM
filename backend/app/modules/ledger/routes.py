@@ -92,7 +92,7 @@ async def list_lines(
                 if any(
                     kw in str(o.get(k) or "").lower()
                     for k in ("code", "material_code", "material", "spec", "project", "project_name",
-                              "customer_code", "holder", "user", "requisition_no", "erp_doc_no", "location")
+                              "customer_code", "reason_code", "holder", "user", "requisition_no", "erp_doc_no", "location")
                 )
             ]
     if status == "active":

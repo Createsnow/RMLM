@@ -82,3 +82,15 @@ def test_reports_monthly_quarterly_include_drilldown_ids(org, ref):
     quarterly = org.ok(org.get("fin", "/api/reports/quarterly"))
     sample_row = [x for x in quarterly["stocktake_sample"] if x["code"] == ln["code"]][0]
     assert sample_row["id"] == ln["id"] and sample_row["material"] == "室内光缆" and sample_row["holder"]
+
+
+def test_ledger_lines_list_includes_reason_code_and_search(org, ref):
+    """台账列表返回领料原因编码并支持按原因编码检索。"""
+    ln = issue(org, ref, qty=3, reason_code="R03", customer_code="1195")
+    rows = org.ok(org.get("a1", "/api/lines?scope=mine"))
+    target = [x for x in rows if x["id"] == ln["id"]][0]
+    assert target["reason_code"] == "R03"
+    assert target["customer_code"] == "1195"
+
+    matched = org.ok(org.get("a1", "/api/lines?scope=mine&q=r03"))
+    assert [x["id"] for x in matched] == [ln["id"]]

@@ -136,6 +136,7 @@ async def line_out(
         "requisition_id": line.requisition_id, "requisition_no": req.no if req else None,
         "material_id": m.id, "material_code": m.code, "material": m.name, "spec": m.spec, "unit": m.unit,
         "project_id": p.id, "project": p.code, "project_name": p.name, "customer_code": req.customer_code if req else None,
+        "reason_code": req.reason_code if req else None,
         "qty": s(D(line.qty)), "unit_price": s(line.unit_price), "user": user_obj.name,
         "user_id": line.user_id, "holder": holder.name, "holder_id": holder.id,
         "location": loc.name if loc else line.location_text, "location_id": line.location_id,

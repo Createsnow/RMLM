@@ -108,7 +108,7 @@
         <el-input
           v-model="q"
           size="small"
-          placeholder="物料编码 / 行码 / 名称 / 规格 / 项目 / 单号"
+          placeholder="物料编码 / 名称 / 规格 / 项目 / 客户 / 单号 / 行码"
           clearable
           class="search-inp"
         >
@@ -355,7 +355,7 @@
       </div>
       <LedgerReqGroups
         v-else-if="grouped" :groups="pagedGroups" :expanded-keys="expandedKeys"
-        @toggle="toggleGroup"
+        :all-expanded="allExpanded" @toggle="toggleGroup" @toggle-all="toggleAll"
       >
         <template #default="{ rows }">
           <LedgerLineTable
@@ -417,7 +417,7 @@ import { useIssueUnbind } from '../useIssueUnbind'
 import { hasActiveBalance } from '../dashboardMetrics'
 import { hasPerm, isAdmin, store } from '../store'
 import { closeTab, findTab } from '../tabs'
-import { fmtMoney } from '../utils'
+import { dictName, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 import TodoFocus from '../components/TodoFocus.vue'
 import { businessId } from '../todoLink'
@@ -679,7 +679,7 @@ const filteredRows = computed(() => {
   }
 
   const kw = q.value.trim()
-  if (kw) list = list.filter(r => matchesLedgerSearch(r, kw))
+  if (kw) list = list.filter(r => matchesLedgerSearch(r, kw, dictName('REASON', r.reason_code)))
 
   const sorted = [...list]
   if (sortBy.value === 'due') {
@@ -708,14 +708,12 @@ const pageTotal = computed(() => grouped.value ? groups.value.length : filteredR
 const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
 const expandedOverride = ref(null)
 const expandedKeys = computed(() => {
-  if (expandedOverride.value) return expandedOverride.value
-  // 日常浏览与“我的申请”一致。按关键词或状态定位时，直接显示命中的行。
-  const focused = q.value.trim() || stage.value !== 'all' || subStatus.value ||
-    projectFilter.value || holderFilter.value || onlyMineAction.value
-  const visible = focused ? pagedGroups.value : pagedGroups.value.slice(0, 1)
-  return new Set(visible.map(group => group.key))
+  // 默认全部收起（与“我的申请”一致）；仅展开当前手动打开的组。
+  return expandedOverride.value || new Set()
 })
-const allExpanded = computed(() => pagedGroups.value.every(group => expandedKeys.value.has(group.key)))
+const allExpanded = computed(() =>
+  pagedGroups.value.length > 0 && pagedGroups.value.every(group => expandedKeys.value.has(group.key))
+)
 
 function toggleGroup(key) {
   const next = new Set(expandedKeys.value)
@@ -723,7 +721,7 @@ function toggleGroup(key) {
     next.delete(key)
     // 收起后不留下看不见的批量操作目标。
     const group = pagedGroups.value.find(g => g.key === key)
-    for (const row of group.rows) selectedIds.value.delete(row.id)
+    if (group) for (const row of group.rows) selectedIds.value.delete(row.id)
   } else {
     next.add(key)
   }
@@ -1256,7 +1254,8 @@ useRefresh(load)
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 12px;
-  padding: 8px 14px;
+  padding: 8px 18px;
+  border-bottom: 1px solid #eef1f5;
   font-size: 12px;
   color: var(--ink2);
 }
@@ -1272,7 +1271,7 @@ useRefresh(load)
   color: #436789;
 }
 .ls-table-wrap { flex: 1; min-height: 0; overflow: auto; }
-.ls-table-wrap.grouped { padding: 0 14px 12px; }
+.ls-table-wrap.grouped { padding: 0; }
 .foot-right { display: flex; align-items: center; gap: 8px; }
 
 /* 智能空态 */

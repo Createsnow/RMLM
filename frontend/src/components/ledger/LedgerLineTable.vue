@@ -40,7 +40,7 @@ function rowClassName(row) {
           </th>
           <th class="material-code">物料编码</th>
           <th>物料名称 / 规格</th>
-          <th class="tracking">{{ trackingSignatures ? '申请号 / 行码' : grouped ? '行码' : '项目 / 行码' }}</th>
+          <th v-if="!grouped" class="tracking">{{ trackingSignatures ? '申请号' : '项目' }}</th>
           <th class="holder">持有人</th>
           <th class="quantity">{{ trackingSignatures ? '领用数量' : '结存 / 初始' }}</th>
           <th class="due">{{ trackingSignatures ? '出库单 / 行号' : '到期' }}</th>
@@ -63,7 +63,7 @@ function rowClassName(row) {
             </div>
             <div v-if="row.spec" class="mat-spec">{{ row.spec }}</div>
           </td>
-          <td>
+          <td v-if="!grouped">
             <template v-if="trackingSignatures">
               <router-link v-if="row.requisition_id" :to="`/req/${row.requisition_id}`" class="mono req-link" :title="row.requisition_no" @click.stop>
                 {{ row.requisition_no }}
@@ -72,11 +72,10 @@ function rowClassName(row) {
               <span v-else class="muted">—</span>
             </template>
             <span
-              v-else-if="!grouped"
+              v-else
               class="mono proj-txt"
               :title="[row.project, row.project_name, row.customer_code ? `客户 ${row.customer_code}` : '', row.erp_doc_no].filter(Boolean).join(' · ')"
             >{{ row.project || '—' }}</span>
-            <LedgerCode :row="row" open-in-drawer />
           </td>
           <td>
             <span class="holder-txt" :title="[row.holder, row.location].filter(Boolean).join(' · ')">
@@ -146,9 +145,10 @@ function rowClassName(row) {
 .table-scroll { container-type: inline-size; }
 .table-scroll.grouped { overflow-x: auto; }
 .ledger-table {
-  width: 100%; min-width: 775px; table-layout: fixed; border-spacing: 0;
+  width: 100%; min-width: 740px; table-layout: fixed; border-spacing: 0;
   text-align: left; font-size: 12.5px; color: var(--ink); line-height: 1.45;
 }
+.grouped .ledger-table { min-width: 640px; }
 th, td {
   padding: 7px 10px; border-bottom: 1px solid var(--line-soft);
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
@@ -157,7 +157,7 @@ th {
   position: sticky; top: 0; z-index: 2; color: #53667f; font-size: 12px; font-weight: 600;
   background: var(--surface-sub); border-color: var(--line);
 }
-.grouped th { background: var(--surface); }
+.grouped th { position: static; background: var(--surface-sub); }
 tbody tr { cursor: pointer; --row-bg: var(--surface); }
 tbody tr.row-critical { --row-bg: #fffbfb; }
 tbody tr.selected, tbody tr:hover { --row-bg: var(--brand-soft); }
