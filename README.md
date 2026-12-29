@@ -65,7 +65,7 @@ docker compose up -d --build
 - `RMLM_JWT_SECRET`（至少 16 位随机字符）、`RMLM_ADMIN_PASSWORD`。
 - 金蝶 `K3_*`、企微 `WECOM_*`、`RMLM_PUBLIC_URL`、仓储 `WMS_*` 按需填写。
 
-访问 `http://服务器:8000`（端口改 `.env` 的 `WEB_PORT`），用 `.env` 里的管理员账号登录，登录后请在左侧栏左下角的当前账号菜单里点“修改密码”，改掉初始密码（系统不强制改密码）。生产环境请在前面加一层 HTTPS 反向代理（手机摄像头扫码、企微网页授权都需要 HTTPS）。
+访问 `http://服务器:8000`（端口改 `.env` 的 `WEB_PORT`），用初始化时设置的管理员账号登录。默认可在左侧栏左下角的当前账号菜单里点“修改密码”。也可以[通过 .env 同步管理员密码](docs/运维手册.md#通过-env-同步管理员密码)。生产环境请在前面加一层 HTTPS 反向代理（手机摄像头扫码、企微网页授权都需要 HTTPS）。
 
 常用命令（都在仓库根目录执行）：
 
@@ -145,7 +145,8 @@ RMLM_DATABASE_URL="mysql+pymysql://rmlm:密码@127.0.0.1:3306/rmlm_test?charset=
 | `RMLM_PHOTO_MAX_KB` | 照片压缩目标大小 | 300 |
 | `RMLM_WATERMARK_FONT` | 照片水印的中文字体文件 | 空：依次找 Linux 文泉驿、Windows 微软雅黑 / 黑体、Mac 苹方 / 黑体 |
 | `RMLM_SCHEDULER` | 是否启动定时任务（1/0） | 1 |
-| `RMLM_ADMIN_USER` / `RMLM_ADMIN_PASSWORD` | 首次启动时创建的管理员 | admin / admin123 |
+| `RMLM_ADMIN_USER` / `RMLM_ADMIN_PASSWORD` | 空库初始化的管理员账号和密码，也用于下方的密码同步 | admin / admin123 |
+| `RMLM_ADMIN_PASSWORD_SYNC` | 设为 `1` 后，每次后端启动时用配置的密码同步同名的已启用管理员。密码变化时该账号须重新登录 | 0 |
 | `RMLM_PUBLIC_URL` | 对外访问地址（企微消息链接、网页授权回调） | 空 |
 | `K3_SERVER_URL` / `K3_ACCT_ID` / `K3_USERNAME` / `K3_APP_ID` / `K3_APP_SECRET` | 金蝶云星空 WebAPI（只读）。五项都填才启用物料同步 | 空 |
 | `K3_LCID` / `K3_USE_ORG` | 语言（2052 简体中文）/ 同步哪个组织的物料和单据（物料按使用组织，单据按库存组织） | 2052 / 100 |

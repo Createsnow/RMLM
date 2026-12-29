@@ -53,6 +53,7 @@ def _database_url() -> str:
 
 # 示例文件里出现过的占位值：照抄这些上线等于没设密钥，任何人都能伪造登录凭证
 WEAK_JWT_SECRETS = {"dev-secret-change-me", "请改成一串随机字符", "changeme", "change-me", "secret"}
+DEFAULT_ADMIN_PASSWORD = "admin123"
 
 
 def check_jwt_secret(secret: str) -> None:
@@ -89,7 +90,8 @@ class Settings:
         # ---------- 定时任务 / 管理员
         self.enable_scheduler: bool = _env("RMLM_SCHEDULER", "1") == "1"
         self.admin_username: str = _env("RMLM_ADMIN_USER", "admin")
-        self.admin_password: str = _env("RMLM_ADMIN_PASSWORD", "admin123")
+        self.admin_password: str = _env("RMLM_ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
+        self.admin_password_sync: bool = _env("RMLM_ADMIN_PASSWORD_SYNC", "0") == "1"
         # 对外访问地址（企微消息里的链接、网页授权回调都用它），例如 https://rmlm.example.com
         self.public_url: str = _env("RMLM_PUBLIC_URL").strip().rstrip("/")
 
