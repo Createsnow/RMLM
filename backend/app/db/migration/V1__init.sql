@@ -1,17 +1,14 @@
 -- ============================================================================
--- 研发物料管家（RMLM）数据库初始化建表脚本（MySQL 8.0+）
+-- 研发物料管家（RMLM）唯一建表脚本（MySQL 8.0+）
 --
 -- 设计规范：
 --   1. 共 22 张独立业务表，不做水平分表或分区表；
 --   2. 不使用数据库物理外键（关联关系与引用完整性由应用层维护，查询列显式建索引）；
---   3. 每张表一次性建齐全部完整字段与索引，不包含任何 ALTER TABLE 补列/改列语句；
---   4. 全部使用 CREATE TABLE IF NOT EXISTS，支持在目标空库或已建库中幂等执行。
+--   3. 每张表在一条建表语句中定义所有字段、约束和索引。
+--   4. 仅用于完整初始化空库。已有表结构由服务启动时校验。
 --
--- 使用方式（请先由 DBA 建库并授权）：
---   CREATE DATABASE IF NOT EXISTS `rmlm`
---     DEFAULT CHARACTER SET utf8mb4
---     COLLATE utf8mb4_0900_ai_ci;
---   mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p rmlm < deploy/schema.sql
+-- 请先由 DBA 创建空库（utf8mb4 / utf8mb4_0900_ai_ci）并授权，再从仓库根目录导入。
+--   mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p <DB_NAME> < backend/app/db/migration/V1__init.sql
 -- ============================================================================
 
 SET NAMES utf8mb4;
@@ -309,7 +306,6 @@ CREATE TABLE IF NOT EXISTS `event` (
 
 CREATE TABLE IF NOT EXISTS `doc_alloc` (
     `id` INT NOT NULL AUTO_INCREMENT COMMENT '主键 ID',
-    `kind` VARCHAR(8) NOT NULL COMMENT '性质：RET 良品退库 / SCRAP 报废退库',
     `erp_line_id` INT NOT NULL COMMENT '金蝶退库单行 erp_line.id',
     `event_id` INT NOT NULL COMMENT '中台退库/报废退库事件 event.id',
     `qty` DECIMAL(14, 3) NOT NULL COMMENT '分摊数量',

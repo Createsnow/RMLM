@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import settings
 from app.core.errors import BizError
-from app.db import Base
 from app.db.models import ErpDoc, ErpLine, LedgerLine, Material, Project, ReqItem, Requisition, Todo, User
+from app.db.schema import ensure_schema_async
 from app.modules.erp.services import erp
 
 
@@ -23,8 +23,7 @@ OTHER = "REQ-20261102-0002"
 async def db():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema_async(engine)
         async with AsyncSession(engine, autoflush=False, expire_on_commit=False) as session:
             session.add_all([
                 User(id=1, username="keeper", name="经办人", roles="KEEPER", password_hash="-"),

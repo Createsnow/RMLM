@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core import clock
 from app.core.config import settings
-from app.db import Base
 from app.db.models import DocRecon, SysSetting, Todo, User
+from app.db.schema import ensure_schema_async
 from app.modules.ops.services import jobs
 from app.platform.wecom import escalation, policy, push, recon_card
 from app.platform.wecom.constants import MAX_TRIES, WeComError
@@ -20,9 +20,7 @@ class TestEscalationCards(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         self.addAsyncCleanup(engine.dispose)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all,
-                                tables=[User.__table__, Todo.__table__, SysSetting.__table__, DocRecon.__table__])
+        await ensure_schema_async(engine)
         self.db = AsyncSession(engine, expire_on_commit=False, autoflush=False)
         self.addAsyncCleanup(self.db.close)
         self.client = AsyncMock()

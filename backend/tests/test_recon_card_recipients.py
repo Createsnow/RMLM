@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from app.core import clock
 from app.core.config import settings
 from app.core.errors import BizError
-from app.db import Base
 from app.db.models import DocAlloc, DocRecon, ErpDoc, ErpLine, Event, LedgerLine, Requisition, SysSetting, Todo, User
+from app.db.schema import ensure_schema_async
 from app.modules.recon import routes
 from app.modules.recon.services import recon
 from app.platform import hooks, wecom
@@ -37,8 +37,7 @@ async def db(monkeypatch):
         monkeypatch.setattr(settings, key, "test-only")
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema_async(engine)
         async with AsyncSession(engine, expire_on_commit=False) as session:
             for uid, role in enumerate(("KEEPER", "KEEPER", "FINANCE", "USER", "APPROVER", "ADMIN"), 1):
                 session.add(User(id=uid, username=f"u{uid}", name=f"测试{uid}", password_hash="-",
@@ -188,7 +187,7 @@ async def test_return_handler_and_confirmation_match_recon_listing(db):
         LedgerLine(id=5, root_id=2, level=2, requisition_id=2, code="L5", project_id=1,
                    user_id=4, holder_id=4, material_id=1, qty=1, due_date=clock.today()),
         Event(id=5, line_id=5, etype="RETURN", qty=1, operator_id=4, holder_id=4),
-        DocAlloc(kind="RET", erp_line_id=4, event_id=5, qty=1, created_by=1),
+        DocAlloc(erp_line_id=4, event_id=5, qty=1, created_by=1),
     ])
     (await db.get(DocRecon, 13)).confirmed_by = 1
     await db.flush()

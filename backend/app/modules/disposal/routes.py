@@ -241,7 +241,7 @@ class ManualAllocIn(BaseModel):
 async def allocate(body: AllocIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "disposal:allocate")
     doc = await get_or_404(db, ErpDoc, body.erp_doc_id, "退库单")
-    return await disposal.allocate(db, user, doc, body.event_ids, "RET")
+    return await disposal.allocate(db, user, doc, body.event_ids)
 
 
 @router.post("/returns/allocate-manual")

@@ -42,10 +42,8 @@ jobs:
       - name: Check module dependencies & layer boundaries
         run: python devtools/check_module_deps.py
 
-      - name: Check table write ownership & schema SQL consistency
-        run: |
-          python devtools/check_table_ownership.py
-          python devtools/sync_schema_sql.py --check
+      - name: Check table ownership and the single schema SQL against ORM models
+        run: python devtools/check_table_ownership.py
 
       - name: Run pytest against MySQL 8
         working-directory: backend

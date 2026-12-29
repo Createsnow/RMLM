@@ -1,4 +1,4 @@
-"""按岗定责权限体系（四大业务角色 + 系统管理员、RMLM_STRICT_SOD 内控开关）与领料退单/接单/撤绑/角色迁移测试。"""
+"""按岗定责权限体系（四大业务角色 + 系统管理员、RMLM_STRICT_SOD 内控开关）与领料退单/接单/撤绑/调岗测试。"""
 import asyncio
 from datetime import timedelta
 
@@ -8,7 +8,7 @@ from app.core import clock
 from app import db as dbmod
 from app.core.config import settings
 from app.main import init_db
-from app.db.models import SysSetting, Todo, User
+from app.db.models import Todo, User
 from app.core.security import hash_password
 from app.platform.policies import ROLE_PERMS
 
@@ -42,7 +42,6 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     assert roles["KEEPER"]["name"] == "领料对账员"
     assert roles["FINANCE"]["name"] == "关账复核员"
     assert roles["ADMIN"]["name"] == "系统管理员"
-    assert not ({"RECON", "MANAGER", "WAREHOUSE", "DEPT_HEAD", "VP", "PROJECT_VIEW"} & set(roles))
 
     assert "dict:approve" in roles["APPROVER"]["perms"] and "req:approve" in roles["APPROVER"]["perms"]
     assert "sys:users" not in roles["APPROVER"]["perms"] and "recon:close" not in roles["APPROVER"]["perms"]
@@ -201,32 +200,31 @@ def test_reversal_uses_close_permission_for_request_review_and_todos(org, ref, m
     assert not _review_todos(org, "admin", rev["id"])
 
 
-def test_existing_pending_reversal_gets_missing_reviewers_once(org, ref):
-    """旧版仅给管理员派单。升级补派给关账复核员，保留已有待办和原截止时间。"""
+def test_pending_reversal_follows_reviewer_role_changes(org, ref):
+    """调岗即时移交冲销复核，保留原截止时间和其他复核人的待办。"""
     line = issue(org, ref)
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {
-        "qty": 2, "dest": "D01", "ship_no": "XSCK-MIGRATE", "photos": [org.photo("a1")],
+        "qty": 2, "dest": "D01", "ship_no": "XSCK-HANDOVER", "photos": [org.photo("a1")],
     }))
     ev = next(e for e in out["events"] if e["etype"] == "CONSUME")
     rev = org.ok(org.post("keeper", "/api/reversals", {"event_id": ev["id"], "reason": "误登"}))
-    old = _review_todos(org, "admin", rev["id"])[0]
-    missing = _review_todos(org, "fin", rev["id"])[0]
+    admin_task, = _review_todos(org, "admin", rev["id"])
+    assert len(_review_todos(org, "fin", rev["id"])) == 1
+    assert not _review_todos(org, "a2", rev["id"])
 
-    async def _upgrade():
-        async with dbmod.SessionLocal() as db:
-            await db.delete(await db.get(Todo, missing["id"]))
-            await db.delete(await db.get(SysSetting, "migrated_reversal_close_perm_v1"))
-            await db.commit()
-        clock.set_now(clock.now() + timedelta(hours=3))
-        await init_db()
-        await init_db()
+    clock.set_now(clock.now() + timedelta(hours=3))
+    for who, roles in (("a2", ["USER", "FINANCE"]), ("fin", ["USER"])):
+        org.ok(org.post("admin", "/api/users/batch-roles", {"ids": [ref.user(who)], "roles": roles}))
 
-    asyncio.run(_upgrade())
-    assert _review_todos(org, "admin", rev["id"]) == [old]
-    tasks = _review_todos(org, "fin", rev["id"])
-    assert len(tasks) == 1 and tasks[0]["due_at"] == old["due_at"]
-    org.ok(org.post("fin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
+    assert _review_todos(org, "admin", rev["id"]) == [admin_task]
+    assert not _review_todos(org, "fin", rev["id"])
+    new_task, = _review_todos(org, "a2", rev["id"])
+    assert new_task["due_at"] == admin_task["due_at"]
+    url = f"/api/reversals/{rev['id']}/decide"
+    assert org.post("fin", url, {"approve": True}).status_code == 403
+    assert org.ok(org.post("a2", url, {"approve": True}))["status"] == "EFFECTIVE"
     assert not _review_todos(org, "admin", rev["id"])
+    assert not _review_todos(org, "a2", rev["id"])
 
 
 def test_strict_sod_enforces_separation_even_for_admin(org, ref, monkeypatch):
@@ -435,37 +433,16 @@ def test_keeper_unbind_unsigned_line_and_blocks_signed(org, ref):
     assert r_signed.status_code == 400 and "已签收" in r_signed.json()["detail"]
 
 
-def test_init_db_one_time_role_reorg_v2_migration(org):
-    """一次性升级迁移：存量 RECON/WAREHOUSE 合并至 KEEPER，MANAGER/VP/DEPT_HEAD 合并至 APPROVER，清理废弃角色且不回写手工调整。"""
-    u_recon = _add_user("legacy_recon", "存量对账专员", "USER,RECON")
-    u_wh = _add_user("legacy_wh", "存量仓管", "USER,WAREHOUSE")
-    u_mgr = _add_user("legacy_mgr", "存量管理员", "USER,MANAGER")
-    u_vp = _add_user("legacy_vp", "存量副总", "USER,VP")
-    u_head = _add_user("legacy_head", "存量部门负责人", "USER,DEPT_HEAD")
-    u_pm = _add_user("legacy_pm", "存量项目视图", "USER,PROJECT_VIEW")
-
-    async def _run():
-        async with dbmod.SessionLocal() as db:
-            flag = await db.get(SysSetting, "migrated_role_reorg_v2")
-            if flag:
-                await db.delete(flag)
-                await db.commit()
-        await init_db()
-        async with dbmod.SessionLocal() as db:
-            assert (await db.get(User, u_recon)).role_set == {"USER", "KEEPER"}
-            assert (await db.get(User, u_wh)).role_set == {"USER", "KEEPER"}
-            assert (await db.get(User, u_mgr)).role_set == {"USER", "APPROVER"}
-            assert (await db.get(User, u_vp)).role_set == {"USER", "APPROVER"}
-            assert (await db.get(User, u_head)).role_set == {"USER", "APPROVER"}
-            assert (await db.get(User, u_pm)).role_set == {"USER"}
-            # 迁移标记生效后再次启动不覆盖管理员后续手工调整
-            (await db.get(User, u_mgr)).roles = "USER"
-            await db.commit()
-        await init_db()
-        async with dbmod.SessionLocal() as db:
-            assert (await db.get(User, u_mgr)).role_set == {"USER"}
-
-    asyncio.run(_run())
+def test_init_db_preserves_assigned_roles(org, ref):
+    """重复初始化后，管理员调整的岗位和对应权限保持不变。"""
+    org.ok(org.post("admin", "/api/users/batch-roles", {
+        "ids": [ref.user("keeper")], "roles": ["USER", "FINANCE"],
+    }))
+    for _ in range(2):
+        asyncio.run(init_db())
+        me = org.ok(org.get("keeper", "/api/auth/me"))
+        assert set(me["roles"]) == {"USER", "FINANCE"}
+        assert "recon:close" in me["perms"] and "issue:bind" not in me["perms"]
 
 
 def test_top_level_manager_approval_fallback_skips_subordinate(org, ref):

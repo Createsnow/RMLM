@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core import clock
 from app.core.errors import BizError
-from app.db import Base
 from app.db.models import DocRecon, ErpDoc, ErpLine, Event, LedgerLine, Material, Project, Requisition, Todo, User
+from app.db.schema import ensure_schema_async
 from app.modules.erp.services import erp
 from app.modules.recon.services import recon
 from app.modules.reports.services import reports
@@ -30,8 +30,7 @@ def _clean():
 async def db():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema_async(engine)
         async with AsyncSession(engine, expire_on_commit=False) as session:
             for uid, role in enumerate(("KEEPER", "KEEPER", "FINANCE", "USER", "USER", "ADMIN"), 1):
                 session.add(User(id=uid, username=f"u{uid}", name="同名" if uid in (4, 5) else f"经办{uid}",

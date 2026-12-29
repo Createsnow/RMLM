@@ -26,7 +26,7 @@ backend/
   app/
     main.py         应用装配入口（注册中间件、健康检查、9 个业务模块与前端静态托管）
     core/           配置、错误码、时钟、安全鉴权、默认字典、进程内调度器
-    db/             MySQL 连接池、23 张无外键模型、唯一建表源（migration/V1__init.sql）、启动自动建表与强校验、种子数据
+    db/             MySQL 连接池、22 张无外键表模型、唯一建表脚本（migration/V1__init.sql）、空库初始化与结构校验、种子数据
     middleware/     X-Request-ID 追踪与写操作审计留痕
     schemas/        公共 Pydantic 请求体
     api/            公共依赖、健康探针（/api/health、/health/live、/health/ready）、序列化原语
@@ -35,16 +35,23 @@ backend/
   scripts/          演示数据脚本（demo_seed.py）
   tests/            pytest 单元、集成与架构/表归属/建表守卫测试
 frontend/           Vue 3 前端（src/modules 模块菜单、src/i18n 简中/英/越三语、scripts/i18n.mjs 词条生成与校验）
-devtools/           本地与 CI 辅助工具（模块依赖检查、表归属检查、SQL 同步校验、测试库重建，不随镜像部署）
+devtools/           本地与 CI 辅助工具（模块依赖检查、表归属与建表脚本校验，不随镜像部署）
 docs/               文档导航（docs/README.md）、系统方案、术语表、仓储接口规范、总体架构图、运维手册
 deploy/
-  schema.sql        完整 MySQL 8 建表脚本（与 backend/app/db/migration/V1__init.sql 保持完全一致，CI 强校验）
   backup.sh         Docker 部署的每日备份脚本
-.github/workflows/  ci.yml（模块依赖方向、表归属、SQL 一致性、MySQL 8 pytest、前端多语言检查与构建）
+.github/workflows/  ci.yml（模块依赖方向、表归属、单一 SQL 与模型一致性、MySQL 8 pytest、前端多语言检查与构建）
 Dockerfile          api 镜像（内置 app/db/migration/V1__init.sql）
 docker-compose.yml  api + web（数据库用公司 MySQL 8，不随附）
 .env.example        配置模板：本机运行与 Docker 部署共用一份 .env
 ```
+
+## 数据库初始化
+
+RMLM 仓库只保留 [backend/app/db/migration/V1__init.sql](backend/app/db/migration/V1__init.sql)。共 **22 张独立表、273 列**，每张表在一条 `CREATE TABLE` 内定义全部字段、主键、唯一约束和索引。禁止另设补丁 SQL 或启动时用 `ALTER TABLE` 补列。
+
+- **开发环境重建**按[运维手册](docs/运维手册.md#开发环境手动清库与重建)停服，由运维人员在 MySQL 上手动删除并新建同名独立开发库，再启动服务。清库会删除全部数据，包括已导入的历史台账。普通重启、重新构建镜像和 `python start.py rebuild` 都不会清库。
+- **空库启动**时，服务自动建齐所有表、字段和索引，校验通过后写入默认字典和初始管理员。历史台账表为空，可重新导入。
+- **非空库启动**时，服务先校验结构。缺表、缺列、多余对象或其他结构不符均拒绝启动，不自动修补。启动不再转换旧岗位或旧字典，也不补派旧版冲销待办。需要保留数据时，按[升级与回退](docs/运维手册.md#八升级与回退)处理。
 
 ## 部署（Docker）
 
@@ -63,7 +70,7 @@ docker compose up -d --build
 
 `.env` 上线前至少改这几项：
 
-- `DB_HOST` 等数据库连接：写公司 MySQL 服务器的 IP 或域名（不能写 127.0.0.1，那是容器自己）。库要提前建好（utf8mb4）；可提前执行 `deploy/schema.sql` 建表，也可直接启动服务由程序自动建表。全仓仅保留唯一完整建表脚本（`V1__init.sql` / `deploy/schema.sql`，禁止后置补字段 SQL）；服务启动时会自动创建缺失的表，并对数据库及**已存在的表**做严格干净/独立性检查（禁止多余表、视图、触发器、分区表、物理外键，以及字段增缺与顺序、类型/长度、可空性、默认值、主键、唯一约束、索引增缺），如发现问题直接启动失败，不做运行时 `ALTER TABLE` 补列。
+- `DB_HOST` 等数据库连接填写公司 MySQL 服务器的 IP 或域名（容器内的 127.0.0.1 指向容器本身）。请提前建好 utf8mb4 数据库，按[数据库初始化](#数据库初始化)选择首次建表方式。
 - `RMLM_JWT_SECRET`（至少 16 位随机字符）、`RMLM_ADMIN_PASSWORD`。
 - 金蝶 `K3_*`、企微 `WECOM_*`、`RMLM_PUBLIC_URL`、仓储 `WMS_*` 按需填写。
 
@@ -126,6 +133,8 @@ cd frontend && npm run dev            # http://localhost:5173，/api 自动代�
 ```
 
 ## 测试
+
+测试会删除目标库中的表和视图。请先核对 `RMLM_DATABASE_URL`，仅使用独立测试库，勿指向开发或业务库。
 
 ```bash
 cd backend

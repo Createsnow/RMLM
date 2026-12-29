@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from app.core import clock
 from app.core.config import settings
 from app.core.errors import BizError
-from app.db import Base
 from app.db.models import DocRecon, SysSetting, Todo, User
+from app.db.schema import ensure_schema_async
 from app.platform.common import JobState, get_job, put_job
 from app.platform.wecom import policy, recon_card
 from app.platform.wecom.constants import WeComError
@@ -42,9 +42,7 @@ async def db(monkeypatch):
     monkeypatch.setattr(recon_card, "recon_view_filter", allow_test_records)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
-        async with engine.begin() as conn:
-            tables = [model.__table__ for model in (User, SysSetting, Todo, DocRecon)]
-            await conn.run_sync(Base.metadata.create_all, tables=tables)
+        await ensure_schema_async(engine)
         async with AsyncSession(engine, autoflush=False, expire_on_commit=False) as session:
             for uid in (1, 2, 3, 4):
                 session.add(User(id=uid, username=f"u{uid}", name=f"测试{uid}", password_hash="test",

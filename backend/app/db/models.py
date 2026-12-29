@@ -1,7 +1,7 @@
 """数据模型。
 
 原则：
-- 独立表设计：不使用数据库物理外键（关联关系由应用层与 ORM primaryjoin 维护）、不分表，唯一完整建表 SQL 见 app/db/migration/V1__init.sql（镜像同步至 deploy/schema.sql）；
+- 仅使用 backend/app/db/migration/V1__init.sql 完整初始化空库。各表独立建表，不分表，不使用物理外键，关联关系由应用层与 ORM primaryjoin 维护。
 - 事件表 event 只增不改（除"待审"类事件的审核结果字段），结存与状态全部由事件推导；
 - 金蝶只读：erp_doc / erp_line 是从金蝶读取（或手工录入、Excel 导入）的单据镜像，中台不回写金蝶。
 """
@@ -337,10 +337,9 @@ class Event(Base):
 
 
 class DocAlloc(Base):
-    """退库单（其他入库单 TL）行 ↔ 中台退库/报废退库事件 的分摊（多对多）。"""
+    """退库单行与退库事件的多对多分摊。良品和报废按关联事件的 etype 区分。"""
     __tablename__ = "doc_alloc"
     id: Mapped[int] = mapped_column(primary_key=True)
-    kind: Mapped[str] = mapped_column(String(8))  # RET 良品退库 / SCRAP 报废退库
     erp_line_id: Mapped[int] = mapped_column(Integer, index=True)
     event_id: Mapped[int] = mapped_column(Integer, index=True)
     qty: Mapped[Decimal] = mapped_column(Qty)

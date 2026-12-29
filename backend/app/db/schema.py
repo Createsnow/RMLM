@@ -6,8 +6,7 @@
 2. 已存在的业务表必须逐项校验（禁止物理外键、字段增缺、字段顺序、类型与长度/精度、可空性、
    默认值、主键、唯一约束、普通索引增缺），发现任意问题立即抛出 RuntimeError 阻止服务启动，
    绝不在运行时执行 ALTER TABLE 补列或改列；
-3. 尚未创建的业务表由服务启动时直接执行 app/db/migration/V1__init.sql 中对应的完整建表语句一次性创建
-   （独立表、不分表、无物理外键、无后置补字段 SQL）；
+3. 仅在空库执行 app/db/migration/V1__init.sql 的全部建表语句，非空库缺表也必须拒绝启动；
 4. 建表完成后全量复核全部 22 张模型定义表，确保库内结构与 models.py / V1__init.sql 完全一致。
 """
 from __future__ import annotations
@@ -30,20 +29,38 @@ log = logging.getLogger("rmlm")
 INIT_SQL_PATH = Path(__file__).resolve().parent / "migration" / "V1__init.sql"
 _SCHEMA_LOCK_NAME = "rmlm_schema_init"
 _SCHEMA_LOCK_TIMEOUT = 30
-_SQLITE_INTERNAL_PREFIX = "sqlite_"
 
 
-def load_init_table_ddls(sql_path: Path = INIT_SQL_PATH) -> dict[str, str]:
-    """解析唯一建表脚本 V1__init.sql，返回 {table_name: CREATE TABLE IF NOT EXISTS ...;}。"""
+def load_init_table_ddls(sql_path: Path | None = None) -> dict[str, str]:
+    """在执行第一条 DDL 前校验完整脚本，禁止跳过未识别语句或只初始化部分表。"""
+    sql_path = sql_path or INIT_SQL_PATH
     raw_sql = sql_path.read_text(encoding="utf-8")
     exec_sql = "\n".join(ln for ln in raw_sql.splitlines() if not ln.lstrip().startswith("--"))
     ddls: dict[str, str] = {}
-    for m in re.finditer(
-        r"(CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`([a-z0-9_]+)`\s*\(.*?\)\s*ENGINE=InnoDB[^;]*;)",
-        exec_sql,
-        flags=re.IGNORECASE | re.DOTALL,
-    ):
-        ddls[m.group(2)] = m.group(1).strip()
+    statements = exec_sql.strip().split(";")
+    if statements[-1]:
+        raise RuntimeError(f"{sql_path.name} 末尾语句不完整")
+    for raw_stmt in statements[:-1]:
+        stmt = raw_stmt.strip()
+        if re.fullmatch(r"SET\s+NAMES\s+utf8mb4", stmt, re.IGNORECASE):
+            continue
+        match = re.fullmatch(
+            r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`([a-z0-9_]+)`\s*\((.*?)\)\s*"
+            r"ENGINE=InnoDB\s+DEFAULT\s+CHARSET=utf8mb4\s+COLLATE=utf8mb4_0900_ai_ci\s+COMMENT='[^']+'",
+            stmt, flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            raise RuntimeError(f"{sql_path.name} 包含非标准建表语句：{stmt[:80]}")
+        name, body = match.groups()
+        if name in ddls or name not in Base.metadata.tables:
+            raise RuntimeError(f"{sql_path.name} 存在重复或未声明的表：{name}")
+        columns = re.findall(r"^\s*`([a-z0-9_]+)`\s+", body, re.MULTILINE)
+        if columns != list(Base.metadata.tables[name].columns.keys()):
+            raise RuntimeError(f"{sql_path.name} 表 `{name}` 的字段或顺序与模型不一致")
+        ddls[name] = stmt + ";"
+    missing = sorted(set(Base.metadata.tables) - set(ddls))
+    if missing:
+        raise RuntimeError(f"{sql_path.name} 缺少建表语句：{', '.join(missing)}")
     return ddls
 
 
@@ -70,7 +87,7 @@ def _norm_default(val: object) -> str | None:
     return s
 
 
-def load_init_table_defaults(sql_path: Path = INIT_SQL_PATH) -> dict[str, dict[str, str | None]]:
+def load_init_table_defaults(sql_path: Path | None = None) -> dict[str, dict[str, str | None]]:
     """解析 V1__init.sql 中每张表各列的默认值定义，返回 {table_name: {col_name: norm_default}}。"""
     ddls = load_init_table_ddls(sql_path)
     out: dict[str, dict[str, str | None]] = {}
@@ -131,33 +148,6 @@ def _mysql_ddl_to_sqlite_statements(tname: str, mysql_ddl: str) -> list[str]:
 
     create_ddl = re.sub(r",(\s*\))", r"\1", "\n".join(out_lines)).rstrip(";").strip()
     return [create_ddl, *idx_ddls]
-
-
-def create_tables_from_init_sql(bind: Engine | Connection, table_names: list[str]) -> None:
-    """按 V1__init.sql 为指定缺失表一次性建表（绝不执行 ALTER TABLE）。"""
-    if not table_names:
-        return
-    ddls = load_init_table_ddls()
-    missing_in_sql = [t for t in table_names if t not in ddls]
-    if missing_in_sql:
-        raise RuntimeError(f"{INIT_SQL_PATH} 缺少建表语句：{', '.join(missing_in_sql)}")
-
-    is_mysql = bind.dialect.name == "mysql"
-
-    def _exec(conn: Connection) -> None:
-        for tname in table_names:
-            ddl = ddls[tname]
-            if is_mysql:
-                conn.execute(text(ddl))
-            else:
-                for sql_stmt in _mysql_ddl_to_sqlite_statements(tname, ddl):
-                    conn.execute(text(sql_stmt))
-
-    if isinstance(bind, Connection):
-        _exec(bind)
-    else:
-        with bind.begin() as conn:
-            _exec(conn)
 
 
 def _norm_sql_type(col_type, dialect) -> str:
@@ -240,7 +230,7 @@ def _inspect_mysql_hygiene(bind: Engine | Connection, expected_tables: set[str],
 def inspect_schema_issues(bind: Engine | Connection, *, only_existing: bool = False) -> list[str]:
     """检查数据库表结构与 models.py / V1__init.sql 的一致性，返回全部问题列表（空列表表示完全通过）。"""
     insp = inspect(bind)
-    existing = {t for t in insp.get_table_names() if not t.startswith(_SQLITE_INTERNAL_PREFIX)}
+    existing = set(insp.get_table_names())
     expected = set(Base.metadata.tables.keys())
     dialect = bind.dialect
     issues: list[str] = []
@@ -259,7 +249,7 @@ def inspect_schema_issues(bind: Engine | Connection, *, only_existing: bool = Fa
     if dialect.name == "mysql":
         issues.extend(_inspect_mysql_hygiene(bind, expected, existing))
 
-    init_defaults = load_init_table_defaults()
+    init_defaults = load_init_table_defaults() if existing else {}
 
     for table in Base.metadata.tables.values():
         tname = table.name
@@ -415,20 +405,25 @@ async def mysql_schema_lock_async(engine: AsyncEngine):
                 log.warning("释放数据库建表锁 %s 失败", _SCHEMA_LOCK_NAME, exc_info=True)
 
 
-def _ensure_on_sync_bind(bind: Engine | Connection) -> None:
-    verify_schema(bind, only_existing=True)
-    existing_before = set(inspect(bind).get_table_names())
-    missing = [t.name for t in Base.metadata.tables.values() if t.name not in existing_before]
-    if missing:
-        create_tables_from_init_sql(bind, missing)
-        log.info("schema: 已按 V1__init.sql 自动创建 %d 张缺失表：%s", len(missing), ", ".join(missing))
-    verify_schema(bind, only_existing=False)
+def _ensure_on_sync_bind(conn: Connection) -> None:
+    if not inspect(conn).get_table_names():
+        # 即使没有表，残留的视图等对象也必须在第一条建表语句前拦截。
+        verify_schema(conn, only_existing=True)
+        ddls = load_init_table_ddls()
+        for name, ddl in ddls.items():
+            if conn.dialect.name == "sqlite":
+                for statement in _mysql_ddl_to_sqlite_statements(name, ddl):
+                    conn.execute(text(statement))
+            else:
+                conn.execute(text(ddl))
+        log.info("schema: 已按 V1__init.sql 在空库创建全部 %d 张表", len(ddls))
+    verify_schema(conn)
 
 
 def ensure_schema(engine: Engine) -> None:
     """同步建表与严格校验（供离线工具与同步 SQLite 单测使用）。"""
-    with _mysql_schema_lock(engine):
-        _ensure_on_sync_bind(engine)
+    with _mysql_schema_lock(engine), engine.begin() as conn:
+        _ensure_on_sync_bind(conn)
 
 
 async def verify_schema_async(engine: AsyncEngine | None = None, *, only_existing: bool = False) -> None:

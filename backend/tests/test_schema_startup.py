@@ -1,17 +1,20 @@
-"""服务启动自动建表与已存在表严格结构检查测试。"""
+"""空库完整初始化与非空库只校验测试。异常结构仅在隔离测试库构造。"""
 from __future__ import annotations
 
 import asyncio
-import re
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import Session
 
 from app import db as dbmod
-from app.main import app
+from app.core.config import settings
+from app.core.dicts import SEED
+from app.db import schema
+from app.db.models import DictItem, HistoryLine, SysSetting, User
 from app.db.schema import (
     _inspect_mysql_hygiene,
     _norm_default,
@@ -20,8 +23,7 @@ from app.db.schema import (
     inspect_schema_issues,
     verify_schema,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from app.main import app
 
 
 def _fresh_engine(tmp_path: Path, name: str = "schema.db"):
@@ -41,17 +43,19 @@ def test_empty_db_auto_creates_all_tables_and_is_idempotent(tmp_path):
         eng.dispose()
 
 
-def test_missing_tables_auto_created_when_existing_tables_valid(tmp_path):
+def test_nonempty_db_missing_tables_refuses_startup_without_repair(tmp_path):
     eng = _fresh_engine(tmp_path)
     try:
         ensure_schema(eng)
         with eng.begin() as conn:
             conn.execute(text("DROP TABLE `seq`"))
             conn.execute(text("DROP TABLE `wecom_member`"))
-        assert "seq" not in inspect(eng).get_table_names()
-        ensure_schema(eng)
-        assert {"seq", "wecom_member"} <= set(inspect(eng).get_table_names())
-        assert inspect_schema_issues(eng) == []
+        before = inspect(eng).get_table_names()
+        with pytest.raises(RuntimeError, match="拒绝启动") as failure:
+            ensure_schema(eng)
+        assert "缺少表 `seq`" in str(failure.value)
+        assert "缺少表 `wecom_member`" in str(failure.value)
+        assert inspect(eng).get_table_names() == before
     finally:
         eng.dispose()
 
@@ -88,14 +92,31 @@ def test_existing_table_missing_column_blocks_startup_without_creating_other_tab
         eng.dispose()
 
 
-def test_existing_table_extra_column_blocks_startup(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy-doc-alloc-kind"])
+def test_prebuilt_schema_is_checked_without_ddl_or_data_loss(tmp_path, legacy):
     eng = _fresh_engine(tmp_path)
     try:
-        ensure_schema(eng)
         with eng.begin() as conn:
-            conn.execute(text("ALTER TABLE `project` ADD COLUMN `customer_code` VARCHAR(32)"))
-        with pytest.raises(RuntimeError, match=r"project.*多余字段.*customer_code"):
+            for name, ddl in schema.load_init_table_ddls().items():
+                if legacy and name == "doc_alloc":
+                    # 模拟仍保留分摊性质的旧库，确保启动不会丢弃任何旧数据。
+                    ddl = ddl.replace("`erp_line_id` INT", "`kind` VARCHAR(8) NOT NULL,\n    `erp_line_id` INT")
+                for sql in schema._mysql_ddl_to_sqlite_statements(name, ddl):
+                    conn.exec_driver_sql(sql)
+            conn.exec_driver_sql("INSERT INTO seq (name, value) VALUES ('keep', 42)")
+
+        @event.listens_for(eng, "before_cursor_execute")
+        def check_no_ddl(conn, cursor, statement, parameters, context, executemany):
+            assert not statement.lstrip().upper().startswith(("CREATE ", "ALTER ", "DROP "))
+
+        if legacy:
+            with pytest.raises(RuntimeError, match=r"doc_alloc.*多余字段.*kind"):
+                ensure_schema(eng)
+        else:
             ensure_schema(eng)
+        with eng.connect() as conn:
+            assert conn.exec_driver_sql("SELECT value FROM seq WHERE name='keep'").scalar_one() == 42
+            assert ("kind" in {c["name"] for c in inspect(conn).get_columns("doc_alloc")}) == legacy
     finally:
         eng.dispose()
 
@@ -214,63 +235,95 @@ def test_mysql_type_normalization_handles_reflection_variants():
     assert _norm_sql_type(mysql.MEDIUMTEXT(), md) != _norm_sql_type(mysql.TEXT(), md)
 
 
-def test_tables_created_by_deploy_schema_sql_pass_verify_schema(tmp_path):
-    """验证通过独立建表文件 deploy/schema.sql 建出的 23 张表可直接通过启动检查。"""
-    sql_text = (REPO_ROOT / "deploy" / "schema.sql").read_text(encoding="utf-8")
-    exec_sql = "\n".join(ln for ln in sql_text.splitlines() if not ln.lstrip().startswith("--"))
-    exec_sql = re.sub(r"SET NAMES [^;]+;", "", exec_sql)
-    exec_sql = re.sub(r"\bAUTO_INCREMENT\b", "", exec_sql)
-    exec_sql = re.sub(r"COMMENT\s+'[^']*'", "", exec_sql)
-    exec_sql = re.sub(r"\bTINYINT\(1\)", "BOOLEAN", exec_sql)
-    exec_sql = re.sub(r"\bMEDIUMTEXT\b", "TEXT", exec_sql)
-    exec_sql = re.sub(r"\)\s*ENGINE=InnoDB[^;]*;", ");", exec_sql)
-
-    eng = _fresh_engine(tmp_path, "from_sql.db")
+@pytest.mark.parametrize("fault", ["missing_table", "missing_column", "duplicate", "truncated", "extra_statement"])
+def test_bad_sql_leaves_database_empty(tmp_path, monkeypatch, fault):
+    """脚本末尾含错误也不能先把前面的表建进空库。"""
+    sql = schema.INIT_SQL_PATH.read_text(encoding="utf-8")
+    last = schema.load_init_table_ddls()["wecom_member"]
+    if fault == "missing_table":
+        sql = sql.replace(last, "")
+    elif fault == "missing_column":
+        sql = "\n".join(line for line in sql.splitlines() if "`direct_leader` VARCHAR" not in line)
+    elif fault == "duplicate":
+        sql += "\n" + last
+    elif fault == "truncated":
+        sql = sql.rstrip().removesuffix(";")
+    else:
+        sql += "\nSELECT 1;"
+    path = tmp_path / "V1__init.sql"
+    path.write_text(sql, encoding="utf-8")
+    monkeypatch.setattr(schema, "INIT_SQL_PATH", path)
+    eng = _fresh_engine(tmp_path)
     try:
-        with eng.begin() as conn:
-            for stmt in [s.strip() for s in exec_sql.split(";") if s.strip()]:
-                m_tbl = re.search(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`([a-z0-9_]+)`", stmt, re.I)
-                assert m_tbl
-                tname = m_tbl.group(1)
-                idx_ddls: list[str] = []
-                out_lines: list[str] = []
-                for ln in stmt.splitlines():
-                    m_k = re.match(r"^\s*KEY\s+`([a-z0-9_]+)`\s*(\(.+?\))\s*,?\s*$", ln)
-                    if m_k:
-                        idx_ddls.append(f"CREATE INDEX `{m_k.group(1)}` ON `{tname}` {m_k.group(2)}")
-                        continue
-                    ln = re.sub(r"^(\s*)UNIQUE\s+KEY\s+`[^`]+`\s*", r"\1UNIQUE ", ln)
-                    out_lines.append(ln)
-                create_ddl = re.sub(r",(\s*\))", r"\1", "\n".join(out_lines))
-                conn.execute(text(create_ddl))
-                for idx_ddl in idx_ddls:
-                    conn.execute(text(idx_ddl))
-        # 通过 deploy/schema.sql 建好的库必须 0 问题通过启动检查
-        assert inspect_schema_issues(eng, only_existing=False) == []
-        ensure_schema(eng)
+        with pytest.raises(RuntimeError, match="V1__init.sql"):
+            ensure_schema(eng)
+        assert inspect(eng).get_table_names() == []
     finally:
         eng.dispose()
 
 
-def test_app_lifespan_refuses_to_start_when_existing_table_is_invalid(tmp_path):
-    """端到端校验 FastAPI lifespan 启动阶段：已存在表有问题时应用启动直接失败。"""
-    bad_url = f"sqlite:///{tmp_path / 'bad_lifespan.db'}"
-    bad_eng = create_engine(bad_url, future=True)
-    ensure_schema(bad_eng)
-    with bad_eng.begin() as conn:
-        conn.execute(text("DROP INDEX ix_todo_user_id"))
-    bad_eng.dispose()
+def test_view_only_database_is_not_empty(tmp_path):
+    eng = _fresh_engine(tmp_path)
+    try:
+        with eng.begin() as conn:
+            conn.exec_driver_sql("CREATE VIEW v_old AS SELECT 1 AS id")
+        with pytest.raises(RuntimeError, match="未声明的数据库视图"):
+            ensure_schema(eng)
+        assert inspect(eng).get_table_names() == []
+    finally:
+        eng.dispose()
 
+
+@pytest.fixture
+def app_database(tmp_path):
+    """应用和断言使用同一个独立空库，测试结束恢复原连接。"""
+    url = f"sqlite:///{tmp_path / 'lifespan.db'}"
+    eng = create_engine(url)
     orig_engine = dbmod.engine
     try:
-        dbmod.rebind(bad_url)
-        with pytest.raises(RuntimeError, match=r"todo.*缺少索引"):
-            with TestClient(app):
-                pass
+        dbmod.rebind(url)
+        yield eng
     finally:
+        eng.dispose()
         asyncio.run(dbmod.engine.dispose())
         dbmod.engine = orig_engine
         dbmod.SessionLocal.configure(bind=orig_engine)
+
+
+def test_app_initializes_empty_db_and_preserves_records_on_restart(app_database, monkeypatch):
+    """手动清库后首次启动只初始化管理员和字典，普通重启保留历史台账及自定义字典。"""
+    monkeypatch.setattr(settings, "admin_password_sync", False)
+    assert not inspect(app_database).get_table_names()
+    with TestClient(app), Session(app_database) as db:
+        assert inspect_schema_issues(app_database) == []
+        admin = db.scalars(select(User)).one()
+        assert admin.username == settings.admin_username and "ADMIN" in admin.role_set
+        assert set(db.execute(select(DictItem.dict_type, DictItem.code))) == {
+            (dtype, code) for dtype, items in SEED.items() for code, _, _ in items
+        }
+        assert db.scalar(select(SysSetting.key)) is None
+        assert db.scalar(select(HistoryLine.id)) is None
+        tl = db.scalars(select(DictItem).filter_by(dict_type="DOC_TYPE", code="TL")).one()
+        tl.name = "测试退库单"
+        db.add(HistoryLine(batch="HB-1", row_no=2, project_code="P1", project_source="SHEET",
+                           doc_no="LL-1", qty=1, imported_by=admin.id))
+        db.commit()
+
+    with TestClient(app), Session(app_database) as db:
+        assert db.scalars(select(HistoryLine.doc_no)).one() == "LL-1"
+        assert db.scalars(select(DictItem.name).filter_by(dict_type="DOC_TYPE", code="TL")).one() == "测试退库单"
+        assert db.scalars(select(User.username)).one() == settings.admin_username
+        assert db.scalar(select(SysSetting.key)) is None
+
+
+def test_app_lifespan_refuses_to_start_when_existing_table_is_invalid(app_database):
+    """端到端校验 FastAPI lifespan 启动阶段：已存在表有问题时应用启动直接失败。"""
+    ensure_schema(app_database)
+    with app_database.begin() as conn:
+        conn.execute(text("DROP INDEX ix_todo_user_id"))
+    with pytest.raises(RuntimeError, match=r"todo.*缺少索引"):
+        with TestClient(app):
+            pass
 
 
 def test_extra_undeclared_table_blocks_startup_without_creating_missing_tables(tmp_path):
@@ -302,7 +355,7 @@ def test_undeclared_view_blocks_startup(tmp_path):
 
 
 def test_column_order_drift_from_post_hoc_add_column_blocks_startup(tmp_path):
-    """模拟事后执行 ALTER TABLE ADD COLUMN 追加列到表尾导致列顺序漂移，启动校验必须拦截。"""
+    """模拟旧库字段在表尾，启动校验必须拦截。"""
     eng = _fresh_engine(tmp_path)
     try:
         ensure_schema(eng)
@@ -314,10 +367,10 @@ def test_column_order_drift_from_post_hoc_add_column_blocks_startup(tmp_path):
                     `code` VARCHAR(64) NOT NULL UNIQUE,
                     `name` VARCHAR(255) NOT NULL,
                     `closed` BOOLEAN NOT NULL DEFAULT 0,
-                    `updated_at` DATETIME NOT NULL
+                    `updated_at` DATETIME NOT NULL,
+                    `source` VARCHAR(16) NOT NULL DEFAULT 'ERP'
                 )
             """))
-            conn.execute(text("ALTER TABLE `project` ADD COLUMN `source` VARCHAR(16) NOT NULL DEFAULT 'ERP'"))
         with pytest.raises(RuntimeError, match=r"project.*字段顺序.*不一致"):
             ensure_schema(eng)
     finally:

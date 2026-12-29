@@ -1,6 +1,8 @@
 """统一退库核销工作台测试：良品退库 + 报废退库统一匹配单退库单（其他入库单 TL）、批量实物收货确认、工作台态势汇总。"""
 from datetime import datetime
 
+import pytest
+
 from app.core import clock
 
 from .helpers import erp_doc, issue
@@ -11,7 +13,8 @@ def _reverse(org, event_id):
     org.ok(org.post("admin", f"/api/reversals/{rv['id']}/decide", {"approve": True}))
 
 
-def test_unified_return_and_scrap_allocation_against_single_tl(org, ref):
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
+def test_unified_return_and_scrap_allocation_against_single_tl(org, ref, manual):
     """良品退库与整件报废统一进入待退库核销池，可合在同一张金蝶退库单（TL）中多对多核销，冲销自动释放。"""
     p = org.photo("a1")
     ln = issue(org, ref, qty=10)
@@ -26,8 +29,9 @@ def test_unified_return_and_scrap_allocation_against_single_tl(org, ref):
 
     pending = org.ok(org.get("keeper", "/api/returns/pending"))
     assert len(pending) == 3
-    kinds = {it["return_kind"] for it in pending}
-    assert kinds == {"GOOD", "SCRAP"}
+    assert {(it["etype"], it["return_kind"], it["return_kind_name"]) for it in pending} == {
+        ("RETURN", "GOOD", "良品退库"), ("SCRAP", "SCRAP", "报废退库"),
+    }
     # 按 kind 过滤
     assert len(org.ok(org.get("keeper", "/api/returns/pending?kind=GOOD"))) == 1
     assert len(org.ok(org.get("keeper", "/api/returns/pending?kind=SCRAP"))) == 2
@@ -40,10 +44,20 @@ def test_unified_return_and_scrap_allocation_against_single_tl(org, ref):
 
     # 一张金蝶退库单（TL，qty=8）一次核销良品退库 4 + 报废退库 4
     tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 8, "src_bill_no": ln["_doc"]["no"]}])
-    res = org.ok(org.post("keeper", "/api/returns/allocate", {
-        "erp_doc_id": tl["id"],
-        "event_ids": [it["event_id"] for it in pending2],
-    }))
+    if manual:
+        res = org.ok(org.post("keeper", "/api/returns/allocate-manual", {
+            "allocations": [
+                {"event_id": it["event_id"], "erp_line_id": tl["lines"][0]["id"], "qty": it["rest"]}
+                for it in pending2
+            ],
+        }))
+    else:
+        res = org.ok(org.post("keeper", "/api/returns/allocate", {
+            "erp_doc_id": tl["id"],
+            "event_ids": [it["event_id"] for it in pending2],
+        }))
+    assert res["allocations"] == 2
+    assert {r["event_id"] for r in res["event_results"]} == {it["event_id"] for it in pending2}
     assert not res["leftover"]
     assert org.ok(org.get("keeper", "/api/returns/pending")) == []
     # 剩余未处置 2 米（因冲销退回结存）

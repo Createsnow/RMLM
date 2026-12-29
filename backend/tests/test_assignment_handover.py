@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from app.core import clock
 from app.core.config import settings
 from app.core.errors import BizError
-from app.db import Base
 from app.db.models import Delegate, Event, LedgerLine, Todo, User
+from app.db.schema import ensure_schema_async
 from app.modules.ledger.services import assignments, lineops
 from app.modules.ops.services import jobs, todo_sweep
 from app.platform.common import PENDING_KEY, add_todo, kv_set
@@ -22,8 +22,7 @@ class TestAssignmentHandover(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(settings, "wecom_corp_id", ""))
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         self.addAsyncCleanup(engine.dispose)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema_async(engine)
         self.db = AsyncSession(engine, expire_on_commit=False, autoflush=False)
         self.addAsyncCleanup(self.db.close)
         self.users = {}

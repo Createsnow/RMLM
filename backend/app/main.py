@@ -19,9 +19,7 @@ from .db.schema import ensure_schema_async, mysql_schema_lock_async
 from .db.seed import seed_initial_data
 from .middleware import audit_middleware, request_id_middleware
 from .modules import ALL_MODULES
-from .modules.ledger import api as ledger
 from .modules.ops.services import jobs
-from .platform.common import kv_get, kv_set
 from .platform.registry import register_modules, run_module_startup_hooks
 from .platform.wecom import install_push_hook, install_request_todo_hook
 
@@ -32,18 +30,12 @@ _watchdog: threading.Thread | None = None
 
 
 async def init_db() -> None:
-    """启动时持 MySQL 命名锁自动建缺失表并严格校验已存在表结构（单一建表源 V1__init.sql，无外键、无 ALTER 补列），
-    随后在同一锁内初始化种子数据，避免多 worker 并发启动竞态，最后确保模块钩子已注册。
+    """启动时持 MySQL 命名锁，仅对空库完整建表，非空库必须通过全量结构校验。
+    校验通过后在同一锁内初始化种子数据，避免多个 worker 并发初始化。
     """
     async with mysql_schema_lock_async(dbmod.engine):
         await ensure_schema_async(dbmod.engine, hold_lock=False)
         await seed_initial_data()
-        # 与建表共用启动锁，避免多个 worker 重复给存量冲销派单。
-        async with dbmod.SessionLocal() as db:
-            if not await kv_get(db, "migrated_reversal_close_perm_v1"):
-                await ledger.sync_reversal_reviews(db)
-                await kv_set(db, "migrated_reversal_close_perm_v1", True)
-                await db.commit()
     run_module_startup_hooks(ALL_MODULES)
 
 

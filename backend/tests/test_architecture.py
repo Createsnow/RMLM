@@ -9,7 +9,7 @@ import re
 APP_ROOT = Path(__file__).resolve().parents[1] / "app"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# 23 张独立表的唯一写入归属契约（平台基础设施表归 platform，审计日志归 middleware，其余 17 张业务表归各业务模块）
+# 平台基础设施表归 platform，审计日志归 middleware，其余 16 张业务表归各业务模块。
 NON_MODULE_TABLE_OWNERS: dict[str, set[str]] = {
     "audit_log": {"middleware"},
     "seq": {"platform"},
@@ -19,7 +19,7 @@ NON_MODULE_TABLE_OWNERS: dict[str, set[str]] = {
     "wecom_member": {"platform"},
 }
 # 启动种子脚本允许初始化的表
-BOOTSTRAP_SEED_TABLES: set[str] = {"dict_item", "users", "sys_setting"}
+BOOTSTRAP_SEED_TABLES: set[str] = {"dict_item", "users"}
 
 
 def _collect_modules() -> dict[str, Path]:
@@ -192,7 +192,7 @@ def test_unidirectional_module_dependencies_and_public_api_only():
 
 
 def test_table_write_ownership():
-    """校验 23 张独立表的写入归属：每张表只允许其归属模块（或平台底座）执行新增/删除/批量写操作。"""
+    """校验每张表只允许其归属模块（或平台底座）执行新增/删除/批量写操作。"""
     import app.db.models as models_mod
     from app.db import Base
     from app.modules import ALL_MODULES
@@ -271,6 +271,7 @@ def test_consolidated_schema_table_count_and_no_legacy_columns():
         & set(Base.metadata.tables["erp_doc"].columns.keys())
     )
     assert "ref_line_no" not in Base.metadata.tables["erp_line"].columns.keys()
+    assert "kind" not in Base.metadata.tables["doc_alloc"].columns
 
 
 def test_no_foreign_keys_and_no_runtime_schema_alter():
@@ -302,11 +303,14 @@ def test_no_foreign_keys_and_no_runtime_schema_alter():
             )
 
     forbidden_ddl_pat = re.compile(
-        r"\b(?:alter\s+table|add\s+column|modify\s+column|change\s+column|drop\s+column)\b",
+        r"\b(?:create\s+table|alter\s+table|add\s+column|modify\s+column|change\s+column|drop\s+column)\b",
         re.IGNORECASE,
     )
-    scan_dirs = [APP_ROOT, REPO_ROOT / "backend" / "scripts", REPO_ROOT / "devtools"]
+    tests_dir = REPO_ROOT / "backend" / "tests"
+    scan_dirs = [APP_ROOT, REPO_ROOT / "backend" / "scripts", REPO_ROOT / "devtools", tests_dir]
     py_files = sorted(p for d in scan_dirs if d.is_dir() for p in d.rglob("*.py"))
+    # 结构测试故意构造不合规数据库，验证服务拒绝启动。业务测试同样必须通过唯一 SQL 建表。
+    ddl_checks = {tests_dir / "test_schema_startup.py", tests_dir / "test_architecture.py"}
 
     for py in py_files:
         is_app_file = APP_ROOT in py.parents
@@ -329,16 +333,18 @@ def test_no_foreign_keys_and_no_runtime_schema_alter():
                 for alias in node.names:
                     if alias.name.split(".")[0] == "alembic":
                         raise AssertionError(f"{py} 不允许引入增量迁移框架 alembic")
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "create_all"
-            ):
-                raise AssertionError(f"{py}:{node.lineno} 禁止调用 create_all 绕过 V1__init.sql 建表")
+            # 也覆盖传给 conn.run_sync 的方法引用。
+            if isinstance(node, ast.Attribute) and node.attr == "create_all":
+                raise AssertionError(f"{py}:{node.lineno} 禁止使用 create_all 绕过 V1__init.sql 建表")
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_nodes:
+            if (
+                py not in ddl_checks
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstring_nodes
+            ):
                 assert forbidden_ddl_pat.search(node.value) is None, (
-                    f"{py} 包含禁止的后置改表/补列 DDL 语句：{node.value!r}"
+                    f"{py} 包含禁止的独立建表或改表 DDL 语句：{node.value!r}"
                 )
             if (
                 is_app_file
@@ -380,9 +386,7 @@ def _norm_model_default(col) -> str | None:
 
 
 def test_standalone_schema_sql_matches_models():
-    """校验全仓仅存在唯一建表脚本 V1__init.sql 与同步镜像 deploy/schema.sql（禁止任何补丁 SQL），
-    且 UTF-8 + LF 字节级一致、无外键、无分表、无后置补列、与 models.py 严格一致。
-    """
+    """仓库只保留 V1__init.sql，所有表、字段和索引必须在建表语句中完整定义。"""
     from sqlalchemy import UniqueConstraint
     import app.db.models  # noqa: F401
     from app.db import Base
@@ -392,23 +396,18 @@ def test_standalone_schema_sql_matches_models():
     skip_parts = {".git", ".venv", "node_modules", "dist", "data", ".pytest_cache", "__pycache__"}
     found_sql = sorted(
         p.relative_to(REPO_ROOT).as_posix()
-        for p in REPO_ROOT.rglob("*.sql")
+        for p in REPO_ROOT.rglob("*.[sS][qQ][lL]")
         if not (set(p.relative_to(REPO_ROOT).parts) & skip_parts)
     )
-    expected_sql = ["backend/app/db/migration/V1__init.sql", "deploy/schema.sql"]
+    expected_sql = ["backend/app/db/migration/V1__init.sql"]
     assert found_sql == expected_sql, (
-        f"全仓仅允许存在唯一建表源及其部署镜像 {expected_sql}，禁止新增补丁/迁移 SQL 文件；实际发现：{found_sql}"
+        f"全仓仅允许存在唯一建表脚本 {expected_sql}，实际发现：{found_sql}"
     )
 
-    deploy_sql_path = REPO_ROOT / "deploy" / "schema.sql"
     assert INIT_SQL_PATH.is_file(), f"缺少唯一建表脚本：{INIT_SQL_PATH}"
-    assert deploy_sql_path.is_file(), f"缺少部署建表脚本：{deploy_sql_path}"
 
     raw_bytes = INIT_SQL_PATH.read_bytes()
     assert b"\r" not in raw_bytes, "V1__init.sql 必须使用 LF 换行符（禁止 CRLF）"
-    assert deploy_sql_path.read_bytes() == raw_bytes, (
-        "deploy/schema.sql 与 backend/app/db/migration/V1__init.sql 字节不一致（含换行符），请运行 python devtools/sync_schema_sql.py"
-    )
     raw_sql = raw_bytes.decode("utf-8")
 
     exec_sql = "\n".join(line for line in raw_sql.splitlines() if not line.lstrip().startswith("--"))

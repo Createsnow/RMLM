@@ -111,7 +111,7 @@ def _match_tier(ln: ErpLine, ev_doc_no: str | None, ev_erp_entry_id: int | None)
     return 2
 
 
-async def allocate(db: AsyncSession, op: User, doc: ErpDoc, event_ids: list[int], kind: str = "RET") -> dict:
+async def allocate(db: AsyncSession, op: User, doc: ErpDoc, event_ids: list[int]) -> dict:
     """按物料把退库单（其他入库单 TL）行分摊到所选退库事件（支持良品退库与报废退库混合分摊）：
     有源单绑定信息（src_entry_id / src_bill_no）时优先同源匹配（精确分录行 > 同源单号 > 其他跨单），
     同层级内按事件时间先进先出；无源单信息时保持全局先进先出。"""
@@ -156,8 +156,7 @@ async def allocate(db: AsyncSession, op: User, doc: ErpDoc, event_ids: list[int]
             if e_rest <= 0:
                 continue
             q = min(rest, e_rest)
-            alloc_kind = "SCRAP" if e.etype == "SCRAP" else "RET"
-            a = DocAlloc(kind=alloc_kind, erp_line_id=ln.id, event_id=e.id, qty=q, cross_doc=False, created_by=op.id)
+            a = DocAlloc(erp_line_id=ln.id, event_id=e.id, qty=q, cross_doc=False, created_by=op.id)
             db.add(a)
             await db.flush()
             created.append(a)
@@ -316,8 +315,7 @@ async def allocate_manual(db: AsyncSession, op: User, items: list[dict]) -> dict
         q = merged_pairs[(ev_id, ln_id)]
         ev = events_by_id[ev_id]
         ln = erp_lines_by_id[ln_id]
-        alloc_kind = "SCRAP" if ev.etype == "SCRAP" else "RET"
-        a = DocAlloc(kind=alloc_kind, erp_line_id=ln.id, event_id=ev.id, qty=q, cross_doc=False, created_by=op.id)
+        a = DocAlloc(erp_line_id=ln.id, event_id=ev.id, qty=q, cross_doc=False, created_by=op.id)
         db.add(a)
         await db.flush()
         created.append(a)

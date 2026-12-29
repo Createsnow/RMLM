@@ -812,7 +812,7 @@ async def _assign_reversal_reviews(db: AsyncSession, rev: Event, reviewer_ids: s
 
 
 async def sync_reversal_reviews(db: AsyncSession) -> None:
-    """补派升级前的待复核冲销。保留已有的有效待办和原截止时间，不改变冲销状态。"""
+    """人员或岗位变化时同步冲销复核待办，保留有效待办和原截止时间，不改变冲销状态。"""
     pending = (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
     if not pending:
         return

@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core import clock
 from app.core.errors import BizError
-from app.db import Base
 from app.db.models import Delegate, ErpDoc, ErpLine, Material, Project, ReqItem, Requisition, Todo, User
+from app.db.schema import ensure_schema_async
 from app.modules.erp.services import erp
 from app.modules.requisition import routes
 from app.modules.requisition.serializers import req_out
@@ -21,8 +21,7 @@ from app.platform.common import PENDING_KEY, kv_set
 async def records():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema_async(engine)
         async with AsyncSession(engine, autoflush=False, expire_on_commit=False) as db:
             people = {i: User(id=i, name=f"岗位测试{i}", username=f"test{i}", roles="USER", password_hash="-")
                       for i in range(1, 11)}
