@@ -336,7 +336,7 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
         "digest_max_items": 2,
     }))
 
-    # 制造 3 张未绑定单据（归属 keeper），其中 1 张确认对账变为待财务关账
+    # 制造 3 张未绑定单据（归属 keeper），其中 1 张确认对账变为待关账复核
     clock.set_now(datetime(2026, 11, 2, 8, 30, 0))
     d1 = partial_issue(org, ref, qty=5)
     partial_issue(org, ref, qty=6)
@@ -359,7 +359,7 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     assert pv["recipient_count"] == 3  # keeper, fin, admin
     assert all(u["username"] != "admin2" for u in pv["unlinked_recipients"])
     admin_msg = next(m for m in pv["messages"] if m["wecom_userid"] == "wx.admin")
-    assert admin_msg["diff_count"] == 3 and "待对账异常 2 单 · 待财务关账 1 单" in admin_msg["description"]
+    assert admin_msg["diff_count"] == 3 and "待对账异常 2 单 · 待关账复核 1 单" in admin_msg["description"]
     assert "另有 1 项" in admin_msg["description"]
     assert wx_card.sent == []
 

@@ -73,6 +73,15 @@ test('中台状态聚合出库绑定、退库核销与对账异常，并生成�
   assert.equal(boundAll.tone, 'success')
   assert.ok(boundAll.detailLines.includes('对账状态：已关账'))
 
+  const pendingClose = describePlatformStatus({
+    doc_type: 'LL',
+    lines: [{ id: 1 }],
+    bound_line_count: 1,
+    recon_state: 'CONFIRMED',
+    open_diff_count: 0
+  })
+  assert.ok(pendingClose.detailLines.includes('对账状态：待关账复核'))
+
   const partial = describePlatformStatus({
     doc_type: 'LL',
     lines: [{ id: 1 }, { id: 2 }],

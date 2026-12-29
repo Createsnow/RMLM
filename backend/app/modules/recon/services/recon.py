@@ -71,7 +71,7 @@ LINK_STATUS_NAMES: dict[str, str] = {
 
 STATE_NAMES: dict[str, str] = {
     "PENDING": "待对账",
-    "CONFIRMED": "待财务关账",
+    "CONFIRMED": "待关账复核",
     "CLOSED": "已关账",
 }
 
@@ -1254,11 +1254,11 @@ async def confirm_doc(db: AsyncSession, op: User, rec: DocRecon, note: str | Non
 
 
 async def unconfirm_doc(db: AsyncSession, op: User, rec: DocRecon) -> DocRecon:
-    """领料对账员在财务关账前撤回对账确认。"""
+    """领料对账员在关账复核前撤回对账确认。"""
     require_perm(op, "recon:confirm")
     await db.refresh(rec, with_for_update=True)
     if rec.state != "CONFIRMED":
-        raise BizError("仅「待财务关账」状态的单据可撤回确认")
+        raise BizError("仅「待关账复核」状态的单据可撤回确认")
     if await period_closed(db, date.fromisoformat(f"{rec.period}-01")):
         raise BizError(f"{rec.period} 已月度关账，不能撤回")
     pools = await _pools(db)

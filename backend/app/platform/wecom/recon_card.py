@@ -77,7 +77,7 @@ LINK_PRESETS = [
 
 SCENE_LABELS = {
     "claim": "待确认对账",
-    "resolve": "待财务关账",
+    "resolve": "待关账复核",
     "escalate": "超时升级 / 三级挂账",
 }
 
@@ -979,7 +979,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         for u in targets.values():
             _include(u, "claim", r, r.id)
 
-    # 待财务关账
+    # 待关账复核
     for r in resolve_recons:
         targets = {u.id: u for u in resolve_pool}
         for u in extra_users:
@@ -1060,7 +1060,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
             if c_list:
                 parts.append(f"待对账异常 {len(c_list)} 单")
             if r_list:
-                parts.append(f"待财务关账 {len(r_list)} 单")
+                parts.append(f"待关账复核 {len(r_list)} 单")
             if e_list:
                 parts.append(f"升级督办 {len(e_list)} 条")
             lines = [f"{' · '.join(parts)}（{now:%m-%d %H:%M}）"]

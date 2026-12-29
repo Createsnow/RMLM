@@ -55,88 +55,40 @@
       </div>
     </header>
 
-    <!-- 态势总览条 -->
-    <div v-if="sum" class="stat-bar">
-      <button
-        type="button"
-        class="stat-item"
-        :class="{ active: tab === 'docs' && recordId === null && !onlyIssues && !stateFilter }"
-        @click="focusDocs({ state: '', onlyIssues: false })"
-      >
-        <span class="st-label">在管对账单据</span>
-        <span class="st-val num b">{{ sum.docs ?? 0 }}</span>
-        <span class="st-note">已对平 {{ sum.matched_docs ?? 0 }} · 在制 {{ sum.in_use_docs ?? 0 }}</span>
-      </button>
-
-      <div class="stat-divider" />
-
-      <button
-        type="button"
-        class="stat-item"
-        :class="{ active: tab === 'docs' && onlyIssues, danger: issueCount > 0 }"
-        @click="focusDocs({ state: showUnclosedIssues ? 'UNCLOSED' : '', onlyIssues: true })"
-      >
-        <span class="st-label">{{ showUnclosedIssues ? '未关账异常单据' : '核对异常单据' }}</span>
-        <span class="st-val num" :class="issueCount ? 'bad' : 'g'">{{ issueCount }}</span>
-        <span v-if="showUnclosedIssues" class="st-note">待对账或待财务关账</span>
-        <span v-else class="st-note">
-          {{ sum.diff_rate != null ? `异常率 ${sum.diff_rate}%（目标 < ${sum.target}%）` : '源单 / 物料 / 数量核对' }}
-        </span>
-      </button>
-
-      <div class="stat-divider" />
-
-      <button
-        type="button"
-        class="stat-item"
-        :class="{ active: tab === 'docs' && stateFilter === 'PENDING', warn: (sum.pending_confirm ?? 0) > 0 }"
-        @click="focusDocs({ state: 'PENDING', onlyIssues: false })"
-      >
-        <span class="st-label">① 待对账确认</span>
-        <span class="st-val num" :class="sum.pending_confirm ? 'a' : 'g'">{{ sum.pending_confirm ?? 0 }}</span>
-        <span class="st-note">
-          领料对账员核对确认<template v-if="sum.unclaimed_docs"> · 待认领 {{ sum.unclaimed_docs }}</template>
-        </span>
-      </button>
-
-      <div class="stat-divider" />
-
-      <button
-        type="button"
-        class="stat-item"
-        :class="{ active: tab === 'docs' && stateFilter === 'CONFIRMED', warn: (sum.pending_close ?? 0) > 0 }"
-        @click="focusDocs({ state: 'CONFIRMED', onlyIssues: false })"
-      >
-        <span class="st-label">② 待财务关账</span>
-        <span class="st-val num" :class="sum.pending_close ? 'b' : 'muted-v'">{{ sum.pending_close ?? 0 }}</span>
-        <span class="st-note">关账复核员审阅并决定关账</span>
-      </button>
-
-      <div class="stat-divider" />
-
-      <button
-        type="button"
-        class="stat-item"
-        :class="{ active: tab === 'docs' && stateFilter === 'CLOSED' }"
-        @click="focusDocs({ state: 'CLOSED', onlyIssues: false })"
-      >
-        <span class="st-label">已关账单据</span>
-        <span class="st-val num g">{{ sum.closed_docs ?? 0 }}</span>
-        <span class="st-note">单据已由财务确认关账</span>
-      </button>
-
-      <template v-if="canViewReversals">
-        <div class="stat-divider" />
-        <button
-          type="button"
+    <!-- 态势总览条（方案 A：5 格聚焦对账进度与月结门禁） -->
+    <div v-if="statItems.length" class="stat-bar">
+      <template v-for="(item, idx) in statItems" :key="item.key">
+        <div v-if="idx > 0" class="stat-divider" :class="{ strong: item.strongDividerBefore }" />
+        <div
+          role="button"
+          tabindex="0"
           class="stat-item"
-          :class="{ active: tab === 'reversals', warn: (sum.pending_reversals ?? 0) > 0 }"
-          @click="tab = 'reversals'"
+          :class="[item.tone, { active: item.active }]"
+          @click="onStatClick(item.action)"
+          @keydown.enter.prevent="onStatClick(item.action)"
+          @keydown.space.prevent="onStatClick(item.action)"
         >
-          <span class="st-label">待复核冲销</span>
-          <span class="st-val num" :class="sum.pending_reversals ? 'a' : 'g'">{{ sum.pending_reversals ?? 0 }}</span>
-          <span class="st-note" title="月结前须由其他具有关账复核权限的人员处理">需关账复核权限</span>
-        </button>
+          <div class="st-head">
+            <span class="st-label">{{ item.label }}</span>
+            <span v-if="item.tag" class="st-tag" :class="item.tag.cls">{{ item.tag.text }}</span>
+          </div>
+          <span class="st-val num" :class="item.valClass">
+            {{ item.value }}<small>{{ item.unit }}</small>
+          </span>
+          <span class="st-note" :title="item.noteTitle || item.note">
+            <span class="st-note-txt">{{ item.note }}</span>
+            <template v-if="item.subLink">
+              <span class="st-sep">·</span>
+              <button
+                type="button"
+                class="st-sublink"
+                :class="item.subLink.tone"
+                :title="item.subLink.title"
+                @click.stop="onStatClick(item.subLink.action)"
+              >{{ item.subLink.label }} ›</button>
+            </template>
+          </span>
+        </div>
       </template>
     </div>
 
@@ -184,7 +136,7 @@
             </el-dropdown>
             <el-radio-group v-model="stateFilter" size="small" @change="onFilterChange">
               <el-radio-button value="PENDING">待对账</el-radio-button>
-              <el-radio-button value="CONFIRMED">待财务关账</el-radio-button>
+              <el-radio-button value="CONFIRMED">待关账复核</el-radio-button>
               <el-radio-button value="CLOSED">已关账</el-radio-button>
             </el-radio-group>
           </div>
@@ -802,7 +754,7 @@
           :closable="false"
           style="margin-bottom: 12px"
           :title="`单据 ${confirmDlg.row.erp_doc_no} 当前核对结论为「${confirmDlg.row.check_status_name}」`"
-          description="如属合理业务情况（如在制未退完、跨月退库等）可在下方写明原因并提交财务关账复核；如属误绑或漏核销，建议先处理后再确认。"
+          description="如属合理业务情况（如在制未退完、跨月退库等）可在下方写明原因并提交关账复核；如属误绑或漏核销，建议先处理后再确认。"
         />
         <el-alert
           v-else
@@ -811,7 +763,7 @@
           :closable="false"
           style="margin-bottom: 12px"
           :title="`单据 ${confirmDlg.row.erp_doc_no} 核对结论：${confirmDlg.row.check_status_name}`"
-          description="确认后单据将推送给关账复核员（财务）审阅并决定是否关账。"
+          description="确认后单据将推送给关账复核员审阅并决定是否关账。"
         />
         <p v-if="confirmDlg.row.needs_handover">您将同时认领这张待交接单据，原经手记录将保留。</p>
         <el-form label-width="88px">
@@ -829,7 +781,7 @@
       </template>
       <template #footer>
         <el-button @click="confirmDlg.open = false">取消</el-button>
-        <el-button type="primary" :loading="confirmDlg.saving" @click="submitConfirm">确认对账并流转财务</el-button>
+        <el-button type="primary" :loading="confirmDlg.saving" @click="submitConfirm">确认对账并提交复核</el-button>
       </template>
     </el-dialog>
 
@@ -868,7 +820,7 @@
             :rows="3"
             maxlength="255"
             show-word-limit
-            placeholder="选填：财务复核意见或合理差异说明"
+            placeholder="选填：关账复核意见或合理差异说明"
           />
         </el-form-item>
       </el-form>
@@ -923,6 +875,7 @@ import ReconMaterialDialog from '../components/recon/ReconMaterialDialog.vue'
 import ReconComparison from '../components/recon/ReconComparison.vue'
 import { canOpenDoc, hasComparison } from '../utils/reconCompare'
 import { checkTagType, materialLocation, reconRowDoubleClickTarget } from '../utils/reconMaterials'
+import { reconStatItems } from '../utils/reconStats'
 import Reversals from './Reversals.vue'
 
 const route = useRoute()
@@ -1007,8 +960,17 @@ const periodChoices = computed(() => {
 const visiblePeriods = computed(() => focusPeriod.value === null
   ? periods.value
   : periods.value.filter(p => p.period === focusPeriod.value))
-const showUnclosedIssues = computed(() => onlyIssues.value && stateFilter.value === 'UNCLOSED')
-const issueCount = computed(() => (showUnclosedIssues.value ? sum.value?.unclosed_issue_docs : sum.value?.issue_docs) ?? 0)
+const statItems = computed(() => reconStatItems({
+  sum: sum.value,
+  canViewReversals: canViewReversals.value,
+  canClose: canClose.value,
+  tab: tab.value,
+  recordId: recordId.value,
+  scope: scope.value,
+  stateFilter: stateFilter.value,
+  onlyIssues: onlyIssues.value,
+  checkStatusFilter: checkStatusFilter.value
+}))
 const refreshKey = ref(0)
 const pager = reactive({ page: 1, pageSize: 50, total: 0 })
 let docsSeq = 0
@@ -1139,7 +1101,7 @@ const timeNodes = computed(() => {
     ['出库单日期', t.out_doc_date], ['出库绑定', shortTime(t.bound_at)],
     ['使用人签收', shortTime(t.signed_at)], ['退库登记', shortTime(t.return_event_at)],
     ['退库单日期', t.in_doc_dates?.join(' / ')], ['退库核销', shortTime(t.allocated_at), timeDlg.row?.in_docs],
-    ['确认对账', shortTime(t.confirmed_at)], ['财务关账', shortTime(t.closed_at)]
+    ['确认对账', shortTime(t.confirmed_at)], ['单据关账', shortTime(t.closed_at)]
   ]
 })
 
@@ -1225,9 +1187,38 @@ function focusDocs({ state, onlyIssues: oi }) {
   tab.value = 'docs'
   recordId.value = null
   stateFilter.value = state
+  checkStatusFilter.value = ''
+  ownerIdFilter.value = null
   onlyIssues.value = oi
+  searchQ.value = ''
   pager.page = 1
   loadDocs({ skipSync: true })
+}
+
+function focusUnclaimed() {
+  tab.value = 'docs'
+  recordId.value = null
+  scope.value = 'unclaimed'
+  stateFilter.value = ''
+  checkStatusFilter.value = ''
+  ownerIdFilter.value = null
+  onlyIssues.value = false
+  searchQ.value = ''
+  pager.page = 1
+  loadSummaryAndDocs()
+}
+
+function onStatClick(action) {
+  if (!action) return
+  if (action.type === 'tab') {
+    tab.value = action.tab
+    return
+  }
+  if (action.type === 'unclaimed') {
+    focusUnclaimed()
+    return
+  }
+  focusDocs({ state: action.state, onlyIssues: action.onlyIssues })
 }
 
 function jumpDocsByPeriod(period) {
@@ -1404,7 +1395,7 @@ async function submitConfirm() {
   confirmDlg.saving = true
   try {
     await api.post(`/api/recon/docs/${confirmDlg.row.id}/confirm`, { note: confirmDlg.note || null })
-    ElMessage.success(`单据 ${confirmDlg.row.erp_doc_no} 已确认对账，流转财务关账`)
+    ElMessage.success(`单据 ${confirmDlg.row.erp_doc_no} 已确认对账，进入待关账复核`)
     confirmDlg.open = false
     await afterChange()
   } catch (err) {
@@ -1604,32 +1595,71 @@ useRefresh(() => {
   overflow: hidden;
 }
 .stat-item {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 3px;
   padding: 10px 14px;
   background: transparent;
   border: none;
   cursor: pointer;
   text-align: left;
-  transition: background 0.14s;
+  transition: background 0.14s, box-shadow 0.14s;
 }
 .stat-item:hover { background: var(--surface-sub); }
+.stat-item:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .stat-item.active { background: #f4f8ff; box-shadow: inset 0 -2px 0 var(--brand); }
 .stat-item.danger { background: #fff9f8; }
+.stat-item.danger.active { background: #fff2f0; box-shadow: inset 0 -2px 0 var(--bad); }
 .stat-item.warn { background: #fffcf5; }
-.stat-divider { width: 1px; background: var(--line-soft); margin: 10px 0; }
-.st-label { font-size: 12px; color: var(--ink2); font-weight: 500; }
-.st-val { font-size: 21px; font-weight: 700; line-height: 1.25; }
+.stat-item.warn.active { background: #fff7e6; box-shadow: inset 0 -2px 0 var(--warn); }
+.stat-divider { width: 1px; background: var(--line-soft); margin: 10px 0; flex: none; }
+.stat-divider.strong { background: #d6e0ed; margin: 6px 0; }
+.st-head { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.st-label { font-size: 12px; color: var(--ink2); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-tag {
+  flex: none;
+  font-size: 11px;
+  line-height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.st-tag.gate { background: #fef3c7; color: var(--warn); }
+.st-val { font-size: 21px; font-weight: 700; line-height: 1.25; display: inline-flex; align-items: baseline; gap: 3px; }
+.st-val small { font-size: 12px; font-weight: 400; color: var(--ink2); }
+.st-val.ink { color: var(--ink); }
 .st-val.b { color: var(--brand); }
 .st-val.a { color: var(--warn); }
 .st-val.g { color: var(--ok); }
 .st-val.bad { color: var(--bad); }
 .st-val.muted-v { color: var(--ink3); }
-.st-note { font-size: 11.5px; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.st-note {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink2);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.st-note-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.st-sep { flex: none; color: var(--ink3); }
+.st-sublink {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  color: var(--brand);
+  cursor: pointer;
+}
+.st-sublink.warn { color: var(--warn); }
+.st-sublink:hover { text-decoration: underline; }
 
 .tab-lbl { display: inline-flex; align-items: center; gap: 6px; }
 .tab-badge {
@@ -1963,7 +1993,7 @@ useRefresh(() => {
 
 @media (max-width: 960px) {
   .stat-bar { flex-wrap: wrap; }
-  .stat-item { flex: 1 1 48%; border-bottom: 1px solid var(--line-soft); }
+  .stat-item { flex: 1 1 180px; border-bottom: 1px solid var(--line-soft); }
   .stat-divider { display: none; }
 }
 </style>

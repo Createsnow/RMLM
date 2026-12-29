@@ -11,7 +11,7 @@ function reconEntry(canOpen, hasPerm) {
   }
   return {
     path: '/recon?tab=docs', dest: hasPerm('recon:view_all') ? '全部对账单据' : '我的经手单据',
-    hint: '核对源单、物料与数量，确认对账后由财务复核关账'
+    hint: '核对源单、物料与数量，确认对账后由关账复核员复核关账'
   }
 }
 

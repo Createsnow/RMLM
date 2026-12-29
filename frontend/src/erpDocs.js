@@ -114,7 +114,7 @@ export function describePlatformStatus(row, { outsideReconLabel = '未纳入对�
     const bound = Number(row.bound_line_count || 0)
     detailLines.push(`出库绑定：已绑 ${bound} / ${lineCount} 行`)
     if (row.recon_state === 'CLOSED') detailLines.push('对账状态：已关账')
-    else if (row.recon_state === 'CONFIRMED') detailLines.push('对账状态：待财务关账')
+    else if (row.recon_state === 'CONFIRMED') detailLines.push('对账状态：待关账复核')
     else if (row.recon_in_scope === false) detailLines.push(`对账范围：${outsideReconLabel}`)
     if (Number(row.open_diff_count || 0) > 0) {
       detailLines.push(`对账异常：${row.recon_check_status_name || `存在 ${row.open_diff_count} 项差异`}`)
