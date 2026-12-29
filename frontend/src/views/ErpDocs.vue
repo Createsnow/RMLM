@@ -1,13 +1,64 @@
 <template>
-  <div class="erp-docs-page">
-    <!-- 极简顶栏：唯一同步与应急补录入口 -->
-    <header class="page-head">
-      <div class="head-title">
-        <h2>金蝶单据</h2>
-        <span class="sub">{{ $t('erp.reconScope') }}</span>
+  <div class="erp-shell">
+    <!-- 1. 极薄顶行（48px，对齐领用台账） -->
+    <header class="ls-head">
+      <div class="ls-head-left">
+        <h2 class="ls-title">金蝶单据</h2>
+
+        <el-tooltip
+          v-if="sync.configured && hasPerm('erp:manage')"
+          placement="bottom"
+          :show-after="160"
+        >
+          <template #content>
+            <div class="sync-tip-pop">
+              <div>最近同步：{{ sync.last_run_at || '尚未同步' }}</div>
+              <div v-if="sync.scheduler && sync.auto?.next_run_at">下次约：{{ sync.auto.next_run_at }}</div>
+              <div v-if="!sync.last_run_at && sync.start_date">首次起点：{{ sync.start_date }}</div>
+              <div v-if="hasPerm('sys:sync_settings')" class="sync-tip-hint">点击调整自动同步设置</div>
+            </div>
+          </template>
+          <button
+            type="button"
+            class="sync-pill"
+            :class="{
+              danger: !sync.scheduler,
+              off: sync.scheduler && !sync.auto?.enabled,
+              clickable: hasPerm('sys:sync_settings')
+            }"
+            @click="hasPerm('sys:sync_settings') && openAuto()"
+          >
+            <i class="sync-dot" />
+            <span v-if="!sync.scheduler">定时任务未启动</span>
+            <span v-else-if="sync.auto?.enabled">
+              自动同步 每 {{ intervalText(sync.auto.interval) }}<template v-if="sync.last_run_at"> · {{ shortSyncTime(sync.last_run_at) }}</template>
+            </span>
+            <span v-else>
+              自动同步已关闭<template v-if="sync.last_run_at"> · {{ shortSyncTime(sync.last_run_at) }}</template>
+            </span>
+          </button>
+        </el-tooltip>
+
+        <el-popover placement="bottom-start" :width="440" trigger="click" popper-class="erp-guide-pop">
+          <template #reference>
+            <button type="button" class="icon-help-btn" title="金蝶单据底账说明" aria-label="金蝶单据底账说明">
+              <el-icon :size="15"><QuestionFilled /></el-icon>
+            </button>
+          </template>
+          <div class="eg-wrap">
+            <div class="eg-head">
+              <b>金蝶单据只读底账说明</b>
+            </div>
+            <p class="eg-scope">{{ $t('erp.reconScope') }}</p>
+            <div class="eg-notes">
+              <div>• <b>查单定位</b>：支持按单据号、源出库单号、物料编码/名称及备注中的申请号检索；点单据行展开物料明细。</div>
+              <div>• <b>业务办理</b>：配单请前往「出库配单」，退库核销与收货请前往「退库核销」，月结核对请前往「对账关账」。</div>
+            </div>
+          </div>
+        </el-popover>
       </div>
 
-      <div class="head-actions">
+      <div class="ls-head-right">
         <template v-if="hasPerm('erp:manage')">
           <el-tooltip :disabled="sync.configured" content="未配置金蝶接口，请先配置或使用应急补录" placement="bottom">
             <span class="sync-dd-wrap">
@@ -22,16 +73,16 @@
                 {{ syncing ? '同步中…' : '同步金蝶单据' }}
                 <template #dropdown>
                   <el-dropdown-menu>
+                    <el-dropdown-item command="range">按时间 / 单号同步</el-dropdown-item>
                     <el-dropdown-item command="full">全量重同步（忽略增量水位，近 3 个月）</el-dropdown-item>
+                    <el-dropdown-item v-if="hasPerm('sys:sync_settings')" divided command="auto">
+                      自动同步设置
+                    </el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
             </span>
           </el-tooltip>
-
-          <el-button v-if="sync.configured" size="small" :disabled="syncing" @click="openSyncDlg('range')">
-            <el-icon><Download /></el-icon>按时间 / 单号同步
-          </el-button>
 
           <el-dropdown trigger="click" placement="bottom-end" @command="onMoreCommand">
             <el-button size="small">
@@ -55,458 +106,250 @@
         </template>
 
         <el-tooltip content="刷新" placement="bottom">
-          <el-button size="small" :loading="loading" @click="loadAll">
-            <el-icon v-if="!loading"><Refresh /></el-icon>
-          </el-button>
+          <button
+            type="button"
+            class="icon-btn"
+            :disabled="loading"
+            aria-label="刷新金蝶单据"
+            @click="loadAll"
+          >
+            <el-icon :size="14" :class="{ 'is-loading': loading }"><Refresh /></el-icon>
+          </button>
         </el-tooltip>
       </div>
     </header>
 
-    <!-- 精简单行自动同步状态条 -->
-    <div v-if="sync.configured && hasPerm('erp:manage')" class="sync-bar erp-sync-bar">
-      <span class="sync-label">金蝶自动同步</span>
-      <el-tag v-if="!sync.scheduler" type="danger" size="small">定时任务未启动（RMLM_SCHEDULER=0）</el-tag>
-      <el-tag v-else-if="sync.auto?.enabled" type="success" size="small">每 {{ intervalText(sync.auto.interval) }}</el-tag>
-      <el-tag v-else type="info" size="small">已关闭</el-tag>
-      <span class="muted">最近同步：{{ sync.last_run_at || '尚未同步' }}</span>
-      <span v-if="sync.scheduler && sync.auto?.next_run_at" class="muted">下次约：{{ sync.auto.next_run_at }}</span>
-      <span v-if="!sync.last_run_at && sync.start_date" class="muted">首次起点：{{ sync.start_date }}</span>
-      <span class="grow" />
-      <el-button v-if="hasPerm('sys:sync_settings')" size="small" @click="openAuto">自动同步设置</el-button>
-    </div>
-
-    <!-- 统一单行筛选栏：方向胶囊 + 联动条件筛选（不显示无数据的多余页签/筛选项） -->
-    <div class="filter-bar erp-filter-bar">
-      <div class="type-pills" role="tablist" aria-label="单据方向筛选">
+    <!-- 2. 下划线单据方向视图栏 + 搜索 + 折叠筛选弹窗（44px，对齐领用台账） -->
+    <div class="ls-bar">
+      <nav class="view-tabs" role="tablist" aria-label="单据方向视图">
         <button
           v-for="pill in visibleTypePills"
           :key="pill.code || 'ALL'"
           type="button"
-          class="type-pill"
+          class="view-tab"
           :class="{ on: filter.docType === pill.code }"
           @click="selectDocType(pill.code)"
         >
           <span>{{ pill.label }}</span>
-          <span class="pill-cnt num">{{ pillCount(pill.code) }}</span>
+          <span class="vt-cnt num">{{ pillCount(pill.code) }}</span>
         </button>
+      </nav>
+
+      <div class="bar-tools">
+        <el-input
+          v-model="filter.q"
+          size="small"
+          placeholder="搜单据号 / 源单号 / 物料 / 备注"
+          clearable
+          class="search-inp"
+          @input="filter.exact = false"
+          @change="onFilterChange"
+          @clear="onFilterChange"
+        >
+          <template #prefix>
+            <span v-if="filter.exact" class="exact-prefix">单号</span>
+            <el-icon v-else><Search /></el-icon>
+          </template>
+        </el-input>
+
+        <el-popover
+          v-model:visible="filterPopOpen"
+          placement="bottom-end"
+          :width="296"
+          trigger="click"
+          popper-class="erp-filter-pop"
+        >
+          <template #reference>
+            <button
+              type="button"
+              class="filter-btn"
+              :class="{ active: activeFacetCount > 0 }"
+            >
+              <el-icon :size="13"><Filter /></el-icon>
+              <span>筛选<template v-if="activeFacetCount"> ({{ activeFacetCount }})</template></span>
+            </button>
+          </template>
+
+          <div class="fp-body">
+            <div class="fp-head">
+              <b>筛选条件</b>
+              <el-button v-if="activeFacetCount > 0" link size="small" type="primary" @click="resetFacetFilters">重置</el-button>
+            </div>
+
+            <div class="fp-field">
+              <label>金蝶状态</label>
+              <el-select
+                v-model="filter.erpStatus"
+                clearable
+                value-on-clear=""
+                :teleported="false"
+                placeholder="全部状态"
+                size="small"
+                style="width: 100%"
+                @change="onFilterChange"
+              >
+                <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
+                <el-option value="CANCELLED" label="已作废" />
+              </el-select>
+            </div>
+
+            <div v-if="availableBillTypes.length" class="fp-field">
+              <label>金蝶单据类型</label>
+              <el-select
+                v-model="filter.erpBillType"
+                clearable
+                filterable
+                value-on-clear=""
+                :teleported="false"
+                placeholder="全部类型"
+                size="small"
+                style="width: 100%"
+                @change="onFilterChange"
+              >
+                <el-option v-for="bt in availableBillTypes" :key="bt" :value="bt" :label="bt" />
+              </el-select>
+            </div>
+
+            <div class="fp-field">
+              <label>中台状态</label>
+              <el-select
+                v-model="filter.bizState"
+                clearable
+                value-on-clear=""
+                :teleported="false"
+                placeholder="不限状态"
+                size="small"
+                style="width: 100%"
+                @change="onFilterChange"
+              >
+                <el-option v-for="opt in availableBizStates" :key="opt.value" :value="opt.value" :label="opt.label" />
+              </el-select>
+            </div>
+
+            <div v-if="filter.docType === 'TL'" class="fp-field">
+              <label>源单归属</label>
+              <el-select
+                v-model="filter.srcScope"
+                clearable
+                value-on-clear=""
+                :teleported="false"
+                placeholder="不限来源"
+                size="small"
+                style="width: 100%"
+                @change="onFilterChange"
+              >
+                <el-option value="MANAGED" label="在管源单" />
+                <el-option value="HISTORY" label="历史源单" />
+                <el-option value="NONE" label="无源单" />
+              </el-select>
+            </div>
+
+            <div class="fp-field">
+              <label>单据月份</label>
+              <el-date-picker
+                v-model="filter.period"
+                type="month"
+                value-format="YYYY-MM"
+                clearable
+                :teleported="false"
+                size="small"
+                placeholder="全部月份"
+                style="width: 100%"
+                @change="onFilterChange"
+              />
+            </div>
+
+            <div class="fp-foot">
+              <el-button size="small" type="primary" @click="filterPopOpen = false">完成</el-button>
+            </div>
+          </div>
+        </el-popover>
       </div>
-
-      <span class="bar-sep" aria-hidden="true" />
-
-      <el-select
-        v-if="availableBillTypes.length"
-        v-model="filter.erpBillType"
-        clearable
-        filterable
-        value-on-clear=""
-        placeholder="金蝶单据类型"
-        size="small"
-        style="width: 168px"
-        @change="onFilterChange"
-      >
-        <el-option v-for="bt in availableBillTypes" :key="bt" :value="bt" :label="bt" />
-      </el-select>
-
-      <el-select
-        v-model="filter.erpStatus"
-        clearable
-        value-on-clear=""
-        placeholder="金蝶状态"
-        size="small"
-        style="width: 112px"
-        @change="onFilterChange"
-      >
-        <el-option v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :value="k" :label="`${k} ${n}`" />
-        <el-option value="CANCELLED" label="已作废" />
-      </el-select>
-
-      <el-select
-        v-model="filter.bizState"
-        clearable
-        value-on-clear=""
-        placeholder="业务进度"
-        size="small"
-        style="width: 128px"
-        @change="onFilterChange"
-      >
-        <el-option v-for="opt in availableBizStates" :key="opt.value" :value="opt.value" :label="opt.label" />
-      </el-select>
-
-      <el-select
-        v-if="filter.docType === 'TL'"
-        v-model="filter.srcScope"
-        clearable
-        value-on-clear=""
-        placeholder="源单归属"
-        size="small"
-        style="width: 108px"
-        @change="onFilterChange"
-      >
-        <el-option value="MANAGED" label="在管源单" />
-        <el-option value="HISTORY" label="历史源单" />
-        <el-option value="NONE" label="无源单" />
-      </el-select>
-
-      <el-date-picker
-        v-model="filter.period"
-        type="month"
-        value-format="YYYY-MM"
-        clearable
-        size="small"
-        placeholder="单据月份"
-        style="width: 122px"
-        @change="onFilterChange"
-      />
-
-      <el-input
-        v-model="filter.q"
-        placeholder="搜单据号 / 源单号 / 物料 / 备注"
-        clearable
-        size="small"
-        style="width: 235px"
-        @input="filter.exact = false"
-        @change="onFilterChange"
-      >
-        <template #prefix>
-          <span v-if="filter.exact">单号</span>
-          <el-icon v-else><Search /></el-icon>
-        </template>
-      </el-input>
-
-      <el-tag v-if="filter.docId" size="small" closable @close="resetFilters">待办单据</el-tag>
-      <el-button v-if="hasActiveFilter" size="small" link type="primary" @click="resetFilters">重置</el-button>
     </div>
 
-    <!-- 单据总表（数据层独立上下/左右滑动 + 底部分页） -->
-    <div class="table-card erp-table-card" v-loading="loading">
-      <div class="erp-table-wrap">
-        <el-table
-          ref="tableRef"
-          :data="rows"
-          row-key="id"
-          height="100%"
-          style="width: 100%"
-          scrollbar-always-on
-          empty-text="当前筛选条件下暂无金蝶单据"
-        >
-          <el-table-column type="expand" width="44">
-            <template #default="{ row }">
-              <div class="expand-wrap">
-                <div class="expand-title">
-                  <span>单据明细（{{ row.lines.length }} 行）</span>
-                  <span class="muted">来源：{{ SOURCE_NAMES[row.source] || row.source }}</span>
-                  <span v-if="row.erp_modified_at" class="muted">金蝶修改时间：{{ row.erp_modified_at }}</span>
-                </div>
-                <el-table :data="row.lines" size="small" border>
-                  <el-table-column prop="line_no" label="行号" width="60" align="center" />
-                  <el-table-column label="物料编码" width="148">
-                    <template #default="{ row: l }"><span class="mono">{{ l.material_code }}</span></template>
-                  </el-table-column>
-                  <el-table-column prop="material" label="物料名称" min-width="150" show-overflow-tooltip />
-                  <el-table-column label="规格型号" min-width="155" show-overflow-tooltip>
-                    <template #default="{ row: l }"><span class="muted">{{ l.spec || '—' }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="数量" width="102" align="right">
-                    <template #default="{ row: l }"><b class="num">{{ l.qty }}</b> {{ l.unit }}</template>
-                  </el-table-column>
-                  <el-table-column label="单价" width="90" align="right">
-                    <template #default="{ row: l }"><span class="num">{{ l.unit_price ?? '—' }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="项目号" width="115" show-overflow-tooltip>
-                    <template #default="{ row: l }"><span class="mono">{{ l.project_code || '—' }}</span></template>
-                  </el-table-column>
+    <!-- 激活条件标签带（仅存在附加条件或待办单据定位时展示） -->
+    <div v-if="activeChips.length" class="active-chips-bar">
+      <span class="ac-label">筛选条件</span>
+      <span
+        v-for="chip in activeChips"
+        :key="chip.key"
+        class="ac-chip"
+        :class="{ primary: chip.primary }"
+      >
+        {{ chip.label }}
+        <button type="button" :aria-label="`移除 ${chip.label}`" @click="removeChip(chip.key)">×</button>
+      </span>
+      <button type="button" class="ac-clear" @click="resetFilters">清除全部</button>
+    </div>
 
-                  <!-- 出库单行关联 -->
-                  <template v-if="row.doc_type === 'LL' || row.doc_type === 'AB'">
-                    <el-table-column label="已绑领用行" min-width="184">
-                      <template #default="{ row: l }">
-                        <template v-if="l.bound_lines?.length">
-                          <div v-for="line in l.bound_lines" :key="line.id" class="tag-group">
-                            <router-link :to="`/line/${line.id}`" class="mono">{{ line.code }}</router-link>
-                            <router-link v-if="line.requisition_id" :to="`/req/${line.requisition_id}`">申请详情</router-link>
-                          </div>
-                        </template>
-                        <span v-else-if="l.bound_line" class="mono">{{ l.bound_line }}</span>
-                        <span v-else class="muted">未绑定</span>
-                      </template>
-                    </el-table-column>
-                    <el-table-column label="关联退库单" min-width="185">
-                      <template #default="{ row: l }">
-                        <div v-if="l.downstream_docs?.length" class="tag-group">
-                          <el-button
-                            v-for="d in l.downstream_docs"
-                            :key="`${d.doc_id}-${d.line_no}`"
-                            size="small"
-                            link
-                            type="primary"
-                            class="mono"
-                            @click="locateDoc(d.doc_no)"
-                          >
-                            {{ d.doc_no }}（退库 {{ d.qty }}）
-                          </el-button>
-                        </div>
-                        <span v-else class="muted">—</span>
-                      </template>
-                    </el-table-column>
-                  </template>
+    <!-- 3. 轻量控制条（对齐领用台账 layout-bar） -->
+    <div class="layout-bar">
+      <span class="num">
+        {{ pager.total }} 张单据<template v-if="rows.length"> · 本页 {{ pageLineCount }} 条明细行</template>
+      </span>
+      <span v-if="rows.length" class="open-hint">
+        <el-icon><ArrowRight /></el-icon>点单据行展开物料明细
+      </span>
+      <el-button v-if="rows.length" type="primary" size="small" link @click="toggleAll">
+        {{ allExpanded ? '全部收起' : '全部展开' }}{{ totalPages > 1 ? '（本页）' : '' }}
+      </el-button>
+    </div>
 
-                  <!-- 入库单行关联 -->
-                  <template v-else-if="row.doc_type === 'TL'">
-                    <el-table-column label="源出库单" min-width="175">
-                      <template #default="{ row: l }">
-                        <div v-if="l.src_bill_no" class="cell-stack">
-                          <div>
-                            <el-button
-                              v-if="l.src_doc_synced || l.src_scope === 'MANAGED'"
-                              size="small"
-                              link
-                              type="primary"
-                              class="mono"
-                              @click="locateDoc(l.src_bill_no)"
-                            >{{ l.src_bill_no }}</el-button>
-                            <span v-else class="mono">{{ l.src_bill_no }}</span>
-                            <span v-if="l.src_line_no" class="muted"> #{{ l.src_line_no }}</span>
-                          </div>
-                          <div class="tag-group" style="margin-top: 2px">
-                            <el-tag v-if="l.src_scope === 'MANAGED'" size="small" type="success" effect="plain">在管源单</el-tag>
-                            <el-tag v-else-if="l.src_scope === 'HISTORY'" size="small" type="info" effect="plain">
-                              {{ l.in_history_baseline ? '历史基线' : '历史源单' }}
-                            </el-tag>
-                          </div>
-                        </div>
-                        <span v-else class="muted">—</span>
-                      </template>
-                    </el-table-column>
-                    <el-table-column label="关联领用行" min-width="150">
-                      <template #default="{ row: l }">
-                        <div v-if="l.src_ledger_lines?.length" class="tag-group">
-                          <router-link
-                            v-for="ll in l.src_ledger_lines"
-                            :key="ll.id"
-                            :to="`/line/${ll.id}`"
-                            class="mono"
-                            style="color: var(--brand); font-size: 12px"
-                          >{{ ll.code }}<span v-if="ll.holder" class="muted">({{ ll.holder }})</span></router-link>
-                        </div>
-                        <span v-else class="muted">—</span>
-                      </template>
-                    </el-table-column>
-                    <el-table-column label="核销进度" width="110" align="right">
-                      <template #default="{ row: l }">
-                        <span class="num">{{ l.allocated_qty ?? 0 }} / {{ l.qty }}</span>
-                      </template>
-                    </el-table-column>
-                  </template>
-                </el-table>
-              </div>
-            </template>
-          </el-table-column>
-
-          <el-table-column label="单据号" width="215">
-            <template #default="{ row }">
-              <div class="cell-stack">
-                <div class="doc-no-cell">
-                  <span class="mono">{{ row.no }}</span>
-                  <el-button link class="copy-ic-btn" title="复制单据号" @click.stop="doCopy(row.no)">
-                    <el-icon><CopyDocument /></el-icon>
-                  </el-button>
-                </div>
-                <div v-if="row.source && row.source !== 'API'" class="src-badge-row">
-                  <el-tag size="small" type="info" effect="plain">
-                    {{ SOURCE_BADGES[row.source] || SOURCE_NAMES[row.source] || row.source }}
-                  </el-tag>
-                </div>
-              </div>
-            </template>
-          </el-table-column>
-
-          <!-- 合并方向标签与金蝶单据类型，避免两列重复 -->
-          <el-table-column label="单据类型" min-width="195">
-            <template #default="{ row }">
-              <div class="type-cell">
-                <el-tag size="small" effect="plain" :type="docTypeTag(row.doc_type)">
-                  {{ DOC_DIR_SHORT[row.doc_type] || row.doc_type }}
-                </el-tag>
-                <span
-                  class="type-name"
-                  :title="row.erp_bill_type || DOC_TYPE_FALLBACK[row.doc_type] || row.doc_type"
-                >{{ row.erp_bill_type || DOC_TYPE_FALLBACK[row.doc_type] || row.doc_type }}</span>
-              </div>
-            </template>
-          </el-table-column>
-
-          <el-table-column label="单据日期" width="106">
-            <template #default="{ row }">
-              <span class="num" :title="row.erp_modified_at ? `金蝶修改时间：${row.erp_modified_at}` : undefined">
-                {{ row.doc_date }}
-              </span>
-            </template>
-          </el-table-column>
-
-          <el-table-column label="明细" width="70" align="center">
-            <template #default="{ row }"><span class="num">{{ row.lines.length }} 行</span></template>
-          </el-table-column>
-
-          <el-table-column label="金蝶状态" width="94">
-            <template #default="{ row }">
-              <el-tag v-if="row.erp_cancel_status === 'B'" type="danger" size="small">已作废</el-tag>
-              <el-tag v-else-if="row.erp_doc_status" :type="erpStatusTag(row.erp_doc_status)" size="small">
-                {{ row.erp_doc_status_name || row.erp_doc_status }}
-              </el-tag>
-              <span v-else class="muted">—</span>
-            </template>
-          </el-table-column>
-
-          <!-- 上下游追溯列：点击后原地过滤定位 -->
-          <el-table-column label="上下游关联" min-width="185" show-overflow-tooltip>
-            <template #default="{ row }">
-              <template v-if="row.doc_type === 'LL' || row.doc_type === 'AB'">
-                <el-button
-                  v-if="row.downstream_count > 0"
-                  size="small"
-                  link
-                  type="primary"
-                  @click="locateDoc(row.no)"
-                >关联 {{ row.downstream_count }} 张退库单</el-button>
-                <span v-else class="muted">—</span>
-              </template>
-              <template v-else-if="row.doc_type === 'TL'">
-                <div v-if="row.src_bill_nos?.length" class="cell-stack">
-                  <div>
-                    <el-button
-                      v-if="row.src_doc_synced || row.src_scope === 'MANAGED' || row.src_scope === 'MIXED'"
-                      size="small"
-                      link
-                      type="primary"
-                      class="mono"
-                      style="padding: 0; height: auto"
-                      @click="locateDoc(row.src_bill_nos[0])"
-                    >源 {{ row.src_bill_nos[0] }}</el-button>
-                    <span v-else class="mono">源 {{ row.src_bill_nos[0] }}</span>
-                    <span v-if="row.src_bill_nos.length > 1" class="muted"> 等{{ row.src_bill_nos.length }}单</span>
-                  </div>
-                  <div class="tag-group" style="margin-top: 2px">
-                    <el-tag v-if="row.src_scope === 'MANAGED'" size="small" type="success" effect="plain">在管源单</el-tag>
-                    <el-tag v-else-if="row.src_scope === 'HISTORY'" size="small" type="info" effect="plain">
-                      {{ row.in_history_baseline ? '历史基线' : '历史源单' }}
-                    </el-tag>
-                    <el-tag v-else-if="row.src_scope === 'MIXED'" size="small" type="warning" effect="plain">混合源单</el-tag>
-                  </div>
-                </div>
-                <span v-else class="muted">—</span>
-              </template>
-              <span v-else class="muted">—</span>
-            </template>
-          </el-table-column>
-
-          <!-- 业务闭环进度列 -->
-          <el-table-column label="业务进度" min-width="200">
-            <template #default="{ row }">
-              <div class="biz-tags">
-                <template v-if="row.doc_type === 'LL' || row.doc_type === 'AB'">
-                  <el-tag
-                    v-if="isFullyBound(row)"
-                    size="small"
-                    type="success"
-                    effect="plain"
-                  >已绑齐 {{ row.bound_line_count }}/{{ row.lines.length }}</el-tag>
-                  <el-tag
-                    v-else
-                    size="small"
-                    :type="(row.bound_line_count || 0) > 0 ? 'warning' : 'info'"
-                    effect="plain"
-                  >已绑 {{ row.bound_line_count || 0 }}/{{ row.lines.length }}</el-tag>
-                  <el-tag v-if="row.recon_in_scope === false" type="info" size="small" effect="plain">
-                    {{ $t('erp.outsideRecon') }}
-                  </el-tag>
-                </template>
-
-                <template v-else-if="row.doc_type === 'TL'">
-                  <el-tag v-if="row.history_source_only" size="small" type="info" effect="plain">免核销</el-tag>
-                  <el-tag
-                    v-else-if="Number(row.unallocated_qty || 0) <= 0"
-                    size="small"
-                    type="success"
-                    effect="plain"
-                  >已核销</el-tag>
-                  <el-tag
-                    v-else
-                    size="small"
-                    :type="Number(row.allocated_qty || 0) > 0 ? 'warning' : 'primary'"
-                    effect="plain"
-                  >待核 {{ row.unallocated_qty }}</el-tag>
-
-                  <el-tag v-if="row.received" size="small" type="success" effect="plain">已收实物</el-tag>
-                  <el-tag v-else-if="row.erp_approved" size="small" type="warning" effect="plain">待收实物</el-tag>
-                </template>
-
-                <el-tag v-if="row.recon_state === 'CLOSED'" size="small" type="success" effect="plain">已关账</el-tag>
-                <el-tag v-else-if="row.recon_state === 'CONFIRMED'" size="small" type="primary" effect="plain">待财务关账</el-tag>
-                <el-tag v-if="row.open_diff_count > 0" size="small" type="danger">
-                  {{ row.recon_check_status_name || `异常 ${row.open_diff_count}` }}
-                </el-tag>
-              </div>
-            </template>
-          </el-table-column>
-
-          <el-table-column prop="remark" label="备注" min-width="200" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.remark || '—' }}</template>
-          </el-table-column>
-
-          <el-table-column label="操作" width="128" fixed="right" align="center">
-            <template #default="{ row }">
-              <div class="op-row">
-                <el-button
-                  v-if="rowAction(row)"
-                  size="small"
-                  link
-                  :type="rowAction(row).type"
-                  @click="rowAction(row).run()"
-                >{{ rowAction(row).label }}</el-button>
-
-                <el-dropdown
-                  v-if="canEditStatus(row)"
-                  trigger="click"
-                  @command="cmd => changeErpStatus(row, cmd)"
-                >
-                  <el-button size="small" link type="info">改状态</el-button>
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item v-for="(n, k) in ERP_STATUS_NAMES" :key="k" :command="{ s: k, c: 'A' }">
-                        {{ k }} {{ n }}（未作废）
-                      </el-dropdown-item>
-                      <el-dropdown-item divided :command="{ s: row.erp_doc_status || 'C', c: 'B' }">
-                        标记已作废
-                      </el-dropdown-item>
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
-
-                <span v-if="!rowAction(row) && !canEditStatus(row)" class="muted">—</span>
-              </div>
-            </template>
-          </el-table-column>
-        </el-table>
+    <!-- 4. 原生极净分组展开主表 -->
+    <div ref="tableWrap" v-loading="loading" class="ls-table-wrap">
+      <div v-if="!rows.length && !loading" class="empty-box">
+        <div class="empty-ic">
+          <el-icon :size="20"><Files /></el-icon>
+        </div>
+        <div class="empty-title">{{ hasActiveFilter ? '没有匹配的金蝶单据' : '暂无金蝶单据' }}</div>
+        <div class="empty-sub">
+          {{ hasActiveFilter ? '可清空筛选或搜索条件后重试' : '点击右上角「同步金蝶单据」拉取最新单据，或通过应急补录导入' }}
+        </div>
+        <div v-if="hasActiveFilter" class="empty-acts">
+          <el-button size="small" @click="resetFilters">清空筛选条件</el-button>
+        </div>
       </div>
 
-      <div class="pager-bar">
-        <span class="pager-info">
-          共 <b>{{ pager.total }}</b> 张单据<template v-if="rows.length">，当前展示第 <b>{{ rangeStart }}</b>–<b>{{ rangeEnd }}</b> 条</template>
-        </span>
+      <ErpDocTable
+        v-else
+        :rows="rows"
+        :expanded-ids="expandedIds"
+        :all-expanded="allExpanded"
+        :can-manage="hasPerm('erp:manage')"
+        @toggle="toggleRow"
+        @toggle-all="toggleAll"
+        @locate-doc="locateDoc"
+        @change-status="changeErpStatus"
+      />
+    </div>
+
+    <!-- 5. 极薄底栏（38px，对齐领用台账） -->
+    <footer class="ls-foot">
+      <div class="foot-stat num">
+        共 <b>{{ pager.total }}</b> 张单据<template v-if="rows.length">，当前展示第 <b>{{ rangeStart }}</b>–<b>{{ rangeEnd }}</b> 条</template>
+      </div>
+      <div v-if="pager.total > 20" class="foot-right">
+        <el-select
+          :model-value="pager.pageSize"
+          size="small"
+          aria-label="每页数量"
+          style="width: 108px"
+          @change="onPageSizeChange"
+        >
+          <el-option v-for="size in PAGE_SIZE_OPTIONS" :key="size" :value="size" :label="`${size} 单/页`" />
+        </el-select>
         <el-pagination
           :current-page="pager.page"
           :page-size="pager.pageSize"
-          :page-sizes="PAGE_SIZE_OPTIONS"
           :total="pager.total"
           :disabled="loading"
           size="small"
+          layout="prev, pager, next"
           background
-          layout="sizes, prev, pager, next, jumper"
-          @size-change="onPageSizeChange"
           @current-change="onPageChange"
         />
       </div>
-    </div>
+    </footer>
 
     <!-- 弹窗 1：应急手工录入金蝶单据 -->
     <el-dialog v-model="dlg" title="手工录入金蝶单据（应急兜底）" width="760px" destroy-on-close>
@@ -578,7 +421,7 @@
       </template>
     </el-dialog>
 
-    <!-- 弹窗 2：按时间 / 单号同步金蝶单据（单一简洁表单，无重复页签） -->
+    <!-- 弹窗 2：按时间 / 单号同步金蝶单据 -->
     <el-dialog v-model="syncDlg" title="按时间 / 单号同步金蝶单据" width="520px" destroy-on-close>
       <el-form label-width="84px">
         <el-form-item label="同步方式">
@@ -668,7 +511,7 @@
       </template>
     </el-dialog>
 
-    <!-- 弹窗 4：Excel 应急导入（列说明与文件上传合一） -->
+    <!-- 弹窗 4：Excel 应急导入 -->
     <el-dialog v-model="importDlg" title="Excel 应急导入（.xlsx）" width="480px">
       <div style="font-size: 13px; line-height: 1.7">
         <div style="font-weight: 600; margin-bottom: 6px">列顺序（首个工作表，首行为表头）</div>
@@ -688,39 +531,28 @@
 </template>
 
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { businessId } from '../todoLink'
+import { computed, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import {
+  ALL_BIZ_STATES,
+  ERP_STATUS_NAMES,
+  MANUAL_DOC_OPTIONS,
+  activeErpFilterChips,
+  countActiveErpFacets,
+  filtersFromErpQuery,
+  intervalText
+} from '../erpDocs'
 import { hasPerm } from '../store'
-import { copyText, today } from '../utils'
+import { today } from '../utils'
 import { useRefresh } from '../useRefresh'
+import ErpDocTable from '../components/erp/ErpDocTable.vue'
 
 const route = useRoute()
-const router = useRouter()
 
-const ERP_STATUS_NAMES = { Z: '暂存', A: '创建', B: '审核中', C: '已审核', D: '重新审核' }
-const SOURCE_NAMES = { API: '金蝶同步', API_REF: '源单补拉', IMPORT: 'Excel导入', MANUAL: '手工录入' }
-const SOURCE_BADGES = { API_REF: '源单补拉', IMPORT: '导入', MANUAL: '手工' }
-const DOC_DIR_SHORT = { LL: '出库', TL: '入库', AB: 'A转B' }
-const DOC_TYPE_FALLBACK = { LL: '其他出库单', TL: '其他入库单', AB: 'A 转 B 单' }
-const MANUAL_DOC_OPTIONS = [
-  { value: 'LL', label: 'LL 其他出库单（领料）' },
-  { value: 'TL', label: 'TL 其他入库单（退库 / 报废）' },
-  { value: 'AB', label: 'AB A 转 B 单' }
-]
-const ALL_BIZ_STATES = [
-  { value: 'UNBOUND', label: '未绑完出库单', types: ['LL', 'AB'] },
-  { value: 'UNALLOC', label: '待核销退库单', types: ['TL'] },
-  { value: 'PENDING_RECEIVE', label: '待确认实物', types: ['TL'] },
-  { value: 'RECON_CLOSED', label: '对账已关账', types: ['LL', 'AB'] },
-  { value: 'HAS_DIFF', label: '对账有异常', types: ['LL', 'AB'] }
-]
-const VALID_TYPES = new Set(['', 'LL', 'AB', 'TL'])
-
-const DEFAULT_PAGE_SIZE = 500
-const PAGE_SIZE_OPTIONS = [100, 200, 500, 1000]
+const DEFAULT_PAGE_SIZE = 50
+const PAGE_SIZE_OPTIONS = [20, 50, 100, 200, 500]
 
 const summary = reactive({
   total: 0,
@@ -731,31 +563,17 @@ const summary = reactive({
   bill_types_by_type: { LL: [], AB: [], TL: [] }
 })
 
-function filtersFromQuery(query) {
-  const docType = String(query.doc_type || '').toUpperCase()
-  const q = typeof query.q === 'string' ? query.q.trim() : ''
-  return {
-    docId: businessId(query.doc),
-    docType: VALID_TYPES.has(docType) ? docType : '',
-    erpBillType: typeof query.erp_bill_type === 'string' ? query.erp_bill_type : '',
-    erpStatus: '',
-    bizState: typeof query.biz_state === 'string' ? query.biz_state.toUpperCase() : '',
-    srcScope: '',
-    period: typeof query.period === 'string' ? query.period : '',
-    exact: !!q && query.exact === '1',
-    q
-  }
-}
-const filter = reactive(filtersFromQuery(route.query))
-
+const filter = reactive(filtersFromErpQuery(route.query))
+const filterPopOpen = ref(false)
 const pager = reactive({ page: 1, pageSize: DEFAULT_PAGE_SIZE, total: 0 })
 const rows = ref([])
 const loading = ref(false)
-const tableRef = ref(null)
+const tableWrap = ref(null)
 const importInputRef = ref(null)
+const expandedIds = ref(new Set())
 let loadSeq = 0
 
-// 方向胶囊：常态仅展示「全部 / 其他出库单 / 其他入库单」，仅当存在历史手工 AB 单据时才动态展示「A 转 B」
+// 方向视图页签：常态展示「全部 / 其他出库单 / 其他入库单」，仅当存在 AB 单据时动态展示「A 转 B」
 const visibleTypePills = computed(() => {
   const pills = [
     { code: '', label: '全部' },
@@ -768,7 +586,6 @@ const visibleTypePills = computed(() => {
   return pills
 })
 
-// 按当前方向联动可筛选的金蝶单据类型
 const availableBillTypes = computed(() => {
   if (filter.docType && Array.isArray(summary.bill_types_by_type?.[filter.docType])) {
     return summary.bill_types_by_type[filter.docType]
@@ -776,26 +593,33 @@ const availableBillTypes = computed(() => {
   return summary.bill_types || []
 })
 
-// 按当前方向联动业务进度选项（出库不显示退库核销项，入库不显示未绑出库项）
 const availableBizStates = computed(() => {
   if (!filter.docType) return ALL_BIZ_STATES
   return ALL_BIZ_STATES.filter(o => o.types.includes(filter.docType))
 })
 
+const activeFacetCount = computed(() => countActiveErpFacets(filter))
+const activeChips = computed(() => activeErpFilterChips(filter))
+const hasActiveFilter = computed(() =>
+  Boolean(filter.docId || filter.docType || activeFacetCount.value > 0 || filter.q.trim())
+)
+
+const pageLineCount = computed(() => rows.value.reduce((sum, r) => sum + (r.lines?.length || 0), 0))
+const totalPages = computed(() => Math.max(1, Math.ceil(pager.total / pager.pageSize)))
+const rangeStart = computed(() => (rows.value.length ? (pager.page - 1) * pager.pageSize + 1 : 0))
+const rangeEnd = computed(() => (rows.value.length ? rangeStart.value + rows.value.length - 1 : 0))
+const allExpanded = computed(() =>
+  rows.value.length > 0 && rows.value.every(row => expandedIds.value.has(row.id))
+)
+
 watch(() => route.fullPath, () => {
   if (route.path !== '/erp' || !Object.keys(route.query).length) return
-  const next = filtersFromQuery(route.query)
+  const next = filtersFromErpQuery(route.query)
   if (Object.keys(next).some(key => filter[key] !== next[key])) {
     Object.assign(filter, next)
     reloadFirstPage()
   }
 })
-
-const rangeStart = computed(() => (rows.value.length ? (pager.page - 1) * pager.pageSize + 1 : 0))
-const rangeEnd = computed(() => (rows.value.length ? rangeStart.value + rows.value.length - 1 : 0))
-const hasActiveFilter = computed(() =>
-  Boolean(filter.docType || filter.erpBillType || filter.erpStatus || filter.bizState || filter.srcScope || filter.period || filter.q.trim())
-)
 
 const dlg = ref(false)
 const saving = ref(false)
@@ -859,48 +683,32 @@ function pillCount(code) {
   if (!code) return summary.total
   return summary.by_type?.[code] ?? 0
 }
-function isFullyBound(row) {
-  return (row.lines?.length || 0) > 0 && (row.bound_line_count || 0) >= row.lines.length
+
+function shortSyncTime(ts) {
+  if (!ts) return ''
+  const str = String(ts).trim()
+  const todayStr = today()
+  if (str.startsWith(`${todayStr} `)) return str.slice(11, 16)
+  return str.slice(5, 16)
 }
-function canEditStatus(row) {
-  return hasPerm('erp:manage') && row.source !== 'API' && row.source !== 'API_REF' && !row.period_closed
+
+function scrollTableTop() {
+  tableWrap.value?.scrollTo(0, 0)
 }
-function rowAction(row) {
-  if (['LL', 'AB'].includes(row.doc_type) && !row.period_closed && hasPerm('issue:view') &&
-      row.erp_cancel_status !== 'B' && row.lines.some(line => !line.bound_line && Number(line.qty) > 0)) {
-    return { label: '去配单', type: 'primary', run: () => goWorkIssue(row) }
-  }
-  if (row.doc_type === 'TL' && row.erp_approved && hasPerm('disposal:view')) {
-    const needAlloc = !row.history_source_only && Number(row.unallocated_qty || 0) > 0
-    if (needAlloc) {
-      return { label: '去核销', type: 'primary', run: () => goWorkDispose('return', row) }
-    }
-    if (!row.received) {
-      return { label: '确认实物', type: 'primary', run: () => goWorkDispose('receive', row) }
-    }
-  }
-  if (row.open_diff_count > 0 && hasPerm('recon:view')) {
-    return { label: '去对账', type: 'danger', run: () => router.push({ path: '/recon', query: { q: row.no } }) }
-  }
-  if (row.recon_state && row.recon_state !== 'CLOSED' && hasPerm('recon:view')) {
-    return { label: '看对账', type: 'primary', run: () => router.push({ path: '/recon', query: { q: row.no } }) }
-  }
-  return null
-}
-function erpStatusTag(code) {
-  if (code === 'C') return 'success'
-  if (code === 'B' || code === 'D') return 'warning'
-  return 'info'
-}
-function docTypeTag(code) {
-  if (code === 'LL') return 'primary'
-  if (code === 'TL') return 'success'
-  return 'info'
-}
-function intervalText(m) { return m % 60 ? `${m} 分钟` : `${m / 60} 小时` }
-function scrollTableTop() { tableRef.value?.setScrollTop?.(0) }
+
 function fmtIsoDate(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function toggleRow(id) {
+  const next = new Set(expandedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedIds.value = next
+}
+
+function toggleAll() {
+  expandedIds.value = allExpanded.value ? new Set() : new Set(rows.value.map(r => r.id))
 }
 
 async function loadSummary() {
@@ -915,6 +723,7 @@ async function loadSummary() {
     ...(s.bill_types_by_type || {})
   }
 }
+
 async function loadSync() {
   sync.value = await api.get('/api/erp/docs/sync/status')
 }
@@ -945,9 +754,13 @@ async function load() {
       return await load()
     }
     rows.value = items
-    await nextTick()
-    if ((filter.exact || filter.docId) && items.length === 1) tableRef.value?.toggleRowExpansion(rows.value[0], true)
-    tableRef.value?.doLayout?.()
+    if ((filter.exact || filter.docId) && items.length === 1) {
+      expandedIds.value = new Set([items[0].id])
+    } else {
+      const validIds = new Set(items.map(r => r.id))
+      const kept = new Set([...expandedIds.value].filter(id => validIds.has(id)))
+      expandedIds.value = kept
+    }
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -977,22 +790,43 @@ function onFilterChange() {
 
 function reloadFirstPage() {
   pager.page = 1
+  expandedIds.value = new Set()
   scrollTableTop()
   load()
 }
 
+function resetFacetFilters() {
+  filter.erpBillType = ''
+  filter.erpStatus = ''
+  filter.bizState = ''
+  filter.srcScope = ''
+  filter.period = ''
+  onFilterChange()
+}
+
+function removeChip(key) {
+  if (key === 'docId') {
+    filter.docId = null
+  } else {
+    filter[key] = ''
+  }
+  reloadFirstPage()
+}
+
 function resetFilters() {
+  filterPopOpen.value = false
   locateDoc('')
 }
 
 function locateDoc(keyword) {
-  Object.assign(filter, filtersFromQuery({ q: keyword }))
+  Object.assign(filter, filtersFromErpQuery({ q: keyword }))
   onFilterChange()
 }
 
 function onPageChange(page) {
   if (pager.page === page) return
   pager.page = page
+  expandedIds.value = new Set()
   scrollTableTop()
   load()
 }
@@ -1000,23 +834,9 @@ function onPageChange(page) {
 function onPageSizeChange(size) {
   pager.pageSize = size
   pager.page = 1
+  expandedIds.value = new Set()
   scrollTableTop()
   load()
-}
-
-async function doCopy(val) {
-  const ok = await copyText(val)
-  ElMessage[ok ? 'success' : 'warning'](ok ? `已复制单据号：${val}` : '复制失败')
-}
-
-function goWorkIssue(row) {
-  router.push({ path: '/issue', query: { view: 'unbound', q: row.no } })
-}
-
-function goWorkDispose(targetTab, row) {
-  const query = { doc: String(row.id) }
-  if (targetTab === 'receive') query.view = 'receive'
-  router.push({ path: '/returns', query })
 }
 
 function openAuto() {
@@ -1026,6 +846,7 @@ function openAuto() {
   })
   autoDlg.value = true
 }
+
 async function saveAuto() {
   sync.value = await api.put('/api/erp/docs/sync/settings', { enabled: auto.enabled, interval: auto.interval })
   ElMessage.success('已保存')
@@ -1041,6 +862,8 @@ function defaultSyncDateRange() {
 
 function onSyncCommand(cmd) {
   if (cmd === 'full') syncK3(true)
+  else if (cmd === 'range') openSyncDlg('range')
+  else if (cmd === 'auto') openAuto()
 }
 
 function openSyncDlg(mode = 'range') {
@@ -1175,7 +998,8 @@ useRefresh(loadAll)
 </script>
 
 <style scoped>
-.erp-docs-page {
+/* 一体化极净通栏主画布（对齐领用台账 .ledger-shell） */
+.erp-shell {
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -1183,163 +1007,432 @@ useRefresh(loadAll)
   width: 100%;
   display: flex;
   flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
   overflow: hidden;
 }
-.erp-docs-page > .page-head {
+
+/* 1. 极薄顶行（48px） */
+.ls-head {
   flex: none;
-  margin-bottom: 10px;
+  min-height: 48px;
+  padding: 6px 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid #eef1f5;
+  background: var(--surface);
+}
+.ls-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ls-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: #111827;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafd;
+  color: #475569;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+}
+.sync-pill.clickable {
+  cursor: pointer;
+}
+.sync-pill.clickable:hover {
+  border-color: #93c5fd;
+  background: #eef5ff;
+  color: var(--brand);
+}
+.sync-pill.danger {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+.sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #16a34a;
+  flex: none;
+}
+.sync-pill.off .sync-dot {
+  background: #9ca3af;
+}
+.sync-pill.danger .sync-dot {
+  background: #dc2626;
+}
+.sync-tip-pop {
+  font-size: 12px;
+  line-height: 1.6;
+}
+.sync-tip-hint {
+  margin-top: 2px;
+  opacity: 0.78;
+}
+
+.icon-help-btn,
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #9ca3af;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.icon-help-btn:hover,
+.icon-btn:hover {
+  background: #f3f4f6;
+  color: var(--brand);
+}
+.icon-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ls-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .sync-dd-wrap {
   display: inline-flex;
 }
 
-.erp-sync-bar {
+/* 2. 下划线视图栏 + 搜索 + 筛选按钮（44px） */
+.ls-bar {
   flex: none;
-  padding: 7px 14px;
-  margin-bottom: 10px;
-  background: #f5f9ff;
-  border-color: #dce8fa;
-}
-.sync-label { font-weight: 600; color: var(--ink); }
-
-.erp-filter-bar {
-  flex: none;
-  padding: 8px 12px;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.type-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-.type-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink2);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.14s;
-}
-.type-pill:hover {
-  border-color: #aac5f2;
-  color: var(--ink);
-}
-.type-pill.on {
-  background: var(--brand);
-  border-color: var(--brand);
-  color: #fff;
-  font-weight: 600;
-}
-.pill-cnt {
-  font-size: 11.5px;
-  padding: 0 5px;
-  border-radius: 8px;
-  background: #eef2f7;
-  color: var(--ink2);
-}
-.type-pill.on .pill-cnt {
-  background: rgba(255, 255, 255, 0.22);
-  color: #fff;
-}
-.bar-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--line);
-  margin: 0 2px;
-}
-
-.erp-table-card {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  width: 100%;
-  margin-bottom: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.erp-table-wrap {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  width: 100%;
-  overflow: hidden;
-}
-.erp-table-wrap :deep(.el-scrollbar__bar.is-horizontal) { height: 8px; }
-.erp-table-wrap :deep(.el-scrollbar__bar.is-vertical) { width: 8px; }
-.erp-table-wrap :deep(.expand-wrap) { overflow-x: auto; }
-
-.doc-no-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.src-badge-row {
-  margin-top: 2px;
-}
-.copy-ic-btn {
-  padding: 2px;
-  color: var(--ink3);
-  opacity: 0.45;
-  transition: opacity 0.14s, color 0.14s;
-}
-.doc-no-cell:hover .copy-ic-btn {
-  opacity: 1;
-  color: var(--brand);
-}
-
-.type-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-}
-.type-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.biz-tags {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-.op-row {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-}
-
-.pager-bar {
-  flex: none;
+  padding: 0 18px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 14px;
+  gap: 12px;
   flex-wrap: wrap;
-  padding: 9px 14px;
-  border-top: 1px solid var(--line);
-  background: var(--surface);
+  border-bottom: 1px solid #eef1f5;
+  background: #fcfcfd;
 }
-.pager-info {
-  font-size: 12.5px;
+.view-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  margin-bottom: -1px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.view-tabs::-webkit-scrollbar {
+  display: none;
+}
+.view-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 11px;
+  border: 0;
+  background: transparent;
+  color: #6b7280;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.14s;
+}
+.view-tab:hover {
+  color: #111827;
+}
+.view-tab.on {
+  color: var(--brand);
+  font-weight: 600;
+}
+.view-tab.on::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--brand);
+}
+.vt-cnt {
+  font-size: 12px;
+  color: #9ca3af;
+  font-weight: 500;
+}
+.view-tab.on .vt-cnt {
+  color: var(--brand);
+}
+
+.bar-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  flex-shrink: 0;
+}
+.search-inp {
+  width: 266px;
+}
+.exact-prefix {
+  font-size: 11.5px;
+  color: var(--brand);
+  font-weight: 600;
+}
+.filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid #dde3ec;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #4b5563;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.filter-btn:hover {
+  border-color: #b5c2d4;
+  color: #111827;
+}
+.filter-btn.active {
+  border-color: #93c5fd;
+  background: #eef5ff;
+  color: var(--brand);
+  font-weight: 600;
+}
+
+/* 激活筛选条件带 */
+.active-chips-bar {
+  flex: none;
+  padding: 6px 18px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid #eef1f5;
+  background: #f9fafb;
+  font-size: 12px;
+}
+.ac-label {
+  color: #9ca3af;
+  margin-right: 2px;
+}
+.ac-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: #eef2f7;
+  color: #374151;
+}
+.ac-chip.primary {
+  background: #eef5ff;
+  color: var(--brand);
+}
+.ac-chip button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: inherit;
+  opacity: 0.7;
+  font: inherit;
+  cursor: pointer;
+  line-height: 1;
+}
+.ac-chip button:hover {
+  opacity: 1;
+}
+.ac-clear {
+  border: 0;
+  background: none;
+  padding: 0 4px;
+  color: var(--brand);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ac-clear:hover {
+  text-decoration: underline;
+}
+
+/* 3. 轻量控制条 */
+.layout-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid #eef1f5;
+  font-size: 12px;
   color: var(--ink2);
-  font-variant-numeric: tabular-nums;
 }
-.pager-info b { color: var(--ink); }
+.layout-bar .el-button {
+  margin-left: auto;
+}
+.open-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+  color: #436789;
+}
+
+/* 4. 数据区与智能空态 */
+.ls-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.empty-box {
+  padding: 52px 16px;
+  text-align: center;
+}
+.empty-ic {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: #f3f4f6;
+  color: #9ca3af;
+  display: grid;
+  place-items: center;
+  margin: 0 auto 12px;
+}
+.empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #111827;
+}
+.empty-sub {
+  font-size: 12.5px;
+  color: #6b7280;
+  margin-top: 4px;
+}
+.empty-acts {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* 5. 极薄底栏（38px） */
+.ls-foot {
+  flex: none;
+  min-height: 38px;
+  padding: 6px 18px;
+  border-top: 1px solid #eef1f5;
+  background: #fafbfc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #6b7280;
+}
+.foot-stat b {
+  color: #111827;
+  font-weight: 600;
+}
+.foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 筛选浮层 */
+.fp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: #111827;
+}
+.fp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fp-field label {
+  font-size: 12px;
+  color: #6b7280;
+}
+.fp-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+/* 帮助浮层 */
+.eg-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.eg-head {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13.5px;
+  color: #111827;
+}
+.eg-scope {
+  margin: 0;
+  color: #334155;
+}
+.eg-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line-soft);
+  font-size: 12px;
+  color: #64748b;
+}
 
 .tpl-cols {
   padding: 8px 10px;
@@ -1354,5 +1447,19 @@ useRefresh(loadAll)
   font-size: 12px;
   line-height: 1.6;
   padding-left: 84px;
+}
+
+@media (max-width: 960px) {
+  .ls-head,
+  .ls-bar,
+  .ls-foot,
+  .layout-bar,
+  .active-chips-bar {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .search-inp {
+    width: 220px;
+  }
 }
 </style>
