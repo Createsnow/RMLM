@@ -87,7 +87,7 @@ const ops = computed(() => isOps())
 const approver = computed(() => hasPerm('req:approve') || store.user?.is_manager || (store.user?.delegated_by || []).length)
 const byKind = k => (store.counts.by_kind || {})[k] || 0
 const cells = computed(() => [
-  { to: '/m/apply', name: '新建申请', icon: 'EditPen' },
+  ...(hasPerm('req:create') ? [{ to: '/m/apply', name: '新建申请', icon: 'EditPen' }] : []),
   { to: '/m/mine', name: '我的领用', icon: 'Tickets' },
   { to: '/m/reqs', name: '我的申请', icon: 'Document' },
   ...(approver.value ? [{ to: '/m/approve', name: '领用审核', icon: 'Stamp', badge: byKind('APPROVE') + byKind('LINE_APPROVE') }] : []),

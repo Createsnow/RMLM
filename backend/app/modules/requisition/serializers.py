@@ -6,11 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
 from ...api.serial import s
-from ...core import clock
-from ...db.models import Delegate, ErpDoc, ErpLine, Event, LedgerLine, Material, Project, Requisition, User
+from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, Project, Requisition, User
 from ...platform.common import D
 from ...platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
 from ...platform.policies import has_perm, is_admin
+from ...platform.policies.approval import ApprovalRoster
 from ...platform.queries import issued_totals
 from .services import requisition as reqsvc
 
@@ -215,37 +215,36 @@ async def req_out(
     d["bound_docs"] = bound_docs
 
     if viewer is not None:
+        roster = ctx["roster"] if ctx is not None else None
+        if roster is None and (r.status == "PENDING" or (r.issue_claimed_by and not issue_done_val)):
+            roster = await ApprovalRoster.load(db)
+        can_app = False
         if r.status == "PENDING":
-            if ctx is not None:
-                if viewer.id == r.user_id:
-                    can_app = has_perm(viewer, "req:approve")
-                elif (
-                    viewer.id == r.approver_id
-                    or (r.approver_id in ctx["delegated_principals"])
-                    or (r.escalated_to_id and viewer.id == r.escalated_to_id)
-                    or has_perm(viewer, "req:approve")
-                ):
-                    can_app = True
-                else:
-                    can_app = False
-            else:
-                can_app = await reqsvc.approver_capacity(db, viewer, r) is not None
-        else:
-            can_app = False
+            can_app = reqsvc.current_capacity(roster, viewer, r) is not None
+            primary = roster.primary(r.user_id)
+            up = roster.primary(primary, exclude=r.user_id) if primary and r.escalation == 2 else None
+            d["approver"] = roster.users[primary].name if primary else None
+            d["escalated_to"] = roster.users[up].name if up else None
+        invalid = bool(r.issue_claimed_by and not issue_done_val and
+                       not reqsvc.claim_is_current(roster, r.issue_claimed_by))
+        d["issue_claim_invalid"] = invalid
         manageable = reqsvc.can_manage(viewer, r)
         d["can_approve"] = can_app
         d["can_cancel"] = bool(r.status == "PENDING" and manageable and not has_lines)
-        d["can_edit"] = bool(manageable and r.status != "APPROVED" and not has_lines)
-        d["can_delete"] = bool(is_admin(viewer) or (manageable and r.status != "APPROVED" and not has_lines))
+        d["can_edit"] = bool(manageable and not viewer.clearance_only and r.status != "APPROVED" and not has_lines)
+        d["can_delete"] = bool(not viewer.clearance_only and (
+            is_admin(viewer) or (manageable and r.status != "APPROVED" and not has_lines)
+        ))
         d["can_claim_issue"] = bool(
             r.status == "APPROVED"
             and not issue_done_val
-            and has_perm(viewer, "issue:claim")
+            and reqsvc.can_handle_issue(viewer)
             and (not r.issue_claimed_by or (r.issue_claimed_by != viewer.id and is_admin(viewer)))
         )
         d["can_release_issue"] = bool(
             r.status == "APPROVED"
             and r.issue_claimed_by
+            and not invalid
             and not issue_done_val
             and has_perm(viewer, "issue:claim")
             and (r.issue_claimed_by == viewer.id or is_admin(viewer))
@@ -254,12 +253,14 @@ async def req_out(
             r.status == "APPROVED"
             and not issue_done_val
             and has_perm(viewer, "issue:bind")
+            and not invalid
             and r.issue_claimed_by == viewer.id
         )
         d["can_return_req"] = bool(
             r.status == "APPROVED"
             and not has_lines
             and has_perm(viewer, "issue:return_req")
+            and not invalid
             and (not r.issue_claimed_by or r.issue_claimed_by == viewer.id or is_admin(viewer))
         )
     if detail:
@@ -275,7 +276,8 @@ async def req_out(
     return d
 
 
-async def reqs_out(db: AsyncSession, reqs: list[Requisition], viewer: User | None = None) -> list[dict]:
+async def reqs_out(db: AsyncSession, reqs: list[Requisition], viewer: User | None = None,
+                   *, roster: ApprovalRoster | None = None) -> list[dict]:
     """批量预加载关联实体的申请列表序列化，消除每单 ~17 次 N+1 查询。"""
     if not reqs:
         return []
@@ -330,18 +332,10 @@ async def reqs_out(db: AsyncSession, reqs: list[Requisition], viewer: User | Non
         if cand_unbind_line_ids and viewer is not None and has_perm(viewer, "issue:unbind")
         else set()
     )
-    delegated_principals: set[int] = set()
-    if viewer is not None and any(r.status == "PENDING" for r in reqs):
-        now = clock.now()
-        delegated_principals = set(
-            (
-                await db.scalars(
-                    select(Delegate.principal_id).where(
-                        Delegate.agent_id == viewer.id, Delegate.start_at <= now, Delegate.end_at >= now
-                    )
-                )
-            ).all()
-        )
+    if viewer is not None and roster is None and any(
+        r.status == "PENDING" or (r.status == "APPROVED" and r.issue_claimed_by) for r in reqs
+    ):
+        roster = await ApprovalRoster.load(db)
     ctx = {
         "users": dict((await db.execute(select(User.id, User.name).where(User.id.in_(uid_set)))).all()) if uid_set else {},
         "projs": {p.id: p for p in (await db.scalars(select(Project).where(Project.id.in_(proj_ids)))).all()} if proj_ids else {},
@@ -351,6 +345,6 @@ async def reqs_out(db: AsyncSession, reqs: list[Requisition], viewer: User | Non
         "erp_lines": erp_lines,
         "erp_docs": erp_docs,
         "lines_with_events": lines_with_events,
-        "delegated_principals": delegated_principals,
+        "roster": roster,
     }
     return [await req_out(db, r, viewer=viewer, ctx=ctx) for r in reqs]

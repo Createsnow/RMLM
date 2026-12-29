@@ -39,7 +39,7 @@
           <button type="button" class="hero-btn ghost" @click="go('/scan')">
             <el-icon :size="14"><Camera /></el-icon><span>扫码登记</span>
           </button>
-          <button type="button" class="hero-btn solid" @click="go('/apply')">
+          <button v-if="hasPerm('req:create')" type="button" class="hero-btn solid" @click="go('/apply')">
             <el-icon :size="14"><Plus /></el-icon><span>新建申请</span>
           </button>
           <button type="button" class="hero-btn ghost icon-only" :disabled="loading"

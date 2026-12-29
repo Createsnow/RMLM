@@ -108,6 +108,8 @@ def proxy_check(db: AsyncSession, op: User, holder: User) -> bool:
     """
     if op.id == holder.id:
         return False
+    if op.clearance_only:
+        raise forbid("离职清零期间仅可处理本人事项")
     if holder.manager_id == op.id or same_group(op, holder) or has_perm(op, "proxy:operate"):
         return True
     raise forbid("只能操作本人持有的物料；代录仅限同组成员、直属上级或领料对账员")

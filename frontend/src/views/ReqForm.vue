@@ -8,7 +8,7 @@
     <div class="card">
       <el-form ref="formRef" :model="f" :rules="rules" label-position="top" :disabled="targetFrozen && !canProxy">
         <el-form-item v-if="canProxy" label="使用人（留空为本人，可代他人提交申请）">
-          <RemoteSelect v-model="f.user_id" kind="user" placeholder="默认当前登录账号；输入姓名/账号可代他人提交" @picked="u => (applicant = u)" />
+          <RemoteSelect v-model="f.user_id" kind="user" purpose="apply" placeholder="默认本人，可搜索有权代办的人员" @picked="u => (applicant = u)" />
           <div v-if="f.user_id && f.user_id !== store.user?.id" class="muted" style="margin-top: 4px">
             代申请将按「代录」留痕并自动通知使用人本人。
           </div>

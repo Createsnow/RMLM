@@ -25,12 +25,13 @@ async def user_out(u: User | None, db: AsyncSession | None = None) -> dict | Non
         "id": u.id, "username": u.username, "name": u.name, "title": u.title, "emp_no": u.emp_no,
         "manager_id": u.manager_id, "roles": sorted(u.role_set), "perms": sorted(user_perms(u)),
         "strict_sod": settings.strict_sod, "active": u.active, "frozen": u.frozen,
+        "clearance_only": u.clearance_only,
         "wecom_userid": u.wecom_userid,
     }
     if db is not None:
         mgr = await db.get(User, u.manager_id) if u.manager_id else None
         d["manager_name"] = mgr.name if mgr else None
-        d["is_manager"] = await is_manager(db, u)
+        d["is_manager"] = not u.clearance_only and await is_manager(db, u)
         d["role_names"] = [ROLES.get(r, r) for r in sorted(u.role_set)]
     return d
 

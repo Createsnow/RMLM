@@ -3,7 +3,7 @@
     <div class="page-head">
       <div class="head-title">
         <h2>账号权限</h2>
-        <span class="sub">按岗定责：创建账号时勾选岗位角色，支持一人多岗；直属上级由汇报关系自动具备下属审核权限</span>
+        <span class="sub">通讯录职务仅供展示。授权岗位可多选，直属上级按汇报关系审核下属申请。</span>
       </div>
       <div class="head-actions">
         <el-dropdown v-if="wx.configured" split-button :disabled="syncing || syncingDepts" @click="syncContacts()" @command="onWxSyncCmd">
@@ -78,7 +78,7 @@
         <el-table-column prop="emp_no" label="工号" width="96">
           <template #default="{ row }"><span class="mono muted">{{ row.emp_no || '—' }}</span></template>
         </el-table-column>
-        <el-table-column prop="title" label="岗位" min-width="130" show-overflow-tooltip>
+        <el-table-column prop="title" label="通讯录职务" min-width="130" show-overflow-tooltip>
           <template #default="{ row }">{{ row.title || '—' }}</template>
         </el-table-column>
         <el-table-column prop="manager_name" label="直属上级" width="100">
@@ -87,7 +87,7 @@
         <el-table-column prop="wecom_userid" label="企微账号" width="130" show-overflow-tooltip>
           <template #default="{ row }"><span class="mono muted">{{ row.wecom_userid || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="岗位角色" min-width="180">
+        <el-table-column label="授权岗位" min-width="180">
           <template #default="{ row }">
             <div class="tag-group">
               <el-tag v-for="r in row.role_names" :key="r" size="small" effect="plain">{{ r }}</el-tag>
@@ -100,7 +100,9 @@
             <div class="tag-group">
               <el-tag v-if="!row.active" type="info" size="small">停用</el-tag>
               <el-tag v-if="row.frozen" type="danger" size="small">冻结</el-tag>
-              <el-tag v-if="row.active && pendingIds.has(row.id)" type="warning" size="small">{{ $t('wx.blocked') }}</el-tag>
+              <el-tooltip v-if="row.active && pendingIds.has(row.id)" content="原岗位权限已暂停，仅可处理本人未结事项">
+                <el-tag type="warning" size="small">{{ $t('wx.blocked') }}</el-tag>
+              </el-tooltip>
               <el-tag v-else-if="row.active && !row.frozen" type="success" effect="plain" size="small">正常</el-tag>
             </div>
           </template>
@@ -124,6 +126,7 @@
       :initial="formSeed"
       :pick-member="pickSeed"
       :all-users="all"
+      :pending-ids="pendingIds"
       :roles="roles"
       :wx-configured="!!wx.configured"
       :dir-members="dirMembers"
@@ -171,6 +174,7 @@
       <div class="muted" style="margin-bottom: 10px">
         将把已选择的 <b>{{ selectedUsers.length }}</b> 个账号的岗位角色统一替换为下方勾选项（普通研发人员仅需保留默认的「申请人」即可）。
       </div>
+      <HandoverPreview v-if="batchRoleDlg" :ids="selectedUsers.map(u => u.id)" />
       <el-form label-width="96px">
         <el-form-item label="统一岗位角色">
           <el-checkbox-group v-model="batchRoleCodes">
@@ -191,7 +195,7 @@
         type="warning"
         show-icon
         :closable="false"
-        title="已勾选业务执行/管理岗位：批量授予多人后，待开单、审核、对账或关账待办会同时推送给该岗位下的全部成员，请确认是否确需授予这么多账号。"
+        title="多人将获得所选岗位权限。待办按业务归属、接单和经手情况分派，请核对授权范围。"
       />
       <template #footer>
         <el-button @click="batchRoleDlg = false">取消</el-button>
@@ -222,6 +226,7 @@ import {
   syncWeComDepts
 } from '../apis/wecom'
 import UserFormDialog from '../components/users/UserFormDialog.vue'
+import HandoverPreview from '../components/users/HandoverPreview.vue'
 import WeComDirectoryDrawer from '../components/users/WeComDirectoryDrawer.vue'
 import WeComScopeDialog from '../components/users/WeComScopeDialog.vue'
 import WeComBindingDialog from '../components/users/WeComBindingDialog.vue'
@@ -385,7 +390,10 @@ async function toggleActive(u) {
   const next = !u.active
   try {
     await ElMessageBox.confirm(
-      next ? `确认重新启用账号「${u.name}（${u.username}）」？` : `确认停用账号「${u.name}（${u.username}）」？停用后该账号将无法登录。`,
+      next ? `确认重新启用账号「${u.name}（${u.username}）」？` : h('div', [
+        h(HandoverPreview, { ids: [u.id] }),
+        `确认停用账号「${u.name}（${u.username}）」？停用后该账号将无法登录。`
+      ]),
       next ? '启用账号' : '停用账号',
       { type: next ? 'info' : 'warning' }
     )

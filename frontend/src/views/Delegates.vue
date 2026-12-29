@@ -9,7 +9,7 @@
 
     <div class="filter-bar">
       <RemoteSelect v-if="isAdmin()" v-model="f.principal_id" kind="user" placeholder="被代理人（留空为本人）" style="width: 200px" />
-      <RemoteSelect v-model="f.agent_id" kind="user" placeholder="选择代理人" style="width: 190px" />
+      <RemoteSelect v-model="f.agent_id" kind="user" purpose="delegate" placeholder="选择代理人" style="width: 190px" />
       <el-date-picker
         v-model="range"
         type="datetimerange"
@@ -37,13 +37,17 @@
         <el-table-column label="状态" width="100">
           <template #default="{ row }">
             <el-tag v-if="row.active" type="success" size="small">生效中</el-tag>
+            <el-tag v-else-if="row.scheduled" type="info" size="small">待生效</el-tag>
+            <el-tooltip v-else-if="!row.ended" content="请检查双方在岗状态和汇报关系。跨组代理须由管理员明确授权。">
+              <el-tag type="warning" size="small">已暂停</el-tag>
+            </el-tooltip>
             <el-tag v-else type="info" effect="plain" size="small">已结束</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="110" fixed="right">
           <template #default="{ row }">
             <el-button
-              v-if="row.active && ((row.principal_id ? row.principal_id === store.user?.id : row.principal === store.user?.name) || isAdmin())"
+              v-if="!row.ended && (row.principal_id === store.user?.id || isAdmin())"
               size="small"
               link
               type="danger"

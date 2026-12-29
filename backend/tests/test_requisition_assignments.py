@@ -1,0 +1,185 @@
+"""人岗变动、接单交接和重复决议。只使用独立 SQLite 内存库。"""
+from datetime import timedelta
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from app.core import clock
+from app.core.errors import BizError
+from app.db import Base
+from app.db.models import Delegate, ErpDoc, ErpLine, Material, Project, ReqItem, Requisition, Todo, User
+from app.modules.erp.services import erp
+from app.modules.requisition import routes
+from app.modules.requisition.serializers import req_out
+from app.modules.requisition.services import requisition as svc
+from app.platform.common import PENDING_KEY, kv_set
+
+
+@pytest_asyncio.fixture
+async def records():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with AsyncSession(engine, autoflush=False, expire_on_commit=False) as db:
+            people = {i: User(id=i, name=f"岗位测试{i}", username=f"test{i}", roles="USER", password_hash="-")
+                      for i in range(1, 11)}
+            people[1].manager_id, people[2].manager_id, people[3].manager_id = 2, 4, 5
+            people[7].roles = "USER,APPROVER"
+            people[8].roles = people[9].roles = "USER,KEEPER"
+            people[10].roles = "USER,ADMIN"
+            req = Requisition(id=1, no="REQ-20261212-0001", user_id=1, created_by=1, approver_id=2,
+                              project_id=1, reason_code="R01", remark="换岗", expected_return=clock.today(),
+                              items=[ReqItem(material_id=1, qty=10)])
+            db.add_all([*people.values(), req, Project(id=1, code="P", name="换岗"),
+                        Material(id=1, code="X", name="物料", unit="件")])
+            await db.flush()
+            yield db, people, req
+    finally:
+        await engine.dispose()
+
+
+async def _open(db, kind):
+    return list(await db.scalars(select(Todo).where(Todo.kind == kind, Todo.state == "OPEN").order_by(Todo.id)))
+
+
+@pytest.mark.asyncio
+async def test_move_manager_delegate_and_escalation(records):
+    db, people, req = records
+    req.escalation, req.escalated_to_id = 2, 4
+    await svc.reconcile_assignments(db)
+    old = await _open(db, "APPROVE")
+    assert {t.user_id for t in old} == {2, 4, 7}
+    persistent = next(t for t in old if t.user_id == 7)
+    people[1].manager_id = 3
+    people[6].manager_id = people[3].manager_id
+    delegation = Delegate(principal_id=3, agent_id=6, start_at=clock.now() - timedelta(hours=1),
+                          end_at=clock.now() + timedelta(hours=3))
+    db.add(delegation)
+    await db.flush()
+    # 改派任务尚未执行时，服务端和列表先按实时组织判权。
+    for uid in (2, 4):
+        assert not await routes.list_reqs(scope="approve", user=people[uid], db=db)
+        with pytest.raises(BizError):
+            await routes.get_req(req.id, user=people[uid], db=db)
+        with pytest.raises(BizError, match="审核人"):
+            await svc.decide(db, people[uid], req, True, None)
+    for uid in (3, 5, 6):
+        visible = await routes.list_reqs(scope="approve", user=people[uid], db=db)
+        assert visible[0]["can_approve"] and visible[0]["approver"] == people[3].name
+    await svc.reconcile_assignments(db)
+    await svc.reconcile_assignments(db)
+    tasks = await _open(db, "APPROVE")
+    assert sorted(t.user_id for t in tasks) == [3, 5, 6, 7]
+    assert persistent.id in {t.id for t in tasks}
+    assert next(t for t in tasks if t.user_id == 3).due_at == persistent.due_at
+    assert (req.approver_id, req.escalated_to_id) == (3, 5)
+    assert len(req.logs) == 1 and req.logs[0]["snapshot"]["previous_approver_id"] == 2
+    delegation.end_at = clock.now()
+    await svc.reconcile_assignments(db)
+    assert not await svc.approver_capacity(db, people[6], req)
+    with pytest.raises(BizError):
+        await routes.get_req(req.id, user=people[6], db=db)
+    assert {t.user_id for t in await _open(db, "APPROVE")} == {3, 5, 7}
+    await svc.decide(db, people[5], req, True, None)
+    assert req.decided_as == "ESCALATED" and not await _open(db, "APPROVE")
+    people[1].manager_id = 2
+    await svc.reconcile_assignments(db)
+    assert req.approver_id == 3 and req.decided_by == 5
+
+
+@pytest.mark.asyncio
+async def test_clearing_manager_and_revoked_fallback(records):
+    db, people, req = records
+    people[2].wecom_userid = "old-manager"
+    await kv_set(db, PENDING_KEY, {"2": "old-manager"})
+    await svc.reconcile_assignments(db)
+    assert req.approver_id == 7
+    assert not await svc.approver_capacity(db, people[2], req)
+    people[7].roles = "USER"
+    await svc.reconcile_assignments(db)
+    assert req.approver_id == 10 and not await svc.approver_capacity(db, people[7], req)
+    assert [t.user_id for t in await _open(db, "APPROVE")] == [10]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["disabled", "revoked", "clearing"])
+async def test_checked_handover_blocks_release_and_auto_binding(records, change):
+    db, people, req = records
+    await svc.decide(db, people[2], req, True, None)
+    assert sorted(t.user_id for t in await _open(db, "ISSUE")) == [8, 9]
+    await svc.claim_issue(db, people[8], req)
+    if change == "disabled":
+        people[8].active = False
+    elif change == "revoked":
+        people[8].roles = "USER"
+    else:
+        people[8].wecom_userid = "old-keeper"
+        await kv_set(db, PENDING_KEY, {"8": "old-keeper"})
+    db.add(ErpDoc(id=1, no="LL-1", source="API", doc_type="LL", doc_date=clock.today(), remark=req.no,
+                  erp_doc_status="C", erp_cancel_status="A",
+                  lines=[ErpLine(id=1, line_no=1, material_id=1, qty=3, project_code="P")]))
+    await svc.reconcile_assignments(db)
+    assert req.issue_claimed_by == 8
+    assert [t.user_id for t in await _open(db, "ISSUE")] == [10]
+    assert await erp.auto_bind(db) == 0
+    detail = await req_out(db, req, viewer=people[10])
+    assert detail["issue_claim_invalid"] and detail["can_claim_issue"]
+    assert not any(detail[k] for k in ("can_bind_issue", "can_release_issue", "can_return_req"))
+    with pytest.raises(BizError, match="核对"):
+        await svc.release_issue(db, people[10], req)
+    with pytest.raises(BizError, match="核对"):
+        await svc.claim_issue(db, people[10], req)
+    with pytest.raises(BizError, match="核对"):
+        await svc.claim_issue(db, people[9], req, checked_claimant_id=8)
+    with pytest.raises(BizError, match="变化"):
+        await svc.claim_issue(db, people[10], req, checked_claimant_id=9)
+    await svc.claim_issue(db, people[10], req, checked_claimant_id=8)
+    assert req.logs[-1]["action"] == "ISSUE_HANDOVER"
+    assert await erp.auto_bind(db) == 1
+    assert req.logs[-1]["snapshot"]["claimant_id"] == 10
+    await svc.release_issue(db, people[10], req)
+    assert [t.user_id for t in await _open(db, "ISSUE")] == [9]
+
+
+@pytest.mark.asyncio
+async def test_permissions_and_stale_decision(records):
+    db, people, req = records
+    people[1].roles = ""
+    assert not svc.can_manage(people[1], req)
+    with pytest.raises(BizError, match="申请人"):
+        await svc.create(db, people[1], {})
+    people[1].clearance_only = True
+    assert svc.can_manage(people[1], req) and not await svc.can_edit(db, people[1], req)
+    req.created_by = 6
+    people[6].clearance_only = True
+    assert not svc.can_manage(people[6], req)
+    await db.flush()
+    # 模拟另一事务先写入结果，本会话仍持有旧对象。
+    await db.execute(update(Requisition).where(Requisition.id == req.id).values(
+        status="REJECTED", decided_by=7).execution_options(synchronize_session=False))
+    assert req.status == "PENDING"
+    with pytest.raises(BizError, match="已处理"):
+        await svc.decide(db, people[2], req, True, None)
+    assert req.status == "REJECTED" and req.decided_by == 7
+    assert not await _open(db, "ISSUE")
+
+
+@pytest.mark.asyncio
+async def test_clearance_only_hides_proxy_and_old_approval_history(records):
+    db, people, req = records
+    req.created_by = 6
+    req.status, req.decided_by = "APPROVED", 6
+    await db.flush()
+    former = people[6]
+    former.clearance_only = True
+    for scope in ("mine", "approve", "approved_by_me", "all"):
+        assert not await routes.list_reqs(scope=scope, user=former, db=db)
+    with pytest.raises(BizError):
+        await routes.get_req(req.id, user=former, db=db)
+    people[1].clearance_only = True
+    own = await routes.list_reqs(scope="mine", user=people[1], db=db)
+    assert [r["id"] for r in own] == [req.id]
+    assert (await routes.get_req(req.id, user=people[1], db=db))["id"] == req.id

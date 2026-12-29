@@ -38,6 +38,7 @@ import { api } from '../api'
 // kind: project | material | user
 const props = defineProps({
   kind: { type: String, required: true },
+  purpose: { type: String, default: 'transfer' },
   placeholder: { type: String, default: '' },
   exclude: { type: Array, default: () => [] },
   initialOption: { type: Object, default: null }
@@ -58,7 +59,7 @@ const fallbackOption = computed(() => {
 })
 
 const clearValue = () => null
-const urls = { project: '/api/projects', material: '/api/materials', user: '/api/users' }
+const urls = { project: '/api/projects', material: '/api/materials', user: '/api/user-options' }
 const defaultPlaceholders = {
   project: '请选择或输入项目编码 / 名称搜索',
   material: '请选择或输入物料编码 / 名称 / 规格搜索',
@@ -72,7 +73,7 @@ const emptyTexts = {
 const placeholderText = computed(() => props.placeholder || defaultPlaceholders[props.kind] || '请选择或输入关键字搜索')
 const emptyText = computed(() => emptyTexts[props.kind] || '暂无数据')
 
-const label = o => props.kind === 'user' ? o.name : `${o.code} ${o.name}`
+const label = o => props.kind === 'user' ? (o.display_ref ? `${o.name} · ${o.display_ref}` : o.name) : `${o.code} ${o.name}`
 const hint = o => props.kind === 'project' ? ''
   : props.kind === 'material' ? `${o.spec || ''} / ${o.unit}` : (o.title || o.username)
 
@@ -92,7 +93,9 @@ async function search(q = '') {
   lastQuery.value = q
   loading.value = true
   try {
-    const rows = await api.get(`${urls[props.kind]}?q=${encodeURIComponent(q)}`)
+    const params = new URLSearchParams({ q })
+    if (props.kind === 'user') params.set('purpose', props.purpose)
+    const rows = await api.get(`${urls[props.kind]}?${params}`)
     if (id !== seq) return
     const filtered = rows.filter(r => !props.exclude.includes(r.id))
     options.value = filtered

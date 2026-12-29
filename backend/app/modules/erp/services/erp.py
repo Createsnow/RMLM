@@ -162,36 +162,39 @@ async def after_doc_change(db: AsyncSession, doc: ErpDoc) -> None:
         await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id, dedupe=True)
 
 
-async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc) -> ErpDoc:
+async def warehouse_receive(db: AsyncSession, op: User, doc: ErpDoc, *, repeated: set[int] | None = None) -> ErpDoc:
     require_perm(op, "wh:receive")
+    # 单张和批量共用同一把单头锁，锁定读后才判断是否已经收货。
+    await db.refresh(doc, attribute_names=["doc_type", "erp_doc_status", "erp_cancel_status",
+                                           "received", "received_by", "received_at"], with_for_update=True)
     if doc.doc_type != "TL":
         raise BizError("只有退库单（其他入库单）需要确认实物")
     if not doc.erp_approved:
         raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后再确认实物")
-    doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()
+    if doc.received:
+        if repeated is not None:
+            repeated.add(doc.id)
+    else:
+        doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()
+        await db.flush()
     return doc
 
 
-async def warehouse_receive_batch(db: AsyncSession, op: User, doc_ids: list[int]) -> list[ErpDoc]:
+async def warehouse_receive_batch(db: AsyncSession, op: User, doc_ids: list[int], *,
+                                  repeated: set[int] | None = None) -> list[ErpDoc]:
     """批量确认退库单实物收货（整批原子生效，任一单据不符合条件则全部回滚）。"""
     require_perm(op, "wh:receive")
     unique_ids = list(dict.fromkeys(int(i) for i in doc_ids))
     if not unique_ids:
         raise BizError("请至少选择一张退库单")
-    updated: list[ErpDoc] = []
+    updated: dict[int, ErpDoc] = {}
     async with db.begin_nested():
-        for did in unique_ids:
+        for did in sorted(unique_ids):
             doc = await db.get(ErpDoc, did)
             if not doc:
                 raise BizError(f"单据 #{did} 不存在", 404)
-            if doc.doc_type != "TL":
-                raise BizError(f"单据 {doc.no} 不是退库单，不能确认实物")
-            if not doc.erp_approved:
-                raise BizError(f"单据 {doc.no} 在金蝶尚未审核或已作废，审核生效后再确认实物")
-            if not doc.received:
-                doc.received, doc.received_by, doc.received_at = True, op.id, clock.now()
-            updated.append(doc)
-    return updated
+            updated[did] = await warehouse_receive(db, op, doc, repeated=repeated)
+    return [updated[did] for did in unique_ids]
 
 
 REQ_NO = re.compile(r"REQ-\d{8}-\d{4}")
@@ -345,7 +348,7 @@ async def auto_bind(db: AsyncSession) -> int:
         totals[c.item.id] = totals.get(c.item.id, D(0)) + c.qty
     n = 0
     for c in candidates:
-        if matches[c.line.id] != 1 or not c.req.issue_claimed_by:
+        if matches[c.line.id] != 1 or not await reqsvc.issue_claim_valid(db, c.req):
             continue
         if c.issued + totals[c.item.id] > D(c.item.qty):
             continue
@@ -422,6 +425,8 @@ async def _bind(
         raise BizError("申请未经直属上级审核，不能开单")
     if not req.issue_claimed_by:
         raise BizError("请先接单后再绑定 ERP 领料单")
+    if not await reqsvc.issue_claim_valid(db, req):
+        raise BizError("原接单人已不具备办理资格，请由系统管理员核对金蝶开单后接管")
     if op is not None and req.issue_claimed_by != op.id:
         claimer = await db.get(User, req.issue_claimed_by)
         suffix = "，请先接管后再绑定" if is_admin(op) else "，请联系其释放接单后再操作"
@@ -443,7 +448,8 @@ async def _bind(
         "BIND",
         op,
         note=f"{src_note} {doc.no} 第 {erp.line_no} 行 → {line.code}（数量 {D(erp.qty)}）",
-        snapshot={"doc_no": doc.no, "line_no": erp.line_no, "line_code": line.code, "qty": str(D(erp.qty))},
+        snapshot={"doc_no": doc.no, "line_no": erp.line_no, "line_code": line.code, "qty": str(D(erp.qty)),
+                  "claimant_id": req.issue_claimed_by, "line_id": line.id},
     )
     if doc.erp_approved:
         await add_todo(db, line.holder_id, "SIGN", f"请签收物料 {line.code}", "line", line.id)

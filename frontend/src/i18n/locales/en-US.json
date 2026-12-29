@@ -124,7 +124,7 @@
   "recon.monthCloseHelp": "Only completed months can be closed. Close all issues in scope and resolve pending reversals for that month and earlier months. Wholly unlinked issues and unrelated returns do not block closing.",
   "recon.scope": "Linking one issue line to a requisition brings the entire issue and related returns into reconciliation.",
   "recon.scopeGuide": "Creating a requisition or entering its number in a note does not start reconciliation. After a partial link, review the remaining lines too. Wholly unlinked issues and unrelated returns remain in Kingdee Docs and do not count as exceptions or block month-end closing.",
-  "recon.unclaimedHelp": "The shared queue lists issues linked to requisitions with no assigned handler. Claim an issue to review it under your documents.",
+  "recon.unclaimedHelp": "The shared queue shows linked issues pending reconciliation with no eligible handler. Claiming preserves the previous handlers' history.",
   "scan.all": "Select all",
   "scan.ambiguous": "Barcode {code} matches several lines for the same material. Sign for each line separately.",
   "scan.back": "Back to edit",

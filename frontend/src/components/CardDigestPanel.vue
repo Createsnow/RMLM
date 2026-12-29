@@ -144,11 +144,11 @@
                 <div v-if="form.recipient_mode === 'default'" class="rule-note">
                   <span v-if="form.scenes.claim">
                     <b>待确认对账</b>
-                    {{ form.mode === 'realtime' ? '按站内待办发送给经手人和单据负责人。两者都未指定时发给领料对账员。' : '优先通知单据负责人。未指定或已停用时发给领料对账员。' }}
+                    {{ form.mode === 'realtime' ? '按站内待办通知有效经手人和单据负责人。' : '优先通知有权确认本单的负责人。' }}无人可办时通知领料对账员，空岗时由系统管理员接收。
                   </span>
                   <span v-if="form.scenes.resolve">
                     <b>待关账</b>
-                    {{ form.mode === 'realtime' ? '通知收到站内关账待办的关账复核员。' : '通知关账复核员和系统管理员。' }}
+                    通知具有关账权限的在岗关账复核员，空岗时由系统管理员接收。
                   </span>
                   <span v-if="form.scenes.escalate"><b>升级与挂账</b>按站内升级待办或通知的实际接收人发送。</span>
                   <span v-if="!Object.values(form.scenes).some(Boolean)" class="warn-hint">请至少选择一个触发环节。</span>
@@ -223,7 +223,7 @@
               <el-checkbox v-model="form.include_escalate">
                 包含 48 小时二级升级与 3 天三级挂账提醒
               </el-checkbox>
-              <div v-if="form.include_escalate" class="field-tip">二级优先通知直属上级，三级通知全体审核岗。没有审核岗时，三级通知系统管理员。</div>
+              <div v-if="form.include_escalate" class="field-tip">二级优先通知直属上级，仅督办，不转移办理权。三级通知全体审核岗，无审核岗时通知系统管理员。</div>
             </el-form-item>
           </template>
 
@@ -243,8 +243,19 @@
             <div class="field-tip">
               抄送覆盖所选环节，不改变站内待办归属。
               <strong v-if="isRecon">所有接收人（含抄送）均须有对账查看权限，且只能收到本人可查看的单据。</strong>
+              <strong v-else-if="channel === 'erp_alerts'">单据异常按金蝶查看权限过滤，关账提醒仅抄送具有关账复核权限的人。</strong>
+              <strong v-else>仅抄送可查看相应台账的人员。离职和冻结提醒仅抄送直属上级或有解冻权限的人员。</strong>
             </div>
           </el-form-item>
+          <template v-if="form.extra_user_ids?.length || (isRecon && form.recipient_mode === 'custom' && (form.claim_user_ids?.length || form.resolve_user_ids?.length))">
+            <el-form-item label="例外截止日">
+              <el-date-picker v-model="form.personal_until" type="date" value-format="YYYY-MM-DD" placeholder="可选，含当天" clearable />
+              <div class="field-tip">对本通道的指定人员和额外抄送生效。留空不设期限，过期后仅保留原有岗位和业务责任关系。</div>
+            </el-form-item>
+            <el-form-item label="例外说明">
+              <el-input v-model="form.personal_reason" maxlength="120" show-word-limit placeholder="例如临时交接范围和原因" />
+            </el-form-item>
+          </template>
         </el-form>
       </section>
 
@@ -531,11 +542,12 @@ function shortWeekLabel(lbl) {
 }
 
 function lacksAccess(user) {
-  return isRecon.value && Array.isArray(user.perms) && !user.perms.includes('recon:view')
+  const permission = isRecon.value ? 'recon:view' : props.channel === 'erp_alerts' ? 'erp:view' : ''
+  return !!permission && Array.isArray(user.perms) && !user.perms.includes(permission)
 }
 
 function userLabel(u) {
-  const hint = lacksAccess(u) ? ' · 无对账查看权限' : !u.wecom_userid ? ' · 未绑企微' : ''
+  const hint = lacksAccess(u) ? ' · 无相应查看权限' : !u.wecom_userid ? ' · 未绑企微' : ''
   return `${u.name}（${u.username}）${hint}`
 }
 

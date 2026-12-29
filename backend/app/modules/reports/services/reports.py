@@ -1,6 +1,6 @@
 """看板与报表：验收门槛三项、观察指标、周报挂账、项目视图、损耗、月度与季度清单。"""
 import random
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -27,7 +27,7 @@ from ....db.models import (
     User,
 )
 from ....platform.common import D, kv_get, qs, quarter_of
-from ....platform.policies import visible_user_ids
+from ....platform.policies import has_perm, visible_user_ids
 from ....platform.queries import managed_recon_doc_ids
 from ...ledger import api as ledger
 
@@ -508,21 +508,39 @@ async def project_view(db: AsyncSession, user: User, project_id: int | None = No
 async def loss_report(db: AsyncSession, user: User) -> dict:
     lines = await scoped_lines(db, user)
     calcs = await ledger.load(db, lines)
-    users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
+    original_ids = {l.user_id for l in lines}
+    people = {u.id: u for u in await db.execute(
+        select(User.id, User.name, User.emp_no).where(User.id.in_(original_ids))
+    )}
+    names = Counter(u.name for u in people.values())
+    show_emp_no = has_perm(user, "report:monthly", "sys:users")
     mats = await _load_materials(db, {l.material_id for l in lines})
-    by_user: dict[str, list] = defaultdict(lambda: [D(0), D(0)])
+    by_user: dict[int, list] = defaultdict(lambda: [D(0), D(0)])
     by_mat: dict[str, list] = defaultdict(lambda: [D(0), D(0)])
     for l in lines:
         c = calcs[l.id]
         issued = D(l.qty) if l.level == 1 else D(0)
-        by_user[users[l.user_id]][0] += issued
-        by_user[users[l.user_id]][1] += c.loss
+        # 按原使用人归集，不随转交后的当前持有人变化。
+        by_user[l.user_id][0] += issued
+        by_user[l.user_id][1] += c.loss
         key = f"{mats[l.material_id].code} {mats[l.material_id].name}"
         by_mat[key][0] += issued
         by_mat[key][1] += c.loss
-    fmt = lambda d: [{"name": k, "issued": str(v[0]), "loss": str(v[1]), "rate": _pct(v[1], v[0])}
-                     for k, v in sorted(d.items(), key=lambda kv: -(kv[1][1]))]
-    return {"by_user": fmt(by_user), "by_material": fmt(by_mat)}
+    def quantities(v):
+        return {"issued": str(v[0]), "loss": str(v[1]), "rate": _pct(v[1], v[0])}
+
+    persons = []
+    for uid, values in sorted(by_user.items(), key=lambda item: (-item[1][1], item[0])):
+        person = people.get(uid)
+        name = person.name if person else f"#{uid}"
+        row = {"user_id": uid, "name": name, **quantities(values)}
+        if person and show_emp_no and names[name] > 1 and person.emp_no:
+            row["emp_no"] = person.emp_no
+        persons.append(row)
+    return {"by_user": persons, "by_material": [
+        {"name": key, **quantities(values)}
+        for key, values in sorted(by_mat.items(), key=lambda item: -item[1][1])
+    ]}
 
 
 async def monthly_lists(db: AsyncSession, period: str) -> dict:

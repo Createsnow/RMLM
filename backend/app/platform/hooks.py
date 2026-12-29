@@ -16,6 +16,7 @@ _todo_bulk_preparers: list[Callable[[AsyncSession, list[dict]], Awaitable[bool] 
 _todo_closed_hooks: list[Callable[[AsyncSession, list[int]], Awaitable[None] | None]] = []
 _todo_deleted_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
 _manager_changed_hooks: list[Callable[[AsyncSession, User], Awaitable[None] | None]] = []
+_assignment_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
 _line_changed_hooks: list[Callable[[AsyncSession, object], Awaitable[None] | None]] = []
 _reversal_decided_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
 _recon_refresh_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
@@ -91,6 +92,20 @@ async def emit_todos_closed(db: AsyncSession, todo_ids: list[int]) -> None:
         return
     for fn in _todo_closed_hooks:
         await _maybe_await(fn(db, todo_ids))
+
+
+def register_assignment_hook(fn: Callable[[AsyncSession], Awaitable[None] | None]) -> None:
+    """各业务域自行核对未结事项，平台不写业务表。"""
+    if fn not in _assignment_hooks:
+        _assignment_hooks.append(fn)
+
+
+async def emit_assignment_changed(db: AsyncSession) -> None:
+    """每批组织或授权变更完成后，在原事务内按最新状态重算责任。"""
+    await db.flush()
+    for fn in _assignment_hooks:
+        await _maybe_await(fn(db))
+        await db.flush()
 
 
 def register_manager_changed_hook(fn: Callable[[AsyncSession, User], Awaitable[None] | None]) -> None:

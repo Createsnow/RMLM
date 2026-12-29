@@ -141,6 +141,7 @@
         <TabBar :group-of="groupOf" :title-of="tabTitleOf" />
 
         <div class="top-tools">
+          <el-tag v-if="store.user?.clearance_only" type="warning">离职待清零 · 仅处理本人未结事项</el-tag>
           <el-tag v-if="store.user?.frozen" type="danger" effect="dark" size="small" class="frozen-pill">{{ t('app.frozenTag') }}</el-tag>
 
           <el-input v-model="lookup" class="top-lookup" size="small" :placeholder="t('app.searchPlaceholder')" clearable @keyup.enter="doLookup">
@@ -282,6 +283,7 @@ const tabTitleOf = tab => menuTitleMap.value[tab.key] || ''
 const groupOf = key => moduleOf(key, modules.value)?.title || (PERSONAL[key] ? '个人设置' : '')
 
 const roleText = computed(() => {
+  if (store.user?.clearance_only) return '仅限本人清零'
   const r = store.user?.role_names || []
   return r.length > 1 ? `${r[0]} 等 ${r.length} 个角色` : (r[0] || '')
 })

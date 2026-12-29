@@ -10,14 +10,14 @@
     <TodoFocus v-if="userId && loaded" label="团队成员" :found="!!visibleRows.length" :target="{ path: '/team' }" />
     <div class="table-card">
       <el-table :data="visibleRows" empty-text="当前暂无直属或逐级下属">
-        <el-table-column prop="name" label="姓名" width="120">
-          <template #default="{ row }"><b>{{ row.name }}</b></template>
+        <el-table-column prop="name" label="姓名" min-width="144" show-overflow-tooltip>
+          <template #default="{ row }"><b>{{ names.get(row.id) || row.name }}</b></template>
         </el-table-column>
         <el-table-column prop="title" label="岗位" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">{{ row.title || '—' }}</template>
         </el-table-column>
         <el-table-column label="直属上级" width="110">
-          <template #default="{ row }">{{ row.manager_name || nameOf(row.manager_id) || '—' }}</template>
+          <template #default="{ row }">{{ nameOf(row.manager_id) || row.manager_name || '—' }}</template>
         </el-table-column>
         <el-table-column label="在制 / 待签" width="115" align="right">
           <template #default="{ row }">
@@ -34,7 +34,7 @@
               size="small"
               link
               type="danger"
-              @click="router.push({ path: '/ledger', query: { scope: 'visible', status: 'S5', holder: row.name } })"
+              @click="router.push({ path: '/ledger', query: { scope: 'visible', status: 'S5', holder_id: row.id } })"
             ><b>{{ row.overdue_lines }}</b> 行</el-button>
             <span v-else class="muted num">0</span>
           </template>
@@ -61,7 +61,7 @@
                 size="small"
                 link
                 type="primary"
-                @click="router.push({ path: '/ledger', query: { scope: 'visible', status: 'active', holder: row.name } })"
+                @click="router.push({ path: '/ledger', query: { scope: 'visible', status: 'active', holder_id: row.id } })"
               >查看台账</el-button>
               <el-button size="small" @click="openClearance(row)">清零检查</el-button>
             </div>
@@ -70,7 +70,7 @@
       </el-table>
     </div>
 
-    <el-dialog v-model="clearDlg" :title="`${clearData?.user || ''} — 名下结存与清零检查`" width="640px">
+    <el-dialog v-model="clearDlg" :title="`${clearData?.label || ''} — 名下结存与清零检查`" width="640px">
       <template v-if="clearData">
         <el-result v-if="clearData.clear" icon="success" title="名下已清零" sub-title="无未清零领用行、无待确认转交、无未完结申请" />
         <template v-else>
@@ -134,17 +134,19 @@ import { api } from '../api'
 import { adminBypassesSod, hasPerm, store } from '../store'
 import { REQ_STATUS } from '../utils'
 import { useRefresh } from '../useRefresh'
+import { personLabels } from '../utils/personLabels'
 
 const router = useRouter()
 const refreshCounts = inject('refreshTodoCounts', () => {})
 const rows = ref([])
+const names = computed(() => personLabels(rows.value))
 const userId = businessId(useRoute().query.user)
 const loaded = ref(false)
 const visibleRows = computed(() => userId ? rows.value.filter(row => row.id === userId) : rows.value)
 const clearDlg = ref(false)
 const clearData = ref(null)
 
-const nameOf = id => id === store.user.id ? store.user.name : (rows.value.find(r => r.id === id)?.name || '')
+const nameOf = id => names.value.get(id) || (id === store.user.id ? store.user.name : '')
 
 async function load() {
   rows.value = (await api.get('/api/org/team')).subordinates
@@ -152,7 +154,7 @@ async function load() {
 }
 
 async function unfreeze(u) {
-  await ElMessageBox.confirm(`确认 ${u.name} 的超期物料已处理或已约定处理方案，解冻其新领用权限？`)
+  await ElMessageBox.confirm(`确认 ${names.value.get(u.id) || u.name} 的超期物料已处理或已约定处理方案，解冻其新领用权限？`)
   await api.post(`/api/users/${u.id}/unfreeze`)
   ElMessage.success('已解冻')
   refreshCounts()
@@ -160,7 +162,8 @@ async function unfreeze(u) {
 }
 
 async function openClearance(u) {
-  clearData.value = await api.get(`/api/users/${u.id}/clearance`)
+  const data = await api.get(`/api/users/${u.id}/clearance`)
+  clearData.value = { ...data, label: nameOf(u.id) || data.user }
   clearDlg.value = true
 }
 

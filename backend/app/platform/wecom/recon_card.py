@@ -26,6 +26,7 @@ from ...db.models import DocRecon, SysSetting, Todo, User
 from ..common import JobState, get_job, users_with_role
 from ..hooks import recon_view_filter
 from ..policies import ROLES, has_perm
+from ..policies.eligibility import eligible_ids
 from ..queries import managed_recon_doc_ids
 from . import escalation
 from .client import WeComClient, is_single_userid, make_client
@@ -107,6 +108,8 @@ DEFAULT_CONFIG: dict = {
     "resolve_roles": ["FINANCE", "ADMIN"],
     "resolve_user_ids": [],
     "extra_user_ids": [],
+    "personal_until": "",
+    "personal_reason": "",
     "title_prefix": "【对账提醒】",
     "btn_text": "查看",
     "link_path": "/recon",
@@ -213,10 +216,34 @@ def _recipient_warnings(cfg: dict) -> list[str]:
     ]
 
 
+def personal_settings(raw: dict, strict: bool) -> dict:
+    """按通道保存人员例外。旧策略没有期限时仍逐条复核当前可见范围。"""
+    until = str(raw.get("personal_until") or "").strip()
+    reason = str(raw.get("personal_reason") or "").strip()
+    if until:
+        try:
+            until = date.fromisoformat(until).isoformat()
+        except ValueError:
+            if strict:
+                raise BizError("人员例外截止日期格式不正确") from None
+            until = date.min.isoformat()
+    if strict and len(reason) > 120:
+        raise BizError("人员例外说明最多 120 字")
+    return {"personal_until": until, "personal_reason": reason[:120]}
+
+
+def personal_ids(cfg: dict, field: str = "extra_user_ids") -> list[int]:
+    until = cfg.get("personal_until")
+    if until and until < clock.today().isoformat():
+        return []
+    return list(cfg.get(field) or [])
+
+
 def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
     """将输入配置合并默认值并规范化；strict=True 时对非法项抛出中文 BizError。"""
     src = raw if isinstance(raw, dict) else {}
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg.update(personal_settings(src, strict))
 
     if "enabled" in src:
         cfg["enabled"] = bool(src["enabled"])
@@ -573,7 +600,8 @@ async def _resolve_users_by_roles_and_ids(db: AsyncSession, roles: list[str], us
         for u in await users_with_role(db, r):
             by_id[u.id] = u
     if user_ids:
-        for u in (await db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True)))).all():
+        ids = set(user_ids) & await eligible_ids(db)
+        for u in (await db.scalars(select(User).where(User.id.in_(ids), User.active.is_(True)))).all():
             by_id[u.id] = u
     return [by_id[k] for k in sorted(by_id)]
 
@@ -581,12 +609,12 @@ async def _resolve_users_by_roles_and_ids(db: AsyncSession, roles: list[str], us
 async def _realtime_candidates(db: AsyncSession, cfg: dict, todos: list[Todo]) -> Callable[[list[Todo]], list[User]]:
     """按批加载岗位、责任人与抄送人。入队只看基础资格，实发再逐单复核经手范围。"""
     blocked = _blocked_scenes(cfg)
-    extra = set(cfg.get("extra_user_ids") or [])
+    extra = set(personal_ids(cfg))
     fixed: dict[str, list[User]] = {}
     if cfg.get("recipient_mode") == "custom":
         for scene in ({todo_scene(t) for t in todos} & {"claim", "resolve"}) - blocked:
             fixed[scene] = await _resolve_users_by_roles_and_ids(
-                db, cfg.get(f"{scene}_roles") or [], list(extra | set(cfg.get(f"{scene}_user_ids") or [])),
+                db, cfg.get(f"{scene}_roles") or [], list(extra | set(personal_ids(cfg, f"{scene}_user_ids"))),
             )
     direct = {t.user_id for t in todos if todo_scene(t) not in fixed and todo_scene(t) not in blocked}
     users = await _resolve_users_by_roles_and_ids(db, [], list(direct | extra)) if direct else []
@@ -708,7 +736,7 @@ async def send_realtime_todos(
     }
     eligible: list[Todo] = []
     for t in todos:
-        if t.state != "OPEN" and (not t.is_notice or t.title.startswith("【三级挂账】")):
+        if t.state != "OPEN" and (not t.is_notice or t.level == 2 or t.title.startswith("【三级挂账】")):
             t.push_state = None
             continue
         if not _matches_record(cfg, t, records.get(t.ref_id)):
@@ -728,7 +756,7 @@ async def send_realtime_todos(
         return stats
 
     # 按同一业务差异事项聚合，避免自定义接收人/抄送人收到重复卡片
-    extra_ids = set(cfg.get("extra_user_ids") or [])
+    extra_ids = set(personal_ids(cfg))
     parents = await escalation.sources(db, eligible)
     groups: dict[tuple, list[Todo]] = {}
     for t in eligible:
@@ -912,13 +940,17 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
     if cfg.get("recipient_mode") == "default":
         direct_ids.update(r.owner_id for r in claim_recons if r.owner_id)
     direct = {u.id: u for u in await _resolve_users_by_roles_and_ids(db, [], list(direct_ids))}
-    extra_users = await _resolve_users_by_roles_and_ids(db, [], list(cfg.get("extra_user_ids") or []))
+    extra_users = await _resolve_users_by_roles_and_ids(db, [], personal_ids(cfg))
     if cfg.get("recipient_mode") == "custom":
-        claim_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], cfg.get("claim_user_ids") or [])
-        resolve_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], cfg.get("resolve_user_ids") or [])
+        claim_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("claim_roles") or [], personal_ids(cfg, "claim_user_ids"))
+        resolve_pool = await _resolve_users_by_roles_and_ids(db, cfg.get("resolve_roles") or [], personal_ids(cfg, "resolve_user_ids"))
     else:
-        claim_pool = await users_with_role(db, "KEEPER")
-        resolve_pool = await _resolve_users_by_roles_and_ids(db, ["FINANCE", "ADMIN"], [])
+        claim_pool = [u for u in await users_with_role(db, "KEEPER") if has_perm(u, "recon:confirm")]
+        if not claim_pool:
+            claim_pool = await users_with_role(db, "ADMIN")
+        resolve_pool = [u for u in await users_with_role(db, "FINANCE") if has_perm(u, "recon:close")]
+        if not resolve_pool:
+            resolve_pool = await users_with_role(db, "ADMIN")
 
     per_user: dict[int, dict] = {}
     user_cache: dict[int, User] = {}
@@ -938,7 +970,8 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
     for r in claim_recons:
         if cfg.get("recipient_mode") == "default" and r.owner_id:
             owner = direct.get(r.owner_id)
-            targets = {owner.id: owner} if owner else {u.id: u for u in claim_pool}
+            valid_owner = owner and has_perm(owner, "recon:confirm") and can_view(owner, r.id)
+            targets = {owner.id: owner} if valid_owner else {u.id: u for u in claim_pool}
         else:
             targets = {u.id: u for u in claim_pool}
         for u in extra_users:

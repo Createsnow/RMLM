@@ -26,8 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
-from ...db.models import SysSetting, Todo, User
+from ...db.models import LedgerLine, SysSetting, Todo, User
 from ..common import JobState, get_job, users_with_role
+from ..policies import has_perm, visible_user_ids
+from ..policies.eligibility import eligible_ids, is_clearing
 from . import escalation, recon_card
 from .client import WeComClient, is_single_userid, make_client
 from .constants import WeComError
@@ -148,6 +150,8 @@ DEFAULT_POLICY: dict = {
         "kinds": list(ERP_ALERT_KINDS),
         "include_escalate": True,
         "extra_user_ids": [],
+        "personal_until": "",
+        "personal_reason": "",
         "title_prefix": "【ERP异常】",
         "btn_text": "查看",
         "link_path": "/erp",
@@ -170,6 +174,8 @@ DEFAULT_POLICY: dict = {
         "kinds": list(LEDGER_ALERT_KINDS),
         "include_escalate": True,
         "extra_user_ids": [],
+        "personal_until": "",
+        "personal_reason": "",
         "title_prefix": "【台账预警】",
         "btn_text": "查看",
         "link_path": "/m/todos",
@@ -289,7 +295,7 @@ def classify_todo(t: Todo) -> tuple[str, str, bool]:
     """
     if recon_card.is_recon_diff_todo(t):
         return "recon", recon_card.todo_scene(t), bool(t.is_notice or (t.level or 1) >= 2)
-    if t.is_notice:
+    if t.is_notice and t.level != 2:
         if (t.title or "").startswith("【三级挂账】"):
             ch, sub = _classify_l3_escalation(t)
             return ch, sub, True
@@ -320,6 +326,7 @@ def _normalize_digest_channel(
 ) -> dict:
     raw = src if isinstance(src, dict) else {}
     cfg = copy.deepcopy(base)
+    cfg.update(recon_card.personal_settings(raw, strict))
 
     if "enabled" in raw:
         cfg["enabled"] = bool(raw["enabled"])
@@ -604,17 +611,44 @@ async def save_policy(db: AsyncSession, user_id: int, raw: dict) -> dict:
 # ------------------------------------------------------------------ 单条待办动作判定
 async def _user_can_receive_card(db: AsyncSession, user_id: int) -> bool:
     u = await db.get(User, user_id)
-    return bool(u and u.active and is_single_userid(u.wecom_userid))
+    return bool(u and u.active and is_single_userid(u.wecom_userid) and not await is_clearing(db, u))
+
+
+async def _copy_filter(db: AsyncSession, channel: str, users: list[User], tasks: list[Todo]):
+    """抄送不授予任何权限。只查当前批次涉及的台账行，复用台账可见范围。"""
+    if channel == "erp_alerts":
+        return lambda u, t: has_perm(u, "recon:close" if t.ref_type == "period" else "erp:view")
+    scope = {u.id: await visible_user_ids(db, u) for u in users}
+    line_ids = {t.ref_id for t in tasks if t.ref_type == "line"}
+    lines = {}
+    if line_ids and any(ids is not None for ids in scope.values()):
+        rows = await db.execute(select(LedgerLine.id, LedgerLine.holder_id, LedgerLine.user_id).where(
+            LedgerLine.id.in_(line_ids), LedgerLine.voided.is_(False),
+        ))
+        lines = {lid: (holder, applicant) for lid, holder, applicant in rows}
+    subject_ids = {t.ref_id for t in tasks if t.ref_type == "user"}
+    managers = dict((await db.execute(select(User.id, User.manager_id).where(User.id.in_(subject_ids)))).all()) if subject_ids else {}
+
+    def allowed(u: User, task: Todo) -> bool:
+        if task.ref_type == "user":
+            return (task.ref_id in managers and
+                    (managers[task.ref_id] == u.id or has_perm(u, "team:unfreeze")))
+        ids = scope.get(u.id)
+        return task.ref_type == "line" and (ids is None or any(
+            uid in ids for uid in lines.get(task.ref_id, ())
+        ))
+
+    return allowed
 
 
 async def _has_managed_recipient(db: AsyncSession, cfg: dict, t: Todo) -> bool:
     if await _user_can_receive_card(db, t.user_id):
         return True
-    extra_ids = cfg.get("extra_user_ids") or []
+    extra_ids = recon_card.personal_ids(cfg)
     if extra_ids:
-        for u in (await db.scalars(select(User).where(User.id.in_(extra_ids), User.active.is_(True)))).all():
-            if is_single_userid(u.wecom_userid):
-                return True
+        users = await _resolve_active_users(db, extra_ids)
+        can_copy = await _copy_filter(db, classify_todo(t)[0], users, [t])
+        return any(is_single_userid(u.wecom_userid) and can_copy(u, t) for u in users)
     return False
 
 
@@ -742,6 +776,8 @@ _CHANNEL_FOLD_LABEL: dict[str, str] = {
 
 
 def _todo_link_url(channel: str, cfg: dict, t: Todo) -> str:
+    if t.is_notice and (t.level == 2 or t.title.startswith("【三级挂账】")):
+        return recon_card.card_url("/m/todos")
     if channel == "ops_alerts":
         path = f"/m/line/{t.ref_id}" if (t.ref_type == "line" and t.ref_id) else "/m/todos"
         return recon_card.card_url(path)
@@ -749,7 +785,7 @@ def _todo_link_url(channel: str, cfg: dict, t: Todo) -> str:
 
 
 def _managed_realtime_card(cfg: dict, t: Todo, subkey: str, is_esc: bool) -> tuple[str, str]:
-    head = "三级挂账" if t.is_notice else _KIND_LABELS.get(subkey, "提醒")
+    head = "二级督办" if t.level == 2 else "三级挂账" if t.is_notice else _KIND_LABELS.get(subkey, "提醒")
     lines = [f"{head} · {t.created_at:%m-%d %H:%M}"]
     if t.due_at:
         lines.append(f"请在 {t.due_at:%m-%d %H:%M} 前处理")
@@ -785,7 +821,7 @@ async def send_managed_realtime_todos(
 
     eligible: list[tuple[Todo, str, bool]] = []
     for t in todos:
-        if t.state != "OPEN" and (not t.is_notice or (t.ref_type == "erpline" and t.title.startswith("【三级挂账】"))):
+        if t.state != "OPEN" and (not t.is_notice or t.level == 2 or (t.ref_type == "erpline" and t.title.startswith("【三级挂账】"))):
             t.push_state = None
             continue
         _, subkey, is_esc = classify_todo(t)
@@ -805,13 +841,14 @@ async def send_managed_realtime_todos(
         await db.flush()
         return stats
 
-    extra_ids = set(cfg.get("extra_user_ids") or []) if not is_ops else set()
-    ids = {t.user_id for t, _, _ in eligible} | extra_ids
+    extra_ids = set(recon_card.personal_ids(cfg)) if not is_ops else set()
+    ids = ({t.user_id for t, _, _ in eligible} | extra_ids) & await eligible_ids(db)
     users = {
         u.id: u for u in await db.scalars(select(User).where(User.id.in_(ids), User.active.is_(True)))
         if is_single_userid(u.wecom_userid)
     }
     extra_ids.intersection_update(users)
+    can_copy = await _copy_filter(db, channel, [users[uid] for uid in extra_ids], [t for t, _, _ in eligible])
     parents = await escalation.sources(db, (t for t, _, _ in eligible))
     groups: dict[tuple, tuple[str, bool, list[Todo]]] = {}
     for t, subkey, is_esc in eligible:
@@ -822,12 +859,13 @@ async def send_managed_realtime_todos(
     await receipts.load(db, (t for t, _, _ in eligible))
     by_wx: dict[str, list[tuple[Todo, str, bool, list[Todo]]]] = {}
     for subkey, is_esc, group in groups.values():
-        targets = extra_ids | {t.user_id for t in group if t.user_id in users}
+        copies = {uid for uid in extra_ids if can_copy(users[uid], group[0])}
+        targets = copies | {t.user_id for t in group if t.user_id in users}
         if not targets:
             for t in group:
                 t.push_state = None
         for uid in sorted(targets):
-            affected = escalation.for_recipient(group, uid, extra_ids)
+            affected = escalation.for_recipient(group, uid, copies)
             affected = receipts.pending(users[uid].wecom_userid, affected)
             if affected:
                 by_wx.setdefault(users[uid].wecom_userid, []).append((affected[0], subkey, is_esc, affected))
@@ -951,7 +989,8 @@ async def _job(db: AsyncSession, channel: str) -> JobState:
 async def _resolve_active_users(db: AsyncSession, user_ids: list[int]) -> list[User]:
     if not user_ids:
         return []
-    return list((await db.scalars(select(User).where(User.id.in_(user_ids), User.active.is_(True)).order_by(User.id))).all())
+    ids = set(user_ids) & await eligible_ids(db)
+    return list((await db.scalars(select(User).where(User.id.in_(ids), User.active.is_(True)).order_by(User.id))).all())
 
 
 async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict) -> dict:
@@ -973,8 +1012,10 @@ async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict
     sig_obj = sorted((t.id, t.user_id, subkey, t.level, t.is_notice) for t, subkey, _ in matched)
     signature = hashlib.sha1(json.dumps(sig_obj, separators=(",", ":")).encode()).hexdigest()[:16]
 
-    extra_users = await _resolve_active_users(db, list(cfg.get("extra_user_ids") or []))
-    user_cache: dict[int, User] = {u.id: u for u in extra_users}
+    extras = set(recon_card.personal_ids(cfg))
+    user_cache = {u.id: u for u in await _resolve_active_users(db, list(extras | {t.user_id for t, _, _ in matched}))}
+    extra_users = [u for u in user_cache.values() if u.id in extras]
+    can_copy = await _copy_filter(db, channel, extra_users, [t for t, _, _ in matched])
     per_user: dict[int, list[tuple[Todo, str, bool]]] = {}
     per_user_seen_key: dict[int, set[tuple]] = {}
 
@@ -1000,15 +1041,17 @@ async def build_channel_digest_payload(db: AsyncSession, channel: str, cfg: dict
             by_kind_counts[subkey] = by_kind_counts.get(subkey, 0) + 1
             if is_esc:
                 escalate_count += 1
-        u = user_cache.get(t.user_id) or await db.get(User, t.user_id)
+        u = user_cache.get(t.user_id)
         if u and u.active:
             _add_item(u, item)
         for eu in extra_users:
-            _add_item(eu, item)
+            if can_copy(eu, t):
+                _add_item(eu, item)
 
     # 无待处理事项且关闭「无异常跳过」时：erp_alerts 发给默认岗位+抄送人，ledger_alerts 仅发抄送人避免全员打扰
     if not matched and not cfg.get("skip_when_empty", True):
-        fallback_users: dict[int, User] = {u.id: u for u in extra_users}
+        fallback_users: dict[int, User] = {u.id: u for u in extra_users
+                                          if channel != "erp_alerts" or has_perm(u, "erp:view")}
         if channel == "erp_alerts":
             kinds_set = set(cfg.get("kinds") or [])
             if kinds_set & {"ERP_UNBOUND", "ERP_UNPOSTED"}:
@@ -1342,7 +1385,7 @@ async def full_status(db: AsyncSession) -> dict:
     # 2. 对账差异
     for code, name, desc, recips in (
         ("claim", "单据对账待核对（RECON_CONFIRM）", "单据对账存在异常待领料对账员核对确认", "实时按经手人和归属人，汇总优先归属人，无人时按领料对账员岗兜底"),
-        ("resolve", "单据对账待关账（RECON_CLOSE）", "领料对账员已确认对账，待关账复核员复核关账", "实时为关账复核员，汇总另含管理员"),
+        ("resolve", "单据对账待关账（RECON_CLOSE）", "领料对账员已确认对账，待关账复核员复核关账", "有效关账复核员，无人时由系统管理员接收"),
         ("escalate", "对账超时升级与三级挂账", "对账待办满 48h 二级升级、满 3 天三级挂账", "上级、审核岗或兜底管理员，须有单据查看权限"),
     ):
         enabled_scene = bool(rcfg.get("enabled") and (rcfg.get("scenes") or {}).get(code)
@@ -1352,7 +1395,7 @@ async def full_status(db: AsyncSession) -> dict:
         elif code in ("claim", "resolve") and rcfg.get("recipient_mode") == "custom":
             names = {r["code"]: r["name"] for r in recon_st["options"]["roles"]}
             roles = [names.get(k, k) for k in rcfg[code + "_roles"]]
-            recips = f"自定义岗位：{'、'.join(roles) or '无'}，指定 {len(rcfg[code + '_user_ids'])} 人，按单据权限过滤"
+            recips = f"自定义岗位：{'、'.join(roles) or '无'}，有效期内指定 {len(recon_card.personal_ids(rcfg, code + '_user_ids'))} 人，按单据权限过滤"
         catalog.append({
             "channel": "recon",
             "channel_name": "对账差异",

@@ -21,6 +21,7 @@ import { hasPerm } from '../store'
 import { findTab } from '../tabs'
 import { copyText } from '../utils'
 import ReceiveQueue from '../components/warehouse/ReceiveQueue.vue'
+import { receiptNotice } from '../components/warehouse/receiveResult'
 import ReturnDocDrawer from '../components/warehouse/ReturnDocDrawer.vue'
 import ReturnMappingCanvas from '../components/warehouse/ReturnMappingCanvas.vue'
 
@@ -535,13 +536,13 @@ async function submitManualWires() {
 
     let receivedIds = []
     let failedReceiveIds = []
+    let receiveNotice = ''
     if (wantReceive && result.allocations > 0 && receivableIds.length) {
       try {
-        if (receivableIds.length === 1) {
-          await api.post('/api/erp/docs/' + receivableIds[0] + '/receive', {}, { silent: true })
-        } else {
-          await api.post('/api/erp/docs/receive-batch', { doc_ids: receivableIds }, { silent: true })
-        }
+        const received = receivableIds.length === 1
+          ? [await api.post('/api/erp/docs/' + receivableIds[0] + '/receive', {}, { silent: true })]
+          : (await api.post('/api/erp/docs/receive-batch', { doc_ids: receivableIds }, { silent: true })).docs
+        receiveNotice = receiptNotice(received)
         receivedIds = receivableIds
       } catch {
         failedReceiveIds = receivableIds
@@ -553,7 +554,7 @@ async function submitManualWires() {
     if (!failedReceiveIds.length) {
       ElMessage.success(
         `已核销 ${result.allocations} 条连线（${plan.usedDocs.length} 张退库单）` +
-        (receivedIds.length ? '并确认实物收货' : '')
+        (receiveNotice ? '。' + receiveNotice : receivedIds.length ? '并确认实物收货' : '')
       )
     }
     ledgerLine.value = null

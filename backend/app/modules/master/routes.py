@@ -1,4 +1,6 @@
 """基础资料与数据字典模块路由：项目、物料（含金蝶同步）、库位、字典与字典变更审批。"""
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, File, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import or_, select
@@ -8,10 +10,10 @@ from ...api.deps import current_user, get_db, get_or_404
 from ...api.serial import s
 from ...core import clock
 from ...core.errors import BizError, not_found
-from ...db.models import DictItem, LedgerLine, Location, Material, Project, Requisition, User
-from ...platform.common import add_todo, close_todos, kv_set, users_with_role
+from ...db.models import DictItem, LedgerLine, Location, Material, Project, Requisition, Todo, User
+from ...platform.common import add_todo, close_todo_ids, close_todos, kv_set, users_with_role
 from ...platform.k3cloud import K3Error
-from ...platform.policies import require_perm
+from ...platform.policies import has_perm, require_perm
 from ...platform.queries import DICT_CHANGES_KEY, dict_changes_store
 from ...schemas import BatchIdsIn
 from .services import master_sync
@@ -28,6 +30,8 @@ async def projects(q: str = "", include_closed: bool = False, user: User = Depen
     if not include_closed:
         stmt = stmt.where(Project.closed.is_(False))
     rows = (await db.scalars(stmt.limit(200))).all()
+    if not has_perm(user, "master:view"):
+        return [{"id": p.id, "code": p.code, "name": p.name, "closed": p.closed} for p in rows]
     return [{"id": p.id, "code": p.code, "name": p.name, "closed": p.closed, "source": p.source} for p in rows]
 
 
@@ -132,6 +136,9 @@ async def materials(
                 sub_stmt = sub_stmt.where(Material.id.not_in(seen))
             extra = list((await db.scalars(sub_stmt.limit(200 - len(prefix_rows)))).all())
             rows = sorted([*prefix_rows, *extra], key=lambda m: m.code)
+    if not has_perm(user, "master:view"):
+        return [{"id": m.id, "code": m.code, "name": m.name, "spec": m.spec, "unit": m.unit,
+                 "active": m.active} for m in rows]
     return [
         {
             "id": m.id, "code": m.code, "name": m.name, "spec": m.spec, "unit": m.unit,
@@ -170,6 +177,7 @@ async def import_master(kind: str, file: UploadFile = File(...), user: User = De
 
 @router.get("/master/sync/status")
 async def master_sync_status(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    require_perm(user, "master:view")
     return await master_sync.status(db)
 
 
@@ -235,6 +243,7 @@ class DictChangeIn(BaseModel):
 
 @router.get("/dict-changes")
 async def dict_changes(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    require_perm(user, "master:view", "dict:approve", "dict:propose")
     items = sorted((await dict_changes_store(db))["items"], key=lambda x: x["id"], reverse=True)
     users = {u.id: u.name for u in (await db.scalars(select(User))).all()}
     return [
@@ -245,6 +254,31 @@ async def dict_changes(user: User = Depends(current_user), db: AsyncSession = De
         }
         for c in items
     ]
+
+
+async def sync_dict_approvals(db: AsyncSession) -> None:
+    pending = {c["id"]: c for c in (await dict_changes_store(db))["items"] if c["status"] == "PENDING"}
+    if not pending:
+        return
+    targets = {u.id for u in await users_with_role(db, "APPROVER") or await users_with_role(db, "ADMIN")}
+    seen = set()
+    stale = []
+    for task in await db.scalars(select(Todo).where(
+        Todo.kind == "DICT_APPROVE", Todo.ref_type == "dictchange", Todo.state == "OPEN",
+        Todo.level == 1, Todo.ref_id.in_(pending.keys()),
+    )):
+        pair = (task.ref_id, task.user_id)
+        if task.user_id not in targets or pair in seen:
+            stale.append(task.id)
+        else:
+            seen.add(pair)
+    await close_todo_ids(db, stale)
+    for cid, c in pending.items():
+        for uid in targets:
+            if (cid, uid) not in seen:
+                await add_todo(db, uid, "DICT_APPROVE",
+                               f"字典变更待批准：{c['dict_type']} {c['action']} {c['code']}", "dictchange", cid,
+                               created_at=datetime.fromisoformat(c["created_at"]) if c.get("created_at") else None)
 
 
 @router.post("/dict-changes")

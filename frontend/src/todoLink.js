@@ -6,6 +6,9 @@ export function businessId(value) {
 /** 始终传业务对象主键。待办 ID、退库事件、金蝶单据与分录的 ID 不能互换。 */
 export function todoLink(t, mobile = false) {
   const p = mobile ? '/m' : ''
+  if (t.is_notice && (t.level === 2 || t.title?.startsWith('【三级挂账】'))) {
+    return `${p}/todos?from=dashboard&scope=mine&supervision=1&kind=${encodeURIComponent(t.kind || '')}`
+  }
   const id = businessId(t.ref_id)
   if (t.ref_type === 'period') {
     const month = String(t.ref_id || '').match(/^(\d{4})(0[1-9]|1[0-2])$/)

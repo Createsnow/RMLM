@@ -11,7 +11,7 @@ from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import User, WeComMember
 from ..common import add_todo, close_todos, users_with_role
-from ..hooks import emit_manager_changed
+from ..hooks import emit_assignment_changed, emit_manager_changed
 from ..policies.roles import descendants
 from .availability import mark_complete, mark_incomplete
 from .cache import (
@@ -338,10 +338,11 @@ async def _sync_contacts_locked(
         stats["manager_set"] += 1
         changed_mgr.append(u)
     await db.flush()
+    stats.update(await apply_offboarding(db, users, targets, infos, deleted_uids, reconcile=not changed_mgr))
     for u in changed_mgr:
         await emit_manager_changed(db, u)
-
-    stats.update(await apply_offboarding(db, users, targets, infos, deleted_uids))
+    if changed_mgr:
+        await emit_assignment_changed(db)
 
     if no_priv:
         stats["out_of_scope"] = [f"{u.name}({u.username})" for u in no_priv]

@@ -204,6 +204,7 @@
             v-if="canViewAll && scope === 'all'"
             v-model="ownerIdFilter"
             kind="user"
+            purpose="staff"
             placeholder="按经手人筛选"
             size="small"
             style="width: 148px"
@@ -434,7 +435,13 @@
                           <span v-else-if="row.confirmed_at" class="confirmed"><em>确认</em>{{ row.confirmed_at.slice(0, 10) }}</span>
                         </button>
                       </td>
-                      <td>{{ row.handlers?.join('、') || '待认领' }}</td>
+                      <td>
+                        <el-tag v-if="row.needs_handover" size="small" type="warning">待交接</el-tag>
+                        <template v-else>{{ row.handlers?.join('、') || (row.is_unclaimed ? '待认领' : '—') }}</template>
+                        <div v-if="row.historical_handlers?.length" class="subline" :title="row.historical_handlers.join('、')">
+                          历史经手 {{ row.historical_handlers.join('、') }}
+                        </div>
+                      </td>
                       <td>
                         <div class="conclusion" :class="checkTagType(row.check_status)" :title="'异常 ' + row.issue_count + ' 项'">
                           {{ row.check_status_name }}
@@ -681,7 +688,8 @@
               </template>
             </span>
             <span v-if="detailDrawerRow.applicants?.length">申请人 <b>{{ detailDrawerRow.applicants.join('、') }}</b></span>
-            <span>经手 <b>{{ detailDrawerRow.handlers?.join('、') || '待认领' }}</b></span>
+            <span>经手 <b>{{ detailDrawerRow.handlers?.join('、') || (detailDrawerRow.needs_handover ? '待交接' : detailDrawerRow.is_unclaimed ? '待认领' : '—') }}</b></span>
+            <span v-if="detailDrawerRow.historical_handlers?.length">历史经手 <b>{{ detailDrawerRow.historical_handlers.join('、') }}</b></span>
             <span v-if="detailDrawerRow.projects?.length">项目 <b>{{ detailDrawerRow.projects.join('、') }}</b></span>
           </div>
         </div>
@@ -805,6 +813,7 @@
           :title="`单据 ${confirmDlg.row.erp_doc_no} 核对结论：${confirmDlg.row.check_status_name}`"
           description="确认后单据将推送给关账复核员（财务）审阅并决定是否关账。"
         />
+        <p v-if="confirmDlg.row.needs_handover">您将同时认领这张待交接单据，原经手记录将保留。</p>
         <el-form label-width="88px">
           <el-form-item label="对账说明">
             <el-input
@@ -1100,7 +1109,7 @@ const docsTabBadge = computed(() => {
 })
 const emptyDocsText = computed(() => {
   if (recordId.value !== null) return '未找到待办对应的单据或当前账号无权查看，请返回我的待办刷新'
-  if (scope.value === 'unclaimed') return '公共待认领池当前为空，所有单据均已有明确经手人'
+  if (scope.value === 'unclaimed') return '当前没有待认领或待交接的单据'
   if (scope.value === 'mine') return '当前筛选条件下暂无您经手的对账单据'
   return '当前筛选条件下暂无对账单据'
 })
@@ -1365,7 +1374,20 @@ async function run() {
 }
 
 async function claimDoc(row) {
-  await api.post(`/api/recon/docs/${row.id}/claim`)
+  if (row.needs_handover) {
+    try {
+      await ElMessageBox.confirm(
+        `单据 ${row.erp_doc_no} 当前无在岗经办人。认领后由您继续核对，原经手记录保留。`,
+        '认领待交接单据', { confirmButtonText: '确认认领', cancelButtonText: '取消' }
+      )
+    } catch { return }
+  }
+  try {
+    await api.post(`/api/recon/docs/${row.id}/claim`)
+  } catch {
+    await afterChange()
+    return
+  }
   ElMessage.success(`已认领单据 ${row.erp_doc_no}，归入「我经手的单据」`)
   if (!canViewAll.value) scope.value = 'mine'
   await afterChange()
@@ -1385,6 +1407,11 @@ async function submitConfirm() {
     ElMessage.success(`单据 ${confirmDlg.row.erp_doc_no} 已确认对账，流转财务关账`)
     confirmDlg.open = false
     await afterChange()
+  } catch (err) {
+    if (err.status === 409 || err.status === 403) {
+      confirmDlg.open = false
+      await afterChange()
+    }
   } finally {
     confirmDlg.saving = false
   }

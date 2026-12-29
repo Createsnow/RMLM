@@ -525,20 +525,27 @@ class BatchReceiveIn(BaseModel):
 
 @router.post("/erp/docs/receive-batch")
 async def receive_batch(body: BatchReceiveIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    docs = await erpsvc.warehouse_receive_batch(db, user, body.doc_ids)
-    await recon_api.run(db)
-    return {"count": len(docs), "docs": [await erp_doc_out(db, d) for d in docs]}
+    repeated: set[int] = set()
+    docs = await erpsvc.warehouse_receive_batch(db, user, body.doc_ids, repeated=repeated)
+    if len(repeated) < len(docs):
+        await recon_api.run(db)
+    return {"count": len(docs), "docs": [
+        {**await erp_doc_out(db, d), "already_received": d.id in repeated} for d in docs
+    ]}
 
 
 @router.post("/erp/docs/{did}/receive")
 async def receive(did: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    doc = await erpsvc.warehouse_receive(db, user, await get_or_404(db, ErpDoc, did, "单据"))
-    await recon_api.run(db)
-    return await erp_doc_out(db, doc)
+    repeated: set[int] = set()
+    doc = await erpsvc.warehouse_receive(db, user, await get_or_404(db, ErpDoc, did, "单据"), repeated=repeated)
+    if not repeated:
+        await recon_api.run(db)
+    return {**await erp_doc_out(db, doc), "already_received": bool(repeated)}
 
 
 @router.get("/erp/docs/sync/status")
 async def erp_doc_sync_status(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    require_perm(user, "erp:view")
     return await doc_sync.status(db)
 
 

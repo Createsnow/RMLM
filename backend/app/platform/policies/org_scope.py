@@ -14,6 +14,8 @@ from .roles import ALL_SCOPE_ROLES, descendants, has_role
 
 async def visible_user_ids(db: AsyncSession, user: User) -> set[int] | None:
     """None 表示全部可见；否则为可见的人员集合（本人 + 本组同级只读 + 下属逐级）。"""
+    if user.clearance_only:
+        return {user.id}
     if has_role(user, *ALL_SCOPE_ROLES):
         return None
     ids = {user.id} | await descendants(db, user.id)

@@ -11,11 +11,13 @@ from ....core.dicts import HOLD_DESTS, OUT_DESTS, USE_DESTS
 from ....core.errors import BizError, forbid
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, Todo, User
 from ....platform import wms
-from ....platform.common import D, add_months, add_todo, close_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs, users_with_role
+from ....platform.common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs, users_with_role
 from ....platform.hooks import register_manager_changed_hook
 from ....platform.policies import active_delegates, default_approver, has_perm, is_admin, proxy_check, require_perm, roles_with_perm
+from ....platform.policies.approval import ApprovalRoster
+from ....platform.policies.eligibility import is_clearing
 from ....platform.queries import period_closed
-from . import ledger
+from . import assignments, ledger
 
 
 def _require_photos(photos: list[int] | None, what: str) -> list[int]:
@@ -503,6 +505,15 @@ async def _pending_transfer(db: AsyncSession, line: LedgerLine) -> Event | None:
                                                Event.status == "PENDING"))
 
 
+async def _transfer_recipient(db: AsyncSession, uid: int | None) -> User:
+    user = await db.get(User, uid) if uid else None
+    if not user or not user.active:
+        raise BizError("受让人不存在或已停用")
+    if await is_clearing(db, user):
+        raise BizError("受让人正在离职清零，不能接收转交")
+    return user
+
+
 async def transfer_request(db: AsyncSession, line: LedgerLine, op: User, to_user_id: int | None, reason: str,
                            external_name: str | None = None) -> Event:
     await _guard(db, line)
@@ -512,9 +523,7 @@ async def transfer_request(db: AsyncSession, line: LedgerLine, op: User, to_user
     external = (external_name or "").strip()
     to = None
     if not external:
-        to = await db.get(User, to_user_id) if to_user_id else None
-        if not to or not to.active:
-            raise BizError("受让人不存在或已停用")
+        to = await _transfer_recipient(db, to_user_id)
         if to.id == line.holder_id:
             raise BizError("受让人不能是当前持有人")
     if (await ledger.load_one(db, line, lock=True)).balance <= 0:
@@ -525,7 +534,7 @@ async def transfer_request(db: AsyncSession, line: LedgerLine, op: User, to_user
         # 蓝图 3.3：受让人不在通讯录时标"外部 / 待认领"，不得直接改持有人；由领料专员指派账号后再确认
         e = await _event(db, line, "TRANSFER_REQ", op, proxy, reason=reason, dest="D07", status="PENDING",
                          extra={"external": external})
-        for k in await users_with_role(db, "KEEPER"):
+        for k in await assignments.duty_users(db, "KEEPER", "transfer:assign"):
             await add_todo(db, k.id, "TRANSFER_ASSIGN", f"外部受让待认领：{line.code} → {external}", "event", e.id,
                            due_hours=48)
         return e
@@ -537,13 +546,13 @@ async def transfer_request(db: AsyncSession, line: LedgerLine, op: User, to_user
 async def transfer_assign(db: AsyncSession, req: Event, op: User, to_user_id: int) -> Event:
     """领料对账员把"外部 · 待认领"的转交指派给系统账号，之后走受让人确认。"""
     require_perm(op, "transfer:assign", msg="外部受让由领料对账员认领指派")
-    if req.etype != "TRANSFER_REQ" or req.status != "PENDING" or not (req.extra or {}).get("external"):
-        raise BizError("只有待认领的外部转交可以指派")
     line = await db.get(LedgerLine, req.line_id)
     await _guard(db, line)
-    to = await db.get(User, to_user_id) if to_user_id else None
-    if not to or not to.active:
-        raise BizError("受让人不存在或已停用")
+    await db.refresh(req, with_for_update=True)
+    if (req.etype != "TRANSFER_REQ" or req.status != "PENDING" or req.to_user_id
+            or not (req.extra or {}).get("external")):
+        raise BizError("只有待认领的外部转交可以指派")
+    to = await _transfer_recipient(db, to_user_id)
     if to.id == line.holder_id:
         raise BizError("受让人不能是当前持有人")
     req.status, req.reviewed_by, req.reviewed_at = "ASSIGNED", op.id, clock.now()
@@ -561,9 +570,12 @@ async def transfer_assign(db: AsyncSession, req: Event, op: User, to_user_id: in
 
 async def transfer_cancel(db: AsyncSession, req: Event, op: User) -> Event:
     """发起人（或持有人）撤回待确认的转交。"""
+    await db.refresh(req, with_for_update=True)
     if req.etype != "TRANSFER_REQ" or req.status != "PENDING":
         raise BizError("该转交已处理")
     line = await db.get(LedgerLine, req.line_id)
+    if op.clearance_only and line.holder_id != op.id:
+        raise forbid("清零期间仅可撤回本人持有物料的转交")
     if op.id not in (req.operator_id, line.holder_id) and not is_admin(op):
         raise forbid("只有发起人或持有人可以撤回转交")
     req.status, req.reviewed_by, req.reviewed_at = "CANCELLED", op.id, clock.now()
@@ -574,16 +586,19 @@ async def transfer_cancel(db: AsyncSession, req: Event, op: User) -> Event:
 
 
 async def transfer_decide(db: AsyncSession, req: Event, op: User, accept: bool) -> Event:
+    line = await db.get(LedgerLine, req.line_id)
+    if accept:
+        await _guard(db, line)
+    await db.refresh(req, with_for_update=True)
     if req.etype != "TRANSFER_REQ" or req.status != "PENDING":
         raise BizError("该转交已处理")
     if op.id != req.to_user_id and not is_admin(op):
         raise forbid("只有受让人本人可以确认")
     if not req.to_user_id:
         raise BizError("该外部转交尚未指派受让人，请先指派后再确认")
-    line = await db.get(LedgerLine, req.line_id)
     if accept:
         # 只有"接收"才改持有人、需要校验行状态；拒绝不动台账，锁定 / 作废的行也要能拒绝，免得待办一直挂着
-        await _guard(db, line)
+        await _transfer_recipient(db, req.to_user_id)
         if (await ledger.load_one(db, line, lock=True)).balance <= 0:
             raise BizError("该物料结存已为 0（发起转交后已用完或退库 / 报废），不能接收，请点「拒绝」")
     target_id = req.to_user_id
@@ -608,6 +623,7 @@ async def transfer_decide(db: AsyncSession, req: Event, op: User, accept: bool) 
     await notify(db, old_holder, f"{who} 已确认接收：{line.code}", "line", line.id)
     if proxy:
         await notify(db, target_id, f"{op.name} 代您确认接收转交：{line.code}", "line", line.id)
+    await assignments.sync_holders(db, line)
     await _reassign_line_requests(db, line)
     return e
 
@@ -622,12 +638,7 @@ async def reassign_user_requests(db: AsyncSession, user: User) -> None:
 async def _reassign_line_requests(db: AsyncSession, line: LedgerLine, why: str = "（转交后改派）") -> None:
     """转交或直属上级变更后，该行待审的续期 / 改归还日改由新持有人的直属上级（及审核人岗）审核：
     原审核待办关闭，重新派发待办。"""
-    for r in (await db.scalars(select(Event).where(Event.line_id == line.id, Event.etype.in_(("RENEW", "DUE_CHANGE")),
-                                                   Event.status == "PENDING"))).all():
-        await close_todos(db, "event", r.id, ("LINE_APPROVE",))
-        what = (f"续期审核：{line.code} 续 {r.extra['months']} 个月" if r.etype == "RENEW"
-                else f"改归还日审核：{line.code} → {r.extra['new_date']}")
-        await _push_line_approval(db, line, r, what + why)
+    await assignments.sync_line_requests(db, line=line, why=why)
 
 
 # ------------------------------------------------------------------ 退库 / 报废退库（统一开具退库单 TL）
@@ -637,7 +648,7 @@ async def return_(db: AsyncSession, line: LedgerLine, op: User, qty, note: str |
     c = await ledger.load_one(db, line, lock=True)
     q = _check_qty(qty, c.balance)
     e = await _event(db, line, "RETURN", op, proxy, qty=q, dest="D06", note=note, photos=photos or None)
-    for k in await users_with_role(db, "KEEPER"):
+    for k in await assignments.duty_users(db, "KEEPER", "disposal:allocate"):
         await add_todo(db, k.id, "RETURN_DOC", f"待核销退库（良品）：{line.code} 退 {q}", "event", e.id, due_hours=48)
     return e
 
@@ -671,7 +682,7 @@ async def scrap(db: AsyncSession, line: LedgerLine, op: User, mode: str, qty, re
         location_id=box_loc.id if box_loc else None,
         note=note, photos=photos,
     )
-    for k in await users_with_role(db, "KEEPER"):
+    for k in await assignments.duty_users(db, "KEEPER", "disposal:allocate"):
         await add_todo(db, k.id, "RETURN_DOC", f"待核销退库（报废）：{line.code} 退 {q}", "event", e.id, due_hours=48)
     return e
 
@@ -705,24 +716,13 @@ async def _no_pending(db: AsyncSession, line: LedgerLine, etype: str, what: str)
 
 
 async def _push_line_approval(db: AsyncSession, line: LedgerLine, ev: Event, title: str) -> None:
-    pushed: set[int] = set()
-    approver = await _line_approver(db, line)
-    await add_todo(db, approver.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
-    pushed.add(approver.id)
-    for agent in await active_delegates(db, approver.id):
-        if agent not in (ev.operator_id, line.holder_id) and agent not in pushed:
-            await add_todo(db, agent, "LINE_APPROVE", title + "【代理】", "event", ev.id, due_hours=24, dedupe=True)
-            pushed.add(agent)
-    for ap in await users_with_role(db, "APPROVER"):
-        if ap.id not in pushed:
-            await add_todo(db, ap.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
-            pushed.add(ap.id)
-    for uid in {ev.operator_id, line.holder_id}:
-        if uid and uid not in pushed:
-            u = await db.get(User, uid)
-            if u and u.active and has_perm(u, "req:approve"):
-                await add_todo(db, u.id, "LINE_APPROVE", title, "event", ev.id, due_hours=24, dedupe=True)
-                pushed.add(u.id)
+    roster = await ApprovalRoster.load(db)
+    targets, proxies = assignments.line_targets(roster, line, ev)
+    if not targets:
+        raise BizError("找不到可办理的审核人，请核对直属上级、代理或审核岗位")
+    for uid in sorted(targets):
+        await add_todo(db, uid, "LINE_APPROVE", title + ("【代理】" if uid in proxies else ""),
+                       "event", ev.id, due_at=ev.created_at + timedelta(hours=24), dedupe=True)
 
 
 async def renew_request(db: AsyncSession, line: LedgerLine, op: User, months: int, reason: str) -> Event:
@@ -757,9 +757,12 @@ async def due_change_request(db: AsyncSession, line: LedgerLine, op: User, new_d
 
 
 async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: bool, note: str | None) -> Event:
+    # 与转交一致先锁行再锁事件。锁内重读持有人与审批状态，避免重复批准或沿用原上级。
+    line = await db.get(LedgerLine, req.line_id)
+    await db.refresh(line, with_for_update=True)
+    await db.refresh(req, with_for_update=True)
     if req.etype not in ("RENEW", "DUE_CHANGE") or req.status != "PENDING":
         raise BizError("该申请已处理")
-    line = await db.get(LedgerLine, req.line_id)
     if not has_perm(op, "req:approve"):
         if op.id == req.operator_id or op.id == line.holder_id:
             raise forbid("不能审核自己的申请")
@@ -814,19 +817,13 @@ async def sync_reversal_reviews(db: AsyncSession) -> None:
     if not pending:
         return
     reviewers = await _reversal_reviewer_ids(db)
-    assigned: dict[int, set[int]] = {rev.id: set() for rev in pending}
-    operators = {rev.id: rev.operator_id for rev in pending}
-    tasks = await db.scalars(select(Todo).where(
-        Todo.kind == "REVERSAL_REVIEW", Todo.ref_type == "event", Todo.ref_id.in_(operators),
-        Todo.level == 1, Todo.state == "OPEN",
-    ))
-    for task in tasks:
-        if task.user_id == operators[task.ref_id] or task.user_id not in reviewers:
-            await close_todo(db, task)
-        else:
-            assigned[task.ref_id].add(task.user_id)
+    tasks = await assignments.Assignments.load(db, ["REVERSAL_REVIEW"], Todo.ref_type == "event",
+                                              Todo.ref_id.in_([rev.id for rev in pending]))
     for rev in pending:
-        await _assign_reversal_reviews(db, rev, reviewers - assigned[rev.id])
+        tasks.sync(("REVERSAL_REVIEW", "event", rev.id), reviewers - {rev.operator_id},
+                   title=f"冲销复核：{rev.code} 事件 #{rev.reverses_id}",
+                   created=rev.created_at, due=rev.created_at + timedelta(hours=24))
+    await tasks.apply(db)
 
 
 async def reversal_request(db: AsyncSession, target: Event, op: User, reason: str) -> Event:

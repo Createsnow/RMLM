@@ -124,7 +124,7 @@
   "recon.monthCloseHelp": "Chỉ được khóa sổ tháng đã kết thúc. Phải đóng từng phiếu xuất thuộc phạm vi đối soát và xử lý hết các bút toán đảo chờ duyệt của tháng đó và các tháng trước. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan không cản trở khóa sổ.",
   "recon.scope": "Khi ít nhất một dòng xuất kho liên kết với yêu cầu lĩnh vật tư, toàn bộ phiếu xuất và các phiếu trả kho liên quan được đối soát cùng nhau.",
   "recon.scopeGuide": "Chỉ tạo yêu cầu hoặc ghi số yêu cầu vào ghi chú chưa đủ để bắt đầu đối soát. Khi đã liên kết một phần, cần kiểm tra cả các dòng còn lại. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan vẫn hiển thị trong Chứng từ Kingdee, không tính là sai lệch và không cản trở khóa sổ tháng.",
-  "recon.unclaimedHelp": "Danh sách chờ nhận chỉ gồm phiếu xuất đã liên kết với yêu cầu lĩnh vật tư nhưng chưa có người xử lý. Nhận phiếu để kiểm tra trong danh sách chứng từ của bạn.",
+  "recon.unclaimedHelp": "Danh sách chờ nhận chỉ gồm phiếu xuất đã liên kết với yêu cầu, đang chờ đối soát và không có người phụ trách đủ điều kiện. Lịch sử xử lý vẫn được giữ khi nhận phiếu.",
   "scan.all": "Chọn tất cả",
   "scan.ambiguous": "Mã vạch {code} khớp với nhiều dòng cùng loại vật tư. Vui lòng ký nhận từng dòng.",
   "scan.back": "Quay lại sửa",

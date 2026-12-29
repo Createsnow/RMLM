@@ -2,10 +2,12 @@
   <el-dialog
     :model-value="modelValue"
     :title="f.id ? '编辑账号' : (f._fromWeCom ? '从企微开通账号' : '新建账号')"
-    width="540px"
+    width="min(620px, 96vw)"
+    top="4vh"
     @update:model-value="$emit('update:modelValue', $event)"
   >
-    <el-form label-width="92px">
+    <HandoverPreview v-if="modelValue && f.id" :ids="[f.id]" />
+    <el-form label-width="100px">
       <el-form-item v-if="wxConfigured && (!f.id || !initial.wecom_userid)" label="从企微带入" :required="!!f._fromWeCom">
         <el-select
           v-model="pickWxUid"
@@ -37,19 +39,20 @@
         <el-input v-model="f.username" placeholder="系统登录账号（优先填工号或拼音）" />
       </el-form-item>
       <el-form-item label="姓名" required><el-input v-model="f.name" /></el-form-item>
-      <el-form-item label="岗位"><el-input v-model="f.title" /></el-form-item>
+      <el-form-item label="通讯录职务"><el-input v-model="f.title" placeholder="仅作展示，不授予权限" /></el-form-item>
       <el-form-item label="工号"><el-input v-model="f.emp_no" /></el-form-item>
       <el-form-item label="企微账号"><el-input v-model="f.wecom_userid" :readonly="!!pickWxUid" placeholder="企业微信 UserID，用于免密登录和消息推送" /></el-form-item>
       <el-form-item label="直属上级">
         <el-select v-model="f.manager_id" filterable clearable style="width: 100%">
-          <el-option v-for="u in allUsers.filter(x => x.id !== f.id)" :key="u.id" :value="u.id" :label="`${u.name}（${u.username}）`" />
+          <el-option v-for="u in allUsers.filter(x => x.id !== f.id)" :key="u.id" :value="u.id"
+            :disabled="pendingIds.has(u.id)" :label="`${u.name}（${u.username}）${pendingIds.has(u.id) ? ' · 待清零' : ''}`" />
         </el-select>
         <div v-if="pickedLeaderHint && !f.manager_id" class="wx-hint">
           企微直属上级为「{{ pickedLeaderHint }}」（尚未在本系统开通），待其开通后将自动关联；也可先在此手动指定。
         </div>
-        <div class="muted">审核人按"直属上级"确定；无直属上级时按岗位兜底（管理员 → 审核员 → 系统管理员）。</div>
+        <div class="muted">普通申请优先由在岗直属上级主审，无有效上级时依次由审核人、系统管理员兜底。</div>
       </el-form-item>
-      <el-form-item label="岗位角色">
+      <el-form-item label="授权岗位">
         <el-checkbox-group v-model="f.roles">
           <el-tooltip
             v-for="r in roles"
@@ -64,7 +67,7 @@
           </el-tooltip>
         </el-checkbox-group>
         <div class="muted" style="line-height: 1.5; margin-top: 4px">
-          按岗定责、支持一人多岗；鼠标悬停角色名可查看岗位职责说明（直属上级自动具备下属审核权限，无需重复勾选「审核员」）。
+          可兼任多个岗位。直属上级按汇报关系审核下属申请，仅管理本组无需勾选全局审核人。
         </div>
       </el-form-item>
       <el-form-item :label="f.id ? '重置密码' : '初始密码'">
@@ -89,12 +92,14 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { createUser, getMe, getUserClearance, updateUser } from '../../apis/users'
 import { setUser } from '../../store'
 import { isWxActive } from './wecomTree'
+import HandoverPreview from './HandoverPreview.vue'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
   initial: { type: Object, default: () => ({}) },
   pickMember: { type: Object, default: null },
   allUsers: { type: Array, default: () => [] },
+  pendingIds: { type: Set, default: () => new Set() },
   roles: { type: Array, default: () => [] },
   wxConfigured: { type: Boolean, default: false },
   dirMembers: { type: Array, default: () => [] },
@@ -228,7 +233,7 @@ async function save() {
 async function clearance() {
   const r = await getUserClearance(f.id)
   const detail = [r.text, r.lines.length ? '未清零的行：' + r.lines.map(l => l.code + '（' + l.balance + '）').join('、') : ''].filter(Boolean).join('。')
-  ElMessageBox.alert(r.clear ? '名下无结存、无待确认转交、无未开完单的申请，可以办理离职 / 调岗。' : detail, '离职检查')
+  ElMessageBox.alert(r.clear ? '个人结存、转交及申请已清。请同时核对当前关联事项，交接未完接单。' : detail, '离职检查')
 }
 </script>
 

@@ -52,7 +52,7 @@ class TestEscalationCards(IsolatedAsyncioTestCase):
         targets, title, desc, link = self.client.send_card.call_args.args
         assert targets == ["wx4"] and title == "【二级】待开单：领料申请 REQ-18"
         assert "合并 3 条" in desc and all(f"#{t.id}" in desc for t in parents)
-        assert link.endswith("/issue?req=18")
+        assert link.endswith("/m/todos")
         self.now += timedelta(days=1)
         assert await jobs._escalate_todos(self.db) == {"todo_l2": 0, "todo_l3": 3}
         assert await self._send() == {"sent": 2, "failed": 0}
@@ -60,7 +60,8 @@ class TestEscalationCards(IsolatedAsyncioTestCase):
         assert sorted(call.args[0] for call in third) == [["wx4"], ["wx5"]]
         assert all("三级挂账" in call.args[1] and "合并 3 条" in call.args[2] for call in third)
         children = list(await self.db.scalars(select(Todo).where(Todo.parent_id.is_not(None))))
-        assert len(children) == 9 and sum(t.is_notice for t in children) == 6
+        assert len(children) == 9 and all(t.is_notice for t in children)
+        assert sum(t.level == 2 and t.kind == "ISSUE" for t in children) == 3
         assert all(t.state == "OPEN" and t.push_state == "SENT" for t in children)
         assert all(sum(t.parent_id == p.id for t in children) == 3 for p in parents)
         assert await self._send() == {"sent": 0, "failed": 0}
@@ -84,7 +85,8 @@ class TestEscalationCards(IsolatedAsyncioTestCase):
             assert await self._send() == {"sent": 1, "failed": 0}
             assert self.client.send_card.call_args == first
             assert await self._send() == {"sent": 1, "failed": 0}
-            assert self.client.send_card.call_args.args[3] != first.args[3]
+            assert self.client.send_card.call_args.args[1] != first.args[1]
+            assert self.client.send_card.call_args.args[3] == first.args[3]
 
     async def test_retry_limit_is_recorded_on_every_member(self):
         await self._issue()
@@ -216,7 +218,9 @@ class TestEscalationCards(IsolatedAsyncioTestCase):
             assert await self._send() == {"sent": 0, "failed": 0}
         cards = {c.args[0][0]: c.args[2] for c in self.client.send_card.call_args_list}
         assert "涉及 2 位责任人" in cards["wx4"] and "#3" not in cards["wx4"]
-        assert all("涉及 3 位责任人" in cards[key] for key in ("wx5", "wx6"))
+        # wx5 仅为第三位责任人的上级，缺少 ERP 查看权限，不能通过指定抄送读到其他两人的升级。
+        assert "合并" not in cards["wx5"] and "#1" not in cards["wx5"] and "#2" not in cards["wx5"]
+        assert "涉及 3 位责任人" in cards["wx6"]
         # 三级产生 6 条通知（3 个来源 × 2 位审批人），每位抄送人也只能看到 3 个不同来源。
         self.now += timedelta(hours=24)
         await jobs._escalate_todos(self.db)

@@ -10,7 +10,7 @@
         </span>
       </div>
       <div class="head-actions">
-        <el-button type="primary" @click="router.push(`${prefix}/apply`)">
+        <el-button v-if="hasPerm('req:create')" type="primary" @click="router.push(`${prefix}/apply`)">
           <el-icon><Plus /></el-icon>新建申请
         </el-button>
       </div>
@@ -18,7 +18,7 @@
 
     <el-tabs v-model="scope" class="page-tabs" @tab-change="load">
       <el-tab-pane label="我的申请" name="mine" />
-      <el-tab-pane label="可见范围" name="all" />
+      <el-tab-pane v-if="!store.user?.clearance_only" label="可见范围" name="all" />
     </el-tabs>
 
     <div class="filter-bar">
@@ -230,7 +230,7 @@
             <el-button v-if="row.can_edit" size="small" link type="primary" @click="openEdit(row)">
               {{ row.status === 'PENDING' ? '修改' : '重提' }}
             </el-button>
-            <el-button size="small" link @click="copyRow(row)">复制</el-button>
+            <el-button v-if="hasPerm('req:create')" size="small" link @click="copyRow(row)">复制</el-button>
             <el-button v-if="row.can_cancel" size="small" link type="warning" @click="doCancel(row)">撤回</el-button>
             <el-button v-if="row.can_delete" size="small" link type="danger" @click="doDelete(row)">删除</el-button>
           </div>
@@ -257,7 +257,7 @@ import {
 import ReqEditDialog from '../components/ReqEditDialog.vue'
 import MyReqGroups from '../components/MyReqGroups.vue'
 import ReqListActions from '../components/ReqListActions.vue'
-import { isAdmin } from '../store'
+import { hasPerm, isAdmin, store } from '../store'
 import { closeTab, findTab } from '../tabs'
 import { useRefresh } from '../useRefresh'
 import { REQ_STATUS, dictName } from '../utils'
@@ -271,7 +271,7 @@ const mobile = computed(() => route.path.startsWith('/m'))
 const prefix = computed(() => mobile.value ? '/m' : '')
 
 const initScope = route.query.scope || route.query.tab
-const scope = ref(VALID_SCOPES.includes(initScope) ? initScope : 'mine')
+const scope = ref(!store.user?.clearance_only && VALID_SCOPES.includes(initScope) ? initScope : 'mine')
 const status = ref(VALID_STATUSES.includes(route.query.status) ? route.query.status : '')
 const q = ref('')
 const rows = ref([])
@@ -318,6 +318,7 @@ function closeDeletedDetailTabs(ids) {
 // 两个范围共用数据源，快速切换时只接收最后一次请求的结果。
 let loadId = 0
 async function load() {
+  if (store.user?.clearance_only) scope.value = 'mine'
   const id = ++loadId
   loading.value = true
   try {

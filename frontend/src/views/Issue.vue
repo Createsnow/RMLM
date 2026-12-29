@@ -461,9 +461,11 @@ async function confirmAction(message, title, confirmButtonText) {
 
 async function claim(req) {
   if (!req.can_claim_issue) return
-  if (req.issue_claimed_by_id && !await confirmAction(req.no + ' 已由 ' + req.issue_claimed_by + ' 接单。接管后将由你负责配单。', '接管申请', '确认接管')) return
+  if (req.issue_claim_invalid) {
+    if (!await confirmAction(req.no + ' 原接单人已不具备办理资格。请先核对金蝶已开单和剩余数量，避免重复开单。', '核对并接管申请', '已核对，接管此单')) return
+  } else if (req.issue_claimed_by_id && !await confirmAction(req.no + ' 已由 ' + req.issue_claimed_by + ' 接单。接管后将由你负责配单。', '接管申请', '确认接管')) return
   await save(async () => {
-    await claimIssueRequisition(req.id)
+    await claimIssueRequisition(req.id, req.issue_claim_invalid ? req.issue_claimed_by_id : undefined)
     ElMessage.success('已接单 ' + req.no)
   }, req)
   if (source.value?.id === req.id && r.value?.id === req.id && !options.value.length) openDrawer(source.value.no)
@@ -588,7 +590,8 @@ defineExpose({ load, focusReq, openUnboundDocs })
       <header class="issue-right-top">
         <div class="top-r1">
           <h2 class="mono req-title" title="点击复制申请号" @click="copy(r.no)">{{ r.no }}</h2>
-          <span class="tag" :class="tone(r)">{{ !owned(r) && r.issue_claimed_by ? r.issue_claimed_by + ' 已接单' : badge(r) }}</span>
+          <span v-if="r.issue_claim_invalid" class="tag warn">待交接</span>
+          <span v-else class="tag" :class="tone(r)">{{ !owned(r) && r.issue_claimed_by ? r.issue_claimed_by + ' 已接单' : badge(r) }}</span>
           <span class="top-summary">未开齐 {{ left.length }}/{{ r.items.length }} 项 · 已加入 {{ documents.length }} 张出库单</span>
           <button v-if="r.bound_docs.length" type="button" class="bound-pill"
             :class="{ on: tab === 'bound' }" @click="tab = tab === 'bound' ? 'items' : 'bound'">
@@ -723,15 +726,17 @@ defineExpose({ load, focusReq, openUnboundDocs })
       <footer class="action">
         <template v-if="r.can_claim_issue">
           <el-icon><InfoFilled /></el-icon>
-          <span>{{ r.issue_claimed_by_id ? r.issue_claimed_by + ' 正在处理这份申请。' : '接单锁定后将由你负责配单。' }}</span>
+          <span v-if="r.issue_claim_invalid">原接单人已不具备办理资格，自动配单已暂停。请先核对金蝶开单。</span>
+          <span v-else>{{ r.issue_claimed_by_id ? r.issue_claimed_by + ' 正在处理这份申请。' : '接单锁定后将由你负责配单。' }}</span>
           <div class="spacer"></div>
           <button class="primary" @click="claim(r)">
-            {{ r.issue_claimed_by_id ? '接管此单' : '接单并开始配单' }}<el-icon><Right /></el-icon>
+            {{ r.issue_claim_invalid ? '核对并接管' : r.issue_claimed_by_id ? '接管此单' : '接单并开始配单' }}<el-icon><Right /></el-icon>
           </button>
         </template>
         <template v-else-if="locked">
           <el-icon><Lock /></el-icon>
-          <span>{{ r.issue_claimed_by_id && !owned(r) ? r.issue_claimed_by + ' 正在处理这份申请。' : '当前仅可查看，暂无配单权限。' }}</span>
+          <span v-if="r.issue_claim_invalid">已暂停自动配单，请联系系统管理员核对金蝶开单并接管。</span>
+          <span v-else>{{ r.issue_claimed_by_id && !owned(r) ? r.issue_claimed_by + ' 正在处理这份申请。' : '当前仅可查看，暂无配单权限。' }}</span>
         </template>
         <template v-else-if="tab === 'items'">
           <span v-if="review.error" class="danger">{{ review.error }}</span>

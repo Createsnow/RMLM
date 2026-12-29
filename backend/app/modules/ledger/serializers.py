@@ -130,6 +130,9 @@ async def line_out(
         "unlock": bool(line.locked and not line.voided and is_admin(viewer)),
         "delete": is_admin(viewer),
     }
+    if viewer.clearance_only:
+        allowed = {"sign", "sign_needs_codes", "return", "transfer", "cancel_transfer"}
+        actions_out = {key: value and key in allowed and line.holder_id == viewer.id for key, value in actions_out.items()}
     today = clock.today()
     d = {
         "id": line.id, "code": line.code, "level": line.level, "parent_id": line.parent_id, "root_id": line.root_id,

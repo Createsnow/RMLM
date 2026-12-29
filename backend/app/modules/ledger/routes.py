@@ -12,7 +12,8 @@ from ...core.errors import BizError, forbid
 from ...db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, MaterialCode, Project, User
 from ...platform import wms
 from ...platform.hooks import emit_line_changed, emit_reversal_decided
-from ...platform.policies import active_delegates, can_view_line, has_perm, is_admin, require_perm
+from ...platform.policies import can_view_line, has_perm, is_admin, require_perm
+from ...platform.policies.approval import ApprovalRoster
 from ...schemas import DecideIn
 from .serializers import line_out, lines_out
 from .services import batch_destination, ledger, lineops, scan as scansvc
@@ -374,7 +375,7 @@ async def transfer_detail(eid: int, user: User = Depends(current_user), db: Asyn
     allowed = (
         ev.to_user_id == user.id
         or ev.holder_id == user.id
-        or ev.operator_id == user.id
+        or (not user.clearance_only and ev.operator_id == user.id)
         or is_admin(user)
         or has_perm(user, "transfer:assign")
         or await can_view_line(db, user, line)
@@ -404,6 +405,7 @@ async def transfer_detail(eid: int, user: User = Depends(current_user), db: Asyn
         "status": ev.status,
         "created_at": s(ev.created_at),
         "can_decide": ev.status == "PENDING" and ev.to_user_id == user.id,
+        "can_accept": ev.status == "PENDING" and ev.to_user_id == user.id and not user.clearance_only,
     }
 
 
@@ -460,6 +462,7 @@ async def unlock(lid: int, body: UnlockIn, user: User = Depends(current_user), d
 @router.get("/line-requests")
 async def line_requests(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     out = []
+    roster = await ApprovalRoster.load(db)
     for e in (await db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING"))).all():
         line = await db.get(LedgerLine, e.line_id)
         if not line:
@@ -467,8 +470,8 @@ async def line_requests(user: User = Depends(current_user), db: AsyncSession = D
         if not has_perm(user, "req:approve"):
             if user.id in (e.operator_id, line.holder_id):
                 continue
-            approver = await lineops._line_approver(db, line)
-            if user.id not in (approver.id, *await active_delegates(db, approver.id)):
+            primary = roster.primary(line.holder_id)
+            if user.id not in (primary, *roster.delegates.get(primary, ())):
                 continue
         op_user = await db.get(User, e.operator_id)
         out.append({

@@ -353,11 +353,11 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
     asyncio.run(_check_no_rt())
     assert wx_card.sent == []
 
-    # 2. 预览效果：合并 admin（同时收到待对账异常 + 待财务关账）为 1 张卡，并标出未绑企微的 admin2
+    # 2. 预览效果：显式抄送 admin 仍合并成一张卡，纯管理员 admin2 在财务有人时不进默认名单。
     pv = org.ok(org.post("admin", "/api/recon/card-push/preview", {}))
     assert pv["matched_diffs"] == 3 and pv["claim_count"] == 2 and pv["resolve_count"] == 1
     assert pv["recipient_count"] == 3  # keeper, fin, admin
-    assert any(u["username"] == "admin2" for u in pv["unlinked_recipients"])
+    assert all(u["username"] != "admin2" for u in pv["unlinked_recipients"])
     admin_msg = next(m for m in pv["messages"] if m["wecom_userid"] == "wx.admin")
     assert admin_msg["diff_count"] == 3 and "待对账异常 2 单 · 待财务关账 1 单" in admin_msg["description"]
     assert "另有 1 项" in admin_msg["description"]

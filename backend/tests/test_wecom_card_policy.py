@@ -174,18 +174,19 @@ def test_erp_alerts_digest_preview_send_now_and_realtime_fold(org, ref, wx_pol):
     })
     org.ok(org.put("admin", "/api/wecom/card-policy", {"recon": st["recon"]["config"], "policy": pol}))
 
-    # 2. 预览：不发企微，keeper 5 条合并成 1 张、fin 1 条、vp 抄送 6 条合并成 1 张
+    # 2. 预览：不发企微。纯审核岗 vp 没有 ERP 查看及关账权限，个人抄送不能绕过业务权限。
     pv = org.ok(org.post("admin", "/api/wecom/card-policy/preview", {"channel": "erp_alerts", "config": pol["erp_alerts"]}))
-    assert pv["matched_items"] == 6 and pv["recipient_count"] == 3
+    assert pv["matched_items"] == 6 and pv["recipient_count"] == 2
+    assert {m["wecom_userid"] for m in pv["messages"]} == {"wx.keeper", "wx.fin"}
     keeper_msg = next(m for m in pv["messages"] if m["wecom_userid"] == "wx.keeper")
     assert keeper_msg["item_count"] == 5 and "另有 3 条" in keeper_msg["description"]
     assert wx_pol.sent == []
 
-    # 3. 到达 09:05 定时巡检 → 每人收到 1 张汇总卡（共 3 张）
+    # 3. 到达 09:05 定时巡检，仅两名有权人员收到汇总卡。
     clock.set_now(datetime(2026, 11, 2, 9, 5, 0))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     erp_cards = [c for c in wx_pol.sent if c[1].startswith("【ERP预警】")]
-    assert len(erp_cards) == 3
+    assert len(erp_cards) == 2 and all(c[0] != ["wx.vp"] for c in erp_cards)
     assert all(c[3] == "https://rmlm.example.com/erp" and c[4] == "去补登" for c in erp_cards)
     wx_pol.sent.clear()
 
@@ -232,6 +233,7 @@ def test_ledger_alerts_default_daily_digest(org, ref, wx_pol):
 
     async def _seed_ledger_alerts() -> None:
         async with dbmod.SessionLocal() as db:
+            (await db.get(User, a1_id)).frozen = True
             await add_todo(db, a1_id, "OVERDUE", "RM000001 已超过预计归还日，请退库、报废或申请改归还日", "line", 1)
             await add_todo(db, a1_id, "PROJECT_CLOSED", "项目 PDJ999 已结项，RM000002 须清零", "line", 2)
             await add_todo(db, a1_id, "QCONFIRM", "长周期物料季度在用确认：RM000003", "line", 3)

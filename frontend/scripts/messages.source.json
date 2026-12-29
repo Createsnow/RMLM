@@ -680,9 +680,9 @@
     "vi-VN": "Chỉ tạo yêu cầu hoặc ghi số yêu cầu vào ghi chú chưa đủ để bắt đầu đối soát. Khi đã liên kết một phần, cần kiểm tra cả các dòng còn lại. Phiếu xuất chưa liên kết dòng nào và phiếu trả kho không liên quan vẫn hiển thị trong Chứng từ Kingdee, không tính là sai lệch và không cản trở khóa sổ tháng."
   },
   "recon.unclaimedHelp": {
-    "zh-CN": "公共待认领池只显示已绑定领料申请且没有经手人的出库单。点击「认领」后，可在「我经手的单据」中核对。",
-    "en-US": "The shared queue lists issues linked to requisitions with no assigned handler. Claim an issue to review it under your documents.",
-    "vi-VN": "Danh sách chờ nhận chỉ gồm phiếu xuất đã liên kết với yêu cầu lĩnh vật tư nhưng chưa có người xử lý. Nhận phiếu để kiểm tra trong danh sách chứng từ của bạn."
+    "zh-CN": "公共待认领池仅展示已绑定申请、尚待对账且无在岗经办人的出库单。认领后保留历史经手记录。",
+    "en-US": "The shared queue shows linked issues pending reconciliation with no eligible handler. Claiming preserves the previous handlers' history.",
+    "vi-VN": "Danh sách chờ nhận chỉ gồm phiếu xuất đã liên kết với yêu cầu, đang chờ đối soát và không có người phụ trách đủ điều kiện. Lịch sử xử lý vẫn được giữ khi nhận phiếu."
   },
   "recon.monthCloseHelp": {
     "zh-CN": "仅可结算已结束的月份。当月及之前的在管出库单须全部逐单关账，待复核冲销须为零。整单未绑定的出库单和未关联的退库单不影响月结。",

@@ -64,7 +64,12 @@ class User(Base):
 
     @property
     def role_set(self) -> set[str]:
+        if self.clearance_only:
+            return set()
         return {r for r in (self.roles or "").split(",") if r}
+
+    # 仅在当前登录请求内按有效企微绑定计算，不覆盖开户时配置的岗位。
+    clearance_only = False
 
 
 class Delegate(Base):

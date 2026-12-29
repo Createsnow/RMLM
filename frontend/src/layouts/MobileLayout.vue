@@ -4,6 +4,7 @@
       <el-icon v-if="$route.path !== '/m'" class="back" @click="$router.back()"><ArrowLeft /></el-icon>
       <span class="t">{{ $route.meta.title }}</span>
       <span class="grow" />
+      <el-tag v-if="store.user?.clearance_only" type="warning" size="small">仅限清零</el-tag>
       <el-tag v-if="store.user?.frozen" type="danger" size="small">已冻结</el-tag>
       <span v-if="$route.path !== '/m/password'" class="pw" @click="$router.push('/m/password')"><el-icon><Lock /></el-icon>改密码</span>
     </div>
@@ -21,14 +22,15 @@
 import { computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '../api'
-import { store, setUser } from '../store'
+import { store, setUser, hasPerm } from '../store'
 import { loadDicts } from '../utils'
 
 const route = useRoute()
 const tabs = computed(() => [
   { path: '/m', name: '首页', icon: 'HomeFilled', badge: store.counts.tasks },
   { path: '/m/scan', name: '扫码', icon: 'Camera' },
-  { path: '/m/apply', name: '申请', icon: 'EditPen' },
+  hasPerm('req:create') ? { path: '/m/apply', name: '申请', icon: 'EditPen' }
+    : { path: '/m/reqs', name: '我的申请', icon: 'Document' },
   { path: '/m/mine', name: '我的', icon: 'User' },
   { path: '/m/ledger', name: '台账', icon: 'Tickets' }
 ])

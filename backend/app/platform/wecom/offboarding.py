@@ -7,11 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...db.models import Todo, User
-from ..common import add_todo, close_todo, kv_get, kv_set
-from ..hooks import check_offboard_blockers, format_offboard_blockers
+from ..common import PENDING_KEY, add_todo, close_todo, kv_set, pending_bindings
+from ..hooks import check_offboard_blockers, emit_assignment_changed, format_offboard_blockers
 from .constants import ACTIVE_STATUSES, STATUS_DISABLED, STATUS_QUIT
 
-PENDING_KEY = "wecom_offboard_pending"
 
 
 def _admin_guard(admins: list[User]) -> dict:
@@ -27,21 +26,9 @@ def _open_tasks():
     return select(Todo).where(Todo.kind == "OFFBOARD", Todo.ref_type == "user", Todo.state == "OPEN")
 
 
-async def _previous(db: AsyncSession) -> tuple[dict[int, str], bool]:
-    # 绑定变化后，旧企微身份的离职标记不能套到新身份。首次升级兼容原有待办。
-    raw = await kv_get(db, PENDING_KEY)
-    if raw is not None:
-        return {int(k): v for k, v in raw.items()}, False
-    ids = _open_tasks().with_only_columns(Todo.ref_id)
-    rows = await db.execute(select(User.id, User.wecom_userid).where(
-        User.id.in_(ids), User.active.is_(True), User.wecom_userid.is_not(None),
-    ))
-    return dict(rows.all()), True
-
-
 async def offboarding_status(db: AsyncSession) -> dict:
     """仅报告当前管理交接风险。清零中的离职管理员不算可交接人选。"""
-    previous, _ = await _previous(db)
+    previous, _ = await pending_bindings(db)
     candidates = await db.scalars(select(User).where(
         User.active.is_(True), User.id.in_(previous.keys()) | User.roles.like("%ADMIN%"),
     ))
@@ -73,9 +60,10 @@ async def _reconcile_tasks(
         if t.push_state in ("PENDING", "WAIT"):
             t.push_state = None
         await close_todo(db, t)
+    created = min((t.created_at for t in old if t.level == 1), default=None)
     for u in recipients:
         if u.id not in kept:
-            await add_todo(db, u.id, "OFFBOARD", title, "user", user_id)
+            await add_todo(db, u.id, "OFFBOARD", title, "user", user_id, created_at=created)
 
 
 async def apply_offboarding(
@@ -84,9 +72,11 @@ async def apply_offboarding(
     targets: list[User],
     infos: dict[str, dict],
     deleted_uids: set[str],
+    *,
+    reconcile: bool = True,
 ) -> dict:
     """只采信明确的删除、停用、离职或在职状态。未读取到的人员保留上次判断。"""
-    previous, first_sync = await _previous(db)
+    previous, first_sync = await pending_bindings(db)
     pending = {u.id: u.wecom_userid for u in users
                if u.active and u.wecom_userid and previous.get(u.id) == u.wecom_userid}
     # 局部同步可能补查到范围外的上级。明确离职的不能接收待办，只处理本次目标的账号状态。
@@ -108,6 +98,7 @@ async def apply_offboarding(
             else:
                 pending.pop(u.id, None)
                 u.active = False
+                u.token_version = (u.token_version or 0) + 1
                 changed.append((u, "deactivated", f"{reason}，无未清事项"))
         elif u.id in pending and int(infos.get(uid, {}).get("status") or 0) in ACTIVE_STATUSES:
             pending.pop(u.id)
@@ -146,4 +137,6 @@ async def apply_offboarding(
         if uid in old:
             await _reconcile_tasks(db, uid, old[uid], [], "", eligible)
     await db.flush()
+    if reconcile and (previous != pending or stats["deactivated"]):
+        await emit_assignment_changed(db)
     return stats

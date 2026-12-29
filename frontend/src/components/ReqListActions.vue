@@ -17,7 +17,7 @@ const router = useRouter()
   <el-button v-if="row.can_edit" size="small" link type="primary" @click.stop="emit('edit', row)">
     {{ row.status === 'PENDING' ? '修改' : '重提' }}
   </el-button>
-  <el-button size="small" link @click.stop="emit('copy', row)">复制</el-button>
+  <el-button v-if="hasPerm('req:create')" size="small" link @click.stop="emit('copy', row)">复制</el-button>
   <el-button v-if="row.can_cancel" size="small" link type="warning" @click.stop="emit('cancel', row)">撤回</el-button>
   <el-button v-if="row.can_delete" size="small" link type="danger" @click.stop="emit('delete', row)">删除</el-button>
 </template>

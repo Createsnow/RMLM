@@ -27,6 +27,7 @@ from ...core import clock
 from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import Todo, User
+from ..policies.eligibility import eligible_ids, is_clearing
 from ..hooks import (
     register_todo_batch_hook,
     register_todo_bulk_preparer,
@@ -102,6 +103,8 @@ def is_wecom_request() -> bool:
 
 def link_of(t: Todo) -> str:
     base = settings.public_url
+    if t.is_notice and t.level == 2:
+        return base + "/m/todos"
     # 单条业务卡片沿用站内待办的对象主键；汇总卡片仍使用推送设置指定的入口。
     event_paths = {
         "LINE_APPROVE": "/m/approve?event=",
@@ -163,8 +166,9 @@ async def partition_todo_drafts(db: AsyncSession, todos: list[Todo]) -> tuple[li
     - 参与人 > 20 的事项：不再拆成多轮弹窗打断操作人，放入 overflow_todo_ids 交由应用消息卡片兜底推送。
     """
     groups: dict[tuple, list[tuple[Todo, User]]] = {}
+    eligible = await eligible_ids(db)
     for t in todos:
-        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
+        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id or t.user_id not in eligible:
             continue
         u = await db.get(User, t.user_id)
         if not u or not u.active or not u.wecom_userid:
@@ -294,7 +298,7 @@ async def mark_pending(db: AsyncSession, t: Todo) -> None:
         await _queue_card_push(db, t, db.info.setdefault("wecom_push", []))
         return
     u = await db.get(User, t.user_id)
-    if u is None or not u.wecom_userid or not u.active:
+    if u is None or not u.wecom_userid or not u.active or await is_clearing(db, u):
         return
     db.info.setdefault("wecom_todo_created", []).append(t.id)
 
@@ -331,7 +335,7 @@ async def mark_pending_batch(db: AsyncSession, todos: list[Todo]) -> None:
     push_queue = db.info.setdefault("wecom_push", [])
     users_by_id: dict[int, User] = {}
     if popup_on:
-        uids = sorted({t.user_id for t in todos if not t.is_notice})
+        uids = sorted({t.user_id for t in todos if not t.is_notice} & await eligible_ids(db))
         if uids:
             users_by_id = {u.id: u for u in (await db.scalars(select(User).where(User.id.in_(uids)))).all()}
     for t in todos:
@@ -424,7 +428,7 @@ async def push_pending(
         groups: dict[tuple, list[Todo]] = {}
         for t in buckets["direct"]:
             u = users.get(t.user_id)
-            if (not t.is_notice and t.state != "OPEN") or not u or not u.active or not u.wecom_userid:
+            if ((not t.is_notice or t.level == 2) and t.state != "OPEN") or not u or not u.active or not u.wecom_userid:
                 t.push_state = None
                 continue
             if await policy.todo_card_action(db, t, policy=pol, after_native_bind=bool(t.wecom_todo_id)) != "SEND":
@@ -546,8 +550,9 @@ async def _prepare_request_todos(session: AsyncSession) -> None:
         return
 
     groups: dict[tuple, list[tuple[Todo, str]]] = {}
+    eligible = await eligible_ids(session)
     for t in rows:
-        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id:
+        if t.is_notice or t.state != "OPEN" or t.wecom_todo_id or t.user_id not in eligible:
             continue
         u = await session.get(User, t.user_id)
         if not u or not u.active or not u.wecom_userid:

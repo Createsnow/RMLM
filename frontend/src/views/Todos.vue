@@ -16,6 +16,7 @@
       </div>
     </div>
 
+    <el-alert v-if="route.query.supervision === '1'" title="这是督办通知，请跟进原责任人的处理进度。办理权限没有转移。" type="info" show-icon />
     <div class="filter-bar todo-filters">
       <div class="todo-toolbar">
         <div v-if="isAdmin()" class="todo-scope">
@@ -27,6 +28,7 @@
             v-if="scope === 'all'"
             v-model="filterUserId"
             kind="user"
+            purpose="staff"
             placeholder="按人员筛选（全部）"
             class="todo-owner"
             @update:model-value="applyFilters"
@@ -121,16 +123,16 @@
           <div class="tf-kv"><span class="k">发起时间</span><span class="v muted num">{{ transferInfo.created_at }}</span></div>
           <div v-if="transferInfo.reason" class="tf-kv full"><span class="k">转交原因</span><span class="v">{{ transferInfo.reason }}</span></div>
         </div>
-        <div class="muted" style="margin-bottom: 10px">确认接收后您成为当前持有人，后续结存与超期责任随之转移。</div>
+        <div class="muted" style="margin-bottom: 10px">{{ store.user?.clearance_only ? '离职清零期间仅可拒绝转入，请联系原持有人另行转交。' : '确认接收后您成为当前持有人，后续结存与超期责任随之转移。' }}</div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <el-button v-if="transferInfo.can_decide" type="primary" :loading="transferBusy" @click="decideTransfer(true)">确认接收</el-button>
+          <el-button v-if="transferInfo.can_accept" type="primary" :loading="transferBusy" @click="decideTransfer(true)">确认接收</el-button>
           <el-button v-if="transferInfo.can_decide" :loading="transferBusy" @click="decideTransfer(false)">拒绝转交</el-button>
-          <el-button link type="primary" @click="router.push(`${mobile ? '/m' : ''}/line/${transferInfo.line_id}`)">查看物料详情 ›</el-button>
+          <el-button v-if="!store.user?.clearance_only" link type="primary" @click="router.push(`${mobile ? '/m' : ''}/line/${transferInfo.line_id}`)">查看物料详情 ›</el-button>
         </div>
       </template>
       <template v-else-if="!transferLoading">
-        <div class="muted" style="margin-bottom: 10px">确认后您成为持有人，超期责任随之转移。</div>
-        <el-button type="primary" :loading="transferBusy" @click="decideTransfer(true)">确认接收</el-button>
+        <div v-if="!store.user?.clearance_only" class="muted" style="margin-bottom: 10px">确认后您成为持有人，超期责任随之转移。</div>
+        <el-button v-if="!store.user?.clearance_only" type="primary" :loading="transferBusy" @click="decideTransfer(true)">确认接收</el-button>
         <el-button :loading="transferBusy" @click="decideTransfer(false)">拒绝</el-button>
       </template>
     </div>
@@ -159,7 +161,7 @@
               <el-tag size="small" :type="row.is_notice ? 'info' : row.level > 1 ? 'danger' : 'primary'">
                 {{ TODO_KINDS[row.kind] || row.kind }}
               </el-tag>
-              <el-tag v-if="row.level > 1" size="small" type="danger" effect="dark">{{ row.level }}级</el-tag>
+              <el-tag v-if="row.level > 1" size="small" type="danger" effect="dark">{{ isSupervision(row) ? '督办' : row.level + '级' }}</el-tag>
             </div>
           </template>
         </el-table-column>
@@ -201,7 +203,7 @@
                 >推企微</el-button>
                 <el-button v-if="row.state === 'OPEN' && isAdmin()" size="small" link type="warning" @click="forceClose(row)">关闭</el-button>
               </template>
-              <el-button v-if="todoLink(row, false)" size="small" link type="primary" @click="go(row)">处理 ›</el-button>
+              <el-button v-if="!isSupervision(row) && todoLink(row, false)" size="small" link type="primary" @click="go(row)">{{ row.is_notice ? '查看' : '处理' }} ›</el-button>
               <el-button v-if="isAdmin()" size="small" link type="danger" @click="removeTodo(row)">删除</el-button>
             </div>
           </template>
@@ -215,7 +217,7 @@
         <div class="m-card-head">
           <div class="tag-group">
             <el-tag size="small" :type="t.is_notice ? 'info' : t.level > 1 ? 'danger' : 'primary'">
-              {{ t.level > 1 ? `${t.level}级 · ` : '' }}{{ TODO_KINDS[t.kind] || t.kind }}
+              {{ isSupervision(t) ? '督办 · ' : t.level > 1 ? `${t.level}级 · ` : '' }}{{ TODO_KINDS[t.kind] || t.kind }}
             </el-tag>
             <el-tag v-if="scope === 'all' && t.user_name" size="small" type="info" effect="plain">{{ t.user_name }}</el-tag>
           </div>
@@ -487,7 +489,14 @@ async function pushToWeCom(t) {
   } finally { pushingId.value = null }
 }
 function openWeComTodo(t) { viewWeComTodo(api, t.wecom_todo_id) }
+function isSupervision(t) {
+  return t.is_notice && (t.level === 2 || t.title?.startsWith('【三级挂账】'))
+}
 function go(t) {
+  if (isSupervision(t)) {
+    if (t.state === 'OPEN' && t.user_id === store.user?.id) read(t)
+    return
+  }
   const link = todoLink(t, mobile.value)
   if (t.is_notice && t.state === 'OPEN' && (!t.user_id || t.user_id === store.user?.id)) api.post(`/api/todos/${t.id}/read`)
   if (link) router.push(link)
@@ -497,7 +506,7 @@ async function decideTransfer(accept) {
   try {
     const line = await api.post(`/api/transfers/${transferId.value}/decide?accept=${accept}`)
     ElMessage.success(accept ? '已接收' : '已拒绝')
-    router.replace(`${mobile.value ? '/m' : ''}/line/${line.id}`)
+    router.replace(accept ? `${mobile.value ? '/m' : ''}/line/${line.id}` : `${mobile.value ? '/m' : ''}/todos`)
   } finally { transferBusy.value = false }
 }
 onMounted(async () => { if (inWx) wxTodoReady.value = await isWeComEnabled(api) })
@@ -506,9 +515,10 @@ useRefresh(() => {
   if (route.query.from === 'dashboard' && route.query.scope === 'mine') {
     scope.value = 'mine'
     filterUserId.value = null
-    state.value = 'OPEN'
+    const supervision = route.query.supervision === '1'
+    state.value = supervision ? 'DONE' : 'OPEN'
     page.value = 1
-    Object.assign(filters, emptyFilters, { kind: routeKind() })
+    Object.assign(filters, emptyFilters, { kind: routeKind(), category: supervision ? 'notice' : '' })
   }
   return load()
 })

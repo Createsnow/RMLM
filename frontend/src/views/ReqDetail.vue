@@ -31,7 +31,7 @@
           </el-button>
           <template #dropdown>
             <el-dropdown-menu class="req-more-menu">
-              <el-dropdown-item command="copy">
+              <el-dropdown-item v-if="hasPerm('req:create')" command="copy">
                 <el-icon><Files /></el-icon>
                 <span>复制再来一单</span>
               </el-dropdown-item>
@@ -97,6 +97,13 @@
         　{{ (r.status === 'RETURNED' ? r.return_note : r.decision_note) || '请核对申请内容' }}
       </template>
     </el-alert>
+    <el-alert
+      v-else-if="r.issue_claim_invalid"
+      type="warning" show-icon :closable="false"
+      :title="r.can_claim_issue
+        ? '原接单人已不具备办理资格，自动配单已暂停。请核对金蝶已开单和剩余数量后接管。'
+        : '此单待交接，自动配单已暂停。请联系系统管理员核对金蝶开单并接管。'"
+    />
     <el-alert
       v-else-if="hasPerm('issue:claim') && r.status === 'APPROVED' && !r.issue_done && r.issue_claimed_by && r.issue_claimed_by_id !== store.user?.id"
       type="warning" show-icon :closable="false"
@@ -264,6 +271,7 @@
           <div class="section-head">
             <h3><el-icon><Box /></el-icon>出库配单进度</h3>
             <el-tag v-if="r.issue_done" type="success" size="small">已全部开齐</el-tag>
+            <el-tag v-else-if="r.issue_claim_invalid" type="warning" size="small">待交接</el-tag>
             <span v-else-if="r.issue_claimed_by" class="muted">{{ r.issue_claimed_by }} 处理中</span>
             <span v-else class="muted">待接单</span>
           </div>
@@ -277,13 +285,13 @@
               />
             </div>
           </div>
-          <p v-else class="muted">{{ r.issue_claimed_by ? '已接单，等待开单绑定。' : '审核已通过，接单后可办理出库。' }}</p>
+          <p v-else-if="!r.issue_claim_invalid" class="muted">{{ r.issue_claimed_by ? '已接单，等待开单绑定。' : '审核已通过，接单后可办理出库。' }}</p>
 
           <div v-if="r.can_claim_issue || (hasPerm('issue:view') && !r.issue_done)" class="rail-actions">
             <el-button
               v-if="r.can_claim_issue" type="primary"
               :loading="claimBusy" :disabled="claimBusy" @click="doClaimIssue"
-            >{{ r.issue_claimed_by ? '接管此单' : '接单开单' }}</el-button>
+            >{{ r.issue_claim_invalid ? '核对并接管' : r.issue_claimed_by ? '接管此单' : '接单开单' }}</el-button>
             <el-button
               v-if="hasPerm('issue:view') && !r.issue_done"
               :type="r.can_claim_issue ? 'default' : 'primary'" @click="goIssueWorkbench"
@@ -669,7 +677,7 @@ const reqSteps = computed(() => {
         : cur.has_lines
           ? `已开齐 ${cur.issued_item_count}/${cur.total_item_count} 项`
           : st === 'APPROVED'
-            ? (cur.issue_claimed_by ? `${cur.issue_claimed_by} 处理中` : '待接单')
+            ? (cur.issue_claim_invalid ? '待交接' : cur.issue_claimed_by ? `${cur.issue_claimed_by} 处理中` : '待接单')
             : (st === 'PENDING' ? '等待审核' : '未开始'),
       status: step3Status
     },
@@ -702,7 +710,7 @@ function logType(action) {
 }
 
 function onMoreCommand(cmd) {
-  if (cmd === 'copy') copyReq()
+  if (cmd === 'copy' && hasPerm('req:create')) copyReq()
   else if (cmd === 'push_wx') pushReqTodos()
   else if (cmd === 'release') doReleaseIssue()
   else if (cmd === 'cancel') cancel()
@@ -762,8 +770,16 @@ async function doClaimIssue() {
   if (claimBusy.value) return
   claimBusy.value = true
   try {
-    const takingOver = !!r.value?.issue_claimed_by
-    await claimIssueRequisition(r.value.id)
+    const req = r.value
+    const takingOver = !!req.issue_claimed_by_id
+    if (req.issue_claim_invalid) {
+      const confirmed = await ElMessageBox.confirm(
+        `请核对 ${req.no} 的金蝶已开单和剩余数量，避免重复开单。接管后由您负责继续配单。`,
+        '核对并接管申请', { type: 'warning', confirmButtonText: '已核对，接管此单' }
+      ).then(() => true, () => false)
+      if (!confirmed) return
+    }
+    await claimIssueRequisition(req.id, req.issue_claim_invalid ? req.issue_claimed_by_id : undefined)
     ElMessage.success(takingOver ? '已接管此单，可前往出库配单绑定金蝶领料单' : '已接单锁定，可前往出库配单绑定金蝶领料单')
     await load()
   } finally { claimBusy.value = false }

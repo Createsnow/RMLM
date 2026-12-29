@@ -7,6 +7,7 @@ const labels = {
   escalate_enabled: '超时升级', include_escalate: '包含升级', kinds: '纳入事件', diff_kinds: '差异类型',
   recipient_mode: '收件方式', claim_roles: '待确认对账岗位', claim_user_ids: '待确认对账人员',
   resolve_roles: '待关账岗位', resolve_user_ids: '待关账人员', extra_user_ids: '额外抄送',
+  personal_until: '人员例外截止日', personal_reason: '人员例外说明',
   title_prefix: '标题前缀', btn_text: '按钮文字', link_path: '跳转路径',
   digest_max_items: '每卡明细上限', realtime_max_per_run: '实时单批上限', max_per_run: '告警单批上限'
 }

@@ -134,6 +134,8 @@ async def _apply(
 
 
 async def register(db: AsyncSession, user: User, body: BatchDestinationIn) -> None:
+    if user.clearance_only and body.action not in ("return", "transfer"):
+        raise forbid("离职清零期间仅可批量退库或转交本人持有的物料")
     by_id = await _locked_lines(db, user, body.items)
     calcs = await ledger.load(db, list(by_id.values()), lock=True)
     for index, item in enumerate(body.items, 1):

@@ -13,7 +13,7 @@ def is_upgrade(t: Todo) -> bool:
     # 原生待办的首次派单、24 小时审批升级和没有来源的普通通知不参与。
     if not (t.parent_id and t.ref_type and t.ref_id is not None and t.created_at) or t.kind == "APPROVE":
         return False
-    return (not t.is_notice and t.level == 2) or (t.is_notice and t.title.startswith("【三级挂账】"))
+    return t.level == 2 or (t.is_notice and t.title.startswith("【三级挂账】"))
 
 
 async def read_batch(
@@ -83,7 +83,7 @@ def merged_card(group: list[Todo], parents: dict[int, Todo], title: str, desc: s
     if len(ids) < 2:
         return title, desc
     first = group[0]
-    if not first.is_notice:
+    if first.level == 2:
         # 二级原标题带有首位责任人姓名，合并后改用原业务标题。
         original = first.title.partition("：")[2].removesuffix("【代理】")
         if original:

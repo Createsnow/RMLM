@@ -131,11 +131,16 @@ async def test_default_recipients_and_escalation_follow_live_access(db):
     await db.flush()
     payload = await cards.preview_digest(db, {"extra_user_ids": [2]})
     by_user = {m["user_id"]: m for m in payload["messages"]}
-    assert set(by_user) == {1, 2, 3, 6}
+    assert set(by_user) == {1, 2, 3}
     assert by_user[1]["claim_count"] == 1 and by_user[2]["claim_count"] == 1
     assert "LL-1" not in by_user[2]["description"]
     assert by_user[3]["escalate_count"] == 1 and by_user[2]["escalate_count"] == 0
-    assert {uid for uid, m in by_user.items() if m["resolve_count"]} == {2, 3, 6}
+    assert {uid for uid, m in by_user.items() if m["resolve_count"]} == {2, 3}
+    # 关账复核岗空岗时才兜底给管理员，个人抄送继续遵守逐单可见范围。
+    (await db.get(User, 3)).active = False
+    await db.flush()
+    preview = await cards.preview_digest(db, {"extra_user_ids": [2]})
+    assert {m["user_id"] for m in preview["messages"] if m["resolve_count"]} == {2, 6}
 
 
 @pytest.mark.asyncio

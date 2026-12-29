@@ -3,6 +3,8 @@ import { createRouter, createWebHistory } from 'vue-router'
 import { hasPerm, store, safeNext } from './store'
 import { isMobile } from './utils'
 import { legacyWarehouseLocation } from './components/warehouse/navigation'
+import { canOpen } from './nav'
+import { ElMessage } from 'element-plus'
 
 const PcLayout = () => import('./layouts/PcLayout.vue')
 const MobileLayout = () => import('./layouts/MobileLayout.vue')
@@ -79,15 +81,33 @@ function mobileToPcLocation(to) {
   return { path: sub, query: to.query, hash: to.hash }
 }
 
+// 使用与侧栏一致的权限。单据详情由服务端按对象判定，不因菜单隐藏而拦住合法待办。
+const managedPaths = new Set(['/users', '/recon-push', '/audit', '/master', '/dicts', '/history',
+  '/reports', '/erp', '/issue', '/returns', '/recon', '/team', '/apply'])
+function allowed(to) {
+  if (!store.user || to.meta.public) return true
+  const path = to.path.replace(/^\/m\//, '/').replace(/\/+$/, '') || '/'
+  if (store.user.clearance_only && ['/delegates', '/approve'].includes(path)) return false
+  if (to.name === 'recon-materials') return hasPerm('recon:view')
+  return !managedPaths.has(path) || canOpen(path)
+}
 router.beforeEach(to => {
   // 已登录（例如在新页签打开登录地址）直接进系统；企微授权回调（带 code）、切换账号（带 switch）仍交给登录页处理
   if (to.path === '/login' && store.token && !to.query.code && to.query.switch === undefined) return safeNext(to.query.next) || '/'
   if (!to.meta.public && !store.token) return { path: '/login', query: to.fullPath === '/' ? {} : { next: to.fullPath } }
+  if (!allowed(to)) {
+    ElMessage.warning(store.user.clearance_only ? '离职清零期间仅可处理本人未结事项' : '当前岗位无权访问该页面')
+    return { path: to.path.startsWith('/m/') ? '/m' : '/', replace: true }
+  }
   if (to.path === '/' && isMobile() && !sessionStorage.getItem('rmlm_pc')) return '/m'
   // 电脑宽屏（含 PC 企业微信点开消息卡片 /m/req/:id 等）自动进入电脑完整版；手动切到手机版时以 rmlm_mobile 放行
   if ((to.path === '/m' || to.path.startsWith('/m/')) && !isMobile() && !sessionStorage.getItem('rmlm_mobile')) {
     return mobileToPcLocation(to)
   }
+})
+
+watch(() => store.user, () => {
+  if (store.token && !allowed(router.currentRoute.value)) router.replace('/')
 })
 
 // 浏览器页签标题；本浏览器登录了多个账号时在前面加上本页签的账号，方便分辨

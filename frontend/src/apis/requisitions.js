@@ -46,7 +46,8 @@ export const decideRequisition = (id, body) => api.post(`/api/requisitions/${id}
 
 export const cancelRequisition = id => api.post(`/api/requisitions/${id}/cancel`)
 
-export const claimIssueRequisition = id => api.post(`/api/requisitions/${id}/issue-claim`)
+export const claimIssueRequisition = (id, checkedClaimantId) =>
+  api.post(`/api/requisitions/${id}/issue-claim`, checkedClaimantId ? { checked_claimant_id: checkedClaimantId } : undefined)
 
 export const releaseIssueRequisition = id => api.post(`/api/requisitions/${id}/issue-release`)
 

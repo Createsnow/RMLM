@@ -210,6 +210,7 @@ async def add_todo(
     level: int = 1,
     parent_id: int | None = None,
     dedupe: bool = False,
+    created_at: datetime | None = None,
 ) -> Todo | None:
     if dedupe:
         exists = await db.scalar(
@@ -225,6 +226,7 @@ async def add_todo(
     t = Todo(
         user_id=user_id, kind=kind, title=title, ref_type=ref_type, ref_id=ref_id,
         due_at=due_at, is_notice=notice, level=level, parent_id=parent_id,
+        created_at=created_at or clock.now(),
     )
     db.add(t)
     await db.flush()
@@ -268,7 +270,7 @@ async def add_todos_bulk(
             "wecom_todo_id": None,
             "wecom_todo_state": None,
             "wecom_todo_tries": 0,
-            "created_at": now,
+            "created_at": item.get("created_at") or now,
             "done_at": None,
         })
 
@@ -368,6 +370,24 @@ async def close_todos_bulk(
             last_id = todo_ids[-1]
 
 
+async def close_todo_ids(db: AsyncSession, ids: list[int]) -> None:
+    """交接只销项失效责任人的任务及其二、三级派生记录，保留其他人的任务。"""
+    todo_ids = list(set(ids))
+    now = clock.now()
+    for start in range(0, len(todo_ids), 400):
+        group = todo_ids[start:start + 400]
+        affected = list(await db.scalars(select(Todo.id).where(
+            Todo.state == "OPEN", or_(Todo.id.in_(group), Todo.parent_id.in_(group)),
+        )))
+        for offset in range(0, len(affected), 500):
+            batch = affected[offset:offset + 500]
+            await db.execute(update(Todo).where(Todo.id.in_(batch), Todo.state == "OPEN").values(
+                state="DONE", done_at=now,
+                push_state=case((Todo.push_state.in_(("PENDING", "WAIT")), None), else_=Todo.push_state),
+            ))
+            await emit_todos_closed(db, batch)
+
+
 async def close_todo(db: AsyncSession, t: Todo, done_at: datetime | None = None) -> None:
     if t.state != "OPEN":
         return
@@ -408,6 +428,25 @@ async def delete_user_todos(db: AsyncSession, uid: int) -> None:
     await db.execute(delete(Todo).where(or_(Todo.user_id == uid, and_(Todo.ref_type == "user", Todo.ref_id == uid))))
 
 
+PENDING_KEY = "wecom_offboard_pending"
+
+
+async def pending_bindings(db: AsyncSession) -> tuple[dict[int, str], bool]:
+    """只针对同一企微身份限制清零。旧库首次同步前兼容未结离职待办。"""
+    raw = await kv_get(db, PENDING_KEY)
+    if raw is not None:
+        return {int(k): v for k, v in raw.items()}, False
+    ids = select(Todo.ref_id).where(Todo.kind == "OFFBOARD", Todo.ref_type == "user", Todo.state == "OPEN")
+    rows = await db.execute(select(User.id, User.wecom_userid).where(
+        User.id.in_(ids), User.active.is_(True), User.wecom_userid.is_not(None),
+    ))
+    return dict(rows.all()), True
+
+
 async def users_with_role(db: AsyncSession, role: str) -> list[User]:
-    rows = (await db.scalars(select(User).where(User.active.is_(True), User.roles.like(f"%{role}%")))).all()
-    return [u for u in rows if role in u.role_set]
+    pending, _ = await pending_bindings(db)
+    rows = await db.scalars(select(User).where(
+        User.active.is_(True), User.roles.like(f"%{role}%")
+    ).order_by(User.id))
+    return [u for u in rows if role in u.role_set and not (
+        u.wecom_userid and pending.get(u.id) == u.wecom_userid)]

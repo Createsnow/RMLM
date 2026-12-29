@@ -165,7 +165,7 @@
                 placeholder="全部持有人"
                 style="width: 100%"
               >
-                <el-option v-for="h in holderOptions" :key="h" :value="h" :label="h" />
+                <el-option v-for="h in holderOptions" :key="h.id" :value="h.id" :label="h.label" />
               </el-select>
             </div>
 
@@ -224,7 +224,7 @@
         <button type="button" @click="projectFilter = ''">×</button>
       </span>
       <span v-if="scope === 'visible' && holderFilter" class="ac-chip">
-        持有人 {{ holderFilter }}
+        持有人 {{ holderLabels.get(holderFilter) || '#' + holderFilter }}
         <button type="button" @click="holderFilter = ''">×</button>
       </span>
       <span v-if="subStatus" class="ac-chip">
@@ -240,6 +240,13 @@
         <button type="button" @click="sortBy = 'priority'">×</button>
       </span>
       <button type="button" class="ac-clear" @click="resetLocalFilters">清除全部</button>
+    </div>
+
+    <div v-if="scope === 'visible' && legacyHolder && !loading && !holderFilter" class="active-chips-bar" role="status">
+      <span v-if="legacyChoices.length">旧链接中有多位同名持有人，请选择</span>
+      <span v-else>当前可见台账里找不到旧链接指定的持有人，请重新筛选。</span>
+      <el-button v-for="h in legacyChoices" :key="h.id" size="small" @click="holderFilter = h.id">{{ h.label }}</el-button>
+      <el-button size="small" link @click="holderFilter = ''">清除筛选</el-button>
     </div>
 
     <!-- 外部受让待认领（仅存在待指派记录且具备指派权限时展示） -->
@@ -421,6 +428,7 @@ import { dictName, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 import TodoFocus from '../components/TodoFocus.vue'
 import { businessId } from '../todoLink'
+import { legacyHolders, personOptions } from '../utils/personLabels'
 import {
   IN_USE_SUBFILTERS,
   LEDGER_SCENARIOS,
@@ -455,7 +463,19 @@ const trackingSignatures = computed(() => stage.value === 'S0')
 const subStatus = ref('') // '' | in_use | S1 | S2 | S3 | S4 | S6 | due_soon
 const onlyMineAction = ref(false)
 const projectFilter = ref('')
-const holderFilter = ref('')
+const selectedHolder = ref('')
+const legacyHolder = ref('')
+const holderOptions = computed(() => personOptions(rawRows.value.map(r => ({ id: r.holder_id, name: r.holder })))
+  .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')))
+const holderLabels = computed(() => new Map(holderOptions.value.map(h => [h.id, h.label])))
+const legacyChoices = computed(() => legacyHolders(holderOptions.value, legacyHolder.value))
+const holderFilter = computed({
+  get: () => selectedHolder.value || (legacyChoices.value.length === 1 ? legacyChoices.value[0].id : ''),
+  set(id) {
+    selectedHolder.value = id || ''
+    legacyHolder.value = ''
+  }
+})
 const q = ref('')
 const sortBy = ref('priority') // priority | due | amount
 const filterPopOpen = ref(false)
@@ -503,8 +523,11 @@ function applyRouteQuery(query) {
   if (typeof query.project === 'string') {
     projectFilter.value = query.project
   }
-  if (typeof query.holder === 'string') {
-    holderFilter.value = query.holder
+  if (query.holder_id != null) {
+    holderFilter.value = businessId(query.holder_id)
+  } else if (typeof query.holder === 'string') {
+    selectedHolder.value = ''
+    legacyHolder.value = query.holder
   }
   if (typeof query.q === 'string') q.value = query.q
   const st = typeof query.status === 'string' ? query.status : undefined
@@ -593,6 +616,7 @@ const enrichedRows = computed(() => {
   const user = store.user
   return rawRows.value.map(r => ({
     ...r,
+    holder: holderLabels.value.get(r.holder_id) || r.holder,
     _flow: describeLineFlow(r, user, hasPerm),
     _dueBrief: buildDueBrief(r),
     _dotStatus: buildDotStatus(r),
@@ -623,12 +647,6 @@ const projectOptions = computed(() => {
   return [...map.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([code, label]) => ({ code, label }))
-})
-
-const holderOptions = computed(() => {
-  const set = new Set()
-  for (const r of rawRows.value) if (r.holder) set.add(r.holder)
-  return [...set].sort((a, b) => a.localeCompare(b, 'zh-CN'))
 })
 
 const activeFacetCount = computed(() => {
@@ -674,8 +692,8 @@ const filteredRows = computed(() => {
   if (projectFilter.value) {
     list = list.filter(r => r.project === projectFilter.value)
   }
-  if (scope.value === 'visible' && holderFilter.value) {
-    list = list.filter(r => r.holder === holderFilter.value)
+  if (scope.value === 'visible' && (holderFilter.value || legacyHolder.value)) {
+    list = list.filter(r => r.holder_id === holderFilter.value)
   }
 
   const kw = q.value.trim()

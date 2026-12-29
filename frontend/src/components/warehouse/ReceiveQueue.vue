@@ -5,6 +5,7 @@ import { api } from '../../api'
 import { listErpDocs } from '../../apis/requisitions'
 import { fmtQty, fromMilli, toMilli } from '../../disposalFlow'
 import { normalizeReturnDoc } from './returnWork'
+import { receiptNotice } from './receiveResult'
 import { hasPerm } from '../../store'
 
 const PAGE_SIZE = 50
@@ -196,13 +197,12 @@ async function receive() {
   }
   submitting.value = true
   try {
-    if (docs.length === 1) {
-      await api.post('/api/erp/docs/' + docs[0].id + '/receive')
-      ElMessage.success('已确认 ' + docs[0].no + ' 实物收货')
-    } else {
-      const result = await api.post('/api/erp/docs/receive-batch', { doc_ids: docs.map(d => d.id) })
-      ElMessage.success('已确认 ' + result.count + ' 张退库单实物收货')
-    }
+    const received = docs.length === 1
+      ? [await api.post('/api/erp/docs/' + docs[0].id + '/receive')]
+      : (await api.post('/api/erp/docs/receive-batch', { doc_ids: docs.map(d => d.id) })).docs
+    const notice = receiptNotice(received)
+    if (notice) ElMessage.info(notice)
+    else ElMessage.success('已确认 ' + (docs.length === 1 ? docs[0].no : docs.length + ' 张退库单') + ' 实物收货')
     confirming.value = []
     docs.forEach(d => checked.value.delete(d.id))
     if (docs.some(d => d.no === query.value.trim())) query.value = ''

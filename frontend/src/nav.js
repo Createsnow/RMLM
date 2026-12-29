@@ -65,7 +65,8 @@ export function moduleOf(key, mods = visibleModules()) {
 /** 按当前用户的可见菜单判断页面能否打开。 */
 export function canOpen(path, mods = visibleModules()) {
   const base = String(path || '').split('?')[0]
-  if (base === '/apply' || base === '/scan') return true
+  if (base === '/apply') return hasPerm('req:create')
+  if (base === '/scan') return true
   return mods.some(m => m.items.some(it => it.path === base))
 }
 

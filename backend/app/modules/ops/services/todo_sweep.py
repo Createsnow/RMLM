@@ -14,11 +14,14 @@ from datetime import timedelta
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ....core import clock
 from ....core.config import settings
-from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Project, Requisition, Todo
-from ....platform.common import D, close_todos, close_todos_bulk, period_of
+from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Project, Requisition, Todo, User
+from ....platform.common import D, add_todos_bulk, close_todo_ids, close_todos, close_todos_bulk, period_of
+from ....platform.policies import has_perm
+from ....platform.policies.eligibility import eligible_ids
 from ....platform.queries import list_period_closes, managed_recon_doc_ids
 from ...disposal import api as disposal_api
 from ...ledger import api as ledger
@@ -28,6 +31,106 @@ from ...requisition import api as requisition_api
 LINE_KINDS = ("OVERDUE", "MUST_RETURN", "PROJECT_CLOSED", "RENEW_REMIND", "LAB_CONCLUSION")
 _RD_BILL_TYPES = ("研发测试其他出库单", "客供领料其他出库单")
 _REQ_NO = re.compile(r"(?<![A-Za-z0-9])REQ-\d{8}-\d{4,}(?![A-Za-z0-9])")
+
+
+async def sync_assignments(db: AsyncSession) -> None:
+    """跨模块按未结业务核对归属。待核销和待指派可以从业务表恢复，即使原先空岗。"""
+    eligible = await eligible_ids(db)
+    users = [u for u in await db.scalars(select(User).where(User.active.is_(True))) if u.id in eligible]
+    admins = {u.id for u in users if "ADMIN" in u.role_set}
+
+    def pool(role, permission):
+        return {u.id for u in users if role in u.role_set and has_perm(u, permission)} or admins
+
+    keepers = pool("KEEPER", "disposal:allocate")
+    assigners = pool("KEEPER", "transfer:assign")
+    issuers = pool("KEEPER", "issue:view")
+    erp_viewers = pool("KEEPER", "erp:view")
+    finance = pool("FINANCE", "recon:close")
+    reviewers = pool("APPROVER", "team:unfreeze")
+    tasks = await ledger.Assignments.load(db, (
+        "RETURN_DOC", "TRANSFER_ASSIGN", "ERP_UNBOUND", "ERP_UNPOSTED", "CLOSE_REMIND",
+        "UNFREEZE", "LOCKED_LINE", "SYNC_FAIL", "JOB_FAIL", "OFFBOARD",
+    ))
+    live_events = set()
+    for item in await disposal_api.pending_events(db):
+        e = item["event"]
+        key = ("RETURN_DOC", "event", e.id)
+        live_events.add(key)
+        label = "良品" if e.etype == "RETURN" else "报废"
+        tasks.sync(key, keepers, title=f"待核销退库（{label}）：{e.code} 退 {e.qty}",
+                   created=e.created_at, due=e.created_at + timedelta(hours=48))
+    transfers = await db.scalars(select(Event).where(
+        Event.etype == "TRANSFER_REQ", Event.status == "PENDING", Event.to_user_id.is_(None),
+    ))
+    for e in transfers:
+        key = ("TRANSFER_ASSIGN", "event", e.id)
+        live_events.add(key)
+        tasks.sync(key, assigners, title=f"外部受让待认领：{e.code} → {(e.extra or {}).get('external', '')}",
+                   created=e.created_at, due=e.created_at + timedelta(hours=48))
+    frozen = {u.id: u for u in await db.scalars(select(User).where(User.frozen.is_(True), User.active.is_(True)))}
+    for uid, u in frozen.items():
+        managers = {u.manager_id} if u.manager_id in eligible else (reviewers - {uid}) or (admins - {uid})
+        tasks.sync(("UNFREEZE", "user", uid), managers, title=f"{u.name} 已被冻结新领用，请处理后解冻",
+                   created=u.frozen_at)
+    offboard_ids = {key[2] for key in tasks.groups if key[0] == "OFFBOARD"}
+    supervisors = dict((await db.execute(select(User.id, User.manager_id).where(
+        User.id.in_(offboard_ids), User.active.is_(True),
+    ))).all()) if offboard_ids else {}
+    for key in tasks.groups:
+        kind, ref_type, ref_id = key
+        if kind == "OFFBOARD":
+            # 局部企微同步可能明确排除一位仍标为启用的上级，保留该次指定的管理员兜底。
+            previous = {t.user_id for t in tasks.groups[key]}
+            manager = supervisors.get(ref_id)
+            if ref_id not in supervisors or ref_id in eligible:
+                tasks.sync(key, set())
+            elif manager in eligible and (manager in previous or not previous.issubset(admins)):
+                tasks.sync(key, {manager})
+            else:
+                tasks.sync(key, admins)
+        elif kind == "UNFREEZE":
+            if ref_id not in frozen:
+                tasks.sync(key, set())
+        elif kind in ("RETURN_DOC", "TRANSFER_ASSIGN"):
+            if key not in live_events:
+                tasks.sync(key, set())
+        elif kind == "CLOSE_REMIND":
+            tasks.sync(key, finance)
+        elif kind in ("ERP_UNBOUND", "ERP_UNPOSTED"):
+            tasks.sync(key, issuers if kind == "ERP_UNBOUND" else erp_viewers)
+        elif kind == "SYNC_FAIL" and ref_type == "erpsync":
+            tasks.sync(key, admins | erp_viewers)
+        else:
+            tasks.sync(key, admins)
+    await tasks.apply(db)
+    await _sync_supervision(db, users, eligible, sorted(reviewers))
+
+
+async def _sync_supervision(db, users, eligible, fallback):
+    """存量二级任务转为督办。只迁移仍未读且来源未完结的提醒，审批升级仍走原审批链。"""
+    parent = aliased(Todo)
+    rows = await db.execute(select(Todo, parent).join(parent, parent.id == Todo.parent_id).where(
+        Todo.level == 2, Todo.state == "OPEN", Todo.kind != "APPROVE",
+    ))
+    by_id = {u.id: u for u in users}
+    stale, create = [], []
+    for child, task in rows:
+        owner = by_id.get(task.user_id)
+        manager = owner.manager_id if owner and owner.manager_id in eligible else next(
+            (uid for uid in fallback if uid != task.user_id), None)
+        if task.state != "OPEN" or manager is None:
+            stale.append(child.id)
+        elif child.user_id != manager or not child.is_notice:
+            stale.append(child.id)
+            create.append(dict(
+                user_id=manager, kind=task.kind, level=2, notice=True, parent_id=task.id,
+                title=f"【二级】{owner.name if owner else task.user_id}：{task.title}"[:255],
+                ref_type=task.ref_type, ref_id=task.ref_id, created_at=child.created_at,
+            ))
+    if stale:
+        await close_todo_ids(db, stale)
+        await add_todos_bulk(db, create)
 
 
 async def unbound_alert_rows(db: AsyncSession, *, existing_only: bool = False) -> list[tuple[int, int, str]]:

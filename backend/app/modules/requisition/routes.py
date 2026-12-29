@@ -7,11 +7,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.deps import current_user, get_db, get_or_404
-from ...core import clock
 from ...core.errors import BizError, forbid
-from ...db.models import Delegate, LedgerLine, Project, Requisition, Todo, User
+from ...db.models import LedgerLine, Project, Requisition, Todo, User
 from ...platform.hooks import emit_recon_refresh
 from ...platform.policies import has_perm, is_admin, require_perm, visible_user_ids
+from ...platform.policies.approval import ApprovalRoster
 from ...platform.queries import pending_issue_request_ids
 from ...schemas import BatchIdsIn, DecideIn
 from .serializers import req_out, reqs_out
@@ -38,19 +38,6 @@ class ReqIn(BaseModel):
     items: list[ReqItemIn] = []
 
 
-async def _delegating_principals(db: AsyncSession, user: User) -> list[int]:
-    t = clock.now()
-    return list(
-        (
-            await db.scalars(
-                select(Delegate.principal_id).where(
-                    Delegate.agent_id == user.id, Delegate.start_at <= t, Delegate.end_at >= t
-                )
-            )
-        ).all()
-    )
-
-
 @router.get("/wecom/card-policy/flow-preview")
 async def wecom_flow_preview(no: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     require_perm(user, "sys:sync_settings")
@@ -72,21 +59,37 @@ async def list_reqs(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    roster = None
     stmt = select(Requisition)
+    if user.clearance_only:
+        # 先施加本人范围，避免曾经代申请或审核的记录绕过清零限制。
+        stmt = stmt.where(Requisition.user_id == user.id)
+        if scope in ("approve", "approved_by_me"):
+            return []
     if scope == "mine":
         stmt = stmt.where(or_(Requisition.user_id == user.id, Requisition.created_by == user.id))
     elif scope == "approve":
-        if has_perm(user, "req:approve"):
-            stmt = stmt.where(Requisition.status == "PENDING")
-        else:
-            principals = [user.id] + await _delegating_principals(db, user)
-            stmt = stmt.where(
-                Requisition.status == "PENDING",
-                or_(Requisition.approver_id.in_(principals), Requisition.escalated_to_id == user.id),
-                Requisition.user_id != user.id,
-            )
+        roster = await ApprovalRoster.load(db)
+        if user.id not in roster.eligible:
+            return []
+        stmt = stmt.where(Requisition.status == "PENDING")
+        if not has_perm(user, "req:approve"):
+            # 按当前关系筛选后再限制条数，避免旧主管占用名额或漏掉新主管。
+            direct, escalated = [], []
+            for uid in roster.users:
+                if uid == user.id:
+                    continue
+                primary = roster.primary(uid)
+                if primary == user.id or user.id in roster.delegates.get(primary, []):
+                    direct.append(uid)
+                elif primary and roster.primary(primary, exclude=uid) == user.id:
+                    escalated.append(uid)
+            stmt = stmt.where(or_(
+                Requisition.user_id.in_(direct),
+                (Requisition.escalation == 2) & Requisition.user_id.in_(escalated),
+            ))
     elif scope == "approved_by_me":
-        stmt = stmt.where(Requisition.decided_by == user.id)
+        stmt = stmt.where(Requisition.decided_by == user.id, Requisition.status != "PENDING")
     elif scope == "issue":
         require_perm(user, "issue:view")
         stmt = stmt.where(Requisition.status == "APPROVED")
@@ -138,7 +141,7 @@ async def list_reqs(
         rows = list((await db.scalars(stmt.order_by(Requisition.decided_at.desc(), Requisition.id.desc()).limit(200))).all())
     else:
         rows = list((await db.scalars(stmt.order_by(Requisition.id.desc()).limit(300))).all())
-    return await reqs_out(db, rows, viewer=user)
+    return await reqs_out(db, rows, viewer=user, roster=roster)
 
 
 @router.post("/requisitions/batch-delete")
@@ -157,7 +160,7 @@ async def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user)
         if not r:
             continue
         if not reqsvc.can_manage(user, r):
-            skipped.append({"id": r.id, "no": r.no, "reason": "无权删除该申请"})
+            skipped.append({"id": r.id, "reason": "无权删除该申请"})
             continue
         if not admin:
             if await reqsvc.has_lines(db, r):
@@ -186,9 +189,16 @@ async def batch_delete_reqs(body: BatchIdsIn, user: User = Depends(current_user)
 @router.get("/requisitions/{rid}")
 async def get_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
     r = await get_or_404(db, Requisition, rid, "申请")
-    ids = await visible_user_ids(db, user)
-    if ids is not None and r.user_id not in ids and r.created_by != user.id and await reqsvc.approver_capacity(db, user, r) is None:
+    if user.clearance_only and r.user_id != user.id:
         raise forbid()
+    ids = await visible_user_ids(db, user)
+    if ids is not None and r.user_id not in ids and r.created_by != user.id:
+        # 委托只覆盖当下待审的申请，不延伸到原主审的全部历史。
+        if r.status == "PENDING":
+            if await reqsvc.approver_capacity(db, user, r) is None:
+                raise forbid()
+        elif r.decided_by != user.id:
+            raise forbid()
     return await req_out(db, r, viewer=user, detail=True)
 
 
@@ -218,9 +228,15 @@ async def cancel_req(rid: int, user: User = Depends(current_user), db: AsyncSess
     return {"ok": True}
 
 
+class IssueClaimIn(BaseModel):
+    checked_claimant_id: int | None = None
+
+
 @router.post("/requisitions/{rid}/issue-claim")
-async def claim_issue_req(rid: int, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    r = await reqsvc.claim_issue(db, user, await get_or_404(db, Requisition, rid, "申请"))
+async def claim_issue_req(rid: int, body: IssueClaimIn | None = None,
+                          user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    r = await reqsvc.claim_issue(db, user, await get_or_404(db, Requisition, rid, "申请"),
+                                 checked_claimant_id=body.checked_claimant_id if body else None)
     return await req_out(db, r, viewer=user, detail=True)
 
 

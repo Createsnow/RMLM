@@ -1,5 +1,6 @@
 """领用台账模块公开接口（供 erp / reports / ops 等模块单向调用）。"""
 from .serializers import line_out
+from .services.assignments import Assignments, duty_users
 from .services.clearance import blockers_text, clearance_report, offboard_blockers, open_lines
 from .services.ledger import (
     STATUS_NAMES,
@@ -51,6 +52,7 @@ from .services.lineops import (
 )
 
 __all__ = [
+    "Assignments",
     "Calc",
     "LAB_CONCLUSION_DAYS",
     "STATUS_NAMES",
@@ -70,6 +72,7 @@ __all__ = [
     "delete_lines_for_requisition",
     "delete_unsigned_line",
     "due_change_request",
+    "duty_users",
     "effective",
     "etype_name",
     "hold",

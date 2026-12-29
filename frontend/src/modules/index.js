@@ -44,7 +44,7 @@ export const MODULE_SPECS = [
     items: [
       { path: '/erp', nameKey: 'menu.erp.name', descKey: 'menu.erp.desc', icon: 'Files', show: perms('erp:view'), kinds: ['ERP_UNPOSTED'], quick: true },
       { path: '/recon', nameKey: 'menu.recon.name', descKey: 'menu.recon.desc', icon: 'Finished', show: perms('recon:view', 'reversal:view', 'recon:close'), kinds: ['RECON_CONFIRM', 'RECON_CLOSE', 'REVERSAL_REVIEW', 'CLOSE_REMIND'], quick: true },
-      { path: '/reports', nameKey: 'menu.reports.name', descKey: 'menu.reports.desc', icon: 'DataAnalysis', quick: () => hasPerm('report:monthly') || isApprover() || hasPerm('issue:view', 'recon:view') },
+      { path: '/reports', nameKey: 'menu.reports.name', descKey: 'menu.reports.desc', icon: 'DataAnalysis', show: () => !store.user?.clearance_only, quick: () => hasPerm('report:monthly') || isApprover() || hasPerm('issue:view', 'recon:view') },
       { path: '/history', nameKey: 'menu.history.name', descKey: 'menu.history.desc', icon: 'Clock', show: perms('history:view') }
     ]
   },

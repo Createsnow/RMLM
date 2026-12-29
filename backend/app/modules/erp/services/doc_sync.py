@@ -36,6 +36,7 @@ from ....db.models import ErpDoc, ErpLine, LedgerLine, Material, SysSetting
 from ....platform.common import D, JobState, add_todo, close_todos, get_job, period_of, put_job, setting_set, users_with_role
 from ....platform.k3cloud import MIS_IN, MIS_OUT, doc_filter
 from ....platform.queries import list_period_closes, period_closed
+from ...ledger import api as ledger
 from ...master import api as master_sync
 from ...master.api import make_reader
 from . import erp
@@ -606,7 +607,7 @@ async def _update(
         now_approved = doc.erp_approved
         if was_approved and not now_approved:
             # 金蝶反审核 / 作废：已签收的领用行、已做的分摊仍在，对账会把差额列进差异池；先提醒领料专员核对
-            for u in await users_with_role(db, "KEEPER"):
+            for u in await ledger.duty_users(db, "KEEPER", "erp:view"):
                 await add_todo(db, u.id, "ERP_UNPOSTED", f"金蝶单据 {doc.no} 已反审核或作废，请核对中台已签收 / 已分摊的明细",
                                "erpdoc", doc.id, due_hours=48, dedupe=True)
         elif now_approved:

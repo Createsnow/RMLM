@@ -169,7 +169,10 @@
                 <span class="muted">只观察，不拦截</span>
               </div>
               <el-table :data="loss[k]" size="small" empty-text="暂无损耗数据">
-                <el-table-column prop="name" label="名称" min-width="140" show-overflow-tooltip />
+                <el-table-column v-if="k === 'by_user'" label="原使用人" min-width="145" show-overflow-tooltip>
+                  <template #default="{ row }">{{ lossNames.get(row.user_id) || row.name }}</template>
+                </el-table-column>
+                <el-table-column v-else prop="name" label="名称" min-width="140" show-overflow-tooltip />
                 <el-table-column label="领用总量" width="95" align="right">
                   <template #default="{ row }"><span class="num">{{ row.issued }}</span></template>
                 </el-table-column>
@@ -453,6 +456,7 @@ import { api } from '../api'
 import { hasPerm } from '../store'
 import { STATUS_TYPE, dictName, fmtMoney, todoLink } from '../utils'
 import { useRefresh } from '../useRefresh'
+import { personLabels } from '../utils/personLabels'
 
 const W = {
   overdue: '超期未结案',
@@ -514,6 +518,7 @@ const metricRows = computed(() => {
 const weekly = ref(null)
 const projects = ref([])
 const loss = ref(null)
+const lossNames = computed(() => personLabels((loss.value?.by_user || []).map(row => ({ ...row, id: row.user_id }))))
 const monthly = ref(null)
 const quarterly = ref(null)
 const d = new Date(); d.setMonth(d.getMonth() - 1)

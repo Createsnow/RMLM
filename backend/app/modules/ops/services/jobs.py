@@ -25,24 +25,19 @@ from ....platform.common import (
     save_job,
     users_with_role,
 )
+from ....platform.hooks import emit_assignment_changed
 from ....platform.locks import try_mysql_lock
-from ....platform.policies import active_delegates, default_approver
+from ....platform.policies.approval import ApprovalRoster
+from ....platform.policies.eligibility import eligible_ids
 from ...disposal import api as disposal
 from ...erp import api as erp
 from ...ledger import api as ledger
 from ...master import api as master_sync
 from ...recon import api as recon
+from ...requisition import api as requisition
 from . import todo_sweep
 
 log = logging.getLogger("rmlm.jobs")
-
-
-async def _manager_or_head(db: AsyncSession, user_id: int) -> int | None:
-    u = await db.get(User, user_id)
-    if u and u.manager_id:
-        return u.manager_id
-    heads = await users_with_role(db, "APPROVER")
-    return heads[0].id if heads and heads[0].id != user_id else None
 
 
 # ------------------------------------------------------------------ 单步隔离
@@ -57,6 +52,7 @@ STEPS = {
     "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "weekly": "报废批次", "quarterly": "季度任务",
     "monthly": "关账提醒",
     "retire_recon": "关闭未纳入正式对账的历史待办", "retire_unbound": "清理失效的漏绑提醒",
+    "assignments": "核对在岗责任人与有效代理",
 }
 
 
@@ -89,36 +85,28 @@ async def _approvals(db: AsyncSession) -> dict:
     """审核：4 小时提醒，24 小时升级上一级。"""
     now = clock.now()
     out = {"remind": 0, "escalate": 0}
+    roster = await ApprovalRoster.load(db)
     for req in (await db.scalars(select(Requisition).where(Requisition.status == "PENDING"))).all():
         age = now - req.created_at
-        if age >= timedelta(hours=4) and req.escalation == 0:
+        if age >= timedelta(hours=4) and req.escalation == 0 and req.approver_id in roster.eligible:
             req.escalation = 1
-            for uid in [req.approver_id, *await active_delegates(db, req.approver_id)]:
+            for uid in [req.approver_id, *roster.delegates.get(req.approver_id, [])]:
                 await notify(db, uid, f"领料申请 {req.no} 已超过 4 小时未审核，请尽快处理", "req", req.id)
             out["remind"] += 1
         if age >= timedelta(hours=24) and req.escalation < 2:
-            req.escalation = 2
-            approver = await db.get(User, req.approver_id)
-            up = None
-            if approver.manager_id and approver.manager_id != req.user_id:
-                up = approver.manager_id
-            else:
-                try:
-                    cand = await default_approver(db, approver)
-                    up = cand.id if cand.id not in (req.user_id, approver.id) else None
-                except Exception:
-                    up = None
+            up = await requisition.escalation_target(db, req)
             if up:
+                req.escalation = 2
                 req.escalated_to_id = up
                 await add_todo(db, up, "APPROVE", f"【升级】领料申请 {req.no} 超 24 小时未审核", "req", req.id, level=2)
-            out["escalate"] += 1
+                out["escalate"] += 1
     await db.flush()
     return out
 
 
 async def _unbound(db: AsyncSession) -> int:
     """仅对有业务线索、已审核且未作废、超过 24 小时仍未配单的出库行提醒补登。"""
-    keepers = await users_with_role(db, "KEEPER")
+    keepers = await ledger.duty_users(db, "KEEPER", "issue:view")
     if not keepers:
         return 0
     rows = await todo_sweep.unbound_alert_rows(db)
@@ -130,6 +118,7 @@ async def _unbound(db: AsyncSession) -> int:
             await db.execute(
                 select(Todo.user_id, Todo.ref_id).where(
                     Todo.kind == "ERP_UNBOUND",
+                    Todo.level == 1,
                     Todo.ref_type == "erpline",
                     Todo.state == "OPEN",
                     Todo.ref_id.is_not(None),
@@ -181,33 +170,35 @@ async def _escalate_todos(db: AsyncSession) -> dict:
     users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()}
     approvers = await users_with_role(db, "APPROVER")
     esc_targets = approvers or await users_with_role(db, "ADMIN")
-    default_head_id = approvers[0].id if approvers else None
+    eligible = await eligible_ids(db)
     bulk_todos: list[dict] = []
     for t in due_todos:
         if t.created_at <= cutoff_l2 and t.escalated == 0:
-            t.escalated = 1
             owner = users_by_id.get(t.user_id)
-            mgr = owner.manager_id if (owner and owner.manager_id) else (
-                default_head_id if (default_head_id and default_head_id != t.user_id) else None
-            )
+            mgr = owner.manager_id if owner and owner.manager_id in eligible else next(
+                (u.id for u in esc_targets if u.id != t.user_id), None)
             if mgr:
+                # 48 小时只督办，绝不因升级生成签收、财务复核等操作授权。
+                # 按原事件类型保留消息开关和办结联动，个人待办数只统计一级责任人。
+                t.escalated = 1
                 bulk_todos.append({
                     "user_id": mgr,
                     "kind": t.kind,
-                    "title": f"【二级】{owner.name if owner else t.user_id}：{t.title}",
+                    "title": f"【二级】{owner.name if owner else t.user_id}：{t.title}"[:255],
+                    "notice": True,
                     "ref_type": t.ref_type,
                     "ref_id": t.ref_id,
                     "level": 2,
                     "parent_id": t.id,
                 })
-            out["todo_l2"] += 1
+                out["todo_l2"] += 1
         if t.created_at <= cutoff_l3 and t.escalated < 2:
             t.escalated = 2
             for mgr in esc_targets:
                 bulk_todos.append({
                     "user_id": mgr.id,
                     "kind": "NOTICE",
-                    "title": f"【三级挂账】{t.title}",
+                    "title": f"【三级挂账】{t.title}"[:255],
                     "ref_type": t.ref_type,
                     "ref_id": t.ref_id,
                     "notice": True,
@@ -242,6 +233,7 @@ async def quarter_hour(db: AsyncSession, *, run_recon_card: bool = True) -> dict
         # 先取消旧范围的待办及待发卡片，避免升级后第一次巡检先补发再销项。
         "retire_recon": await _step(db, "retire_recon", recon.retire_unmanaged_todos),
         "retire_unbound": await _step(db, "retire_unbound", todo_sweep.sweep_unbound, True),
+        "assignments": await _step(db, "assignments", emit_assignment_changed),
         "push": await _step(db, "push", wecom.retry_pending),
         # 拉金蝶单据；按申请号自动生成领用行（含申请晚于单据审核通过的情况）
         "doc_sync": await _step(db, "doc_sync", erp.quarter_sync),
@@ -289,6 +281,9 @@ async def _overdue(db: AsyncSession) -> dict:
     """超期待办与冻结、长周期到期提醒、项目结项检查。"""
     now, today = clock.now(), clock.today()
     out = {"overdue": 0, "frozen": 0, "renew": 0, "project": 0}
+    eligible = await eligible_ids(db)
+    reviewers = {u.id for u in await users_with_role(db, "APPROVER")}
+    admins = {u.id for u in await users_with_role(db, "ADMIN")}
     lines = list((await db.scalars(select(LedgerLine).where(LedgerLine.signed.is_(True), LedgerLine.voided.is_(False)))).all())
     calcs = await ledger.load(db, lines)
     for line in lines:
@@ -310,8 +305,10 @@ async def _overdue(db: AsyncSession) -> dict:
                 holder.frozen_at = now
                 holder.freeze_reason = f"{line.code} 超期连续 2 周无动作"
                 await notify(db, holder.id, f"因 {line.code} 超期连续 2 周无动作，您的新领用已被冻结", "line", line.id)
-                if holder.manager_id:
-                    await add_todo(db, holder.manager_id, "UNFREEZE", f"{holder.name} 已被冻结新领用，请处理后解冻",
+                targets = ({holder.manager_id} if holder.manager_id in eligible else
+                           (reviewers - {holder.id}) or (admins - {holder.id}))
+                for uid in sorted(targets):
+                    await add_todo(db, uid, "UNFREEZE", f"{holder.name} 已被冻结新领用，请处理后解冻",
                                    "user", holder.id, dedupe=True)
                 out["frozen"] += 1
         if line.long_cycle and line.long_cycle_max and (line.long_cycle_max - today).days <= 30:
@@ -397,7 +394,7 @@ async def monthly(db: AsyncSession) -> dict:
     prev = (today.replace(day=1) - timedelta(days=1))
     period = period_of(prev)
     due = datetime.combine(today.replace(day=3), time(23, 59))
-    for f in await users_with_role(db, "FINANCE"):
+    for f in await ledger.duty_users(db, "FINANCE", "recon:close"):
         await add_todo(db, f.id, "CLOSE_REMIND", f"请在 3 日前完成 {period} 中台关账", "period",
                        int(period.replace("-", "")), due_at=due, dedupe=True)
     return {"period": period}
