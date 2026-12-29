@@ -13,10 +13,7 @@
             <path d="M12 12l8-4.8M12 12v9.2M12 12L4 7.2" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
           </svg>
         </span>
-        <span v-if="!collapsed" class="brand-text">
-          <span class="brand-title">{{ t('app.brand') }}</span>
-          <span class="brand-sub">{{ t('app.subtitle') }}</span>
-        </span>
+        <span v-if="!collapsed" class="brand-title" :lang="locale">{{ t('app.brand') }}</span>
       </a>
 
       <el-scrollbar class="side-scroll">
@@ -402,7 +399,7 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
 .side { flex: none; height: 100%; display: flex; flex-direction: column; background: var(--brand-dark);
   color: #b4c6dc; transition: width .2s ease; overflow: hidden; user-select: none; }
 
-.brand { flex: none; height: 60px; display: flex; align-items: center; gap: 11px; padding: 0 16px; color: #fff;
+.brand { flex: none; min-height: 60px; display: flex; align-items: center; gap: 11px; padding: 6px 16px; color: #fff;
   border-bottom: 1px solid rgba(255, 255, 255, .07); transition: background .15s; }
 .brand:hover { background: rgba(255, 255, 255, .03); }
 .folded .brand { justify-content: center; padding: 0; }
@@ -410,9 +407,8 @@ onUnmounted(() => { clearInterval(timer); window.removeEventListener('resize', o
   background: linear-gradient(135deg, #2d84ff 0%, #1558c4 100%);
   box-shadow: 0 2px 8px rgba(21, 88, 196, .45); color: #fff;
   display: grid; place-items: center; }
-.brand-text { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
-.brand-title { font-weight: 700; font-size: 15px; color: #fff; white-space: nowrap; letter-spacing: .4px; }
-.brand-sub { font-size: 10.5px; color: #7990ac; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.brand-title { min-width: 0; font-size: 13px; line-height: 1.25; font-weight: 700; text-wrap: balance; }
+.brand-title:lang(zh) { max-width: 8.5em; font-size: 15px; line-height: 1.35; letter-spacing: .4px; text-wrap: wrap; }
 
 .side-scroll { flex: 1; min-height: 0; }
 .nav { padding: 10px 0; display: flex; flex-direction: column; gap: 2px; }

@@ -3,7 +3,7 @@
  * 多语言词条生成与一致性校验脚本（简中 zh-CN / English en-US / Tiếng Việt vi-VN）。
  *
  * 用法：
- *   node scripts/i18n.mjs --generate   从 scripts/messages.source.json 生成 src/i18n/locales/*.json
+ *   node scripts/i18n.mjs --generate   从 scripts/messages.source.json 生成语言包和 index.html 默认标题
  *   node scripts/i18n.mjs --check      校验词条完整度、占位符一致性和目标文件是否最新（CI 调用）
  */
 import fs from 'node:fs'
@@ -60,7 +60,17 @@ if (errors.length) {
 
 fs.mkdirSync(LOCALES_DIR, { recursive: true })
 
+// Vue 启动前，浏览器先显示默认语言的应用名。
+const entryPath = path.join(ROOT, 'index.html')
+const entry = fs.readFileSync(entryPath, 'utf8')
+const title = byLocale['zh-CN']['app.brand'].replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+const titleTag = `<title>${title}</title>`
+
 if (mode === 'generate') {
+  if (!entry.includes(titleTag)) {
+    if (!/<title>[^<]*<\/title>/.test(entry)) throw new Error('index.html 缺少 <title> 标签')
+    fs.writeFileSync(entryPath, entry.replace(/<title>[^<]*<\/title>/, () => titleTag), 'utf8')
+  }
   for (const loc of LOCALES) {
     const outPath = path.join(LOCALES_DIR, `${loc}.json`)
     fs.writeFileSync(outPath, JSON.stringify(byLocale[loc], null, 2) + '\n', 'utf8')
@@ -70,6 +80,7 @@ if (mode === 'generate') {
 }
 
 const diffs = []
+if (!entry.includes(titleTag)) diffs.push('index.html 标题与 app.brand 不一致，请运行 npm run i18n:gen')
 for (const loc of LOCALES) {
   const outPath = path.join(LOCALES_DIR, `${loc}.json`)
   const expected = JSON.stringify(byLocale[loc], null, 2) + '\n'

@@ -200,9 +200,9 @@
     "vi-VN": "50 × 30 mm"
   },
   "app.brand": {
-    "zh-CN": "研发物料管家",
-    "en-US": "R&D Material Lifecycle",
-    "vi-VN": "Quản lý Vật tư R&D"
+    "zh-CN": "研发物料生命周期管理系统",
+    "en-US": "R&D Material Lifecycle Management System",
+    "vi-VN": "Hệ thống quản lý vòng đời vật tư R&D"
   },
   "app.backHome": {
     "zh-CN": "回到首页",
@@ -229,11 +229,6 @@
     "en-US": "EN",
     "vi-VN": "VI"
   },
-  "app.subtitle": {
-    "zh-CN": "研发物料全生命周期管控",
-    "en-US": "R&D Material Lifecycle Control",
-    "vi-VN": "Kiểm soát Vòng đời Vật tư R&D"
-  },
   "app.collapseMenu": {
     "zh-CN": "收起菜单",
     "en-US": "Collapse menu",
@@ -253,11 +248,6 @@
     "zh-CN": "刷新",
     "en-US": "Refresh",
     "vi-VN": "Làm mới"
-  },
-  "dash.bannerTitle": {
-    "zh-CN": "研发物料管家 · 全生命周期管控平台",
-    "en-US": "RMLM · R&D Material Lifecycle Platform",
-    "vi-VN": "RMLM · Nền tảng Quản lý Vòng đời Vật tư R&D"
   },
   "dash.bannerDesc": {
     "zh-CN": "面向研发领用、过程流转与财务核销全链路场景，构建统一的研发物料全生命周期台账体系，统筹项目领料申请、分级审核、出库签收、在制跟踪、退库报废与 ERP 对账关账，从源头规避账实不符与超期挂账风险，实现跨项目研发物料可追溯、可核销、可视化管控。",

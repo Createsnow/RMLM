@@ -1,8 +1,11 @@
 <template>
   <div class="wrap">
     <div class="box">
-      <div class="brand"><span class="logo">R</span>研发物料管家</div>
-      <div class="muted" style="margin-bottom: 18px">{{ switching ? '切换账号：只换本页签，其他页签的账号不受影响' : '研发物料全生命周期管理' }}</div>
+      <div class="brand">
+        <span class="logo" aria-hidden="true">R</span>
+        <span class="brand-title" :lang="locale">{{ t('app.brand') }}</span>
+      </div>
+      <div v-if="switching" class="muted" style="margin-bottom: 18px">切换账号：只换本页签，其他页签的账号不受影响</div>
       <div v-if="wxBusy" class="wx-wait">正在通过企业微信登录…</div>
       <el-alert v-if="wxError" :title="wxError" type="warning" :closable="false" show-icon style="margin-bottom: 14px" />
       <!-- 本浏览器已登录的其他账号：点一下本页签就用这个账号，不用再输密码 -->
@@ -38,6 +41,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { locale, t } from '../i18n'
 import { accountChanged, forgetAccount, safeNext, setLogin, store, tokenUid, useAccount } from '../store'
 import { isMobile } from '../utils'
 
@@ -135,9 +139,10 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.wrap { min-height: 100vh; display: grid; place-items: center; background: linear-gradient(135deg, #0f2741, #1f5fa8); padding: 16px; }
+.wrap { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; background: linear-gradient(135deg, #0f2741, #1f5fa8); padding: 16px; }
 .box { width: 100%; max-width: 360px; background: #fff; border-radius: 14px; padding: 28px; }
-.brand { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 800; }
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-size: 20px; font-weight: 800; }
+.brand-title { min-width: 0; font-size: clamp(15px, 4.8vw, 20px); line-height: 1.3; text-wrap: balance; }
 .wx-wait { padding: 18px 0; text-align: center; color: #41556d; }
 .accts { margin-bottom: 6px; }
 .accts-title { font-size: 13px; color: #6b7c93; margin-bottom: 8px; }
@@ -151,5 +156,5 @@ onMounted(async () => {
 .acct-user { font-size: 12px; color: #8494a7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .or { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: #9aa8b8; font-size: 12.5px; }
 .or::before, .or::after { content: ''; flex: 1; height: 1px; background: #e6ebf1; }
-.logo { width: 34px; height: 34px; border-radius: 8px; color: #fff; background: linear-gradient(135deg, #1f8fff, #0b5cb8); display: grid; place-items: center; }
+.logo { flex: none; width: 34px; height: 34px; border-radius: 8px; color: #fff; background: linear-gradient(135deg, #1f8fff, #0b5cb8); display: grid; place-items: center; }
 </style>

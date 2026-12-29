@@ -1,4 +1,5 @@
-<title>RMLM 总体架构</title>
+<meta charset="utf-8">
+<title>研发物料生命周期管理系统 · 总体架构</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
 /* 布局：单栏阅读页，两张可横向滚动的大图 + 边界说明 + 待确认口径 */
@@ -95,7 +96,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
 
 <div class="wrap">
 <header>
-  <h1>研发物料管家 RMLM 总体架构</h1>
+  <h1>研发物料生命周期管理系统 · 总体架构</h1>
   <p class="lead">v1.3（2026-12-04，对应 <code>rmlm-v1</code> 分支）：在 v1.2（简版蓝图 V1.1 + 仓储赋码 + 整单签收 + 金蝶拉单与按单号取单）基础上，按“按岗定责、人岗分离、不写死到具体人”完成权限与主流程重构。<b>绿色标出的是 v1.2 之后新增或改动的部分</b>：主流程泳道细化到 <b>6 条岗位执行泳道 + 1 个业务管理岗</b>（覆盖全部 7 个标准岗位与动态直属上级汇报链）；新增独立岗位 <code>RECON</code>（对账专员）、<code>APPROVER</code>（审核员）与 <code>MANAGER</code>（管理员），将退料/报废实物收货确认合并归入 <code>KEEPER</code>（领料专员，原独立仓库岗已精简），原部门负责人/研发副总/项目视图精简整合为 <code>MANAGER</code>，原使用人/财务岗位更名为申请人/关账复核员，并显式呈现 <code>ADMIN / FINANCE</code> 职责分离（SoD，生产可配 <code>RMLM_STRICT_SOD=1</code>）；领料执行补齐接单锁定/释放、退单打回重提、未签收错绑撤绑及申请流转历史；全面移除紧急领用（先领后审）；企微升级为原生「待办」+ 应用消息卡片混合兜底与目录点选开通。金蝶只读、企业微信做入口、仓储赋码、OA 不接，均不变。</p>
 </header>
 
@@ -115,7 +116,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     <path d="M447,104 V127" class="ln" marker-end="url(#ah)"/><text x="457" y="121" class="c">HTTPS · DMZ 反向代理（企业备案域名）</text>
 
     <rect x="40" y="130" width="650" height="412" rx="10" class="app"/>
-    <text x="60" y="156" class="h">研发物料管家 RMLM<tspan class="s" font-weight="400">　FastAPI 后端 + Vue 3 前端（同一服务托管）</tspan></text>
+    <text x="60" y="156" class="h">研发物料生命周期管理系统<tspan class="s" font-weight="400">　FastAPI 后端 + Vue 3 前端（同一服务托管）</tspan></text>
 
     <!-- 第一行：业务主链 -->
     <rect x="60" y="172" width="143" height="96" rx="7" class="modn"/><rect x="161" y="164" width="36" height="16" rx="8" class="tag-n"/><text x="179" y="176" text-anchor="middle" class="tagn">改动</text>

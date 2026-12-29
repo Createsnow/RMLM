@@ -1,6 +1,6 @@
 {
   "app.backHome": "Về trang chủ",
-  "app.brand": "Quản lý Vật tư R&D",
+  "app.brand": "Hệ thống quản lý vòng đời vật tư R&D",
   "app.collapseMenu": "Thu gọn menu",
   "app.expandMenu": "Mở rộng menu",
   "app.frozenTag": "Tạm khóa cấp phát mới",
@@ -9,7 +9,6 @@
   "app.refresh": "Làm mới",
   "app.scanTip": "Mở trang quét mã (camera / máy quét)",
   "app.searchPlaceholder": "Quét hoặc nhập mã vật tư / số yêu cầu / số chứng từ",
-  "app.subtitle": "Kiểm soát Vòng đời Vật tư R&D",
   "common.cancel": "Hủy",
   "common.confirm": "Xác nhận",
   "common.export": "Xuất dữ liệu",
@@ -18,7 +17,6 @@
   "common.search": "Tìm kiếm",
   "common.submit": "Gửi",
   "dash.bannerDesc": "Hệ thống sổ theo dõi vòng đời vật tư R&D thống nhất từ yêu cầu lĩnh, phê duyệt, xuất kho ERP, ký nhận, theo dõi đang sử dụng, trả kho/báo phế đến đối soát và khóa sổ tài chính.",
-  "dash.bannerTitle": "RMLM · Nền tảng Quản lý Vòng đời Vật tư R&D",
   "dash.periodAll": "Tất cả",
   "dash.periodMonth": "Tháng này",
   "dash.periodToday": "Hôm nay",

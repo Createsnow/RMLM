@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""研发物料管家 RMLM 本地一键启动（Windows / macOS / Linux 通用）
+"""研发物料生命周期管理系统 本地一键启动（Windows / macOS / Linux 通用）
 
     python start.py            一键启动（首次会自动建虚拟环境、安装依赖、构建前端）
     python start.py rebuild    重新构建前端后启动（改了 frontend/ 代码后用）
@@ -159,7 +159,7 @@ def check_port(host: str, port: int) -> None:
 
 # ---------------------------------------------------------------- 主流程
 def main() -> None:
-    parser = argparse.ArgumentParser(description="研发物料管家本地一键启动")
+    parser = argparse.ArgumentParser(description="研发物料生命周期管理系统 本地一键启动")
     parser.add_argument("mode", nargs="?", default="start", choices=["start", "rebuild"],
                         help="start：一键启动（默认）；rebuild：重新构建前端后启动")
     parser.add_argument("--rebuild", action="store_true", help="同 rebuild")

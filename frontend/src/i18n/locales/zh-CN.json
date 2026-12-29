@@ -1,6 +1,6 @@
 {
   "app.backHome": "回到首页",
-  "app.brand": "研发物料管家",
+  "app.brand": "研发物料生命周期管理系统",
   "app.collapseMenu": "收起菜单",
   "app.expandMenu": "展开菜单",
   "app.frozenTag": "新领用已冻结",
@@ -9,7 +9,6 @@
   "app.refresh": "刷新",
   "app.scanTip": "打开扫码页（摄像头 / 扫码枪）",
   "app.searchPlaceholder": "扫码或输入 物料码 / 申请号 / 单据号",
-  "app.subtitle": "研发物料全生命周期管控",
   "common.cancel": "取消",
   "common.confirm": "确认",
   "common.export": "导出",
@@ -18,7 +17,6 @@
   "common.search": "查询",
   "common.submit": "提交",
   "dash.bannerDesc": "面向研发领用、过程流转与财务核销全链路场景，构建统一的研发物料全生命周期台账体系，统筹项目领料申请、分级审核、出库签收、在制跟踪、退库报废与 ERP 对账关账，从源头规避账实不符与超期挂账风险，实现跨项目研发物料可追溯、可核销、可视化管控。",
-  "dash.bannerTitle": "研发物料管家 · 全生命周期管控平台",
   "dash.periodAll": "全部",
   "dash.periodMonth": "本月",
   "dash.periodToday": "今日",

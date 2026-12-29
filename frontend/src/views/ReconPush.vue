@@ -225,7 +225,7 @@
                     <span class="dc-tag rec">默认 · 零弹窗</span>
                   </div>
                   <div class="dc-desc">
-                    后台直接发送至「研发物料管家」应用会话，点击卡片直达处理页面；不会弹窗打断操作，也不写入企微原生「待办」列表。
+                    后台直接发送至「{{ wecomAppName }}」应用会话，点击卡片直达处理页面。消息不会弹窗，也不写入企微原生「待办」列表。
                   </div>
                 </button>
 
@@ -815,6 +815,7 @@
 import { computed, onDeactivated, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { wecomAppName } from '../i18n'
 import { hasPerm } from '../store'
 import { describeChanges } from '../components/pushPolicy.js'
 import { useRefresh } from '../useRefresh'

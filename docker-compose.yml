@@ -1,4 +1,4 @@
-# 研发物料管家 RMLM：api（FastAPI）+ web（nginx 托管页面并转发 /api）。数据库用公司的 MySQL 8（.env 的 DB_*），不随附。
+# 研发物料生命周期管理系统：api（FastAPI）+ web（nginx 托管页面并转发 /api）。数据库用公司的 MySQL 8（.env 的 DB_*），不随附。
 # 在仓库根目录：cp .env.example .env，改好后 docker compose up -d --build。详见 README「部署（Docker）」
 name: rmlm
 

@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import clock
-from ...core.config import settings
+from ...core.config import APP_NAME, settings
 from ...core.errors import BizError
 from ...db.models import Todo, User
 from ..policies.eligibility import eligible_ids, is_clearing
@@ -153,9 +153,7 @@ def card_of(t: Todo) -> tuple[str, str]:
 def todo_content_of(t: Todo, *, title_override: str | None = None) -> str:
     """生成企业微信原生待办文案：简明标题 + 应用入口提示（企微原生待办不支持超链接，跳转由配套应用消息卡片承载）。"""
     title = (title_override or t.title or "").strip()
-    prefix = "【研发物料】"
-    head = title if title.startswith(prefix) else f"{prefix}{title}"
-    return f"{head}（请在「研发物料管家」处理）"
+    return f"{title}（请在「{APP_NAME}」处理）"
 
 
 async def partition_todo_drafts(db: AsyncSession, todos: list[Todo]) -> tuple[list[dict], list[int]]:

@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from app import db as dbmod
-from app.core.config import settings
+from app.core.config import APP_NAME, settings
 from app.db.models import Material, Todo, User, WeComMember
 from app.modules.master.services import master_sync
 from app.platform import k3cloud, wecom
@@ -888,7 +888,7 @@ def test_wecom_login(org, ref, wx):
     assert "redirect_uri=https://rmlm.example.com/login?next=/m/req/5" in u["url"] and u["state"]
     wx.code_map = {"c-ok": "li.a1", "c-unbound": "nobody"}
     r = org.c.post("/api/auth/wecom", json={"code": "c-ok"})
-    assert r.status_code == 401 and "尚未开通" in r.json()["detail"]
+    assert r.status_code == 401 and f"尚未开通{APP_NAME}" in r.json()["detail"]
     a1_id = ref.user("a1")
 
     async def _bind_a1() -> None:
@@ -1059,7 +1059,8 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
     draft = dres["drafts"][0]
     assert set(draft["todo_ids"]) == set(created_ids)
     assert draft["attendees"] == ["zhang.lead", "wang.lead"]
-    assert req["no"] in draft["content"] and "研发物料管家" in draft["content"] and "http" not in draft["content"]
+    assert req["no"] in draft["content"] and "http" not in draft["content"]
+    assert draft["content"].endswith(f"（请在「{APP_NAME}」处理）")
     assert draft["end_time"] is not None
 
     # 无关人员不能读取、绑定或兜底触发他人的待办

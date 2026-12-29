@@ -1,6 +1,7 @@
 import { watch } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import { hasPerm, store, safeNext } from './store'
+import { locale, t } from './i18n'
 import { isMobile } from './utils'
 import { legacyWarehouseLocation } from './components/warehouse/navigation'
 import { canOpen } from './nav'
@@ -114,9 +115,9 @@ watch(() => store.user, () => {
 let pageTitle = ''
 function renderTitle() {
   const who = store.accounts.length > 1 && store.token && store.user?.name ? `[${store.user.name}] ` : ''
-  document.title = `${who}${pageTitle ? pageTitle + ' · ' : ''}研发物料管家`
+  document.title = `${who}${pageTitle ? pageTitle + ' · ' : ''}${t('app.brand')}`
 }
 router.afterEach(to => { pageTitle = to.meta.title || ''; renderTitle() })
-watch([() => store.accounts.length, () => store.token && store.user?.name], renderTitle)
+watch([locale, () => store.accounts.length, () => store.token && store.user?.name], renderTitle)
 
 export default router

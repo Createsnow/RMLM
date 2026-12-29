@@ -8,7 +8,7 @@ from urllib.parse import quote
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.config import settings
+from ...core.config import APP_NAME, settings
 from ...core.errors import BizError
 from ...db.models import User
 from .client import WeComClient, make_client
@@ -52,5 +52,5 @@ async def login_by_code(
         await client.close()
     u = await db.scalar(select(User).where(User.wecom_userid == userid))
     if not u or not u.active:
-        raise BizError(f"企业微信账号 {userid} 尚未开通研发物料管家，请联系管理员", 401)
+        raise BizError(f"企业微信账号 {userid} 尚未开通{APP_NAME}，请联系管理员", 401)
     return u

@@ -1,4 +1,4 @@
-"""研发物料管家 RMLM 应用装配入口。"""
+"""FastAPI 应用装配入口。"""
 from contextlib import asynccontextmanager
 import logging
 import os
@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from . import db as dbmod
 from .api.health import router as health_router
 from .core import scheduler
-from .core.config import check_jwt_secret, settings
+from .core.config import APP_NAME, check_jwt_secret, settings
 from .db.schema import ensure_schema_async, mysql_schema_lock_async
 from .db.seed import seed_initial_data
 from .middleware import audit_middleware, request_id_middleware
@@ -70,7 +70,7 @@ async def lifespan(_app):
     arm_exit_watchdog()
 
 
-app = FastAPI(title="研发物料管家 RMLM", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="1.0.0", lifespan=lifespan)
 app.middleware("http")(audit_middleware)
 app.middleware("http")(request_id_middleware)
 app.add_middleware(GZipMiddleware, minimum_size=1024)

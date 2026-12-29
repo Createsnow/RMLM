@@ -20,6 +20,9 @@ const MESSAGES = { 'zh-CN': zhCN, 'en-US': enUS, 'vi-VN': viVN }
 const EL_LOCALES = { 'zh-CN': elZhCn, 'en-US': elEn, 'vi-VN': elVi }
 const STORAGE_KEY = 'rmlm_locale'
 
+// 企业微信中的应用会话名固定为中文，不随网页语言切换。
+export const wecomAppName = zhCN['app.brand']
+
 function initialLocale() {
   try {
     const saved = localStorage.getItem(STORAGE_KEY)

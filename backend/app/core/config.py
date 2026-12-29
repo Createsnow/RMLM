@@ -4,6 +4,8 @@ from pathlib import Path
 
 from sqlalchemy.engine import URL
 
+APP_NAME = "研发物料生命周期管理系统"
+
 
 def _env(name: str, default: str = "") -> str:
     """读取环境变量；未设置或为空时取默认值。值原样返回（密码可含 # = @ 等字符）。"""
