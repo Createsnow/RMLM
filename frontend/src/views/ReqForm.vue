@@ -1,6 +1,6 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">提交后推送给直属上级 / 审核人审核；审核通过后领料对账员才能在金蝶开单</span></div>
+    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">优先由使用人的直属上级主审，有效代理人也可审核。审核通过后领料对账员才能在金蝶开单。</span></div>
     <el-alert v-if="targetFrozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
               :title="frozenTip" />
     <el-alert v-if="copiedFrom" type="info" :closable="false" show-icon style="margin-bottom: 12px"
@@ -10,7 +10,7 @@
         <el-form-item v-if="canProxy" label="使用人（留空为本人，可代他人提交申请）">
           <RemoteSelect v-model="f.user_id" kind="user" purpose="apply" placeholder="默认本人，可搜索有权代办的人员" @picked="u => (applicant = u)" />
           <div v-if="f.user_id && f.user_id !== store.user?.id" class="muted" style="margin-top: 4px">
-            代申请将按「代录」留痕并自动通知使用人本人。
+            系统将记录代提交人并通知使用人。您和使用人均不能审核此单。
           </div>
         </el-form-item>
         <el-row :gutter="14">
@@ -200,7 +200,7 @@ async function submit() {
     }
     if (!body.long_cycle) body.long_cycle_months = null
     const r = await api.post('/api/requisitions', body)
-    ElMessage.success(`已提交 ${r.no}，审核人：${r.approver}`)
+    ElMessage.success(`已提交 ${r.no}，主审 ${r.approver}`)
     closeTab('/apply', '') // 电脑版：提交后关掉「新建申请」页签，下次打开是空白表单
     router.push(`${mobile.value ? '/m' : ''}/req/${r.id}`)
   } finally { saving.value = false }

@@ -10,7 +10,7 @@ from ...api.deps import current_user, get_db, get_or_404
 from ...core.errors import BizError, forbid
 from ...db.models import LedgerLine, Project, Requisition, Todo, User
 from ...platform.hooks import emit_recon_refresh
-from ...platform.policies import has_perm, is_admin, require_perm, visible_user_ids
+from ...platform.policies import is_admin, require_perm, visible_user_ids
 from ...platform.policies.approval import ApprovalRoster
 from ...platform.queries import pending_issue_request_ids
 from ...schemas import BatchIdsIn, DecideIn
@@ -68,26 +68,17 @@ async def list_reqs(
             return []
     if scope == "mine":
         stmt = stmt.where(or_(Requisition.user_id == user.id, Requisition.created_by == user.id))
+    elif scope == "manage":
+        roster = await ApprovalRoster.load(db)
+        if not is_admin(user) or user.id not in roster.eligible:
+            raise forbid("仅系统管理员可管理全部待审申请")
+        stmt = stmt.where(Requisition.status == "PENDING")
     elif scope == "approve":
         roster = await ApprovalRoster.load(db)
         if user.id not in roster.eligible:
             return []
-        stmt = stmt.where(Requisition.status == "PENDING")
-        if not has_perm(user, "req:approve"):
-            # 按当前关系筛选后再限制条数，避免旧主管占用名额或漏掉新主管。
-            direct, escalated = [], []
-            for uid in roster.users:
-                if uid == user.id:
-                    continue
-                primary = roster.primary(uid)
-                if primary == user.id or user.id in roster.delegates.get(primary, []):
-                    direct.append(uid)
-                elif primary and roster.primary(primary, exclude=uid) == user.id:
-                    escalated.append(uid)
-            stmt = stmt.where(or_(
-                Requisition.user_id.in_(direct),
-                (Requisition.escalation == 2) & Requisition.user_id.in_(escalated),
-            ))
+        stmt = stmt.where(Requisition.status == "PENDING", Requisition.user_id != user.id,
+                          Requisition.created_by != user.id)
     elif scope == "approved_by_me":
         stmt = stmt.where(Requisition.decided_by == user.id, Requisition.status != "PENDING")
     elif scope == "issue":
@@ -112,7 +103,28 @@ async def list_reqs(
                 Requisition.user_id.in_(user_ids),
             )
         )
-    if scope == "issue" and pending_only:
+    if scope == "approve":
+        # 同一使用人的单据可能有不同的代提人、重提人及升级状态。逐单判权后再截取 300 条。
+        candidates = stmt.with_only_columns(
+            Requisition.id, Requisition.status, Requisition.user_id, Requisition.created_by,
+            Requisition.escalation, Requisition.logs,
+        ).order_by(Requisition.id.desc()).execution_options(yield_per=300)
+        stream = await db.stream(candidates)
+        ids = []
+        try:
+            async for candidate in stream:
+                if reqsvc.current_capacity(roster, user, candidate):
+                    ids.append(candidate.id)
+                    if len(ids) == 300:
+                        break
+        finally:
+            await stream.close()
+        if not ids:
+            return []
+        rows = list(await db.scalars(stmt.where(Requisition.id.in_(ids)).order_by(Requisition.id.desc())))
+    elif scope == "manage":
+        rows = list(await db.scalars(stmt.order_by(Requisition.id.desc())))
+    elif scope == "issue" and pending_only:
         stmt = stmt.where(Requisition.id.in_(pending_issue_request_ids()))
         rows = list((await db.scalars(stmt.order_by(Requisition.id.desc()))).all())
     elif scope == "issue":

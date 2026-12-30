@@ -180,14 +180,14 @@
     "vi-VN": "Chuyển trách nhiệm khi nhận"
   },
   "drawer.hint.due_change": {
-    "zh-CN": "需上级审核",
-    "en-US": "Manager approval",
-    "vi-VN": "Cần cấp trên duyệt"
+    "zh-CN": "需审核",
+    "en-US": "Approval required",
+    "vi-VN": "Cần phê duyệt"
   },
   "drawer.hint.renew": {
-    "zh-CN": "需上级审核",
-    "en-US": "Manager approval",
-    "vi-VN": "Cần cấp trên duyệt"
+    "zh-CN": "需审核",
+    "en-US": "Approval required",
+    "vi-VN": "Cần phê duyệt"
   },
   "drawer.hint.qconfirm": {
     "zh-CN": "通知上级",
@@ -575,9 +575,44 @@
     "vi-VN": "Duyệt Yêu cầu"
   },
   "menu.approve.desc": {
-    "zh-CN": "审核申请与延期",
-    "en-US": "Approve requests and renewals",
-    "vi-VN": "Phê duyệt yêu cầu và gia hạn"
+    "zh-CN": "审核分派给我的领料和延期申请",
+    "en-US": "Review requisitions and extensions assigned to me",
+    "vi-VN": "Duyệt yêu cầu lĩnh và gia hạn được giao cho tôi"
+  },
+  "approval.primary": {
+    "zh-CN": "主审",
+    "en-US": "Primary approver",
+    "vi-VN": "Người duyệt chính"
+  },
+  "approval.delegates": {
+    "zh-CN": "代理",
+    "en-US": "Delegates",
+    "vi-VN": "Người được ủy quyền"
+  },
+  "approval.escalated": {
+    "zh-CN": "已升级至",
+    "en-US": "Escalated to",
+    "vi-VN": "Đã chuyển cấp cho"
+  },
+  "approval.unassigned": {
+    "zh-CN": "暂无主审，请联系系统管理员。",
+    "en-US": "No primary approver is assigned. Contact the system administrator.",
+    "vi-VN": "Chưa có người duyệt chính. Vui lòng liên hệ quản trị viên hệ thống."
+  },
+  "approval.showAll": {
+    "zh-CN": "显示全部待审",
+    "en-US": "Show all pending requests",
+    "vi-VN": "Hiển thị tất cả yêu cầu chờ duyệt"
+  },
+  "approval.adminHint": {
+    "zh-CN": "领料申请待审满 4 小时提醒，满 24 小时升级。管理员可删除待审单，仅可审核分派给自己的单据。",
+    "en-US": "Requisitions trigger a reminder after 4 hours and escalation after 24. Administrators can delete pending requests and review only those assigned to them.",
+    "vi-VN": "Yêu cầu lĩnh được nhắc sau 4 giờ và chuyển cấp sau 24 giờ. Quản trị viên có thể xóa yêu cầu chờ duyệt và chỉ duyệt yêu cầu được giao cho mình."
+  },
+  "approval.hint": {
+    "zh-CN": "仅显示分派给您的待审单。领料申请待审满 4 小时提醒，满 24 小时升级。通过后不可直接删改。",
+    "en-US": "Pending lists show your assignments only. Requisitions trigger a reminder after 4 hours and escalation after 24. Approved requests cannot be edited or deleted directly.",
+    "vi-VN": "Danh sách chờ duyệt chỉ hiển thị yêu cầu được giao cho bạn. Yêu cầu lĩnh được nhắc sau 4 giờ và chuyển cấp sau 24 giờ. Không thể sửa hoặc xóa trực tiếp sau khi duyệt."
   },
   "menu.ledger.name": {
     "zh-CN": "领用台账",

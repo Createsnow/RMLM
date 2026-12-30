@@ -184,7 +184,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column prop="approver" label="审核人" width="84" />
+        <el-table-column prop="approver" :label="$t('approval.primary')" width="84" show-overflow-tooltip />
 
         <el-table-column label="提交时间" width="148">
           <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
@@ -225,7 +225,7 @@
           </div>
         </div>
         <div class="m-card-foot">
-          <span class="muted">审核人 {{ row.approver }} · {{ row.created_at }}</span>
+          <span class="muted">{{ $t('approval.primary') }} {{ row.approver || '—' }} · {{ row.created_at }}</span>
           <div class="tag-group" @click.stop>
             <el-button v-if="row.can_edit" size="small" link type="primary" @click="openEdit(row)">
               {{ row.status === 'PENDING' ? '修改' : '重提' }}

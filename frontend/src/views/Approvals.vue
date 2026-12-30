@@ -1,15 +1,15 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head">
-      <div class="head-title">
+    <div v-if="!mobile || isAdmin()" class="page-head">
+      <div v-if="!mobile" class="head-title">
         <h2>领用审核</h2>
-        <span class="sub">
-          {{ isAdmin()
-            ? '4 小时未审自动提醒，24 小时未审自动升级；系统管理员可直接删除流程中任意申请或延期任务'
-            : '4 小时未审自动提醒，24 小时未审自动升级给您的直属上级；审核通过后申请即锁定不可直接删改' }}
-        </span>
+        <span class="sub">{{ $t(isAdmin() ? 'approval.adminHint' : 'approval.hint') }}</span>
       </div>
       <div class="head-actions">
+        <el-switch
+          v-if="isAdmin()" v-model="showAll" size="small"
+          :active-text="$t('approval.showAll')" :aria-label="$t('approval.showAll')"
+        />
         <el-button size="small" :loading="loading" @click="load">
           <el-icon v-if="!loading"><Refresh /></el-icon>刷新
         </el-button>
@@ -90,8 +90,10 @@
             <el-table-column label="审核操作" :width="isAdmin() ? 245 : 205" fixed="right" align="center">
               <template #default="{ row }">
                 <div class="tag-group" @click.stop>
-                  <el-button type="primary" size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="decide(row, true)">同意</el-button>
-                  <el-button type="danger" plain size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="rejectReq(row)">驳回</el-button>
+                  <template v-if="row.can_approve">
+                    <el-button type="primary" size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="decide(row, true)">同意</el-button>
+                    <el-button type="danger" plain size="small" :loading="busyReqId === row.id" :disabled="busyReqId !== null" @click="rejectReq(row)">驳回</el-button>
+                  </template>
                   <el-button size="small" link @click="$router.push(`${p}/req/${row.id}`)">详情</el-button>
                   <el-button v-if="row.can_delete && isAdmin()" size="small" link type="danger" @click="doDeleteReq(row)">删除</el-button>
                 </div>
@@ -124,8 +126,10 @@
             <div class="m-card-foot">
               <span class="muted">{{ r.created_at }}</span>
               <div class="tag-group" @click.stop>
-                <el-button type="primary" size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="decide(r, true)">同意</el-button>
-                <el-button type="danger" plain size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="rejectReq(r)">驳回</el-button>
+                <template v-if="r.can_approve">
+                  <el-button type="primary" size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="decide(r, true)">同意</el-button>
+                  <el-button type="danger" plain size="small" :loading="busyReqId === r.id" :disabled="busyReqId !== null" @click="rejectReq(r)">驳回</el-button>
+                </template>
                 <el-button size="small" @click="$router.push(`${p}/req/${r.id}`)">详情</el-button>
                 <el-button v-if="r.can_delete && isAdmin()" size="small" link type="danger" @click="doDeleteReq(r)">删除</el-button>
               </div>
@@ -140,7 +144,7 @@
           <span class="tab-lbl">续期 / 改归还日 <span class="tab-cnt" :class="{ active: lineReqs.length }">{{ lineReqs.length }}</span></span>
         </template>
 
-        <TodoFocus v-if="eventId && !loading" label="申请" :found="!!visibleLines.length"
+        <TodoFocus v-if="focusedEvent && !loading" label="申请" :found="!!visibleLines.length"
           :target="{ path: route.path, query: { tab: 'lineReqs' } }" />
         <div v-if="!mobile" class="table-card" v-loading="loading">
           <el-table :data="visibleLines" empty-text="当前没有待审核的续期 / 改归还日申请">
@@ -170,8 +174,11 @@
             <el-table-column prop="reason" label="申请原因" min-width="200" show-overflow-tooltip />
             <el-table-column label="审核操作" :width="isAdmin() ? 200 : 155" fixed="right" align="center">
               <template #default="{ row }">
-                <el-button type="primary" size="small" :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, true)">同意</el-button>
-                <el-button size="small" type="danger" plain :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, false)">驳回</el-button>
+                <template v-if="row.can_approve">
+                  <el-button type="primary" size="small" :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, true)">同意</el-button>
+                  <el-button size="small" type="danger" plain :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="decideLine(row, false)">驳回</el-button>
+                </template>
+                <el-button v-else size="small" link @click="$router.push(`${p}/line/${row.line_id}`)">详情</el-button>
                 <el-button v-if="isAdmin()" size="small" link type="danger" :loading="busyLineId === row.id" :disabled="busyLineId !== null" @click="doDeleteLineReq(row)">删除</el-button>
               </template>
             </el-table-column>
@@ -194,8 +201,11 @@
             <div class="m-card-foot">
               <span class="muted">行申请</span>
               <div class="tag-group">
-                <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
-                <el-button size="small" type="danger" plain :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, false)">驳回</el-button>
+                <template v-if="e.can_approve">
+                  <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
+                  <el-button size="small" type="danger" plain :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, false)">驳回</el-button>
+                </template>
+                <el-button v-else size="small" @click="$router.push(`${p}/line/${e.line_id}`)">详情</el-button>
                 <el-button v-if="isAdmin()" size="small" link type="danger" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="doDeleteLineReq(e)">删除</el-button>
               </div>
             </div>
@@ -292,6 +302,7 @@ import { deleteLineRequest, deleteRequisition, formatCascadeHint } from '../apis
 import { isAdmin } from '../store'
 import { REQ_STATUS, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
+import { useApprovalQueue } from '../useApprovalQueue'
 
 const route = useRoute()
 const router = useRouter()
@@ -302,28 +313,15 @@ const refreshCounts = inject('refreshTodoCounts', () => {})
 const eventId = computed(() => businessId(route.query.event))
 const tab = ref(eventId.value || route.query.tab === 'lineReqs' ? 'lineReqs' : 'reqs')
 watch(eventId, id => { if (id && route.path.endsWith('/approve')) tab.value = 'lineReqs' })
-const loading = ref(false)
-const reqs = ref([])
-const lineReqs = ref([])
-const visibleLines = computed(() => eventId.value ? lineReqs.value.filter(e => e.id === eventId.value) : lineReqs.value)
-const reviewedReqs = ref([])
+const { showAll, loading, reqs, lineReqs, reviewedReqs, load } = useApprovalQueue(api.get, isAdmin)
+const focusedEvent = computed(() => showAll.value ? null : eventId.value)
+const visibleLines = computed(() => focusedEvent.value ? lineReqs.value.filter(e => e.id === focusedEvent.value) : lineReqs.value)
 const busyReqId = ref(null)
 const busyLineId = ref(null)
 
-async function load() {
-  loading.value = true
-  try {
-    const [rList, lList, hList] = await Promise.all([
-      api.get('/api/requisitions?scope=approve'),
-      api.get('/api/line-requests'),
-      api.get('/api/requisitions?scope=approved_by_me')
-    ])
-    reqs.value = rList
-    lineReqs.value = lList
-    reviewedReqs.value = hList
-    if (!rList.length && lList.length && tab.value === 'reqs') tab.value = 'lineReqs'
-  } finally { loading.value = false }
-}
+watch([reqs, lineReqs], ([rList, lList]) => {
+  if (!rList.length && lList.length && tab.value === 'reqs') tab.value = 'lineReqs'
+})
 
 function onReqRowClick(row, col) {
   if (col?.type === 'expand') return
@@ -331,7 +329,7 @@ function onReqRowClick(row, col) {
 }
 
 async function decide(r, approve, note = '') {
-  if (busyReqId.value !== null) return
+  if (!r.can_approve || busyReqId.value !== null) return
   busyReqId.value = r.id
   try {
     await api.post(`/api/requisitions/${r.id}/decide`, { approve, note: note || null })
@@ -355,7 +353,7 @@ async function rejectReq(r) {
 }
 
 async function decideLine(e, approve) {
-  if (busyLineId.value !== null) return
+  if (!e.can_approve || busyLineId.value !== null) return
   let note = ''
   if (!approve) {
     try {

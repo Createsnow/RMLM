@@ -4,11 +4,12 @@ from datetime import timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import lazyload
 
 from ....db.models import Event, LedgerLine, Todo, User
 from ....platform.common import add_todos_bulk, close_todo_ids, users_with_role
 from ....platform.policies import has_perm
-from ....platform.policies.approval import ApprovalRoster
+from ....platform.policies.approval import ApprovalPlan, ApprovalRoster
 
 
 async def duty_users(db: AsyncSession, role: str, permission: str) -> list[User]:
@@ -41,6 +42,9 @@ class Assignments:
         for t in existing:
             if t.user_id in missing:
                 missing.remove(t.user_id)
+                if kind == "LINE_APPROVE" and t.title.endswith("【代理】") != (t.user_id in proxies):
+                    # 同一人可能从代理转为主审，保留原待办和时限，仅更新代理标记。
+                    t.title = t.title.removesuffix("【代理】") + ("【代理】" if t.user_id in proxies else "")
             else:
                 self.remove.append(t)
         if existing:
@@ -84,23 +88,19 @@ async def sync_holders(db: AsyncSession, line: LedgerLine | None = None):
     await tasks.apply(db)
 
 
-def line_targets(roster: ApprovalRoster, line: LedgerLine, ev: Event):
-    primary = roster.primary(line.holder_id)
-    involved = {ev.operator_id, line.holder_id}
-    # 普通上级代录的延期不能由其本人决议，保留具备审核权限者的既有自审口径。
-    direct = set(roster.reviewers)
-    if primary is not None:
-        if primary not in involved or has_perm(roster.users[primary], "req:approve"):
-            direct.add(primary)
-    direct.update(uid for uid in involved if uid in roster.eligible and has_perm(roster.users[uid], "req:approve"))
-    proxies = set(roster.delegates.get(primary, ())) - involved - direct
-    return (direct | proxies) or set(roster.admins), proxies
+def line_plan(roster: ApprovalRoster, line: LedgerLine, ev: Event) -> ApprovalPlan:
+    """转交后按当前持有人派审，原提交人仍须回避。延期不增加领料的升级审核人。"""
+    return roster.plan(line.holder_id, submitter=ev.operator_id)
+
+
+def pending_line_requests():
+    return select(Event, LedgerLine).join(LedgerLine, LedgerLine.id == Event.line_id).where(
+        Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING",
+    ).options(lazyload(LedgerLine.events))
 
 
 async def sync_line_requests(db: AsyncSession, *, line: LedgerLine | None = None, why: str = ""):
-    query = select(Event, LedgerLine).join(LedgerLine, LedgerLine.id == Event.line_id).where(
-        Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING",
-    )
+    query = pending_line_requests()
     if line is not None:
         query = query.where(Event.line_id == line.id)
     pending = (await db.execute(query)).all()
@@ -110,9 +110,10 @@ async def sync_line_requests(db: AsyncSession, *, line: LedgerLine | None = None
     tasks = await Assignments.load(db, ["LINE_APPROVE"], Todo.ref_type == "event",
                                    Todo.ref_id.in_([e.id for e, _ in pending]))
     for event, current in pending:
-        targets, proxies = line_targets(roster, current, event)
+        plan = line_plan(roster, current, event)
         title = (f"续期审核：{current.code} 续 {event.extra['months']} 个月" if event.etype == "RENEW"
                  else f"改归还日审核：{current.code} → {event.extra['new_date']}")
-        tasks.sync(("LINE_APPROVE", "event", event.id), targets, title=title + why,
-                   due=event.created_at + timedelta(hours=24), created=event.created_at, proxies=proxies)
+        tasks.sync(("LINE_APPROVE", "event", event.id), plan.targets, title=title + why,
+                   due=event.created_at + timedelta(hours=24), created=event.created_at, proxies=plan.delegates)
     await tasks.apply(db)
+    await db.flush()

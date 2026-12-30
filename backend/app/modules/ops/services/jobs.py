@@ -88,13 +88,16 @@ async def _approvals(db: AsyncSession) -> dict:
     roster = await ApprovalRoster.load(db)
     for req in (await db.scalars(select(Requisition).where(Requisition.status == "PENDING"))).all():
         age = now - req.created_at
-        if age >= timedelta(hours=4) and req.escalation == 0 and req.approver_id in roster.eligible:
+        if age < timedelta(hours=4) or req.escalation == 2:
+            continue
+        plan = requisition.review_plan(roster, req, escalate=age >= timedelta(hours=24))
+        if req.escalation == 0 and plan.primary is not None:
             req.escalation = 1
-            for uid in [req.approver_id, *roster.delegates.get(req.approver_id, [])]:
+            for uid in plan.targets:
                 await notify(db, uid, f"领料申请 {req.no} 已超过 4 小时未审核，请尽快处理", "req", req.id)
             out["remind"] += 1
         if age >= timedelta(hours=24) and req.escalation < 2:
-            up = await requisition.escalation_target(db, req)
+            up = plan.escalated_to
             if up:
                 req.escalation = 2
                 req.escalated_to_id = up

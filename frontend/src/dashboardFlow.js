@@ -26,10 +26,10 @@ export function dashboardFlow(canOpen, hasPerm) {
       path: '/apply', dest: '新建申请', hint: '选择项目、物料和数量，填写领料原因'
     },
     {
-      no: 2, name: '审核把关', who: '直属上级 / 审核人', mine: approve,
+      no: 2, name: '审核把关', who: '主审 / 代理人', mine: approve,
       path: approve ? '/approve?tab=reqs' : '/reqs?scope=mine&status=PENDING',
       dest: approve ? '领用审核' : '我的待审申请',
-      hint: approve ? '审核领料申请，4 小时提醒，24 小时升级' : '查看我的申请中正在等待审核的单据。'
+      hint: approve ? '处理分派给您的申请，领料申请 4 小时提醒、24 小时升级' : '查看我的申请中正在等待审核的单据。'
     },
     {
       no: 3, name: '出库配单', who: '领料对账员', mine: issue,

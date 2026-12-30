@@ -38,7 +38,7 @@ export const PIPELINE_STAGES = [
     sub: '须清零或改期',
     tone: 'danger',
     guideTitle: '超期催办处置（禁止暂存 / 外出）',
-    guide: '已超过预计归还日且仍有结存（标准类超期满 14 天且无动作将自动冻结新领用）。请尽快三选一：① 补登已发生的使用 / 损耗 ② 将余料「退库」或「报废」清零 ③ 确需继续使用则申请「改归还日 / 续期」待上级审核。'
+    guide: '已超过预计归还日且仍有结存（标准类超期满 14 天且无动作将自动冻结新领用）。请尽快三选一：① 补登已发生的使用 / 损耗 ② 将余料「退库」或「报废」清零 ③ 确需继续使用则申请「改归还日 / 续期」待审核。'
   },
   {
     key: 'S6',
@@ -98,7 +98,7 @@ const sharedScenarios = [
   { when: '实物交给同事继续使用', action: '转交他人', detail: '对方确认接收后持有人与超期责任同步转移；通讯录外人员由领料对账员先指派账号。' },
 ]
 const returnScenario = { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单）结案。' }
-const extendScenario = { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '提交直属上级审核通过后延长归还日；长周期物料每季度初须做「季度在用确认」。' }
+const extendScenario = { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '优先由持有人的直属上级主审，有效代理人也可审核。通过后延长归还日。长周期物料每季度初须做「季度在用确认」。' }
 
 export const SCENARIO_CHEATSHEET = [
   ...sharedScenarios, returnScenario,
@@ -322,7 +322,7 @@ export function buildActionGroups(line, { ledgerDrawer = false } = {}) {
     termUtil.push({
       key: 'due_change',
       label: '改归还日',
-      hint: '提交直属上级审核延期',
+      hint: '提交延期申请，审核通过后生效',
       btnType: line.status === 'S5' ? 'warning' : 'default',
       plain: true
     })
@@ -541,21 +541,21 @@ export function describeLineFlow(line, user, hasPermFn = () => false, { ledgerDr
 
   // 4. S5 超期未结案
   if (st === 'S5') {
-    const reqText = preq ? `（已提${pendingRequestSummary(preq)}，待上级审核）` : ''
+    const reqText = preq ? `（已提${pendingRequestSummary(preq)}，待审核）` : ''
     if (isHolder) {
       return {
         ...base,
         urgency: 'critical',
         needsMyAction: true,
         priority: preq ? 86 : 96,
-        ownerLabel: preq ? '待上级审核' : '需您立即处理',
+        ownerLabel: preq ? '待审核' : '需您立即处理',
         ownerIsMe: !preq,
         shortNext: preq
           ? `已超期 ${daysOver} 天 · ${pendingRequestSummary(preq)}审核中`
           : `已超期 ${daysOver} 天 · 请补登耗用、退库 / 报废或改期`,
         detailTitle: `已超预计归还日 ${daysOver} 天，请立即处置${reqText}`,
         detailGuide: preq
-          ? `您已提交「${pendingRequestSummary(preq)}」，等待直属上级审核；若物料已用完或不再使用，也可直接登记使用、退库或报废清零。`
+          ? `您已提交「${pendingRequestSummary(preq)}」，等待审核。若物料已用完或不再使用，也可直接登记使用、退库或报废清零。`
           : '超期物料禁止暂存或外出；标准类超期满 14 天且无动作将自动冻结新领用权限。请尽快三选一：① 登记已发生的使用 / 损耗 ② 余料退库或报废清零 ③ 申请改归还日 / 续期。',
         primaryAction: a.consume
           ? { key: 'consume', label: '记使用', type: 'danger' }
@@ -567,7 +567,7 @@ export function describeLineFlow(line, user, hasPermFn = () => false, { ledgerDr
       urgency: 'critical',
       needsMyAction: false,
       priority: 82,
-      ownerLabel: preq ? '待上级审核' : `待 ${line.holder} 处理`,
+      ownerLabel: preq ? '待审核' : `待 ${line.holder} 处理`,
       shortNext: preq
         ? `已超期 ${daysOver} 天 · 延期审核中`
         : `已超期 ${daysOver} 天 · 待持有人清零或改期`,
@@ -664,14 +664,14 @@ export function describeLineFlow(line, user, hasPermFn = () => false, { ledgerDr
     urgency = 'action'
     needsMyAction = isHolder && !preq
     priority = isHolder ? (preq ? 68 : 85) : 56
-    ownerLabel = preq ? '待上级审核' : (isHolder ? '即将到期' : `待 ${line.holder}`)
+    ownerLabel = preq ? '待审核' : (isHolder ? '即将到期' : `待 ${line.holder}`)
     const dayStr = days === 0 ? '今日到期' : `还剩 ${days} 天到期`
     shortNext = preq
       ? `${dayStr} · ${pendingRequestSummary(preq)}审核中`
       : `${dayStr} · 请完成耗用 / 退库或提前改期`
     detailTitle = `即将到期（${dayStr}）· 当前结存 ${line.balance} ${line.unit || ''}`
     detailGuide = preq
-      ? `已提交「${pendingRequestSummary(preq)}」等待直属上级审核；若物料已用完或不再使用，可直接登记使用、退库或报废清零。`
+      ? `已提交「${pendingRequestSummary(preq)}」等待审核。若物料已用完或不再使用，可直接登记使用、退库或报废清零。`
       : '预计归还日临近，请及时登记实际消耗、将不再使用的余料退库 / 报废清零，或提前点击「改归还日 / 续期」申请延期，避免进入超期。'
   } else if (st === 'S3' && line.out_dest) {
     const outName = { D08: '委外加工', D09: '展会 / 出差' }[line.out_dest] || '外出'

@@ -93,7 +93,7 @@
         type="info"
         :closable="false"
         style="margin-bottom: 12px"
-        title="长周期：直属上级审核时一并确认；不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。"
+        title="长周期申请在审核时一并确认。不触发 2 周冻结，每季度需确认一次“仍在使用”，最长 12 个月，到期需续期。"
       />
 
       <el-form-item label="物料（扫码或从主档资料选择）" prop="items" required>
@@ -277,7 +277,7 @@ async function submit() {
       items: f.items.filter(i => i.material_id).map(i => ({ material_id: i.material_id, qty: i.qty }))
     }
     const updated = await updateRequisition(props.req.id, body)
-    ElMessage.success(wasPending ? `已更新申请 ${updated.no}` : `已修改并重新提交 ${updated.no}，审核人：${updated.approver}`)
+    ElMessage.success(wasPending ? `已更新申请 ${updated.no}` : `已修改并重新提交 ${updated.no}，主审 ${updated.approver}`)
     visible.value = false
     emit('saved', updated)
   } finally {

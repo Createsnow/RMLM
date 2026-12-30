@@ -41,8 +41,9 @@ def test_directory_and_business_options_are_separate(org, ref):
 
 def test_clearance_suspends_authority_for_existing_sessions_and_recovers(org, ref):
     own = make_req(org, ref, who="head")
-    other = make_req(org, ref)
+    other = make_req(org, ref, who="lead_a")
     assert "req:approve" in org.ok(org.get("head", "/api/auth/me"))["perms"]
+    assert org.ok(org.get("head", f"/api/requisitions/{other['id']}"))["can_approve"] is True
     assert _sync("head", 5)["blocked"] == 1
     me = org.ok(org.get("head", "/api/auth/me"))
     assert me["clearance_only"] and not me["is_manager"]
@@ -58,6 +59,7 @@ def test_clearance_suspends_authority_for_existing_sessions_and_recovers(org, re
     assert _sync("head", 1)["recovered"] == 1
     me = org.ok(org.get("head", "/api/auth/me"))
     assert not me["clearance_only"] and "req:approve" in me["perms"]
+    assert org.ok(org.get("head", f"/api/requisitions/{other['id']}"))["can_approve"] is True
 
 
 def test_clearance_can_sign_and_transfer_out_but_cannot_accept(org, ref):

@@ -1,11 +1,6 @@
-"""审批路由与代理策略（按岗路由 + 组织汇报链扩展位）。
-
-现行口径：
-1. 默认优先按组织汇报链路由到直属上级；无直属上级时按岗位顺序兜底（APPROVER → ADMIN）；
-2. 静态授予 APPROVER（审核人）岗位（及 ADMIN）的用户始终可审核领料申请与延期（含本人提交，不受 RMLM_STRICT_SOD 限制）；
-3. 代理审核人限同级或上级（系统管理员放开限制）。
-"""
+"""按当前汇报关系和委托分派审核。审核岗、管理员仅在缺少有效上级时按顺序兜底。"""
 from collections import defaultdict
+from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +16,37 @@ from .roles import ancestors, has_perm, is_admin, same_group
 def override_key(d: Delegate) -> str:
     """只有管理员明确设立的委托可跨组。键包含双方，避免复用旧授权。"""
     return f"delegate_admin:{d.id}:{d.principal_id}:{d.agent_id}"
+
+
+@dataclass(frozen=True)
+class ApprovalPlan:
+    primary: int | None
+    delegates: tuple[int, ...] = ()
+    escalated_to: int | None = None
+
+    @property
+    def targets(self) -> dict[int, bool]:
+        """一级待办收件人，值表示是否以代理身份办理。"""
+        if self.primary is None:
+            return {}
+        return {self.primary: False, **dict.fromkeys(self.delegates, True)}
+
+    def require_primary(self) -> int:
+        if self.primary is None:
+            raise BizError("找不到审核人，请配置其他在岗直属上级、审核人或系统管理员，使用人和提交人不能自审")
+        return self.primary
+
+    def capacity(self, user: User) -> str | None:
+        """SELF 是历史记录中的主审身份，不能用于审核自己的申请。"""
+        if user.clearance_only or not user.active:
+            return None
+        if user.id == self.primary:
+            return "SELF"
+        if user.id in self.delegates:
+            return "DELEGATE"
+        if user.id == self.escalated_to:
+            return "ESCALATED"
+        return None
 
 
 class ApprovalRoster:
@@ -73,27 +99,37 @@ class ApprovalRoster:
                 return True
         return False
 
-    def primary(self, uid: int, *, exclude: int | None = None) -> int | None:
+    def _primary(self, uid: int, excluded: set[int]) -> int | None:
         if uid not in self.users:
             return None
+        # 主管本人代提交时，沿汇报链跳过涉单人员。无有效上级仍按既有岗位顺序单人兜底。
         manager = self.users[uid].manager_id
-        if manager in self.eligible and manager not in (uid, exclude):
+        seen = {uid}
+        while manager in self.eligible and manager in excluded and manager not in seen:
+            seen.add(manager)
+            manager = self.users[manager].manager_id
+        if manager in self.eligible and manager not in excluded:
             return manager
         for candidate in (*self.reviewers, *self.admins):
-            if candidate not in (uid, exclude) and not self._reports_to(candidate, uid):
+            if candidate not in excluded and not self._reports_to(candidate, uid):
                 return candidate
-        # 仅有审核岗本人时仍允许提交。升级不可回派给原审核人。
-        if exclude is None and uid in self.eligible and has_perm(self.users[uid], "req:approve"):
-            return uid
         return None
+
+    def plan(self, uid: int, *, submitter: int | None = None, resubmitter: int | None = None,
+             escalated: bool = False) -> ApprovalPlan:
+        """使用人、代提交人和本轮重提人均不能以主审、代理或升级身份审核。"""
+        excluded = {i for i in (uid, submitter, resubmitter) if i is not None}
+        primary = self._primary(uid, excluded)
+        if primary is None:
+            return ApprovalPlan(None)
+        agents = tuple(i for i in self.delegates.get(primary, ()) if i not in excluded)
+        up = self._primary(primary, excluded | {primary}) if escalated else None
+        return ApprovalPlan(primary, agents, up)
 
 
 async def default_approver(db: AsyncSession, applicant: User) -> User:
     roster = await ApprovalRoster.load(db)
-    uid = roster.primary(applicant.id)
-    if uid is not None:
-        return await db.get(User, uid)
-    raise BizError("找不到审核人：请先为该账号设置直属上级，或配置审核人 / 系统管理员岗位")
+    return roster.users[roster.plan(applicant.id).require_primary()]
 
 
 async def active_delegates(db: AsyncSession, principal_id: int) -> list[int]:

@@ -50,7 +50,7 @@
         <div v-if="pickedLeaderHint && !f.manager_id" class="wx-hint">
           企微直属上级为「{{ pickedLeaderHint }}」（尚未在本系统开通），待其开通后将自动关联；也可先在此手动指定。
         </div>
-        <div class="muted">普通申请优先由在岗直属上级主审，无有效上级时依次由审核人、系统管理员兜底。</div>
+        <div class="muted">在岗直属上级优先主审。无合适上级时，系统先从审核人中选一人，再考虑系统管理员。</div>
       </el-form-item>
       <el-form-item label="授权岗位">
         <el-checkbox-group v-model="f.roles">
@@ -67,7 +67,7 @@
           </el-tooltip>
         </el-checkbox-group>
         <div class="muted" style="line-height: 1.5; margin-top: 4px">
-          可兼任多个岗位。直属上级按汇报关系审核下属申请，仅管理本组无需勾选全局审核人。
+          可兼任多个岗位。直属上级无需勾选审核人。审核人和管理员仅可审核获派的领料及延期申请，均不可自审。
         </div>
       </el-form-item>
       <el-form-item :label="f.id ? '重置密码' : '初始密码'">

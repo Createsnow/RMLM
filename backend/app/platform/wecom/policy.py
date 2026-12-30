@@ -49,13 +49,13 @@ DIGEST_JOB_BY_CHANNEL: dict[str, str] = {
 
 # ------------------------------------------------------------------ 事件全量分类目录
 REALTIME_TODO_META: list[dict] = [
-    {"code": "APPROVE", "name": "领料申请待审核", "desc": "首次提交、重提或换主审时派发，24 小时未审另升上一级", "recipients": "主审、有效代理及全体审核岗（含有审核权的本人）"},
+    {"code": "APPROVE", "name": "领料申请待审核", "desc": "首次提交、重提或换主审时派发，24 小时未审另升上一级", "recipients": "主审和有效代理，排除使用人、代提交人和本轮重提人"},
     {"code": "ISSUE", "name": "审核通过待开单", "desc": "审核通过、释放接单或撤绑重开", "recipients": "当前接单人，未接单时为全体领料对账员"},
     {"code": "SIGN", "name": "已过账待签收", "desc": "金蝶领料单已绑定过账，催使用人扫码拍照签收", "recipients": "领用人 / 持有人"},
     {"code": "TRANSFER_CONFIRM", "name": "转交待确认接收", "desc": "内部转交或外部转交指派后，待受让人确认", "recipients": "受让人"},
     {"code": "TRANSFER_ASSIGN", "name": "外部受让待指派", "desc": "受让人不在通讯录，需领料对账员指派系统账号", "recipients": "全体领料对账员"},
     {"code": "RETURN_DOC", "name": "退库待核销", "desc": "登记良品退库或整件报废退库后通知核销", "recipients": "全体领料对账员"},
-    {"code": "LINE_APPROVE", "name": "续期 / 改归还日待审", "desc": "长周期续期或修改预计归还日审批", "recipients": "主审、有效代理及全体审核岗（含有审核权的本人）"},
+    {"code": "LINE_APPROVE", "name": "续期 / 改归还日待审", "desc": "长周期续期或修改预计归还日审批", "recipients": "当前持有人的主审和有效代理，排除持有人和提交人"},
     {"code": "REVERSAL_REVIEW", "name": "冲销待复核", "desc": "冲销申请经另一人复核通过后生效", "recipients": "具有关账复核权限的人员（发起人除外）"},
     {"code": "DICT_APPROVE", "name": "字典变更待批准", "desc": "系统管理员提出数据字典新增/停用/改名", "recipients": "全体审核岗，无人时由管理员接收"},
 ]

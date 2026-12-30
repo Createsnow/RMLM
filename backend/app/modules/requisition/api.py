@@ -16,7 +16,6 @@ from .services.requisition import (
     create,
     decide,
     delete,
-    escalation_target,
     has_lines,
     issue_claim_valid,
     issue_done,
@@ -24,6 +23,7 @@ from .services.requisition import (
     reconcile_assignments,
     release_issue,
     return_to_applicant,
+    review_plan,
     update,
 )
 
@@ -44,7 +44,6 @@ __all__ = [
     "create",
     "decide",
     "delete",
-    "escalation_target",
     "has_lines",
     "issue_claim_valid",
     "issue_done",
@@ -52,5 +51,6 @@ __all__ = [
     "reconcile_assignments",
     "release_issue",
     "return_to_applicant",
+    "review_plan",
     "update",
 ]

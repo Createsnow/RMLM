@@ -197,7 +197,7 @@
         <el-form-item :label="drawerMode ? (kind === 'renew' ? '续期原因' : '改期原因') : '原因'" required>
           <el-input v-model="f.reason" :type="drawerMode ? 'textarea' : 'text'" />
         </el-form-item>
-        <div v-if="!drawerMode" class="muted">由持有人的直属上级审核。</div>
+        <div v-if="!drawerMode" class="muted">优先由持有人的直属上级主审，有效代理人也可审核。持有人和提交人均不能自审。</div>
       </template>
       <el-alert v-if="drawerMode && kind === 'qconfirm'" type="info" :closable="false" show-icon
         :title="`确认 ${line.holder} 本季度仍在使用本行物料。`" />
@@ -375,8 +375,8 @@ const outcomeHint = computed(() => {
     ? '效果：按残料损耗（L2）一次性清零结存，直接结案，无需开退库单。'
     : '效果：扣减结存并标记为「报废退库」，由领料对账员统一匹配金蝶退库单（其他入库单）核销结案。'
   if (k === 'qconfirm') return '效果：完成本季度在用确认，保留长周期管控规则并通知直属上级。'
-  if (k === 'renew') return '效果：提交直属上级审核，通过后延长长周期最长期限与预计归还日。'
-  if (k === 'due_change') return '效果：提交直属上级审核，通过后更新预计归还日（超期行审批后解除超期）。'
+  if (k === 'renew') return '审核通过后延长长周期最长期限与预计归还日。'
+  if (k === 'due_change') return '审核通过后更新预计归还日，已超期的领用行同步解除超期。'
   return ''
 })
 
@@ -437,7 +437,7 @@ async function submit() {
   saving.value = true
   try {
     const res = await api.post(`/api/lines/${id}/${body[0]}`, body[1])
-    ElMessage.success(kind.value === 'transfer' ? (f.external ? '已登记外部转交，等待领料对账员认领指派' : '已发起转交，等待对方确认') : (kind.value === 'renew' || kind.value === 'due_change') ? '已提交，等待直属上级审核' : '已登记')
+    ElMessage.success(kind.value === 'transfer' ? (f.external ? '已登记外部转交，等待领料对账员认领指派' : '已发起转交，等待对方确认') : (kind.value === 'renew' || kind.value === 'due_change') ? '已提交，等待审核' : '已登记')
     visible.value = false
     emit('done', res, kind.value)
   } finally { saving.value = false }

@@ -8,12 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core import clock
 from app.core.errors import BizError
-from app.db.models import Delegate, ErpDoc, ErpLine, Material, Project, ReqItem, Requisition, Todo, User
+from app.db.models import Delegate, DictItem, ErpDoc, ErpLine, Material, Project, ReqItem, Requisition, Todo, User
 from app.db.schema import ensure_schema_async
 from app.modules.erp.services import erp
+from app.modules.ops.services.jobs import _approvals
 from app.modules.requisition import routes
 from app.modules.requisition.serializers import req_out
 from app.modules.requisition.services import requisition as svc
+from app.modules.requisition.services.push_preview import preview_flow
 from app.platform.common import PENDING_KEY, kv_set
 
 
@@ -50,8 +52,8 @@ async def test_move_manager_delegate_and_escalation(records):
     req.escalation, req.escalated_to_id = 2, 4
     await svc.reconcile_assignments(db)
     old = await _open(db, "APPROVE")
-    assert {t.user_id for t in old} == {2, 4, 7}
-    persistent = next(t for t in old if t.user_id == 7)
+    assert {t.user_id for t in old} == {2, 4}
+    old_due = next(t.due_at for t in old if t.user_id == 2)
     people[1].manager_id = 3
     people[6].manager_id = people[3].manager_id
     delegation = Delegate(principal_id=3, agent_id=6, start_at=clock.now() - timedelta(hours=1),
@@ -71,9 +73,9 @@ async def test_move_manager_delegate_and_escalation(records):
     await svc.reconcile_assignments(db)
     await svc.reconcile_assignments(db)
     tasks = await _open(db, "APPROVE")
-    assert sorted(t.user_id for t in tasks) == [3, 5, 6, 7]
-    assert persistent.id in {t.id for t in tasks}
-    assert next(t for t in tasks if t.user_id == 3).due_at == persistent.due_at
+    assert sorted(t.user_id for t in tasks) == [3, 5, 6]
+    assert {t.id for t in tasks}.isdisjoint(t.id for t in old)
+    assert next(t for t in tasks if t.user_id == 3).due_at == old_due
     assert (req.approver_id, req.escalated_to_id) == (3, 5)
     assert len(req.logs) == 1 and req.logs[0]["snapshot"]["previous_approver_id"] == 2
     delegation.end_at = clock.now()
@@ -81,12 +83,102 @@ async def test_move_manager_delegate_and_escalation(records):
     assert not await svc.approver_capacity(db, people[6], req)
     with pytest.raises(BizError):
         await routes.get_req(req.id, user=people[6], db=db)
-    assert {t.user_id for t in await _open(db, "APPROVE")} == {3, 5, 7}
+    assert {t.user_id for t in await _open(db, "APPROVE")} == {3, 5}
     await svc.decide(db, people[5], req, True, None)
     assert req.decided_as == "ESCALATED" and not await _open(db, "APPROVE")
     people[1].manager_id = 2
     await svc.reconcile_assignments(db)
     assert req.approver_id == 3 and req.decided_by == 5
+
+
+@pytest.mark.asyncio
+async def test_retire_global_reviewers_and_keep_admin_management_separate(records):
+    db, people, req = records
+    # 旧规则已派给全体审核岗的待办，在首次巡检之前也不能据此办理。
+    db.add_all([Todo(user_id=uid, kind="APPROVE", title="旧审核待办", ref_type="req", ref_id=req.id,
+                     due_at=req.created_at + timedelta(hours=24)) for uid in (2, 7)])
+    await db.flush()
+    original = next(t for t in await _open(db, "APPROVE") if t.user_id == 2)
+    for uid in (7, 10):
+        assert not await routes.list_reqs(scope="approve", user=people[uid], db=db)
+        assert not (await routes.get_req(req.id, people[uid], db))["can_approve"]
+        for accepted in (True, False):
+            with pytest.raises(BizError) as err:
+                await svc.decide(db, people[uid], req, accepted, "核对")
+            assert err.value.status_code == 403
+    with pytest.raises(BizError) as err:
+        await routes.list_reqs(scope="manage", user=people[7], db=db)
+    assert err.value.status_code == 403
+    managed, = await routes.list_reqs(scope="manage", user=people[10], db=db)
+    assert managed["can_delete"] and not managed["can_approve"]
+    await svc.reconcile_assignments(db)
+    assert [t.id for t in await _open(db, "APPROVE")] == [original.id]
+    assert (await preview_flow(db, req.no))["rows"][0]["unlinked"] == [people[2].name]
+
+
+@pytest.mark.asyncio
+async def test_filter_before_approval_list_limit(records):
+    db, people, req = records
+    # 同一使用人最近 300 张单由直属主管代提。本人提交的旧单仍须出现在主管的待审列表。
+    db.add_all(Requisition(no=f"REQ-PROXY-{i}", user_id=1, created_by=2, project_id=1, reason_code="R01",
+                           remark="代申请", expected_return=clock.today()) for i in range(300))
+    await db.flush()
+    assigned, = await routes.list_reqs(scope="approve", user=people[2], db=db)
+    assert assigned["id"] == req.id and assigned["can_approve"]
+    assert len(await routes.list_reqs(scope="approve", user=people[4], db=db)) == 300
+    assert len(await routes.list_reqs(scope="manage", user=people[10], db=db)) == 301
+
+
+@pytest.mark.asyncio
+async def test_exclude_creator_and_resubmitter_from_all_routes(records):
+    db, people, req = records
+    # 直属主管代申请。主管的上级负责主审，主管稍后即使获委托也不能审核。
+    people[2].roles = "USER,ADMIN"
+    req.created_by = 2
+    req.created_at = clock.now() - timedelta(hours=25)
+    db.add(Delegate(principal_id=4, agent_id=2, start_at=clock.now() - timedelta(hours=1),
+                    end_at=clock.now() + timedelta(hours=1)))
+    people[4].roles = "USER,ADMIN"
+    people[4].manager_id = 10
+    req.logs = [{"id": 1, "action": "RESUBMIT", "operator_id": 10}]
+    await db.flush()
+    await svc.reconcile_assignments(db)
+    detail = await routes.get_req(req.id, people[4], db)
+    assert detail["approver"] == people[4].name and detail["approval_delegates"] == []
+    assert await _approvals(db) == {"remind": 1, "escalate": 1}
+    assert req.escalated_to_id == 7
+    assert {t.user_id for t in await _open(db, "APPROVE")} == {4, 7}
+    assert [t.user_id for t in await _open(db, "NOTICE")] == [4]
+    for uid in (1, 2, 10):
+        assert not await routes.list_reqs(scope="approve", user=people[uid], db=db)
+        with pytest.raises(BizError, match="不能审核自己"):
+            await svc.decide(db, people[uid], req, True, None)
+
+
+@pytest.mark.asyncio
+async def test_no_self_fallback_and_resubmission_reassigns(records):
+    db, people, req = records
+    people[1].manager_id = None
+    people[1].roles = "USER,APPROVER"
+    people[7].roles = "USER"
+    people[10].active = False
+    db.add(DictItem(dict_type="REASON", code="R01", name="工艺验证"))
+    await svc.reconcile_assignments(db)
+    assert req.approver_id is None and not await _open(db, "APPROVE")
+    data = dict(project_id=1, reason_code="R01", remark="重提", expected_return=clock.today(),
+                items=[dict(material_id=1, qty=1)])
+    with pytest.raises(BizError, match="找不到审核人"):
+        await svc.create(db, people[1], data)
+    people[10].active = True
+    await svc.reconcile_assignments(db)
+    assert req.approver_id == 10
+    await svc.decide(db, people[10], req, False, "请核对")
+    people[7].roles = "USER,APPROVER"
+    people[1].manager_id = 10
+    await svc.update(db, people[10], req, data)
+    assert req.created_by == 1 and req.approver_id == 7
+    assert not await svc.approver_capacity(db, people[10], req)
+    assert [t.user_id for t in await _open(db, "APPROVE")] == [7]
 
 
 @pytest.mark.asyncio

@@ -501,7 +501,7 @@ defineExpose({ selectNode, locateEvent, clearDraft })
               <span>在途延期申请 · {{ pendingRequestSummary(line.pending_request) }}</span>
               <el-button v-if="isAdmin()" type="danger" link size="small" @click="emit('remove-request')">删除延期申请</el-button>
             </div>
-            <div class="pad-note muted">提交于 {{ line.pending_request.created_at }}，等待直属上级审核</div>
+            <div class="pad-note muted">提交于 {{ line.pending_request.created_at }}，等待审核</div>
           </div>
 
           <!-- D02 实验待回填（原地直接回填！） -->

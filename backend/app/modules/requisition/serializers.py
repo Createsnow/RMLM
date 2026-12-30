@@ -220,10 +220,11 @@ async def req_out(
             roster = await ApprovalRoster.load(db)
         can_app = False
         if r.status == "PENDING":
-            can_app = reqsvc.current_capacity(roster, viewer, r) is not None
-            primary = roster.primary(r.user_id)
-            up = roster.primary(primary, exclude=r.user_id) if primary and r.escalation == 2 else None
+            plan = reqsvc.review_plan(roster, r)
+            can_app = plan.capacity(viewer) is not None
+            primary, up = plan.primary, plan.escalated_to
             d["approver"] = roster.users[primary].name if primary else None
+            d["approval_delegates"] = [roster.users[uid].name for uid in plan.delegates]
             d["escalated_to"] = roster.users[up].name if up else None
         invalid = bool(r.issue_claimed_by and not issue_done_val and
                        not reqsvc.claim_is_current(roster, r.issue_claimed_by))

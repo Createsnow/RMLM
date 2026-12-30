@@ -13,7 +13,7 @@ from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material
 from ....platform import wms
 from ....platform.common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs, users_with_role
 from ....platform.hooks import register_manager_changed_hook
-from ....platform.policies import active_delegates, default_approver, has_perm, is_admin, proxy_check, require_perm, roles_with_perm
+from ....platform.policies import has_perm, is_admin, proxy_check, require_perm, roles_with_perm
 from ....platform.policies.approval import ApprovalRoster
 from ....platform.policies.eligibility import is_clearing
 from ....platform.queries import period_closed
@@ -636,8 +636,7 @@ async def reassign_user_requests(db: AsyncSession, user: User) -> None:
 
 
 async def _reassign_line_requests(db: AsyncSession, line: LedgerLine, why: str = "（转交后改派）") -> None:
-    """转交或直属上级变更后，该行待审的续期 / 改归还日改由新持有人的直属上级（及审核人岗）审核：
-    原审核待办关闭，重新派发待办。"""
+    """转交或直属上级变更后，按当前持有人的主审和有效代理改派未办申请。"""
     await assignments.sync_line_requests(db, line=line, why=why)
 
 
@@ -705,10 +704,6 @@ async def quarter_confirm(db: AsyncSession, line: LedgerLine, op: User, note: st
     return e
 
 
-async def _line_approver(db: AsyncSession, line: LedgerLine) -> User:
-    return await default_approver(db, await db.get(User, line.holder_id))
-
-
 async def _no_pending(db: AsyncSession, line: LedgerLine, etype: str, what: str) -> None:
     if await db.scalar(select(Event.id).where(Event.line_id == line.id, Event.etype == etype, Event.status == "PENDING")
                        .limit(1)):
@@ -717,11 +712,10 @@ async def _no_pending(db: AsyncSession, line: LedgerLine, etype: str, what: str)
 
 async def _push_line_approval(db: AsyncSession, line: LedgerLine, ev: Event, title: str) -> None:
     roster = await ApprovalRoster.load(db)
-    targets, proxies = assignments.line_targets(roster, line, ev)
-    if not targets:
-        raise BizError("找不到可办理的审核人，请核对直属上级、代理或审核岗位")
-    for uid in sorted(targets):
-        await add_todo(db, uid, "LINE_APPROVE", title + ("【代理】" if uid in proxies else ""),
+    plan = assignments.line_plan(roster, line, ev)
+    plan.require_primary()
+    for uid, proxy in plan.targets.items():
+        await add_todo(db, uid, "LINE_APPROVE", title + ("【代理】" if proxy else ""),
                        "event", ev.id, due_at=ev.created_at + timedelta(hours=24), dedupe=True)
 
 
@@ -763,15 +757,11 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
     await db.refresh(req, with_for_update=True)
     if req.etype not in ("RENEW", "DUE_CHANGE") or req.status != "PENDING":
         raise BizError("该申请已处理")
-    if not has_perm(op, "req:approve"):
-        if op.id == req.operator_id or op.id == line.holder_id:
-            raise forbid("不能审核自己的申请")
-        approver = await _line_approver(db, line)
-        if not (
-            op.id == approver.id
-            or op.id in await active_delegates(db, approver.id)
-        ):
-            raise forbid("只有持有人的直属上级（或其代理人）或审核人可以审核")
+    if op.id in (req.operator_id, line.holder_id):
+        raise forbid("不能审核自己的申请")
+    roster = await ApprovalRoster.load(db)
+    if op.clearance_only or op.id not in assignments.line_plan(roster, line, req).targets:
+        raise forbid("只有当前主审或其有效代理人可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
     req.status = "EFFECTIVE" if approve else "REJECTED"

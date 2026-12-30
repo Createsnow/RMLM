@@ -171,14 +171,19 @@ def test_admin_delete_line_requests_and_reversals(org, ref):
     # 1. 提交改归还日申请
     new_date = (clock.today() + timedelta(days=45)).isoformat()
     org.ok(org.post("a1", f"/api/lines/{line['id']}/due-change", {"new_date": new_date, "reason": "测试改期"}))
-    lreqs = org.ok(org.get("admin", "/api/line-requests"))
-    assert len(lreqs) == 1
+    manage = "/api/line-requests?scope=manage"
+    assert org.get("lead_a", manage).status_code == 403
+    assert org.ok(org.get("admin", "/api/line-requests")) == []
+    lreqs = org.ok(org.get("admin", manage))
+    assert len(lreqs) == 1 and lreqs[0]["can_approve"] is False
     lreq_id = lreqs[0]["id"]
+    assert org.post("admin", f"/api/line-requests/{lreq_id}/decide", {"approve": True}).status_code == 403
 
     assert org.c.delete(f"/api/line-requests/{lreq_id}", headers=org._h("a1")).status_code == 403
     assert org.c.delete(f"/api/line-requests/{lreq_id}", headers=org._h("lead_a")).status_code == 403
     assert org.ok(org.c.delete(f"/api/line-requests/{lreq_id}", headers=org._h("admin"))) == {"ok": True}
-    assert org.ok(org.get("admin", "/api/line-requests")) == []
+    assert org.ok(org.get("lead_a", "/api/line-requests")) == []
+    assert org.ok(org.get("admin", manage)) == []
 
     # 2. 提交冲销任务：待复核可删，已生效不可单删（防止破坏结存）
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {

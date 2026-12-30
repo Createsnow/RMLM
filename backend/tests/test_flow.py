@@ -60,6 +60,23 @@ def test_delegate_rules(org, ref):
     org.ok(org.post("lead_a", "/api/delegates", {"agent_id": ref.user("head"), **span}))
 
 
+def test_manager_submitting_for_report_cannot_review_even_as_delegate(org, ref):
+    # 主审上移后，即使管理员把使用人和代提交人都指定为代理，也不能向他们派审。
+    for who in ("a1", "lead_a"):
+        org.ok(org.post("admin", "/api/delegates", {
+            "principal_id": ref.user("head"), "agent_id": ref.user(who),
+            "start_at": clock.now().isoformat(), "end_at": (clock.now() + timedelta(days=2)).isoformat(),
+        }))
+    req = make_req(org, ref, who="lead_a", user_id=ref.user("a1"))
+    assert req["approver"] == "负责人" and req["approval_delegates"] == []
+    path = f"/api/requisitions/{req['id']}/decide"
+    for who in ("a1", "lead_a"):
+        assert org.ok(org.get(who, "/api/requisitions?scope=approve")) == []
+        assert org.ok(org.get(who, "/api/todos?kind=APPROVE")) == []
+        assert org.post(who, path, {"approve": True}).status_code == 403
+    assert org.ok(org.post("head", path, {"approve": True}))["decided_by"] == "负责人"
+
+
 def test_bind_requires_approval_and_sign_rules(org, ref):
     req = make_req(org, ref, who="a1")
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], erp_doc_status="A", remark=req["no"])
@@ -250,14 +267,21 @@ def test_urgent_feature_removed(org, ref):
 # ------------------------------------------------------------------ 审核时限
 def test_approval_reminder_and_escalation(org, ref):
     req = make_req(org, ref)
+    path = f"/api/requisitions/{req['id']}/decide"
     clock.advance(timedelta(hours=4, minutes=1))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert any("4 小时" in t["title"] for t in org.ok(org.get("lead_a", "/api/todos")))
+    assert org.ok(org.get("head", "/api/requisitions?scope=approve")) == []
+    assert org.post("head", path, {"approve": True}).status_code == 403
     clock.advance(timedelta(hours=20))
     org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert any("升级" in t["title"] for t in org.ok(org.get("head", "/api/todos")))
-    out = org.ok(org.post("head", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    for who in ("lead_a", "head"):
+        assert [r["id"] for r in org.ok(org.get(who, "/api/requisitions?scope=approve"))] == [req["id"]]
+    assert org.post("vp", path, {"approve": True}).status_code == 403
+    out = org.ok(org.post("head", path, {"approve": True}))
     assert out["decided_as"] == "ESCALATED"
+    assert org.post("lead_a", path, {"approve": True}).status_code == 400
 
 
 # ------------------------------------------------------------------ 超期冻结与长周期

@@ -222,6 +222,7 @@
             <h3><el-icon><Stamp /></el-icon>节点审核</h3>
             <el-tag size="small">待您处理</el-tag>
           </div>
+          <p class="approval-summary">{{ approvalSummary }}</p>
           <p class="muted">
             如需调整数量，请驳回后由申请人修改重提。<template v-if="r.long_cycle">同意即确认为长周期物料。</template>
           </p>
@@ -338,10 +339,7 @@
           <div class="section-head">
             <h3><el-icon><Clock /></el-icon>{{ r.status === 'PENDING' ? '等待审核' : '重新提交' }}</h3>
           </div>
-          <p v-if="r.status === 'PENDING'" class="muted">
-            当前审核人 · {{ r.approver || '—' }}
-            <template v-if="r.escalated_to">（已升级至 {{ r.escalated_to }}）</template>
-          </p>
+          <p v-if="r.status === 'PENDING'" class="approval-summary">{{ approvalSummary }}</p>
           <p v-else class="muted">修改后将重新提交审核。</p>
           <el-button v-if="r.can_edit" class="edit-action" type="primary" @click="editOpen = true">
             <el-icon class="el-icon--left"><Edit /></el-icon>{{ r.status === 'PENDING' ? '修改申请' : '修改并重提' }}
@@ -424,11 +422,11 @@
         <!-- 紧凑审批与开单状态摘要 -->
         <div class="status-summary">
           <div class="ss-row">
-            <span class="ss-k">当前审核人</span>
+            <span class="ss-k">{{ $t('approval.primary') }}</span>
             <span class="ss-v">
               <span v-if="r.approver" class="mini-avatar warn">{{ userInitial(r.approver) }}</span>
               <span>{{ r.approver || '—' }}</span>
-              <span v-if="r.escalated_to" class="muted">（已升级至 {{ r.escalated_to }}）</span>
+              <span v-if="otherApprovers" class="muted">{{ otherApprovers }}</span>
             </span>
           </div>
 
@@ -519,6 +517,7 @@ import { computed, onDeactivated, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
+import { t } from '../i18n'
 import {
   cancelRequisition,
   claimIssueRequisition,
@@ -616,6 +615,17 @@ const decisionResult = computed(() => {
 })
 
 const decidedAsText = computed(() => DECIDED_AS_MAP[r.value?.decided_as] || '')
+const otherApprovers = computed(() => {
+  const { approval_delegates: agents, escalated_to: escalated } = r.value
+  return [
+    agents?.length && `${t('approval.delegates')} ${agents.join('、')}`,
+    escalated && `${t('approval.escalated')} ${escalated}`
+  ].filter(Boolean).join(' · ')
+})
+const approvalSummary = computed(() => {
+  if (!r.value.approver) return t('approval.unassigned')
+  return [`${t('approval.primary')} ${r.value.approver}`, otherApprovers.value].filter(Boolean).join(' · ')
+})
 
 const firstDangerKey = computed(() => {
   if (!r.value) return ''
@@ -666,7 +676,7 @@ const reqSteps = computed(() => {
       title: '节点审核',
       desc: cur.decided_by
         ? `${cur.decided_by} · ${decisionResult.value.label}`
-        : (st === 'CANCELLED' ? '已撤回' : `待 ${cur.approver || '审核人'} 审核`),
+        : (st === 'CANCELLED' ? '已撤回' : approvalSummary.value),
       status: step2Status
     },
     {
@@ -1004,6 +1014,7 @@ td.material-name { font-weight: 600; }
 .task-card h3 .el-icon { color: var(--brand); font-size: 17px; }
 .task-card p { margin: 0 0 10px; }
 .task-card p:last-child { margin: 0; }
+.approval-summary { line-height: 1.6; overflow-wrap: anywhere; }
 .task-card .edit-action { width: 100%; }
 .quick-phrases { margin: 8px 0 12px; gap: 5px; }
 .phrase-chip {

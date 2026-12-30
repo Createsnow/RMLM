@@ -135,7 +135,7 @@ def test_save_impact_is_read_only_and_stale_revision_cannot_overwrite(org, ref, 
 
 
 def test_flow_preview_matches_recipients_without_creating_todos(org, ref, wx_card):
-    """按申请号或最新申请试算，主审、代理和审核岗重叠时同人只列一次。"""
+    """按申请号或最新申请试算，主审及有效代理接收待办，其他审核岗不接收。"""
     url = POLICY + "/flow-preview"
     assert org.get("a1", url).status_code == 403
     assert org.get("keeper", url).status_code == 403
@@ -153,7 +153,7 @@ def test_flow_preview_matches_recipients_without_creating_todos(org, ref, wx_car
     assert flow["no"] == req["no"] and flow["applicant"] == "组员甲一"
     rows = {row["label"]: row for row in flow["rows"]}
     submit = rows["提交或重提"]
-    assert submit["linked"] == ["组长甲", "负责人"] and submit["unlinked"] == ["副总"]
+    assert submit["linked"] == ["组长甲", "负责人"] and submit["unlinked"] == []
     assert set(submit["linked"] + submit["unlinked"]) == target
     for label in ("本人修改备注", "接单"):
         assert rows[label]["linked"] == rows[label]["unlinked"] == []

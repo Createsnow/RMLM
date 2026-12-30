@@ -16,7 +16,7 @@ from ...platform.policies import can_view_line, has_perm, is_admin, require_perm
 from ...platform.policies.approval import ApprovalRoster
 from ...schemas import DecideIn
 from .serializers import line_out, lines_out
-from .services import batch_destination, ledger, lineops, scan as scansvc
+from .services import assignments, batch_destination, ledger, lineops, scan as scansvc
 
 router = APIRouter(prefix="/api")
 
@@ -460,24 +460,25 @@ async def unlock(lid: int, body: UnlockIn, user: User = Depends(current_user), d
 
 
 @router.get("/line-requests")
-async def line_requests(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    out = []
+async def line_requests(user: User = Depends(current_user), db: AsyncSession = Depends(get_db), scope: str = "approve"):
+    """默认仅列本人可审核项。管理员管理待审申请时仍须逐单判断审核资格。"""
+    manage = scope == "manage"
     roster = await ApprovalRoster.load(db)
-    for e in (await db.scalars(select(Event).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING"))).all():
-        line = await db.get(LedgerLine, e.line_id)
-        if not line:
+    eligible = user.id in roster.eligible and not user.clearance_only
+    if manage and not (eligible and is_admin(user)):
+        raise forbid("仅在岗系统管理员可管理全部延期申请")
+    if not eligible:
+        return []
+    out = []
+    for e, line in await db.execute(assignments.pending_line_requests()):
+        can_approve = user.id in assignments.line_plan(roster, line, e).targets
+        if not can_approve and not manage:
             continue
-        if not has_perm(user, "req:approve"):
-            if user.id in (e.operator_id, line.holder_id):
-                continue
-            primary = roster.primary(line.holder_id)
-            if user.id not in (primary, *roster.delegates.get(primary, ())):
-                continue
-        op_user = await db.get(User, e.operator_id)
+        op_user = roster.users.get(e.operator_id)
         out.append({
             "id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,
-            "extra": e.extra, "operator": op_user.name, "created_at": s(e.created_at),
-            "due_date": s(line.due_date),
+            "extra": e.extra, "operator": op_user.name if op_user else "—", "created_at": s(e.created_at),
+            "due_date": s(line.due_date), "can_approve": can_approve,
         })
     return out
 

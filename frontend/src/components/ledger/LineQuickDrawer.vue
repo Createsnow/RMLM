@@ -94,7 +94,7 @@
               </div>
 
               <div v-if="!batch && detail.pending_request" class="todo-strip primary">
-                <b>在途申请</b> · {{ pendingRequestSummary(detail.pending_request) }}（待直属上级审核）
+                <b>在途申请</b> · {{ pendingRequestSummary(detail.pending_request) }}（待审核）
                 <span class="grow" />
                 <el-button v-if="isAdmin()" size="small" type="danger" plain @click="removePendingRequest">删除申请</el-button>
               </div>

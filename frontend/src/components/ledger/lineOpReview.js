@@ -99,7 +99,7 @@ export function lineOpReview({ kind, line, form, scrapMode, locations, recipient
     }
     return {
       label: renew ? '申请延长' : '申请归还日', value: renew ? form.months : form.new_date || '待选择',
-      unit: renew ? '个月' : '', rows, title: '直属上级审核通过后生效',
+      unit: renew ? '个月' : '', rows, title: '审核通过后生效',
       hint: renew ? '从审批日和原归还日中较晚的一天起算，同步延长归还日与长周期上限。' : '新日期须晚于今天。审核通过前仍按原归还日计算。'
     }
   }

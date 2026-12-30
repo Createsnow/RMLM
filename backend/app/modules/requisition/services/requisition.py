@@ -2,7 +2,7 @@
 from collections import defaultdict
 from datetime import date, timedelta
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Row, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ....core import clock
@@ -21,13 +21,12 @@ from ....platform.common import (
 )
 from ....platform.hooks import cleanup_req_lines, emit_recon_refresh
 from ....platform.policies import (
-    default_approver,
     has_perm,
     is_admin,
     proxy_check,
     require_perm,
 )
-from ....platform.policies.approval import ApprovalRoster
+from ....platform.policies.approval import ApprovalPlan, ApprovalRoster
 from ....platform.policies.eligibility import is_clearing
 from ....platform.queries import pending_issue_request_ids, req_issue_done
 
@@ -148,7 +147,8 @@ async def create(db: AsyncSession, op: User, data: dict) -> Requisition:
             raise BizError("使用人不存在")
         proxy_check(db, op, user)
     project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = await _validate_fields(db, user, data)
-    approver = await default_approver(db, user)
+    plan = (await ApprovalRoster.load(db)).plan(user.id, submitter=op.id)
+    approver_id = plan.require_primary()
     req = Requisition(
         no=await new_no(db, "REQ"),
         user_id=user.id,
@@ -160,7 +160,7 @@ async def create(db: AsyncSession, op: User, data: dict) -> Requisition:
         expected_return=expected,
         long_cycle=long_cycle,
         long_cycle_months=months,
-        approver_id=approver.id,
+        approver_id=approver_id,
     )
     for m, q in parsed_items:
         req.items.append(ReqItem(material_id=m.id, qty=q))
@@ -179,62 +179,39 @@ async def create(db: AsyncSession, op: User, data: dict) -> Requisition:
             "items": [{"code": m.code, "qty": str(q)} for m, q in parsed_items],
         },
     )
-    await _push_approval(db, req, approver.id)
+    await _push_approval(db, req, plan)
     if op.id != user.id:
         await notify(db, user.id, f"{op.name} 代您提交了领料申请 {req.no}", "req", req.id)
     return req
 
 
-def _targets(roster: ApprovalRoster, applicant_id: int, primary: int | None) -> dict[int, bool]:
-    targets = {}
-    if primary in roster.eligible:
-        targets[primary] = False
-        for agent in roster.delegates.get(primary, []):
-            if agent != applicant_id:
-                targets.setdefault(agent, True)
-    for uid in roster.reviewers:
-        targets.setdefault(uid, False)
-    if applicant_id in roster.eligible and has_perm(roster.users[applicant_id], "req:approve"):
-        targets.setdefault(applicant_id, False)
-    return targets
+def _resubmitter(req: Requisition | Row) -> int | None:
+    # 重提不覆盖 created_by（原代申请人仍需查阅及管理申请）。
+    return next((log.get("operator_id") for log in reversed(req.logs or [])
+                 if log.get("action") == "RESUBMIT"), None)
 
 
-async def approval_targets(db: AsyncSession, applicant_id: int, approver_id: int) -> dict[int, bool]:
-    """首次派审和只读试算共用收件顺序，值标记是否以代理身份派单。"""
-    return _targets(await ApprovalRoster.load(db), applicant_id, approver_id)
+def review_plan(roster: ApprovalRoster, req: Requisition | Row, *, escalate: bool = False) -> ApprovalPlan:
+    """更换主审、委托到期和岗位变更实时生效。仅巡检及推送试算可提前计算升级人。"""
+    return roster.plan(req.user_id, submitter=req.created_by, resubmitter=_resubmitter(req),
+                       escalated=escalate or req.escalation == 2)
 
 
 def _approval_title(req: Requisition, proxy: bool) -> str:
     return f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}{'【代理】' if proxy else ''}"
 
 
-async def _push_approval(db: AsyncSession, req: Requisition, approver_id: int) -> None:
-    for uid, proxy in (await approval_targets(db, req.user_id, approver_id)).items():
+async def _push_approval(db: AsyncSession, req: Requisition, plan: ApprovalPlan) -> None:
+    for uid, proxy in plan.targets.items():
         await add_todo(db, uid, "APPROVE", _approval_title(req, proxy), "req", req.id,
                        due_at=req.created_at + timedelta(hours=24), dedupe=True)
 
 
-async def escalation_target(db: AsyncSession, req: Requisition) -> int | None:
-    roster = await ApprovalRoster.load(db)
-    primary = roster.primary(req.user_id)
-    return roster.primary(primary, exclude=req.user_id) if primary else None
-
-
-def current_capacity(roster: ApprovalRoster, op: User, req: Requisition) -> str | None:
+def current_capacity(roster: ApprovalRoster, op: User, req: Requisition | Row) -> str | None:
     """已存主审和升级人只记录派单结果。办理资格随组织、代理及岗位实时变化。"""
-    if op.id not in roster.eligible or op.clearance_only:
+    if req.status != "PENDING" or op.id not in roster.eligible:
         return None
-    if op.id != req.user_id:
-        primary = roster.primary(req.user_id)
-        if primary == op.id:
-            return "SELF"
-        if op.id in roster.delegates.get(primary, []):
-            return "DELEGATE"
-        if req.escalation == 2 and primary and op.id == roster.primary(primary, exclude=req.user_id):
-            return "ESCALATED"
-    if has_perm(op, "req:approve"):
-        return "ADMIN" if is_admin(op) and "APPROVER" not in op.role_set else "ROLE"
-    return None
+    return review_plan(roster, req).capacity(op)
 
 
 async def approver_capacity(db: AsyncSession, op: User, req: Requisition) -> str | None:
@@ -245,7 +222,7 @@ async def decide(db: AsyncSession, op: User, req: Requisition, approve: bool, no
     await db.refresh(req, with_for_update=True)
     if req.status != "PENDING":
         raise BizError("该申请已处理")
-    if op.id == req.user_id and not has_perm(op, "req:approve"):
+    if op.id in (req.user_id, req.created_by, _resubmitter(req)):
         raise forbid("不能审核自己的申请")
     roster = await ApprovalRoster.load(db)
     cap = current_capacity(roster, op, req)
@@ -339,9 +316,9 @@ async def push_issue(db: AsyncSession, req: Requisition) -> None:
     await _sync_todos(db, req, "ISSUE", old, {(uid, 1): title for uid, title in targets.items()}, roster.eligible)
 
 
-async def _refresh_reviewers(db: AsyncSession, req: Requisition, roster: ApprovalRoster) -> None:
-    primary = roster.primary(req.user_id)
-    up = roster.primary(primary, exclude=req.user_id) if primary and req.escalation == 2 else None
+async def _refresh_reviewers(db: AsyncSession, req: Requisition, roster: ApprovalRoster) -> ApprovalPlan:
+    plan = review_plan(roster, req)
+    primary, up = plan.primary, plan.escalated_to
     if req.escalation == 2 and not up:
         req.escalation = 1  # 无接收人时保留催审记录，留给下一轮巡检重试。
     if (primary, up) != (req.approver_id, req.escalated_to_id):
@@ -350,6 +327,7 @@ async def _refresh_reviewers(db: AsyncSession, req: Requisition, roster: Approva
         req.approver_id, req.escalated_to_id = primary, up
         note = f"当前主审：{roster.users[primary].name}" if primary else "待配置有效上级或审核人"
         await add_log(db, req, "REASSIGN", None, note=note, snapshot=snapshot)
+    return plan
 
 
 async def reconcile_assignments(db: AsyncSession) -> None:
@@ -369,9 +347,9 @@ async def reconcile_assignments(db: AsyncSession) -> None:
         old[t.ref_id, t.kind].append(t)
     for req in reqs:
         if req.status == "PENDING":
-            await _refresh_reviewers(db, req, roster)
+            plan = await _refresh_reviewers(db, req, roster)
             targets = {(uid, 1): _approval_title(req, proxy)
-                       for uid, proxy in _targets(roster, req.user_id, req.approver_id).items()}
+                       for uid, proxy in plan.targets.items()}
             if req.escalated_to_id:
                 targets[req.escalated_to_id, 2] = f"【升级】领料申请 {req.no} 超 24 小时未审核"
             await _sync_todos(db, req, "APPROVE", old[req.id, "APPROVE"], targets, roster.eligible)
@@ -581,6 +559,10 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
     project, customer_code, reason, remark, expected, long_cycle, months, parsed_items = await _validate_fields(db, user, data)
     prev_status, prev_approver_id, prev_long_cycle = req.status, req.approver_id, req.long_cycle
     prev_note = req.return_note if prev_status == "RETURNED" else req.decision_note
+    roster = await ApprovalRoster.load(db)
+    plan = (review_plan(roster, req) if prev_status == "PENDING"
+            else roster.plan(user.id, submitter=req.created_by, resubmitter=op.id))
+    approver_id = plan.require_primary()
 
     req.project_id = project.id
     req.customer_code = customer_code
@@ -594,7 +576,6 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
     for m, q in parsed_items:
         req.items.append(ReqItem(material_id=m.id, qty=q))
 
-    approver = await default_approver(db, user)
     snap = {
         "project": project.code,
         "customer_code": customer_code,
@@ -604,7 +585,7 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
         # 已驳回 / 已退单 / 已撤回：修改后重置审核状态并重新计时，不能绕过审核
         await close_todos(db, "req", req.id, ("APPROVE", "ISSUE"))
         req.status = "PENDING"
-        req.approver_id = approver.id
+        req.approver_id = approver_id
         req.escalated_to_id = None
         req.escalation = 0
         req.decided_by = None
@@ -621,20 +602,20 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
         status_zh = _STATUS_LABELS.get(prev_status, prev_status)
         resub_note = f"由「{status_zh}」修改并重提" + (f"（原意见：{prev_note}）" if prev_note else "")
         await add_log(db, req, "RESUBMIT", op, note=resub_note, snapshot=snap)
-        await _push_approval(db, req, approver.id)
+        await _push_approval(db, req, plan)
         if op.id != req.user_id:
             await notify(db, req.user_id, f"{op.name} 修改并重新提交了领料申请 {req.no}", "req", req.id)
     else:
         req.issue_claimed_by = None
         req.issue_claimed_at = None
         await add_log(db, req, "EDIT", op, note="修改待审核申请内容", snapshot=snap)
-        if approver.id != prev_approver_id:
+        if approver_id != prev_approver_id:
             await close_todos(db, "req", req.id, ("APPROVE",))
-            req.approver_id = approver.id
+            req.approver_id = approver_id
             req.escalated_to_id = None
             req.escalation = 0
             await db.flush()
-            await _push_approval(db, req, approver.id)
+            await _push_approval(db, req, plan)
         elif long_cycle != prev_long_cycle:
             base_title = f"审核领料申请 {req.no}{'（长周期）' if req.long_cycle else ''}"
             for t in (

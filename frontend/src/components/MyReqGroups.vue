@@ -59,7 +59,7 @@ function statusInfo(row) {
       label: '审核中',
       type: 'warning',
       effect: 'light',
-      tip: row.approver ? `待 ${row.approver} 审核` : '等待审核'
+      tip: row.approver ? `主审 ${row.approver}` : '等待审核'
     }
   }
   if (row.status === 'REJECTED') {
@@ -159,7 +159,7 @@ function statusInfo(row) {
             <th scope="col" class="col-customer">客户代码</th>
             <th scope="col" class="col-reason">领料原因</th>
             <th scope="col" class="col-user">使用人</th>
-            <th scope="col" class="col-approver">审核人</th>
+            <th scope="col" class="col-approver">{{ $t('approval.primary') }}</th>
             <th scope="col" class="col-status">状态</th>
             <th scope="col" class="col-time">提交时间</th>
             <th scope="col" class="col-actions">操作</th>

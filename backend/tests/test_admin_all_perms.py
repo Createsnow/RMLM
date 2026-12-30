@@ -1,4 +1,4 @@
-"""系统管理员（ADMIN）具备所有业务与管理功能权限；其他角色原有权限与限制保持不变。"""
+"""系统管理员（ADMIN）的业务与管理权限，以及单据审核的职责分离。"""
 import asyncio
 from datetime import datetime, timedelta
 
@@ -13,12 +13,14 @@ from .conftest import PW
 from .helpers import erp_doc, issue, make_req
 
 
-def test_admin_full_workflow_with_independent_reversal_review(api):
-    """管理员可独立执行领料与关账操作，但冲销必须由另一名有关账复核权限的人员复核。"""
+def test_admin_full_workflow_with_independent_reviews(api):
+    """管理员可以执行出库与关账操作，领料申请和冲销均须由其他合格人员审核。"""
     async def _seed_solo():
         async with dbmod.SessionLocal() as db:
             await db.execute(text("DELETE FROM users"))
             db.add(User(username="solo_admin", name="系统管理员", roles="ADMIN,USER",
+                        password_hash=hash_password(PW)))
+            db.add(User(username="reviewer", name="独立审核人", roles="USER,APPROVER",
                         password_hash=hash_password(PW)))
             p = Project(code="PDJ-SOLO", name="单账号测试项目")
             m = Material(code="M-SOLO", name="单账号测试料", spec="1m", unit="米", unit_price=10)
@@ -32,17 +34,20 @@ def test_admin_full_workflow_with_independent_reversal_review(api):
 
     pid, mid = asyncio.run(_seed_solo())
 
-    # 1. 提交申请（无其他上级/VP 时自动回退本人）并在「待我审核」中自审
+    # 1. 管理员无直属上级时由独立审核人兜底，保留本人撤回权。
     req = api.ok(api.post("solo_admin", "/api/requisitions", {
         "project_id": pid, "reason_code": "R01", "remark": "单账号测试",
         "expected_return": (clock.today() + timedelta(days=10)).isoformat(),
         "items": [{"material_id": mid, "qty": 10}],
     }))
-    assert any(r["id"] == req["id"] for r in api.ok(api.get("solo_admin", "/api/requisitions?scope=approve")))
+    assert req["approver"] == "独立审核人"
+    assert not api.ok(api.get("solo_admin", "/api/requisitions?scope=approve"))
+    assert [r["id"] for r in api.ok(api.get("reviewer", "/api/requisitions?scope=approve"))] == [req["id"]]
     detail = api.ok(api.get("solo_admin", f"/api/requisitions/{req['id']}"))
-    assert detail["can_approve"] is True and detail["can_cancel"] is True
-    decided = api.ok(api.post("solo_admin", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    assert decided["status"] == "APPROVED" and decided["decided_as"] == "ADMIN"
+    assert detail["can_approve"] is False and detail["can_cancel"] is True
+    assert api.post("solo_admin", f"/api/requisitions/{req['id']}/decide", {"approve": True}).status_code == 403
+    decided = api.ok(api.post("reviewer", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    assert decided["status"] == "APPROVED" and decided["decided_by"] == "独立审核人"
 
     # 2. 出库开单：scope=issue、suggestions、bind
     assert any(r["id"] == req["id"] for r in api.ok(api.get("solo_admin", "/api/requisitions?scope=issue")))
@@ -118,19 +123,26 @@ def test_admin_full_workflow_with_independent_reversal_review(api):
 
 
 def test_admin_org_and_proxy_operations_across_users(org, ref):
-    """系统管理员可审核/撤回他人申请、审批他人续期/改归还日、查看全员团队并解冻、代签收、代确认/撤回/指派转交、管理代理。"""
-    # 1. 审核与撤回他人待审领料申请
+    """系统管理员保留管理和代办权限，领料与延期审核按实际分派判定。"""
+    # 1. 可查看和撤回他人待审领料申请，不能越过主审直接通过。
     req1 = make_req(org, ref, who="a1")
     req2 = make_req(org, ref, who="b1")
     approve_ids = {r["id"] for r in org.ok(org.get("admin", "/api/requisitions?scope=approve"))}
-    assert {req1["id"], req2["id"]} <= approve_ids
+    assert approve_ids.isdisjoint({req1["id"], req2["id"]})
+    manage = "/api/requisitions?scope=manage"
+    assert org.get("lead_a", manage).status_code == 403
+    managed = org.ok(org.get("admin", manage))
+    assert {r["id"] for r in managed} == {req1["id"], req2["id"]}
+    assert all(r["can_delete"] and not r["can_approve"] for r in managed)
     d1 = org.ok(org.get("admin", f"/api/requisitions/{req1['id']}"))
-    assert d1["can_approve"] is True and d1["can_cancel"] is True
-    org.ok(org.post("admin", f"/api/requisitions/{req1['id']}/decide", {"approve": True}))
+    assert d1["can_approve"] is False and d1["can_cancel"] is True
+    assert org.post("admin", f"/api/requisitions/{req1['id']}/decide", {"approve": True}).status_code == 403
+    org.ok(org.post("lead_a", f"/api/requisitions/{req1['id']}/decide", {"approve": True}))
     org.ok(org.post("admin", f"/api/requisitions/{req2['id']}/cancel"))
     assert org.ok(org.get("admin", f"/api/requisitions/{req2['id']}"))["status"] == "CANCELLED"
+    assert org.ok(org.get("admin", manage)) == []
 
-    # 2. 代签收（单行与整单）+ 代操作 + 审批他人改归还日申请
+    # 2. 代签收（单行与整单）及代登记改归还日
     line = issue(org, ref, who="a1", sign=False)
     detail = org.ok(org.get("admin", f"/api/lines/{line['id']}"))
     assert detail["actions"]["sign"] is True
@@ -146,7 +158,7 @@ def test_admin_org_and_proxy_operations_across_users(org, ref):
         {"material_id": ref.material("M-CABLE"), "qty": 5},
         {"material_id": ref.material("M-MPO"), "qty": 2},
     ])
-    org.ok(org.post("admin", f"/api/requisitions/{req_b['id']}/decide", {"approve": True}))
+    org.ok(org.post("lead_a", f"/api/requisitions/{req_b['id']}/decide", {"approve": True}))
     org.ok(org.post("admin", f"/api/requisitions/{req_b['id']}/issue-claim"))
     doc_b = erp_doc(org, "LL", [
         {"material_code": "M-CABLE", "qty": 5},
@@ -161,12 +173,15 @@ def test_admin_org_and_proxy_operations_across_users(org, ref):
     assert bres["signed"] == 2
     assert org.ok(org.get("admin", f"/api/lines/{bl1['id']}"))["signed"] is True
 
-    # 管理员代登记改归还日并审批通过
+    # 管理员代登记改归还日，由持有人的直属上级审批。
     new_date = (clock.today() + timedelta(days=45)).isoformat()
     org.ok(org.post("admin", f"/api/lines/{line['id']}/due-change", {"new_date": new_date, "reason": "延期"}))
-    lreqs = org.ok(org.get("admin", "/api/line-requests"))
+    assert org.ok(org.get("admin", "/api/line-requests")) == []
+    lreqs = org.ok(org.get("lead_a", "/api/line-requests"))
     assert len(lreqs) == 1
-    org.ok(org.post("admin", f"/api/line-requests/{lreqs[0]['id']}/decide", {"approve": True}))
+    url = f"/api/line-requests/{lreqs[0]['id']}/decide"
+    assert org.post("admin", url, {"approve": True}).status_code == 403
+    org.ok(org.post("lead_a", url, {"approve": True}))
     assert org.ok(org.get("admin", f"/api/lines/{line['id']}"))["due_date"] == new_date
 
     # 3. 外部转交指派、管理员代确认转交（持有人应变为受让人 b1 而非 admin）、撤回转交

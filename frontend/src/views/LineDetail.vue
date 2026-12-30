@@ -97,7 +97,7 @@
         v-if="l.pending_request"
         type="info"
         :closable="false"
-        :title="`已提交「${pendingRequestSummary(l.pending_request)}」申请（${l.pending_request.created_at}），等待直属上级审核`"
+        :title="`已提交「${pendingRequestSummary(l.pending_request)}」申请（${l.pending_request.created_at}），等待审核`"
       >
         <div v-if="isAdmin()" style="margin-top: 6px">
           <el-button size="small" type="danger" plain @click="removePendingRequest">删除该延期申请</el-button>
