@@ -98,7 +98,7 @@ const sharedScenarios = [
   { when: '实物交给同事继续使用', action: '转交他人', detail: '对方确认接收后持有人与超期责任同步转移；通讯录外人员由领料对账员先指派账号。' },
 ]
 const returnScenario = { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单）结案。' }
-const extendScenario = { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '优先由持有人的直属上级主审，有效代理人也可审核。通过后延长归还日。长周期物料每季度初须做「季度在用确认」。' }
+const extendScenario = { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '优先由持有人的直属上级主审，有效代理人也可审核。持有人具备审核权限时可自审。通过后延长归还日。长周期物料每季度初须做「季度在用确认」。' }
 
 export const SCENARIO_CHEATSHEET = [
   ...sharedScenarios, returnScenario,

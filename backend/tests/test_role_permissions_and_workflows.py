@@ -8,7 +8,7 @@ from app.core import clock
 from app import db as dbmod
 from app.core.config import settings
 from app.main import init_db
-from app.db.models import Todo, User
+from app.db.models import Event, Todo, User
 from app.core.security import hash_password
 from app.platform.policies import ROLE_PERMS
 
@@ -78,11 +78,14 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     decided = org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     assert decided["status"] == "APPROVED" and decided["decided_by"] == "组长甲"
 
-    # 无上级时仅派给一个独立兜底人，申请人和其他审核岗都没有审核权。
+    # 无上级时只给独立兜底人派待办。本人有审核权限也可主动办理，其他审核岗不可办理。
     own_req = make_req(org, ref, who="ap_only")
     assert own_req["approver"] == "副总"
-    for who in ("ap_only", "head", "admin"):
+    for who in ("head", "admin"):
         _assert_no_approval(org, who, own_req)
+    assert not any(t["kind"] == "APPROVE" for t in org.ok(org.get("ap_only", "/api/todos")))
+    own_row, = org.ok(org.get("ap_only", "/api/requisitions?scope=approve"))
+    assert own_row["id"] == own_req["id"] and own_row["can_approve"]
     assert any(
         t["kind"] == "APPROVE" and t["ref_id"] == own_req["id"]
         for t in org.ok(org.get("vp", "/api/todos"))
@@ -140,7 +143,7 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     assert org.post("ap_only", url, {"approve": True}).status_code == 403
     org.ok(org.post("lead_a", url, {"approve": True}))
 
-    # 审核人名下物料的改期交给独立兜底人，本人不可自审。
+    # 审核人名下物料的改期仍派给独立兜底人，本人也可从审核列表办理。
     own_doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=own_req["no"], who="k_only")
     org.ok(org.post("k_only", f"/api/requisitions/{own_req['id']}/issue-claim"))
     own_line = org.ok(org.post("k_only", "/api/erp/bind", {
@@ -149,10 +152,11 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     org.ok(org.post("ap_only", f"/api/lines/{own_line['id']}/sign", {"photos": [org.photo("ap_only")]}))
     own_new_due = (clock.today() + timedelta(days=45)).isoformat()
     org.ok(org.post("ap_only", f"/api/lines/{own_line['id']}/due-change", {"new_date": own_new_due, "reason": "验证延期"}))
-    assert org.ok(org.get("ap_only", "/api/line-requests")) == []
+    self_row, = org.ok(org.get("ap_only", "/api/line-requests"))
     own_lreqs = org.ok(org.get("vp", "/api/line-requests"))
     own_lr = next((x for x in own_lreqs if x["line_id"] == own_line["id"]), None)
     assert own_lr is not None
+    assert self_row["id"] == own_lr["id"] and self_row["can_approve"]
     assert not any(
         t["kind"] == "LINE_APPROVE" and t["ref_id"] == own_lr["id"]
         for t in org.ok(org.get("ap_only", "/api/todos"))
@@ -162,8 +166,7 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
         for t in org.ok(org.get("vp", "/api/todos"))
     )
     url = f"/api/line-requests/{own_lr['id']}/decide"
-    assert org.post("ap_only", url, {"approve": True}).status_code == 403
-    org.ok(org.post("vp", url, {"approve": True}))
+    org.ok(org.post("ap_only", url, {"approve": True}))
     assert org.ok(org.get("ap_only", f"/api/lines/{own_line['id']}"))["due_date"] == own_new_due
     assert not any(
         t["kind"] == "LINE_APPROVE" and t["ref_id"] == own_lr["id"]
@@ -187,7 +190,7 @@ def _review_todos(org, who, rev_id):
 
 
 def test_reversal_uses_close_permission_for_request_review_and_todos(org, ref, monkeypatch):
-    """报废退库误登：只持有关账复核权限就能发起、查看及复核，不能处理本人申请。"""
+    """仅有关账复核权限就能发起、查看及复核自己的冲销，领料对账员不能复核。"""
     line = issue(org, ref, qty=35)
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/scrap", {
         "mode": "WHOLE", "qty": 35, "reason": "F01", "photos": [org.photo("a1")],
@@ -200,23 +203,21 @@ def test_reversal_uses_close_permission_for_request_review_and_todos(org, ref, m
     assert org.ok(org.get("head", f"/api/lines/{line['id']}"))["actions"]["reversal"] is True
     rev = org.ok(org.post("head", "/api/reversals", body))
     url = f"/api/reversals/{rev['id']}/decide"
-    assert not _review_todos(org, "head", rev["id"])
     assert not _review_todos(org, "keeper", rev["id"])
-    for who in ("fin", "admin", "dual", "vp"):
+    for who in ("head", "fin", "admin", "dual", "vp"):
         assert len(_review_todos(org, who, rev["id"])) == 1
-    for who in ("head", "keeper"):
-        assert org.ok(org.get(who, "/api/reversals"))[0]["can_review"] is False
-        for decision in (True, False):
-            assert org.post(who, url, {"approve": decision}).status_code == 403
-    assert org.ok(org.get("fin", "/api/reversals"))[0]["can_review"] is True
-    assert org.ok(org.post("fin", url, {"approve": False}))["status"] == "REJECTED"
+        assert org.ok(org.get(who, "/api/reversals"))[0]["can_review"] is True
+    assert org.ok(org.get("keeper", "/api/reversals"))[0]["can_review"] is False
+    for decision in (True, False):
+        assert org.post("keeper", url, {"approve": decision}).status_code == 403
+    assert org.ok(org.post("head", url, {"approve": False}))["status"] == "REJECTED"
+    assert not _review_todos(org, "head", rev["id"])
     assert not _review_todos(org, "dual", rev["id"])
     assert org.post("admin", url, {"approve": True}).status_code == 400
 
     rev = org.ok(org.post("fin", "/api/reversals", body))
     url = f"/api/reversals/{rev['id']}/decide"
-    assert org.post("fin", url, {"approve": True}).status_code == 403
-    assert org.ok(org.post("head", url, {"approve": True}))["status"] == "EFFECTIVE"
+    assert org.ok(org.post("fin", url, {"approve": True}))["status"] == "EFFECTIVE"
     assert org.ok(org.get("a1", f"/api/lines/{line['id']}"))["balance"] == "35"
     assert not _review_todos(org, "admin", rev["id"])
 
@@ -248,33 +249,46 @@ def test_pending_reversal_follows_reviewer_role_changes(org, ref):
     assert not _review_todos(org, "a2", rev["id"])
 
 
-def test_strict_sod_enforces_separation_even_for_admin(org, ref, monkeypatch):
-    """开启 RMLM_STRICT_SOD=1 后，领料申请、冲销复核同样禁止自审。"""
+def test_strict_sod_preserves_permission_based_self_review(org, ref, monkeypatch):
+    """严格模式下，领料和冲销均按本人实际岗位权限决定能否自审。"""
     monkeypatch.setattr(settings, "strict_sod", True)
     me = org.ok(org.get("admin", "/api/auth/me"))
     assert me["strict_sod"] is True
     _add_user("ap_strict", "严格模式下审核人", "USER,APPROVER", ref.user("head"))
 
-    # 1. 审核岗、管理员、普通主管均必须由另外一人审核。
-    for who, reviewer in (("ap_strict", "head"), ("admin", "vp"), ("lead_a", "head")):
+    # 1. 保留原派审人，使用人具备领料审核权限即可自审。
+    for who, reviewer in (("ap_strict", "head"), ("admin", "vp")):
         req = make_req(org, ref, who=who)
-        _assert_no_approval(org, who, req)
-        out = org.ok(org.post(reviewer, f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-        assert out["status"] == "APPROVED" and out["decided_by"] == req["approver"]
+        assert req["approver"] == org.ok(org.get(reviewer, "/api/auth/me"))["name"]
+        out = org.ok(org.post(who, f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+        assert out["status"] == "APPROVED" and out["decided_as"] == "SELF_REVIEW"
+        assert out["decided_by"] == org.ok(org.get(who, "/api/auth/me"))["name"]
+        assert not org.ok(org.get(reviewer, "/api/requisitions?scope=approve"))
+    _assert_no_approval(org, "lead_a", make_req(org, ref, who="lead_a"))
 
-    # 2. 管理员发起冲销后不可自己复核，须由另一位有关账复核权限的人员复核
+    # 2. 管理员可以自行复核，完成后关闭其他复核人的待办。
     line = issue(org, ref, who="a1")
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {
         "qty": 2, "dest": "D01", "ship_no": "XSCK-SOD", "photos": [org.photo("a1")],
     }))
     ev = [e for e in out["events"] if e["etype"] == "CONSUME"][0]
     rev = org.ok(org.post("admin", "/api/reversals", {"event_id": ev["id"], "reason": "管理员发起"}))
-    assert org.post("admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}).status_code == 403
-    org.ok(org.post("admin2", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
+    assert _review_todos(org, "admin", rev["id"]) and _review_todos(org, "admin2", rev["id"])
+    result = org.ok(org.post("admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
+    assert result["status"] == "EFFECTIVE"
+    assert not _review_todos(org, "admin2", rev["id"])
+
+    async def _review_record():
+        async with dbmod.SessionLocal() as db:
+            return await db.get(Event, rev["id"])
+
+    reviewed = asyncio.run(_review_record())
+    assert reviewed.operator_id == reviewed.reviewed_by == ref.user("admin")
+    assert reviewed.reviewed_at is not None
 
 
-def test_solo_approver_cannot_submit_without_independent_reviewer(api, monkeypatch):
-    """无人可独立审核时拒绝提交，不留下无法办理的申请或本人待办。"""
+def test_solo_approver_can_submit_and_decide_own_request(api, monkeypatch):
+    """没有独立审核人时允许具备审核权限的使用人提交，仍须主动决议。"""
     from sqlalchemy import text
     from app.db.models import Material, Project
 
@@ -299,13 +313,19 @@ def test_solo_approver_cannot_submit_without_independent_reviewer(api, monkeypat
     response = api.post("solo_ap", "/api/requisitions", {
         "project_id": pid,
         "reason_code": "R01",
-        "remark": "无独立审核人时拒绝自审",
+        "remark": "单人自审",
         "expected_return": (clock.today() + timedelta(days=10)).isoformat(),
         "items": [{"material_id": mid, "qty": 5}],
     })
-    assert response.status_code == 400 and "找不到审核人" in response.json()["detail"]
-    assert api.ok(api.get("solo_ap", "/api/requisitions?scope=mine")) == []
-    assert api.ok(api.get("solo_ap", "/api/requisitions?scope=approve")) == []
+    req = api.ok(response)
+    assert req["status"] == "PENDING" and req["approver"] == "唯一审核人"
+    for scope in ("mine", "approve"):
+        row, = api.ok(api.get("solo_ap", f"/api/requisitions?scope={scope}"))
+        assert row["id"] == req["id"] and row["can_approve"]
+    task, = api.ok(api.get("solo_ap", "/api/todos?kind=APPROVE"))
+    assert task["ref_id"] == req["id"]
+    decision = api.ok(api.post("solo_ap", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    assert decision["status"] == "APPROVED" and decision["decided_as"] == "SELF_REVIEW"
     assert api.ok(api.get("solo_ap", "/api/todos?kind=APPROVE")) == []
 
 
@@ -446,7 +466,8 @@ def test_top_level_manager_approval_fallback_skips_subordinate(org, ref):
     """顶层审核人（无直属上级）提交申请时，兜底路由不能落给自己的下属（即使下属也是 APPROVER）。"""
     req = make_req(org, ref, who="vp")
     assert req["approver"] == "管理员"
-    for who in ("vp", "head", "admin2"):
+    assert org.ok(org.get("vp", f"/api/requisitions/{req['id']}"))["can_approve"]
+    for who in ("head", "admin2"):
         _assert_no_approval(org, who, req)
     out = org.ok(org.post("admin", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     assert out["decided_by"] == "管理员"

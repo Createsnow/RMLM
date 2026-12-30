@@ -1,4 +1,4 @@
-"""系统管理员（ADMIN）的业务与管理权限，以及单据审核的职责分离。"""
+"""系统管理员（ADMIN）的业务与管理权限，以及本人单据的全流程办理。"""
 import asyncio
 from datetime import datetime, timedelta
 
@@ -13,8 +13,8 @@ from .conftest import PW
 from .helpers import erp_doc, issue, make_req
 
 
-def test_admin_full_workflow_with_independent_reviews(api):
-    """管理员可以执行出库与关账操作，领料申请和冲销均须由其他合格人员审核。"""
+def test_admin_full_workflow_with_self_review(api):
+    """管理员可自审本人申请、开单、复核本人冲销、对账并关账。"""
     async def _seed_solo():
         async with dbmod.SessionLocal() as db:
             await db.execute(text("DELETE FROM users"))
@@ -41,13 +41,15 @@ def test_admin_full_workflow_with_independent_reviews(api):
         "items": [{"material_id": mid, "qty": 10}],
     }))
     assert req["approver"] == "独立审核人"
-    assert not api.ok(api.get("solo_admin", "/api/requisitions?scope=approve"))
-    assert [r["id"] for r in api.ok(api.get("reviewer", "/api/requisitions?scope=approve"))] == [req["id"]]
+    for who in ("solo_admin", "reviewer"):
+        pending, = api.ok(api.get(who, "/api/requisitions?scope=approve"))
+        assert pending["id"] == req["id"] and pending["can_approve"]
     detail = api.ok(api.get("solo_admin", f"/api/requisitions/{req['id']}"))
-    assert detail["can_approve"] is False and detail["can_cancel"] is True
-    assert api.post("solo_admin", f"/api/requisitions/{req['id']}/decide", {"approve": True}).status_code == 403
-    decided = api.ok(api.post("reviewer", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
-    assert decided["status"] == "APPROVED" and decided["decided_by"] == "独立审核人"
+    assert detail["can_approve"] and detail["can_cancel"]
+    decided = api.ok(api.post("solo_admin", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    assert decided["status"] == "APPROVED" and decided["decided_by"] == "系统管理员"
+    assert decided["decided_as"] == "SELF_REVIEW"
+    assert not api.ok(api.get("reviewer", "/api/requisitions?scope=approve"))
 
     # 2. 出库开单：scope=issue、suggestions、bind
     assert any(r["id"] == req["id"] for r in api.ok(api.get("solo_admin", "/api/requisitions?scope=issue")))
@@ -63,23 +65,20 @@ def test_admin_full_workflow_with_independent_reviews(api):
         "req_item_id": req["items"][0]["id"], "erp_line_id": ll["lines"][0]["id"],
     }))
 
-    # 3. 签收、耗用、冲销发起。即使在联调模式下也禁止自己复核冲销。
+    # 3. 签收、耗用、冲销，唯一的关账复核人可处理自己发起的冲销。
     line = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/sign", {"photos": [api.photo("solo_admin")]}))
     assert line["actions"]["reversal"] is True
     out = api.ok(api.post("solo_admin", f"/api/lines/{line['id']}/consume", {
         "qty": 3, "dest": "D01", "ship_no": "XSCK-SOLO-1", "photos": [api.photo("solo_admin")],
     }))
     ev = [e for e in out["events"] if e["etype"] == "CONSUME"][0]
-    async def _add_reviewer():
-        async with dbmod.SessionLocal() as db:
-            db.add(User(username="fin", name="关账复核员", roles="USER,FINANCE", password_hash=hash_password(PW)))
-            await db.commit()
-
-    asyncio.run(_add_reviewer())
     rev = api.ok(api.post("solo_admin", "/api/reversals", {"event_id": ev["id"], "reason": "数量录入错误"}))
+    assert any(t["kind"] == "REVERSAL_REVIEW" and t["ref_id"] == rev["id"]
+               for t in api.ok(api.get("solo_admin", "/api/todos")))
+    assert api.ok(api.get("solo_admin", "/api/reversals"))[0]["can_review"]
+    reviewed = api.ok(api.post("solo_admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
+    assert reviewed["status"] == "EFFECTIVE"
     assert not any(t["kind"] == "REVERSAL_REVIEW" for t in api.ok(api.get("solo_admin", "/api/todos")))
-    assert api.post("solo_admin", f"/api/reversals/{rev['id']}/decide", {"approve": True}).status_code == 403
-    api.ok(api.post("fin", f"/api/reversals/{rev['id']}/decide", {"approve": True}))
     assert api.ok(api.get("solo_admin", f"/api/lines/{line['id']}"))["balance"] == "10"
 
     # 4. 退库分摊（良品退库 + 报废退库统一匹配单退库单 TL）+ 实物收货确认

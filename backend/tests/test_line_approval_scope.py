@@ -63,19 +63,19 @@ async def test_wecom_sync_excludes_unassigned_viewers_and_expired_delegates(reco
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["APPROVER", "ADMIN"])
-async def test_renew_authority_is_independent_of_role_and_management(records, role):
+async def test_renew_allows_authorized_holder_and_assignees_only(records, role):
     db, people, line, _ = records
     people[1].roles = f"USER,{role}"
     await db.flush()
     event = await lineops.renew_request(db, line, people[1], 1, "继续使用")
     assert await _reviewers(db) == [2, 3]
-    for uid in (1, 4, 5, 6):
+    for uid in (4, 5, 6):
         assert not await routes.line_requests(people[uid], db)
         for approve in (True, False):
             with pytest.raises(BizError) as err:
                 await lineops.line_request_decide(db, event, people[uid], approve, "意见")
             assert err.value.status_code == 403
-    for uid in (2, 3):
+    for uid in (1, 2, 3):
         row, = await routes.line_requests(people[uid], db)
         assert row["id"] == event.id and row["can_approve"]
     row, = await routes.line_requests(people[6], db, scope="manage")
@@ -88,9 +88,12 @@ async def test_renew_authority_is_independent_of_role_and_management(records, ro
     with pytest.raises(BizError) as err:
         await routes.line_requests(people[6], db, scope="manage")
     assert err.value.status_code == 403
-    await lineops.line_request_decide(db, event, people[3], True, None)
-    assert event.reviewed_by == 3 and event.status == "EFFECTIVE"
+    before = line.due_date
+    await lineops.line_request_decide(db, event, people[1], True, None)
+    assert event.reviewed_by == 1 and event.status == "EFFECTIVE" and line.due_date > before
     assert await _reviewers(db) == []
+    with pytest.raises(BizError, match="已处理"):
+        await lineops.line_request_decide(db, event, people[3], False, "重复决议")
 
 
 @pytest.mark.asyncio
@@ -101,6 +104,9 @@ async def test_manager_submitting_due_change_cannot_review_it(records):
     event = await lineops.due_change_request(db, line, people[2], clock.today() + timedelta(days=10), "代登记")
     assert await _reviewers(db) == [4]
     assert not await routes.line_requests(people[2], db)
+    row, = await routes.line_requests(people[4], db)
+    assert (row["holder_id"], row["holder"]) == (1, people[1].name)
+    assert (row["operator_id"], row["operator"]) == (2, people[2].name)
     with pytest.raises(BizError, match="不能审核自己"):
         await lineops.line_request_decide(db, event, people[2], True, None)
     await lineops.line_request_decide(db, event, people[4], True, None)
@@ -153,12 +159,50 @@ async def test_delegate_becomes_primary_without_resetting_deadline(records):
 
 
 @pytest.mark.asyncio
-async def test_submission_fails_without_an_independent_reviewer(records):
+@pytest.mark.parametrize("can_review", [False, True])
+async def test_submission_without_independent_reviewer_requires_review_permission(records, can_review):
     db, people, line, _ = records
     people[1].manager_id = None
-    people[1].roles = "USER,ADMIN"
+    people[1].roles = "USER,ADMIN" if can_review else "USER"
     people[5].active = people[6].active = False
     await db.flush()
-    with pytest.raises(BizError, match="找不到审核人"):
-        await lineops.renew_request(db, line, people[1], 1, "继续使用")
+    if not can_review:
+        with pytest.raises(BizError, match="找不到审核人"):
+            await lineops.renew_request(db, line, people[1], 1, "继续使用")
+        assert not await _reviewers(db)
+        return
+    event = await lineops.renew_request(db, line, people[1], 1, "继续使用")
+    assert event.status == "PENDING" and await _reviewers(db) == [1]
+    await lineops.line_request_decide(db, event, people[1], False, "无需延期")
+    assert event.status == "REJECTED" and event.reviewed_by == 1
     assert await _reviewers(db) == []
+
+
+@pytest.mark.asyncio
+async def test_self_review_moves_to_current_holder_and_follows_role_changes(records):
+    db, people, line, _ = records
+    people[1].roles = "USER,APPROVER"
+    await db.flush()
+    new_due = clock.today() + timedelta(days=15)
+    event = await lineops.due_change_request(db, line, people[1], new_due, "项目延期")
+    assert await routes.line_requests(people[1], db)
+    # 转交后原申请人不能继续自审，改由新的持有人按其当前权限办理。
+    line.holder_id = 5
+    people[5].manager_id = 2
+    await db.flush()
+    assert not await routes.line_requests(people[1], db)
+    with pytest.raises(BizError) as err:
+        await lineops.line_request_decide(db, event, people[1], True, None)
+    assert err.value.status_code == 403
+    assert await routes.line_requests(people[5], db)
+    people[5].roles = "USER,KEEPER,FINANCE"
+    await db.flush()
+    assert not await routes.line_requests(people[5], db)
+    with pytest.raises(BizError) as err:
+        await lineops.line_request_decide(db, event, people[5], True, None)
+    assert err.value.status_code == 403
+    people[5].roles = "USER,APPROVER"
+    await db.flush()
+    await lineops.line_request_decide(db, event, people[5], True, None)
+    assert event.reviewed_by == 5 and line.due_date == new_due
+    assert not await _reviewers(db)

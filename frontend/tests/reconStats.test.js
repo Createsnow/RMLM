@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { reconStatItems } from '../src/utils/reconStats.js'
+import { canReviewReversal, canSelfReviewReversal } from '../src/reviewIdentity.js'
 
 const emptySum = {
   docs: 0,
@@ -76,6 +77,21 @@ test('领料对账员视角下公共池待认领提供独立可点副链，进�
 
   const inPool = reconStatItems({ sum, canViewReversals: true, canClose: false, scope: 'unclaimed' })
   assert.equal(inPool.find(i => i.key === 'pending').subLink, null)
+})
+
+test('冲销需关账复核权限和服务端许可，允许复核本人发起的待复核记录', () => {
+  const row = { status: 'PENDING', can_review: true, operator_id: 5 }
+  assert.equal(canReviewReversal(row, true), true)
+  assert.equal(canSelfReviewReversal(row, true, 5), true)
+  assert.equal(canSelfReviewReversal(row, true, 6), false)
+  assert.equal(canReviewReversal(row, false), false)
+  assert.equal(canSelfReviewReversal(row, false, 5), false)
+  assert.equal(canReviewReversal({ ...row, can_review: false }, true), false)
+  assert.equal(canReviewReversal({ ...row, status: 'EFFECTIVE' }, true), false)
+  assert.equal(canReviewReversal({ status: 'PENDING', operator_id: 5 }, true), false)
+  const rev = reconStatItems({ sum: emptySum, canViewReversals: true, canClose: true })
+    .find(i => i.key === 'reversals')
+  assert.match(rev.note, /可复核本人发起/)
 })
 
 test('各卡片高亮状态互斥，存在核对结论下拉或仅看全部异常时不误高亮', () => {

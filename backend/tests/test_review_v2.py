@@ -4,6 +4,8 @@
 import asyncio
 from datetime import datetime
 
+import pytest
+
 from app.core import clock
 from app import db as dbmod
 from app.db.models import LedgerLine
@@ -48,14 +50,17 @@ def test_scrap_return_reversed_event_cannot_be_allocated(org, ref):
     assert r.status_code == 400
 
 
-def test_pending_reversal_cannot_take_effect_after_period_closed(org, ref):
+@pytest.mark.parametrize("initiator", ["keeper", "admin"])
+def test_pending_reversal_cannot_take_effect_after_period_closed(org, ref, initiator):
     """关账后不能冲销该月事件：冲销在关账前发起、关账后才复核的，复核时也必须拦住，只能驳回。
     （第三轮起有待复核冲销时不能关账，正常走不到这里；这里直接写关账记录，验证复核时的兜底校验。）"""
     l1 = issue(org, ref, qty=10)
     org.ok(org.post("a1", f"/api/lines/{l1['id']}/consume",
                     {"qty": 2, "dest": "D02", "photos": [org.photo("a1")]}))
     ev = _event(org, l1["id"], "CONSUME")[0]
-    rv = org.ok(org.post("keeper", "/api/reversals", {"event_id": ev["id"], "reason": "误登"}))
+    rv = org.ok(org.post(initiator, "/api/reversals", {"event_id": ev["id"], "reason": "误登"}))
+    pending, = org.ok(org.get("admin", "/api/reversals"))
+    assert pending["operator_id"] == ref.user(initiator) and pending["can_review"]
     clock.set_now(datetime(2026, 12, 2, 9, 0))
     from app.platform.queries import set_period_close
 

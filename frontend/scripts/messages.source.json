@@ -575,9 +575,9 @@
     "vi-VN": "Duyệt Yêu cầu"
   },
   "menu.approve.desc": {
-    "zh-CN": "审核分派给我的领料和延期申请",
-    "en-US": "Review requisitions and extensions assigned to me",
-    "vi-VN": "Duyệt yêu cầu lĩnh và gia hạn được giao cho tôi"
+    "zh-CN": "处理我可审核的领料和延期申请",
+    "en-US": "Review requisitions and extensions I can approve",
+    "vi-VN": "Xử lý yêu cầu lĩnh và gia hạn tôi có quyền duyệt"
   },
   "approval.primary": {
     "zh-CN": "主审",
@@ -605,14 +605,14 @@
     "vi-VN": "Hiển thị tất cả yêu cầu chờ duyệt"
   },
   "approval.adminHint": {
-    "zh-CN": "领料申请待审满 4 小时提醒，满 24 小时升级。管理员可删除待审单，仅可审核分派给自己的单据。",
-    "en-US": "Requisitions trigger a reminder after 4 hours and escalation after 24. Administrators can delete pending requests and review only those assigned to them.",
-    "vi-VN": "Yêu cầu lĩnh được nhắc sau 4 giờ và chuyển cấp sau 24 giờ. Quản trị viên có thể xóa yêu cầu chờ duyệt và chỉ duyệt yêu cầu được giao cho mình."
+    "zh-CN": "管理员可审核获派申请和本人申请，也可删除待审单。领料申请满 4 小时提醒，满 24 小时升级。",
+    "en-US": "Administrators can review assigned requests and their own requests, and delete pending requests. Requisition reminders are sent after 4 hours and escalations after 24.",
+    "vi-VN": "Quản trị viên có thể duyệt yêu cầu được giao và yêu cầu của chính mình, đồng thời xóa yêu cầu chờ duyệt. Yêu cầu lĩnh được nhắc sau 4 giờ và chuyển cấp sau 24 giờ."
   },
   "approval.hint": {
-    "zh-CN": "仅显示分派给您的待审单。领料申请待审满 4 小时提醒，满 24 小时升级。通过后不可直接删改。",
-    "en-US": "Pending lists show your assignments only. Requisitions trigger a reminder after 4 hours and escalation after 24. Approved requests cannot be edited or deleted directly.",
-    "vi-VN": "Danh sách chờ duyệt chỉ hiển thị yêu cầu được giao cho bạn. Yêu cầu lĩnh được nhắc sau 4 giờ và chuyển cấp sau 24 giờ. Không thể sửa hoặc xóa trực tiếp sau khi duyệt."
+    "zh-CN": "显示您获派的待审单及有权自审的本人申请。领料申请满 4 小时提醒，满 24 小时升级。通过后不可直接删改。",
+    "en-US": "The queue shows assigned requests and your own requests when you have permission to review them. Requisition reminders are sent after 4 hours and escalations after 24. Approved requests cannot be edited or deleted directly.",
+    "vi-VN": "Danh sách hiển thị yêu cầu được giao và yêu cầu của chính bạn nếu bạn có quyền tự duyệt. Yêu cầu lĩnh được nhắc sau 4 giờ và chuyển cấp sau 24 giờ. Không thể sửa hoặc xóa trực tiếp sau khi duyệt."
   },
   "menu.ledger.name": {
     "zh-CN": "领用台账",

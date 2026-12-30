@@ -1,6 +1,6 @@
 <template>
   <div>
-    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">优先由使用人的直属上级主审，有效代理人也可审核。审核通过后领料对账员才能在金蝶开单。</span></div>
+    <div v-if="!mobile" class="page-head"><h2>新建领料申请</h2><span class="sub">优先由使用人的直属上级主审，有效代理人也可审核。具备审核权限的使用人可在「领用审核」自审。审核通过后，具备开单权限的使用人也可接单开单。</span></div>
     <el-alert v-if="targetFrozen" type="error" :closable="false" show-icon style="margin-bottom: 12px"
               :title="frozenTip" />
     <el-alert v-if="copiedFrom" type="info" :closable="false" show-icon style="margin-bottom: 12px"
@@ -10,7 +10,7 @@
         <el-form-item v-if="canProxy" label="使用人（留空为本人，可代他人提交申请）">
           <RemoteSelect v-model="f.user_id" kind="user" purpose="apply" placeholder="默认本人，可搜索有权代办的人员" @picked="u => (applicant = u)" />
           <div v-if="f.user_id && f.user_id !== store.user?.id" class="muted" style="margin-top: 4px">
-            系统将记录代提交人并通知使用人。您和使用人均不能审核此单。
+            系统将记录代提交人并通知使用人。您不能审核代提交的申请，使用人具备审核权限时可自审。
           </div>
         </el-form-item>
         <el-row :gutter="14">

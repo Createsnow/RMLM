@@ -79,7 +79,7 @@ class Settings:
         # ---------- 安全与登录
         self.jwt_secret: str = _env("RMLM_JWT_SECRET")  # 启动时由 check_jwt_secret 校验
         self.jwt_hours: int = _int("RMLM_JWT_HOURS", 12)
-        # 设为 1 时系统管理员也不可为本人解冻。冲销始终禁止自审，不受此开关影响。
+        # 设为 1 时系统管理员也不可为本人解冻。领料审核和冲销复核各自验权，不受此开关影响。
         self.strict_sod: bool = _env("RMLM_STRICT_SOD", "0") == "1"
 
         # ---------- 照片 / 静态文件

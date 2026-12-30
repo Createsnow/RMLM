@@ -337,9 +337,10 @@ async function submitConclusion() {
 }
 const canRequestReversal = computed(() => l.value?.actions?.reversal && hasPerm('reversal:request', 'recon:close'))
 async function reverse(e) {
-  const { value } = await ElMessageBox.prompt('请填写冲销原因。提交后须由其他具有关账复核权限的人员复核，通过后生效。', `冲销 ${e.etype_name} ${e.qty}`)
+  if (!canRequestReversal.value) return
+  const { value } = await ElMessageBox.prompt('请填写冲销原因。冲销经复核通过后生效，具备关账复核权限时可自行复核。', `冲销 ${e.etype_name} ${e.qty}`)
   await api.post('/api/reversals', { event_id: e.id, reason: value })
-  ElMessage.success('冲销已提交，等待其他具有关账复核权限的人员复核')
+  ElMessage.success(hasPerm('recon:close') ? '冲销已提交，可前往「冲销复核」处理' : '冲销已提交，等待关账复核员处理')
   load()
 }
 async function unlockLine() {

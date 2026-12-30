@@ -1,4 +1,4 @@
-"""按当前汇报关系和委托分派审核。审核岗、管理员仅在缺少有效上级时按顺序兜底。"""
+"""按汇报关系和委托分派审核。具备审核权限的使用人也可直接审核本人申请。"""
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -23,6 +23,7 @@ class ApprovalPlan:
     primary: int | None
     delegates: tuple[int, ...] = ()
     escalated_to: int | None = None
+    self_reviewer: int | None = None
 
     @property
     def targets(self) -> dict[int, bool]:
@@ -33,13 +34,15 @@ class ApprovalPlan:
 
     def require_primary(self) -> int:
         if self.primary is None:
-            raise BizError("找不到审核人，请配置其他在岗直属上级、审核人或系统管理员，使用人和提交人不能自审")
+            raise BizError("找不到审核人，请配置在岗直属上级、审核人或系统管理员")
         return self.primary
 
     def capacity(self, user: User) -> str | None:
-        """SELF 是历史记录中的主审身份，不能用于审核自己的申请。"""
+        """沿用 SELF 表示主审，SELF_REVIEW 单独标记本人自审。"""
         if user.clearance_only or not user.active:
             return None
+        if user.id == self.self_reviewer:
+            return "SELF_REVIEW"
         if user.id == self.primary:
             return "SELF"
         if user.id in self.delegates:
@@ -118,14 +121,17 @@ class ApprovalRoster:
 
     def plan(self, uid: int, *, submitter: int | None = None, resubmitter: int | None = None,
              escalated: bool = False) -> ApprovalPlan:
-        """使用人、代提交人和本轮重提人均不能以主审、代理或升级身份审核。"""
+        """自审只授予有审核权限的当前使用人，不随委托、代提或重提转移。"""
         excluded = {i for i in (uid, submitter, resubmitter) if i is not None}
+        owner = self.users.get(uid)
+        self_reviewer = uid if owner and uid in self.eligible and has_perm(owner, "req:approve") else None
         primary = self._primary(uid, excluded)
         if primary is None:
-            return ApprovalPlan(None)
+            # 找不到其他主审时仍需手动审核，且不能把自审资格委托给他人。
+            return ApprovalPlan(self_reviewer, self_reviewer=self_reviewer)
         agents = tuple(i for i in self.delegates.get(primary, ()) if i not in excluded)
         up = self._primary(primary, excluded | {primary}) if escalated else None
-        return ApprovalPlan(primary, agents, up)
+        return ApprovalPlan(primary, agents, up, self_reviewer)
 
 
 async def validate_delegate(db: AsyncSession, principal: User, agent: User, *, operator: User | None = None) -> None:

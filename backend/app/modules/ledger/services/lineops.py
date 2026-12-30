@@ -744,11 +744,13 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
     await db.refresh(req, with_for_update=True)
     if req.etype not in ("RENEW", "DUE_CHANGE") or req.status != "PENDING":
         raise BizError("该申请已处理")
-    if op.id in (req.operator_id, line.holder_id):
-        raise forbid("不能审核自己的申请")
     roster = await ApprovalRoster.load(db)
     if assignments.line_plan(roster, line, req).capacity(op) is None:
-        raise forbid("只有当前主审或其有效代理人可以审核")
+        if op.id == line.holder_id:
+            raise forbid("当前账号不能审核自己的申请")
+        if op.id == req.operator_id:
+            raise forbid("不能审核自己代他人提交的申请")
+        raise forbid("您不是该申请的审核人")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
     req.status = "EFFECTIVE" if approve else "REJECTED"
@@ -769,9 +771,13 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
 
 
 # ------------------------------------------------------------------ 冲销（中台侧差错）
+def _can_review_reversals(op: User) -> bool:
+    """具备关账复核权限的在岗人员可复核冲销，包括本人发起的冲销。"""
+    return op.active and not op.clearance_only and has_perm(op, "recon:close")
+
+
 def can_review_reversal(rev: Event, op: User) -> bool:
-    return (rev.etype == "REVERSAL" and rev.status == "PENDING"
-            and rev.operator_id != op.id and has_perm(op, "recon:close"))
+    return rev.etype == "REVERSAL" and rev.status == "PENDING" and _can_review_reversals(op)
 
 
 async def _reversal_reviewer_ids(db: AsyncSession) -> set[int]:
@@ -783,7 +789,7 @@ async def _reversal_reviewer_ids(db: AsyncSession) -> set[int]:
 
 
 async def _assign_reversal_reviews(db: AsyncSession, rev: Event, reviewer_ids: set[int]) -> None:
-    for uid in sorted(reviewer_ids - {rev.operator_id}):
+    for uid in sorted(reviewer_ids):
         await add_todo(db, uid, "REVERSAL_REVIEW", f"冲销复核：{rev.code} 事件 #{rev.reverses_id}",
                        "event", rev.id, due_at=rev.created_at + timedelta(hours=24))
 
@@ -797,7 +803,7 @@ async def sync_reversal_reviews(db: AsyncSession) -> None:
     tasks = await assignments.Assignments.load(db, ["REVERSAL_REVIEW"], Todo.ref_type == "event",
                                               Todo.ref_id.in_([rev.id for rev in pending]))
     for rev in pending:
-        tasks.sync(("REVERSAL_REVIEW", "event", rev.id), reviewers - {rev.operator_id},
+        tasks.sync(("REVERSAL_REVIEW", "event", rev.id), reviewers,
                    title=f"冲销复核：{rev.code} 事件 #{rev.reverses_id}",
                    created=rev.created_at, due=rev.created_at + timedelta(hours=24))
     await tasks.apply(db)
@@ -823,12 +829,11 @@ async def reversal_request(db: AsyncSession, target: Event, op: User, reason: st
 
 
 async def reversal_decide(db: AsyncSession, rev: Event, op: User, approve: bool, note: str | None) -> Event:
-    require_perm(op, "recon:close", msg="复核冲销需要关账复核权限")
+    if not _can_review_reversals(op):
+        raise forbid("复核冲销需要在岗且具备关账复核权限")
     await db.refresh(rev, with_for_update=True)  # 多人同时处理同一待办时，只允许首个决定生效
     if rev.etype != "REVERSAL" or rev.status != "PENDING":
         raise BizError("该冲销已处理")
-    if rev.operator_id == op.id:
-        raise forbid("发起人和复核人不能是同一人")
     target = await db.get(Event, rev.reverses_id)
     line = await db.get(LedgerLine, rev.line_id)
     await db.refresh(line, with_for_update=True)  # 与该行上的其他动作串行，结存按最新事件算

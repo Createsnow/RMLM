@@ -220,11 +220,14 @@
         <section v-if="r.can_approve" class="card task-card approve-rail">
           <div class="section-head">
             <h3><el-icon><Stamp /></el-icon>节点审核</h3>
-            <el-tag size="small">待您处理</el-tag>
+            <el-tag v-if="selfApproval" size="small" type="warning">可自审</el-tag>
+            <el-tag v-else size="small">待您处理</el-tag>
           </div>
           <p class="approval-summary">{{ approvalSummary }}</p>
           <p class="muted">
-            如需调整数量，请驳回后由申请人修改重提。<template v-if="r.long_cycle">同意即确认为长周期物料。</template>
+            <template v-if="selfApproval">这是您本人的申请，审核结果将记录为本人自审。</template>
+            <template v-else>如需调整数量，请驳回后由申请人修改重提。</template>
+            <template v-if="r.long_cycle">同意即确认为长周期物料。</template>
           </p>
           <el-input
             v-model="note"
@@ -498,7 +501,7 @@
             <div class="tl-top">
               <div class="tl-who">
                 <b class="tl-act">{{ lg.action_name }}</b>
-                <span class="tl-op">{{ lg.operator }}</span>
+                <span class="tl-op">{{ lg.operator }}{{ DECIDED_AS_MAP[lg.snapshot?.decided_as] || '' }}</span>
               </div>
               <span class="tl-time num">{{ formatLogTime(lg.created_at) }}</span>
             </div>
@@ -531,6 +534,7 @@ import {
 import { unbindableIds, useIssueUnbind } from '../useIssueUnbind'
 import ReqEditDialog from '../components/ReqEditDialog.vue'
 import { hasPerm, isAdmin, store } from '../store'
+import { canSelfApprove } from '../reviewIdentity'
 import { closeTab } from '../tabs'
 import { REQ_STATUS, copyText, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
@@ -538,12 +542,13 @@ import { createWeComTodoDraft, inWeCom, isWeComEnabled } from '../wecom'
 
 const QUICK_PHRASES = ['同意领用', '符合领料要求', '请核实数量后重提']
 // ROLE、ADMIN 仅用于显示已办单据留存的审核身份。
-const DECIDED_AS_MAP = { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }
+const DECIDED_AS_MAP = { SELF_REVIEW: '（本人自审）', DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }
 
 const route = useRoute()
 const router = useRouter()
 const mobile = computed(() => route.path.startsWith('/m'))
 const r = ref(null)
+const selfApproval = computed(() => canSelfApprove(r.value, store.user?.id))
 const note = ref('')
 const wxDrafts = ref([])
 const pushingTodo = ref(false)
@@ -676,7 +681,7 @@ const reqSteps = computed(() => {
       no: 2,
       title: '节点审核',
       desc: cur.decided_by
-        ? `${cur.decided_by} · ${decisionResult.value.label}`
+        ? `${cur.decided_by}${decidedAsText.value} · ${decisionResult.value.label}`
         : (st === 'CANCELLED' ? '已撤回' : approvalSummary.value),
       status: step2Status
     },

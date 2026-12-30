@@ -51,7 +51,8 @@
               <template #default="{ row }">
                 <div class="cell-stack">
                   <span class="mono cell-main">{{ row.no }}</span>
-                  <div v-if="row.long_cycle || row.escalated_to" class="tag-group" style="margin-top: 2px">
+                  <div v-if="row.long_cycle || row.escalated_to || selfApproval(row)" class="tag-group" style="margin-top: 2px">
+                    <el-tag v-if="selfApproval(row)" size="small" type="warning">可自审</el-tag>
                     <el-tag v-if="row.long_cycle" size="small" effect="plain">长周期 {{ row.long_cycle_months }}月</el-tag>
                     <el-tag v-if="row.escalated_to" size="small" type="warning">已升级</el-tag>
                   </div>
@@ -108,6 +109,7 @@
             <div class="m-card-head">
               <span class="mono" style="font-weight: 700">{{ r.no }}</span>
               <div class="tag-group">
+                <el-tag v-if="selfApproval(r)" size="small" type="warning">可自审</el-tag>
                 <el-tag v-if="r.long_cycle" size="small">长周期 {{ r.long_cycle_months }}月</el-tag>
                 <el-tag v-if="r.escalated_to" type="warning" size="small">已升级</el-tag>
               </div>
@@ -153,6 +155,7 @@
                 <el-tag :type="row.etype === 'RENEW' ? 'primary' : 'warning'" size="small" effect="plain">
                   {{ row.etype === 'RENEW' ? '长周期续期' : '改归还日' }}
                 </el-tag>
+                <div v-if="selfApproval(row)"><el-tag size="small" type="warning">可自审</el-tag></div>
               </template>
             </el-table-column>
             <el-table-column label="物料码" width="145">
@@ -160,7 +163,12 @@
                 <router-link :to="`${p}/line/${row.line_id}`" class="mono">{{ row.code }}</router-link>
               </template>
             </el-table-column>
-            <el-table-column prop="operator" label="申请人" width="90" />
+            <el-table-column label="当前持有人" min-width="120">
+              <template #default="{ row }">
+                {{ row.holder }}
+                <div v-if="row.operator_id !== row.holder_id" class="muted">提交人 {{ row.operator }}</div>
+              </template>
+            </el-table-column>
             <el-table-column label="原归还日" width="115">
               <template #default="{ row }"><span class="num">{{ row.due_date }}</span></template>
             </el-table-column>
@@ -194,12 +202,14 @@
               </el-tag>
             </div>
             <div class="m-kv-grid">
-              <div class="m-kv"><span class="k">申请人</span><span class="v">{{ e.operator }}</span></div>
+              <div class="m-kv"><span class="k">当前持有人</span><span class="v">{{ e.holder }}</span></div>
               <div class="m-kv"><span class="k">原归还日</span><span class="v num">{{ e.due_date }}</span></div>
+              <div v-if="e.operator_id !== e.holder_id" class="m-kv full"><span class="k">提交人</span><span class="v">{{ e.operator }}</span></div>
               <div class="m-kv full"><span class="k">原因</span><span class="v">{{ e.reason }}</span></div>
             </div>
             <div class="m-card-foot">
-              <span class="muted">行申请</span>
+              <el-tag v-if="selfApproval(e)" size="small" type="warning">可自审</el-tag>
+              <span v-else class="muted">行申请</span>
               <div class="tag-group">
                 <template v-if="e.can_approve">
                   <el-button type="primary" size="small" :loading="busyLineId === e.id" :disabled="busyLineId !== null" @click="decideLine(e, true)">同意</el-button>
@@ -229,6 +239,7 @@
                 <el-tag :type="REQ_STATUS[row.status]?.[1] || 'info'" size="small">
                   {{ REQ_STATUS[row.status]?.[0] || row.status }}
                 </el-tag>
+                <div v-if="row.decided_as === 'SELF_REVIEW'" class="muted">本人自审</div>
               </template>
             </el-table-column>
             <el-table-column prop="user" label="申请人" width="88" />
@@ -269,7 +280,10 @@
           <div v-for="r in reviewedReqs" :key="r.id" class="m-card" @click="$router.push(`${p}/req/${r.id}`)">
             <div class="m-card-head">
               <span class="mono" style="font-weight: 700">{{ r.no }}</span>
-              <el-tag :type="REQ_STATUS[r.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[r.status]?.[0] || r.status }}</el-tag>
+              <div class="tag-group">
+                <el-tag v-if="r.decided_as === 'SELF_REVIEW'" size="small" type="info">本人自审</el-tag>
+                <el-tag :type="REQ_STATUS[r.status]?.[1] || 'info'" size="small">{{ REQ_STATUS[r.status]?.[0] || r.status }}</el-tag>
+              </div>
             </div>
             <div class="m-kv-grid">
               <div class="m-kv"><span class="k">申请人</span><span class="v">{{ r.user }}</span></div>
@@ -299,7 +313,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { deleteLineRequest, deleteRequisition, formatCascadeHint } from '../apis/requisitions'
-import { isAdmin } from '../store'
+import { isAdmin, store } from '../store'
+import { canSelfApprove } from '../reviewIdentity'
 import { REQ_STATUS, dictName } from '../utils'
 import { useRefresh } from '../useRefresh'
 import { useApprovalQueue } from '../useApprovalQueue'
@@ -318,6 +333,7 @@ const focusedEvent = computed(() => showAll.value ? null : eventId.value)
 const visibleLines = computed(() => focusedEvent.value ? lineReqs.value.filter(e => e.id === focusedEvent.value) : lineReqs.value)
 const busyReqId = ref(null)
 const busyLineId = ref(null)
+const selfApproval = row => canSelfApprove(row, store.user?.id)
 
 watch([reqs, lineReqs], ([rList, lList]) => {
   if (!rList.length && lList.length && tab.value === 'reqs') tab.value = 'lineReqs'

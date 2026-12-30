@@ -21,7 +21,7 @@ def is_admin(user: User) -> bool:
 
 
 def admin_bypasses_sod(user: User) -> bool:
-    """仅用于账号解冻的职责分离豁免。冲销始终禁止自审。"""
+    """仅用于账号解冻。领料审核和冲销复核分别校验对应权限。"""
     return is_admin(user) and not settings.strict_sod
 
 

@@ -67,7 +67,7 @@
           </el-tooltip>
         </el-checkbox-group>
         <div class="muted" style="line-height: 1.5; margin-top: 4px">
-          可兼任多个岗位。直属上级无需勾选审核人。审核人和管理员仅可审核获派的领料及延期申请，均不可自审。
+          可兼任多个岗位。审核直属下属的申请无需勾选审核人。审核人和管理员可处理获派申请，也可自审本人的领料及延期申请。关账复核员可复核本人发起的冲销。
         </div>
       </el-form-item>
       <el-form-item :label="f.id ? '重置密码' : '初始密码'">

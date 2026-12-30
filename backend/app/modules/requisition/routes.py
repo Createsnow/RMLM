@@ -77,8 +77,8 @@ async def list_reqs(
         roster = await ApprovalRoster.load(db)
         if user.id not in roster.eligible:
             return []
-        stmt = stmt.where(Requisition.status == "PENDING", Requisition.user_id != user.id,
-                          Requisition.created_by != user.id)
+        # 本人能否审核也由下方逐单资格判断决定，不能在查询时排除本人申请。
+        stmt = stmt.where(Requisition.status == "PENDING")
     elif scope == "approved_by_me":
         stmt = stmt.where(Requisition.decided_by == user.id, Requisition.status != "PENDING")
     elif scope == "issue":

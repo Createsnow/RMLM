@@ -87,7 +87,7 @@ class TestAssignmentHandover(IsolatedAsyncioTestCase):
             await lineops.line_request_decide(self.db, e, self.users[2], True, None)
         self.assertEqual(self.line.due_date, old_due)
 
-    async def test_role_pool_handover_and_no_duplicate_or_self_review(self):
+    async def test_role_pool_handover_keeps_eligible_initiator_without_duplicates(self):
         await lineops.return_(self.db, self.line, self.users[1], 2, None, [])
         await lineops.transfer_request(self.db, self.line, self.users[1], None, "外部", "外部接收")
         rev = Event(etype="REVERSAL", line_id=1, holder_id=1, code="L1", operator_id=5,
@@ -95,13 +95,21 @@ class TestAssignmentHandover(IsolatedAsyncioTestCase):
         self.db.add(rev)
         await self.db.flush()
         await lineops.sync_reversal_reviews(self.db)
-        self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [4])
+        self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [4, 5])
         self.users[3].roles, self.users[4].roles = "FINANCE", "KEEPER"
         await self.db.flush()
         for _ in range(2):
             await lineops.sync_reversal_reviews(self.db)
             await todo_sweep.sync_assignments(self.db)
+        self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [3, 5])
+        self.users[5].roles = "KEEPER"
+        await self.db.flush()
+        await lineops.sync_reversal_reviews(self.db)
         self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [3])
+        self.assertFalse(lineops.can_review_reversal(rev, self.users[5]))
+        with self.assertRaisesRegex(BizError, "关账复核权限"):
+            await lineops.reversal_decide(self.db, rev, self.users[5], True, None)
+        self.assertEqual(rev.status, "PENDING")
         for kind in ("RETURN_DOC", "TRANSFER_ASSIGN"):
             self.assertEqual([t.user_id for t in await self._tasks(kind)], [4])
 

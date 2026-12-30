@@ -475,9 +475,11 @@ async def line_requests(user: User = Depends(current_user), db: AsyncSession = D
         if not can_approve and not manage:
             continue
         op_user = roster.users.get(e.operator_id)
+        holder = roster.users.get(line.holder_id)
         out.append({
             "id": e.id, "etype": e.etype, "line_id": line.id, "code": line.code, "reason": e.reason,
-            "extra": e.extra, "operator": op_user.name if op_user else "—", "created_at": s(e.created_at),
+            "extra": e.extra, "holder_id": line.holder_id, "holder": holder.name if holder else "—",
+            "operator_id": e.operator_id, "operator": op_user.name if op_user else "—", "created_at": s(e.created_at),
             "due_date": s(line.due_date), "can_approve": can_approve,
         })
     return out
@@ -519,7 +521,8 @@ async def reversals(status: str = "PENDING", user: User = Depends(current_user),
         out.append({
             "id": e.id, "line_id": e.line_id, "code": ln.code, "reason": e.reason,
             "target": {"id": t.id, "etype": lineops.etype_name(t.etype), "qty": s(t.qty), "at": s(t.created_at)},
-            "operator": op_user.name if op_user else "—", "status": e.status, "created_at": s(e.created_at),
+            "operator_id": e.operator_id, "operator": op_user.name if op_user else "—",
+            "status": e.status, "created_at": s(e.created_at),
             "can_review": lineops.can_review_reversal(e, user),
         })
     return out

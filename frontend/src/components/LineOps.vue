@@ -197,7 +197,7 @@
         <el-form-item :label="drawerMode ? (kind === 'renew' ? '续期原因' : '改期原因') : '原因'" required>
           <el-input v-model="f.reason" :type="drawerMode ? 'textarea' : 'text'" />
         </el-form-item>
-        <div v-if="!drawerMode" class="muted">优先由持有人的直属上级主审，有效代理人也可审核。持有人和提交人均不能自审。</div>
+        <div v-if="!drawerMode" class="muted">优先由持有人的直属上级主审，有效代理人也可审核。持有人具备审核权限时可自审，代提交人不能审核此单。</div>
       </template>
       <el-alert v-if="drawerMode && kind === 'qconfirm'" type="info" :closable="false" show-icon
         :title="`确认 ${line.holder} 本季度仍在使用本行物料。`" />

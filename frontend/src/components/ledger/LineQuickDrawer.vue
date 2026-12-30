@@ -447,14 +447,14 @@ async function reverse(event) {
   let reason
   try {
     const result = await ElMessageBox.prompt(
-      '请填写冲销原因。提交后须由其他具有关账复核权限的人员复核，通过后生效。',
+      '请填写冲销原因。冲销经复核通过后生效，具备关账复核权限时可自行复核。',
       `冲销 ${event.etype_name} ${event.qty}`
     )
     reason = result.value
   } catch { return }
   if (!open.value || detail.value !== line) return
   await api.post('/api/reversals', { event_id: event.id, reason })
-  ElMessage.success('冲销已提交，等待其他具有关账复核权限的人员复核')
+  ElMessage.success(hasPerm('recon:close') ? '冲销已提交，可前往「冲销复核」处理' : '冲销已提交，等待关账复核员处理')
   if (open.value && detail.value === line) retry.value++
   emit('updated')
 }

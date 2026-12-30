@@ -30,7 +30,7 @@ async def preview_flow(db: AsyncSession, no: str) -> dict:
     managers = [k.manager_id if k.manager_id in roster.eligible else
                 next((u.id for u in escalations if u.id != k.id), None) for k in keepers]
     steps = [
-        ("提交或重提", "主审和有效代理，排除使用人、代提交人和本轮重提人", "APPROVE", reviewers, False),
+        ("提交或重提", "主审和有效代理。仅在没有其他主审时向有自审权限的使用人派单", "APPROVE", reviewers, False),
         ("本人修改备注", "保留有效待办和原时限，分派变化时只补发给新审核人", "", [], False),
         ("代改申请", "告知使用人，待审申请同步核对当前分派", "PROXY_ACTION", [applicant.id], False),
         ("待审满 4 小时", "主审和有效代理", "APPROVE_REMIND_4H", reviewers, False),

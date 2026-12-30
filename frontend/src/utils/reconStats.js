@@ -106,8 +106,8 @@ export function reconStatItems({
       tag: pendingReversals > 0 ? { text: '月结门禁', cls: 'gate' } : null,
       valClass: pendingReversals > 0 ? 'a' : 'muted-v',
       tone: pendingReversals > 0 ? 'warn' : '',
-      note: canClose ? '须由发起人以外人员复核' : '进度跟踪 · 关账复核员处理',
-      noteTitle: '月结前须由其他具有关账复核权限的人员处理',
+      note: canClose ? '可复核本人发起的冲销' : '进度跟踪 · 关账复核员处理',
+      noteTitle: '月结前须由具有关账复核权限的人员处理，发起人具备权限时也可复核',
       active: tab === 'reversals',
       action: { type: 'tab', tab: 'reversals' }
     })

@@ -35,7 +35,7 @@
           <span v-if="dirty" role="cell">{{ estimate(row, draft) }}</span>
         </div>
       </div>
-      <div class="info">领料申请按当前分派催办主审和有效代理，满 24 小时仍未审核时升级。使用人和提交人均须回避。待开单升级按全体领料对账员同时待办试算，同批、同事项、同级升级每人合并一张卡。各环节独立计算。</div>
+      <div class="info">领料申请按当前分派催办主审和有效代理，满 24 小时仍未审核时升级。具备审核权限的使用人可自审，代提交人须回避。待开单升级按全体领料对账员同时待办试算，同批、同事项、同级升级每人合并一张卡。各环节独立计算。</div>
     </template>
     <el-empty v-else-if="!loading" :description="sample?.reason || '未能读取申请，请重新试算'" :image-size="66" />
     <div class="flow-actions">

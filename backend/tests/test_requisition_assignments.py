@@ -192,10 +192,9 @@ async def test_exclude_creator_and_resubmitter_from_all_routes(records):
 
 
 @pytest.mark.asyncio
-async def test_no_self_fallback_and_resubmission_reassigns(records):
+async def test_self_fallback_requires_permission_and_resubmission_reassigns(records):
     db, people, req = records
     people[1].manager_id = None
-    people[1].roles = "USER,APPROVER"
     people[7].roles = "USER"
     people[10].active = False
     db.add(DictItem(dict_type="REASON", code="R01", name="工艺验证"))
@@ -205,9 +204,20 @@ async def test_no_self_fallback_and_resubmission_reassigns(records):
                 items=[dict(material_id=1, qty=1)])
     with pytest.raises(BizError, match="找不到审核人"):
         await svc.create(db, people[1], data)
+    # 独立兜底人缺席时，只有取得审核权限的本人能办理，自己的代理人不会获得该权限。
+    people[1].roles = "USER,APPROVER"
+    people[1].manager_id = people[6].manager_id = 10
+    db.add(Delegate(principal_id=1, agent_id=6, start_at=clock.now() - timedelta(hours=1),
+                    end_at=clock.now() + timedelta(hours=1)))
+    await db.flush()
+    await svc.reconcile_assignments(db)
+    assert req.approver_id == 1 and [t.user_id for t in await _open(db, "APPROVE")] == [1]
+    assert await svc.approver_capacity(db, people[1], req) == "SELF_REVIEW"
+    assert not await svc.approver_capacity(db, people[6], req)
     people[10].active = True
     await svc.reconcile_assignments(db)
     assert req.approver_id == 10
+    assert [t.user_id for t in await _open(db, "APPROVE")] == [10]
     await svc.decide(db, people[10], req, False, "请核对")
     people[7].roles = "USER,APPROVER"
     people[1].manager_id = 10
@@ -215,6 +225,54 @@ async def test_no_self_fallback_and_resubmission_reassigns(records):
     assert req.created_by == 1 and req.approver_id == 7
     assert not await svc.approver_capacity(db, people[10], req)
     assert [t.user_id for t in await _open(db, "APPROVE")] == [7]
+    await svc.decide(db, people[1], req, True, None)
+    assert req.decided_as == "SELF_REVIEW" and not await _open(db, "APPROVE")
+
+
+@pytest.mark.asyncio
+async def test_authorized_owner_can_review_proxy_request_without_extra_todos(records):
+    db, people, req = records
+    people[1].roles = "USER,APPROVER"
+    req.created_by = 10
+    people[6].manager_id = 4
+    db.add(Delegate(principal_id=2, agent_id=6, start_at=clock.now() - timedelta(hours=1),
+                    end_at=clock.now() + timedelta(hours=1)))
+    await db.flush()
+    await svc.reconcile_assignments(db)
+    assert {t.user_id for t in await _open(db, "APPROVE")} == {2, 6}
+    for uid in (1, 2, 6):
+        row, = await routes.list_reqs(scope="approve", user=people[uid], db=db)
+        assert row["can_approve"] and row["approver"] == people[2].name
+    assert not await svc.approver_capacity(db, people[10], req)
+    await svc.decide(db, people[1], req, False, "本人核对后驳回")
+    assert req.status == "REJECTED" and req.decided_by == 1 and req.decided_as == "SELF_REVIEW"
+    assert req.logs[-1]["snapshot"]["decided_as"] == "SELF_REVIEW"
+    assert not await _open(db, "APPROVE")
+    with pytest.raises(BizError, match="已处理"):
+        await svc.decide(db, people[2], req, True, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["revoked", "disabled", "clearing"])
+async def test_self_review_rechecks_permission_and_eligibility(records, change):
+    db, people, req = records
+    owner = people[1]
+    owner.roles = "USER,APPROVER"
+    await svc.reconcile_assignments(db)
+    assert await svc.approver_capacity(db, owner, req) == "SELF_REVIEW"
+    if change == "revoked":
+        owner.roles = "USER,KEEPER,FINANCE"
+    elif change == "disabled":
+        owner.active = False
+    else:
+        owner.wecom_userid = "clearing-owner"
+        await kv_set(db, PENDING_KEY, {"1": owner.wecom_userid})
+    await db.flush()
+    assert not await routes.list_reqs(scope="approve", user=owner, db=db)
+    with pytest.raises(BizError) as err:
+        await svc.decide(db, owner, req, True, None)
+    assert err.value.status_code == 403
+    assert req.status == "PENDING" and [t.user_id for t in await _open(db, "APPROVE")] == [2]
 
 
 @pytest.mark.asyncio

@@ -217,12 +217,14 @@ async def decide(db: AsyncSession, op: User, req: Requisition, approve: bool, no
     await db.refresh(req, with_for_update=True)
     if req.status != "PENDING":
         raise BizError("该申请已处理")
-    if op.id in (req.user_id, req.created_by, _resubmitter(req)):
-        raise forbid("不能审核自己的申请")
     roster = await ApprovalRoster.load(db)
     plan = review_plan(roster, req)
     cap = plan.capacity(op)
     if not cap:
+        if op.id == req.user_id:
+            raise forbid("当前账号不能审核自己的申请")
+        if op.id in (req.created_by, _resubmitter(req)):
+            raise forbid("不能审核自己代他人提交的申请")
         raise forbid("您不是该申请的审核人")
     if not approve and not (note or "").strip():
         raise BizError("驳回请填写原因")

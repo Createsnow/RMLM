@@ -3,14 +3,14 @@
     <div v-if="!embedded" class="page-head">
       <div class="head-title">
         <h2>冲销复核</h2>
-        <span class="sub">冲销经复核通过后生效，发起人不能复核本人提交的冲销。</span>
+        <span class="sub">冲销经复核通过后生效。有关账复核权限的发起人可自行复核。</span>
       </div>
     </div>
 
     <div class="rev-guide">
       <el-icon><InfoFilled /></el-icon>
       <div class="rev-instructions">
-        <div>具备冲销发起或关账复核权限的人员可在「物料详情 → 事件流水」发起冲销。<b>须由其他具有关账复核权限的人员复核。</b></div>
+        <div>具备冲销发起或关账复核权限的人员可在「物料详情 → 事件流水」发起冲销。<b>复核需要关账复核权限，发起人具备该权限时也可复核。</b></div>
         <div>可冲销误登的耗用、良品退库、报废退库和未发生后续业务的拆分。存在待复核冲销时，无法完成当月总关账。</div>
       </div>
       <el-button size="small" link type="primary" @click="router.push('/ledger')">前往领用台账查找物料 ›</el-button>
@@ -65,7 +65,12 @@
           <template #default="{ row }"><span class="muted num">{{ row.target?.at || '—' }}</span></template>
         </el-table-column>
         <el-table-column prop="reason" label="冲销原因" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="operator" label="发起人" width="88" />
+        <el-table-column label="发起人" width="112">
+          <template #default="{ row }">
+            <div>{{ row.operator }}</div>
+            <el-tag v-if="canSelfReviewReversal(row, canReview, store.user?.id)" size="small" type="warning">可自行复核</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="发起时间" width="150">
           <template #default="{ row }"><span class="muted num">{{ row.created_at }}</span></template>
         </el-table-column>
@@ -78,7 +83,7 @@
         >
           <template #default="{ row }">
             <template v-if="canReview">
-              <span v-if="row.can_review === false" class="muted">本人发起，须他人复核</span>
+              <span v-if="!canReviewReversal(row, canReview)" class="muted">当前不可复核</span>
               <template v-else>
                 <el-button size="small" type="primary" :loading="busyId === row.id" @click="decide(row, true)">通过</el-button>
                 <el-button size="small" plain :loading="busyId === row.id" @click="decide(row, false)">驳回</el-button>
@@ -98,7 +103,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { deleteReversal } from '../apis/requisitions'
-import { hasPerm, isAdmin } from '../store'
+import { hasPerm, isAdmin, store } from '../store'
+import { canReviewReversal, canSelfReviewReversal } from '../reviewIdentity'
 import { businessId } from '../todoLink'
 import { useRefresh } from '../useRefresh'
 
@@ -140,7 +146,7 @@ async function load() {
 }
 
 async function decide(row, approve) {
-  if (!canReview.value || row.can_review === false) return
+  if (!canReviewReversal(row, canReview.value)) return
   busyId.value = row.id
   try {
     await api.post(`/api/reversals/${row.id}/decide`, { approve })
