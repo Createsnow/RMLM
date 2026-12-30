@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onDeactivated, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onDeactivated, ref, shallowRef, watch, watchEffect } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { listErpDocs } from '../apis/requisitions'
@@ -8,6 +8,7 @@ import {
   awaitingReceipt,
   buildAutoReturnWires,
   groupEventsByRequisition,
+  inDefaultReceiveQueue,
   matchReqGroups,
   multiAllocationReceipt,
   normalizeReturnDoc,
@@ -15,7 +16,8 @@ import {
   rankReturnDocs,
   reqGroupKey,
   reviewReturnWires,
-  sanitizeReturnWires
+  sanitizeReturnWires,
+  selectedReturnDocs
 } from '../components/warehouse/returnWork'
 import { hasPerm } from '../store'
 import { findTab } from '../tabs'
@@ -84,7 +86,7 @@ const allDocs = computed(() => {
   return [...map.values()]
 })
 const docById = computed(() => new Map(allDocs.value.map(d => [d.id, d])))
-const waiting = computed(() => docs.value.filter(awaitingReceipt))
+const waiting = computed(() => docs.value.filter(inDefaultReceiveQueue))
 const managedUnalloc = computed(() =>
   docs.value.filter(d => d.allocState !== 'DONE' && !d.history_source_only && d.erp_cancel_status !== 'B')
 )
@@ -120,6 +122,7 @@ const activeReqGroups = computed(() => {
 
 const activeScopeKey = computed(() => activeReqGroups.value.map(g => g.key).sort().join('+'))
 const activeEvents = computed(() => activeReqGroups.value.flatMap(g => g.events))
+const candidateDocs = computed(() => selectedReturnDocs(activeReqGroups.value))
 const activeOutboundGroups = computed(() => activeReqGroups.value.flatMap(g => g.outboundDocs))
 
 const targetEvent = computed(() =>
@@ -182,6 +185,7 @@ const review = computed(() =>
 const canReceiveInConfirm = computed(() => canReceivePerm.value && review.value.receivableDocs.length > 0)
 
 watch([activeScopeKey, currentWires], () => {
+  if (!activeScopeKey.value) drawerOpen.value = false
   alsoReceive.value = false
   confirmOpen.value = false
 })
@@ -368,19 +372,21 @@ async function fetchSingleDoc(id) {
   }
 }
 
-let version = 0
-function emitStats() {
-  if (pendingFailed.value && docsFailed.value) {
+watchEffect(() => {
+  if (failed.value) {
     emit('stats', {})
     return
   }
+  const ready = !loading.value && hasLoadedPending.value && hasLoadedDocs.value && !pendingFailed.value && !docsFailed.value
   emit('stats', {
-    unallocDocs: hasLoadedDocs.value ? managedUnalloc.value.length : undefined,
+    unallocDocs: ready ? candidateDocs.value.length : undefined,
+    canOpenDocs: ready && activeEvents.value.length > 0,
     pendingEvents: hasLoadedPending.value ? rows.value.length : undefined,
-    pendingReceive: hasLoadedDocs.value ? waiting.value.filter(d => !d.history_source_only).length : undefined
+    pendingReceive: hasLoadedDocs.value ? waiting.value.length : undefined
   })
-}
+})
 
+let version = 0
 async function loadManagedDocs(request) {
   const result = new Map()
   for (let page = 1; request === version; page++) {
@@ -451,13 +457,9 @@ async function load({ afterWrite = false } = {}) {
         selectedReqKeys.value = matchedKeys
         multiMode.value = matchedKeys.length > 1
       }
-      emitStats()
     })
     .catch(() => {
-      if (request === version) {
-        pendingFailed.value = true
-        emitStats()
-      }
+      if (request === version) pendingFailed.value = true
     })
     .finally(() => {
       if (request === version) pendingLoading.value = false
@@ -477,13 +479,11 @@ async function load({ afterWrite = false } = {}) {
         }
       }
       docsRefreshToken.value++
-      emitStats()
     })
     .catch(() => {
       if (request === version) {
         docsFailed.value = true
         drawerOpen.value = false
-        emitStats()
       }
     })
     .finally(() => {
@@ -593,7 +593,7 @@ async function openReceiveQueue(id) {
   receiveMounted.value = true
   emit('mode', 'receive')
   if (!id) return
-  let target = waiting.value.find(d => d.id === id)
+  let target = docs.value.find(d => d.id === id && awaitingReceipt(d))
   if (!target) {
     const fetched = await fetchSingleDoc(id)
     if (fetched && awaitingReceipt(fetched)) target = fetched
@@ -937,7 +937,7 @@ defineExpose({ load, focusDoc, focusReqs, focusLedgerLine, openReceiveQueue, sho
         <ReturnDocDrawer
           :open="drawerOpen"
           :events="activeEvents"
-          :managed-docs="managedUnalloc"
+          :managed-docs="candidateDocs"
           :joined-doc-ids="currentJoinedDocIdSet"
           :can-sync="canSync"
           @close="drawerOpen = false"

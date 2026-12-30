@@ -170,6 +170,7 @@ async def disposal_summary(user: User = Depends(current_user), db: AsyncSession 
             alloc_map,
             include_ledgers=False,
             include_history_baseline=False,
+            include_requisition_links=True,
             reversed_ids=reversed_ids,
         )
         if tl_docs else {}
@@ -181,7 +182,8 @@ async def disposal_summary(user: User = Depends(current_user), db: AsyncSession 
     ret_recv_history = 0
 
     for d in tl_docs:
-        is_hist = bool((scopes.get(d.id) or {}).get("history_source_only"))
+        scope = scopes[d.id]
+        is_hist = scope["history_source_only"]
         unalloc = sum((max(D(0), D(ln.qty) - D(alloc_map.get(ln.id, 0))) for ln in lines_map.get(d.id, [])), D(0))
         if not is_hist and unalloc > 0:
             ret_unalloc_docs += 1
@@ -190,7 +192,7 @@ async def disposal_summary(user: User = Depends(current_user), db: AsyncSession 
         if d.erp_approved and not d.received:
             if is_hist:
                 ret_recv_history += 1
-            else:
+            elif scope["linked_to_requisition"]:
                 ret_recv_managed += 1
 
     return {

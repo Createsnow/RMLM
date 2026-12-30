@@ -71,6 +71,11 @@ export function awaitingReceipt(doc) {
   return !!doc?.erp_approved && doc.erp_cancel_status !== 'B' && !doc.received
 }
 
+// 只收紧默认待收队列。未关联申请的退库单仍可手动核销或在完整列表中收货。
+export function inDefaultReceiveQueue(doc) {
+  return awaitingReceipt(doc) && !doc.history_source_only && doc.linked_to_requisition === true
+}
+
 export function allocationReceipt(doc, result, wantReceive, receivedNow, events = []) {
   const byId = new Map(events.map(e => [e.event_id, e]))
   const details = (result.event_results || []).map(row => ({
@@ -125,6 +130,15 @@ export function rankReturnDocs(docs, events) {
       Number(b.doc.erp_approved) - Number(a.doc.erp_approved) ||
       b.doc.id - a.doc.id
     )
+}
+
+// 界面计数和默认选单列表共用申请组的匹配结果，联核时一张退库单只计一次。
+export function selectedReturnDocs(groups) {
+  const docs = new Map()
+  for (const group of groups) {
+    for (const { doc } of group.candidates) docs.set(doc.id, doc)
+  }
+  return [...docs.values()]
 }
 
 /**

@@ -1,5 +1,5 @@
-"""首页分别使用台账行、退库记录和待收货单据的原有统计范围。"""
-from .helpers import erp_doc, issue
+"""首页分别按台账行、退库记录和关联申请的待收货单据统计。"""
+from .helpers import erp_doc, issue, make_req
 
 
 def test_dashboard_lines_and_pending_events_have_different_units(org, ref):
@@ -45,7 +45,75 @@ def test_dashboard_lines_and_pending_events_have_different_units(org, ref):
     assert org.ok(org.get("keeper", "/api/reports/dashboard"))["counts"]["doc_pending"] == 0
 
 
-def test_dashboard_receipts_only_count_valid_unreceived_non_history_docs(org, ref):
+def _assert_receipt_links(org, expected):
+    """这些用例中的退库单均已审核、未作废且未收货，只有与申请的关联会变化。"""
+    sm = org.ok(org.get("keeper", "/api/disposal/summary"))
+    assert sm["return_pending_receive"] == sm["pending_receive_managed"] == sum(expected.values())
+    records = org.ok(org.get("fin", "/api/recon/docs"))
+    assert {d["doc_id"] for r in records for d in r["in_docs"]} == {did for did, linked in expected.items() if linked}
+    for query in ("doc_type=TL", "biz_state=RETURN_WORK&exclude_history_src=true&compact=true"):
+        docs = org.ok(org.get("keeper", f"/api/erp/docs?{query}"))
+        assert {d["id"]: d["linked_to_requisition"] for d in docs} == expected
+
+
+def test_dashboard_receipts_follow_first_and_last_binding_on_the_whole_outbound_doc(org, ref):
+    cable = {"material_code": "M-CABLE", "qty": 1}
+    mpo = {"material_code": "M-MPO", "qty": 1}
+    out = erp_doc(org, "AB", [cable, {**mpo, "erp_entry_id": 3012}])
+    no_source = erp_doc(org, "TL", [cable])
+    by_no = erp_doc(org, "TL", [{**cable, "src_bill_no": out["no"]}])
+    by_entry = erp_doc(org, "TL", [{**mpo, "src_entry_id": 3012}])
+    unlinked = {d["id"]: False for d in (no_source, by_no, by_entry)}
+    _assert_receipt_links(org, unlinked)
+
+    # 只绑定第一行，引用同一出库单第二行的退库单也随整单纳入。
+    req = make_req(org, ref, qty=1)
+    org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
+    org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
+    _assert_receipt_links(org, unlinked)
+    line = org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": out["lines"][0]["id"],
+    }))
+    _assert_receipt_links(org, {no_source["id"]: False, by_no["id"]: True, by_entry["id"]: True})
+
+    org.ok(org.post("keeper", f"/api/erp/unbind/{line['id']}", {"reason": "错绑撤回"}))
+    _assert_receipt_links(org, unlinked)
+
+
+def test_receipt_without_source_needs_live_allocation_to_requisition(org, ref):
+    line = issue(org, ref)
+    org.ok(org.post("a1", f"/api/lines/{line['id']}/return", {"qty": 1}))
+    event, = org.ok(org.get("keeper", "/api/returns/pending"))
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1}])
+    _assert_receipt_links(org, {tl["id"]: False})
+    org.ok(org.post("keeper", "/api/returns/allocate-manual", {
+        "allocations": [{"event_id": event["event_id"], "erp_line_id": tl["lines"][0]["id"], "qty": 1}],
+    }))
+    _assert_receipt_links(org, {tl["id"]: True})
+
+    reversal = org.ok(org.post("keeper", "/api/reversals", {"event_id": event["event_id"], "reason": "误登"}))
+    _assert_receipt_links(org, {tl["id"]: True})
+    org.ok(org.post("admin", f"/api/reversals/{reversal['id']}/decide", {"approve": True}))
+    _assert_receipt_links(org, {tl["id"]: False})
+
+
+def test_receipt_allocation_on_split_scrap_follows_root_requisition(org, ref):
+    line = issue(org, ref)
+    photo = org.photo("a1")
+    split = org.ok(org.post("a1", f"/api/lines/{line['id']}/split", {"pieces": [1], "photos": [photo]}))
+    child = org.ok(org.get("a1", f"/api/lines/by-code/{split['result']['children'][0]}"))
+    org.ok(org.post("a1", f"/api/lines/{child['id']}/scrap", {
+        "mode": "WHOLE", "qty": 1, "reason": "F01", "photos": [photo],
+    }))
+    event, = org.ok(org.get("keeper", "/api/returns/pending"))
+    tl = erp_doc(org, "TL", [{"material_code": "M-CABLE", "qty": 1, "src_bill_no": "OLD-OUT"}])
+    org.ok(org.post("keeper", "/api/returns/allocate", {
+        "erp_doc_id": tl["id"], "event_ids": [event["event_id"]],
+    }))
+    _assert_receipt_links(org, {tl["id"]: True})
+
+
+def test_dashboard_receipts_only_count_valid_unreceived_linked_docs(org, ref):
     line = issue(org, ref)
     cable = {"material_code": "M-CABLE", "qty": 1, "src_bill_no": line["_doc"]["no"]}
     erp_doc(org, "TL", [cable], erp_doc_status="A")

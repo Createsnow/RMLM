@@ -384,7 +384,7 @@ async def list_docs(
 
     dispose_lines = [ln for d in docs if d.doc_type == "TL" for ln in lines_map.get(d.id, [])]
     alloc_map = (
-        await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines], reversed_ids=reversed_ids)
+        await live_alloc_by_erp_line(db, [ln.id for ln in dispose_lines], reversed_ids=await _get_reversed_ids())
         if dispose_lines else {}
     )
     include_hist_base = (not compact) or (not exclude_history_src)
@@ -396,6 +396,7 @@ async def list_docs(
             alloc_map,
             include_ledgers=not compact,
             include_history_baseline=include_hist_base,
+            include_requisition_links=True,
             reversed_ids=reversed_ids,
         )
         if docs else {}

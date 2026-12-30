@@ -423,6 +423,67 @@ async def resolve_erp_line_sources(
     return out
 
 
+async def _requisition_linked_return_ids(
+    db: AsyncSession,
+    lines: Iterable[ErpLine],
+    alloc_by_line: dict[int, Decimal],
+    reversed_ids: set[int] | None,
+) -> set[int]:
+    """按对账的关联规则找出退库单。源单号、源分录、有效分摊任一路径命中即纳入整单。"""
+    by_no: dict[str, set[int]] = defaultdict(set)
+    by_entry: dict[int, set[int]] = defaultdict(set)
+    allocated: dict[int, int] = {}
+    for ln in lines:
+        if ln.qty > 0:
+            no = (ln.src_bill_no or "").strip()
+            if no:
+                by_no[no].add(ln.doc_id)
+            if ln.src_entry_id:
+                by_entry[ln.src_entry_id].add(ln.doc_id)
+        if alloc_by_line.get(ln.id, 0) > 0:
+            allocated[ln.id] = ln.doc_id
+
+    linked: set[int] = set()
+    managed = managed_recon_doc_ids()
+    roots = managed.add_columns(ErpLine.id.label("line_id"), LedgerLine.id.label("root_id")).subquery()
+    for batch in _chunks(list(by_no)):
+        stmt = select(ErpDoc.no).where(ErpDoc.no.in_(batch), ErpDoc.id.in_(managed))
+        for no in await db.scalars(stmt):
+            linked.update(by_no[no])
+
+    # 部分配单也纳入整张出库单。金蝶已置零的分录仅在仍有有效绑定时保留。
+    for batch in _chunks(list(by_entry)):
+        stmt = select(ErpLine.erp_entry_id).where(
+            ErpLine.erp_entry_id.in_(batch),
+            ErpLine.doc_id.in_(managed),
+            or_(ErpLine.qty > 0, ErpLine.id.in_(select(roots.c.line_id))),
+        )
+        for entry_id in await db.scalars(stmt):
+            linked.update(by_entry[entry_id])
+
+    # 无源或跨单核销时，沿退库事件追溯拆分行所属的一级领用行。
+    if allocated and reversed_ids is None:
+        reversed_ids = await effective_reversed_event_ids(db)
+    for batch in _chunks(list(allocated)):
+        stmt = (
+            select(DocAlloc.erp_line_id)
+            .join(Event, Event.id == DocAlloc.event_id)
+            .join(LedgerLine, LedgerLine.id == Event.line_id)
+            .join(Requisition, Requisition.id == LedgerLine.requisition_id)
+            .where(
+                DocAlloc.erp_line_id.in_(batch),
+                Event.status == "EFFECTIVE",
+                Event.id.not_in(reversed_ids) if reversed_ids else true(),
+                or_(Event.etype == "RETURN", and_(Event.etype == "SCRAP", Event.scrap_mode == "WHOLE")),
+                LedgerLine.voided.is_(False),
+                func.coalesce(LedgerLine.root_id, LedgerLine.id).in_(select(roots.c.root_id)),
+            )
+        )
+        for line_id in await db.scalars(stmt):
+            linked.add(allocated[line_id])
+    return linked
+
+
 async def doc_source_scopes(
     db: AsyncSession,
     docs: list[ErpDoc],
@@ -431,6 +492,7 @@ async def doc_source_scopes(
     *,
     include_ledgers: bool = True,
     include_history_baseline: bool = True,
+    include_requisition_links: bool = False,
     reversed_ids: set[int] | None = None,
 ) -> dict[int, dict]:
     """按单据汇总动态源单归属范围（MANAGED / HISTORY / MIXED / NONE）。
@@ -544,6 +606,14 @@ async def doc_source_scopes(
             "in_history_baseline": in_hist_base,
             "line_sources": d_line_sources,
         }
+    if include_requisition_links and dispose_docs:
+        # 金蝶源单已同步不代表已绑定申请。保留原来源分类和人工核销候选，单独标记待收范围。
+        linked = await _requisition_linked_return_ids(
+            db, (ln for ln in dispose_lines if not out[ln.doc_id]["history_source_only"]),
+            alloc_by_line, reversed_ids,
+        )
+        for d in dispose_docs:
+            out[d.id]["linked_to_requisition"] = d.id in linked
     return out
 
 

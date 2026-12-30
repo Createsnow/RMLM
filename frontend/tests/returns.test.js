@@ -5,8 +5,8 @@ import {
 } from '../src/components/warehouse/navigation.js'
 import {
   allocationReceipt, awaitingReceipt, buildAutoReturnWires, groupEventsByRequisition, groupReturnEvents,
-  isWireCrossDoc, matchReqGroups, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, returnDate,
-  returnGroupKey, returnSelection, reviewReturnWires, sanitizeReturnWires, setReturnSelection
+  inDefaultReceiveQueue, isWireCrossDoc, matchReqGroups, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, returnDate,
+  returnGroupKey, returnSelection, reviewReturnWires, sanitizeReturnWires, selectedReturnDocs, setReturnSelection
 } from '../src/components/warehouse/returnWork.js'
 import { countMatchedEvents, countMatchedEventsIndexed, indexEventsByMaterial, simulateAllocation } from '../src/disposalFlow.js'
 
@@ -111,6 +111,33 @@ test('试算区分本次核销和整单应收，保留多选、跨单和部分�
   assert.deepEqual(doc.lines.map(line => line.qty), ['1.000', '2'])
 })
 
+test('默认待收只计已关联申请的有效退库单，同一张单有多行也只计一次', () => {
+  const linked = normalizeReturnDoc({ ...doc, linked_to_requisition: true })
+  const unrelated = normalizeReturnDoc({ ...doc, id: 13, src_scope: 'MANAGED', linked_to_requisition: false })
+  const history = normalizeReturnDoc({ ...doc, id: 14, history_source_only: true, linked_to_requisition: true })
+  const candidates = [doc, unrelated, history]
+  assert.equal(candidates.filter(inDefaultReceiveQueue).length, 0)
+  assert.deepEqual(candidates.filter(awaitingReceipt), candidates)
+  assert.deepEqual([...candidates, linked].filter(inDefaultReceiveQueue), [linked])
+  for (const change of [{ erp_approved: false }, { erp_cancel_status: 'B' }, { received: true }]) {
+    assert.equal(inDefaultReceiveQueue({ ...linked, ...change }), false)
+  }
+})
+
+test('未关联退库单保留手动核销和同时收货，刷新时按最新申请关联状态进入或退出默认队列', () => {
+  const tl = normalizeReturnDoc({ ...doc, linked_to_requisition: false })
+  const ev = event(72, { source_doc: 'LL2' })
+  const wire = { key: '72:1', eventId: 72, erpDocId: tl.id, erpLineId: 1, qtyMilli: 300, manual: true }
+  const review = reviewReturnWires([wire], [ev], [tl], { canAllocate: true })
+  assert.equal(review.canSubmit, true)
+  assert.deepEqual(review.receivableDocs, [tl])
+  assert.equal(inDefaultReceiveQueue(tl), false)
+  const allocated = { ...tl, linked_to_requisition: true, unallocated_qty: '0' }
+  assert.equal(inDefaultReceiveQueue(allocated), true)
+  assert.equal(inDefaultReceiveQueue({ ...allocated, linked_to_requisition: false }), false)
+  assert.equal(inDefaultReceiveQueue({ ...allocated, received: true }), false)
+})
+
 test('未审核、已作废和已收货单据不再收货，联办失败只保留补收货提示', () => {
   for (const change of [{ erp_approved: false }, { erp_cancel_status: 'B' }, { received: true }]) {
     assert.equal(awaitingReceipt({ ...doc, ...change }), false)
@@ -188,6 +215,41 @@ test('按申请号归组左栏队列：不包含持有人姓名，内部分组�
   assert.equal(groups[0].multi, true)
   assert.equal(groups[0].searchText.includes('测试人名'), false)
   assert.equal(groups[1].outboundDocs[0].label, '无源出库单')
+})
+
+test('待分摊退库单只匹配选中的待核销记录，冲销、已核平或未选申请时均为零', () => {
+  const docs = [normalizeReturnDoc(doc)]
+  const rows = pendingEvents([
+    event(1, { requisition_id: 1, reversed: true }),
+    event(2, { requisition_id: 2, rest: '0' })
+  ])
+  assert.deepEqual(selectedReturnDocs(groupEventsByRequisition(rows, docs)), [])
+  const groups = groupEventsByRequisition([event(3, { requisition_id: 3 })], docs)
+  assert.deepEqual(selectedReturnDocs(matchReqGroups(groups, [99]).matched), [])
+  assert.deepEqual(selectedReturnDocs(groups), docs)
+})
+
+test('切换及联核按单去重，仅匹配有余量的同物料行，保留跨单、无源及待审候选', () => {
+  const shared = normalizeReturnDoc(doc)
+  const cross = normalizeReturnDoc({
+    id: 13, erp_approved: true, received: true, linked_to_requisition: false,
+    lines: [{ material_code: 'M1', src_bill_no: 'LL9', qty: '1' }]
+  })
+  const draft = normalizeReturnDoc({
+    id: 14, erp_approved: false,
+    lines: [{ material_code: 'M1', qty: '1', unallocated_qty: '0' }, { material_code: 'M2', qty: '1' }]
+  })
+  const docs = [shared, cross, draft, { ...shared, id: 15, erp_cancel_status: 'B' }]
+  const [a, b, c] = groupEventsByRequisition([
+    event(1, { requisition_id: 1 }),
+    event(2, { requisition_id: 1 }),
+    event(3, { requisition_id: 2, material_code: 'M2', return_kind: 'SCRAP' }),
+    event(4, { requisition_id: 3, material_code: 'M3' })
+  ], docs)
+  assert.deepEqual(selectedReturnDocs([a]), [shared, cross])
+  assert.deepEqual(selectedReturnDocs([b]), [shared, draft])
+  assert.deepEqual(selectedReturnDocs([a, b]), [shared, cross, draft])
+  assert.deepEqual(selectedReturnDocs([c]), [])
 })
 
 test('自动预连线遵循精确源行 > 同源单号 > 无源单同料，不自动跨越显式不同源单', () => {

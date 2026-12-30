@@ -34,11 +34,11 @@
           <el-icon :size="18"><Tickets /></el-icon>待核销<b>{{ stats.pendingEvents ?? '–' }} 条</b>
         </button>
         <button :class="{ active: mode === 'receive' }" :aria-pressed="mode === 'receive'"
-                title="待确认实物收货的退库单数，不含纯历史来源" @click="switchView('receive')">
+                title="仅统计已关联领料申请的待收退库单，不含纯历史来源" @click="switchView('receive')">
           <el-icon :size="18"><Box /></el-icon>待收货<b>{{ stats.pendingReceive ?? '–' }} 单</b>
         </button>
         <span class="spacer"></span>
-        <button v-if="shortcut" class="shortcut" @click="showDocuments">
+        <button v-if="shortcut" class="shortcut" :disabled="shortcut.disabled" :title="shortcut.title" @click="showDocuments">
           <el-icon :size="16"><Files /></el-icon>{{ shortcut.name }}
           <strong>{{ shortcut.count ?? '–' }}</strong><el-icon><ArrowRight /></el-icon>
         </button>
@@ -52,8 +52,8 @@
         <button v-if="isUnbound" class="link" @click="switchView('pending')">
           <el-icon><ArrowLeft /></el-icon>返回申请列表
         </button>
-        <button v-if="shortcut" class="link" @click="showDocuments">
-          {{ shortcut.name }} {{ shortcut.count }}<el-icon><ArrowRight /></el-icon>
+        <button v-if="shortcut" class="link" :disabled="shortcut.disabled" :title="shortcut.title" @click="showDocuments">
+          {{ shortcut.name }} {{ shortcut.count ?? '–' }}<el-icon><ArrowRight /></el-icon>
         </button>
       </div>
       <Issue v-if="isIssue" ref="workRef" :mode="mode" :can-sync="canSync" @mode="switchView" @stats="stats = $event"
@@ -89,7 +89,8 @@
           <p>右栏左侧按源出库单列出退库明细（含良品与报废），右侧可接入 1 张或多张金蝶退库单（其他入库单 TL）。系统会按同源优先自动预连线，也可点击或拖拽端口手动连线、点击连线胶囊调整分摊量或断开。</p>
           <p>手动连线强制校验物料编码一致、不超两端余量，且金蝶审核生效后才可提交。跨源单连线会以虚线提示并在对账台标记源单不符。</p>
           <h3>待收货</h3>
-          <p>默认仅核销。整单实物已收到并核对无误后，可在确认弹窗勾选同时确认收货，也可稍后在「待收货」中办理。收货与核销分别记录。纯历史来源单默认隐藏，可勾选「包含历史源单」查看。</p>
+          <p>默认仅核销。整单实物已收到并核对无误后，可在确认弹窗勾选同时确认收货，也可稍后在「待收货」中办理。收货与核销分别记录。</p>
+          <p>待收货默认只统计已关联领料申请的退库单，不含纯历史来源。勾选「包含历史源单及未关联申请的退库单」可查看全部待收退库单。</p>
         </template>
         <el-button v-if="canErp" link type="primary" @click="navigate('/erp')">查看金蝶单据与同步设置</el-button>
       </div>
@@ -162,8 +163,17 @@ const eventId = computed(() => !isIssue && tabKeyOf(route) === pagePath ? return
 const queueLabel = computed(() => !isIssue ? '选择申请' : mode.value === 'unbound' ? '选择出库单' : '选择申请')
 const showQueue = ref(!isIssue && eventId.value === null && route.query.req === undefined)
 const guideVisible = ref(false)
-const shortcut = computed(() => !isIssue && mode.value === 'pending'
-  ? { name: '待分摊退库单', count: stats.value.unallocDocs } : null)
+const shortcut = computed(() => {
+  if (isIssue || mode.value !== 'pending') return null
+  const { unallocDocs, canOpenDocs } = stats.value
+  return {
+    name: '待分摊退库单',
+    count: unallocDocs,
+    disabled: !canOpenDocs,
+    title: canOpenDocs ? '与所选申请的待核销物料匹配且尚有余量的退库单，按单去重'
+      : unallocDocs === 0 ? '暂无待核销退库记录' : '待核销记录或退库单尚未加载完成'
+  }
+})
 
 function showDocuments() {
   showQueue.value = false

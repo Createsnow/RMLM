@@ -36,7 +36,7 @@ const states = {
 
 const managedFiltered = computed(() => {
   const keyword = query.value.trim().toLowerCase()
-  return props.docs.filter(d => !d.history_source_only && d.searchText.includes(keyword))
+  return props.docs.filter(d => d.searchText.includes(keyword))
 })
 const totalCount = computed(() => includeHistory.value ? serverTotal.value : managedFiltered.value.length)
 const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / PAGE_SIZE)))
@@ -158,10 +158,10 @@ function focus(doc) {
   checked.value.clear()
   confirming.value = []
   page.value = 1
-  const wantHistory = !!doc.history_source_only
   query.value = doc.no
   expanded.value = doc.id
-  if (wantHistory) {
+  // 按单号直达时，默认队列以外的单据仍可从完整列表定位。
+  if (!props.docs.some(d => d.id === doc.id)) {
     serverDocs.value = [doc]
     serverTotal.value = 1
     if (!includeHistory.value) includeHistory.value = true
@@ -224,7 +224,7 @@ defineExpose({ focus, reset })
       <h2>待收退库单</h2>
       <span class="muted">共 {{ totalCount }} 张</span>
       <div class="spacer"></div>
-      <label class="check"><input type="checkbox" v-model="includeHistory" />包含历史源单</label>
+      <label class="check"><input type="checkbox" v-model="includeHistory" />包含历史源单及未关联申请的退库单</label>
       <label class="search">
         <el-icon><Search /></el-icon>
         <input type="search" aria-label="搜索待收退库单" v-model="query" placeholder="搜索退库单号、源出库单或物料" />
@@ -232,7 +232,7 @@ defineExpose({ focus, reset })
     </div>
     <div class="scroll" v-loading="serverLoading">
       <div v-if="includeHistory && serverFailed" class="empty">
-        待收历史源单加载失败，请重试。
+        待收退库单加载失败，请重试。
         <button class="btn" @click="fetchServerPage(page)">重新加载</button>
       </div>
       <table v-else-if="shown.length">
@@ -298,9 +298,9 @@ defineExpose({ focus, reset })
       </table>
       <div v-else-if="!busy" class="empty">
         <el-icon :size="32"><Search v-if="query" /><Box v-else /></el-icon>
-        {{ query ? '没有匹配的退库单' : includeHistory ? '暂无待收退库单' : '暂无在管待收退库单' }}
+        {{ query ? '没有匹配的退库单' : includeHistory ? '暂无待收退库单' : '暂无已关联申请的待收退库单' }}
         <button v-if="query" class="link" @click="query = ''">清空搜索</button>
-        <button v-else-if="!includeHistory" class="link" @click="includeHistory = true">查看历史源单</button>
+        <button v-else-if="!includeHistory" class="link" @click="includeHistory = true">查看全部待收退库单</button>
       </div>
     </div>
     <div v-if="showPager" class="pager">

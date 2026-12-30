@@ -39,7 +39,9 @@ async def erp_doc_out(
         if alloc_by_line is None:
             alloc_by_line = await live_alloc_by_erp_line(db, [ln.id for ln in doc_lines])
         if source_scope is None:
-            scopes = await doc_source_scopes(db, [doc], {doc.id: doc_lines}, alloc_by_line)
+            scopes = await doc_source_scopes(
+                db, [doc], {doc.id: doc_lines}, alloc_by_line, include_requisition_links=True
+            )
             source_scope = scopes[doc.id]
         line_sources = source_scope.get("line_sources") or {}
     else:
@@ -104,6 +106,7 @@ async def erp_doc_out(
             "remark": doc.remark,
             "received": doc.received,
             "src_scope": source_scope["src_scope"],
+            "linked_to_requisition": source_scope["linked_to_requisition"],
             "history_source_only": bool(source_scope["history_source_only"]),
             "src_bill_nos": source_scope["src_bill_nos"],
             "in_history_baseline": bool(source_scope["in_history_baseline"]),
@@ -211,6 +214,7 @@ async def erp_doc_out(
         "received": doc.received, "received_by": received_by_name, "received_at": s(doc.received_at),
         "source": doc.source,
         "src_scope": source_scope["src_scope"],
+        **({"linked_to_requisition": source_scope["linked_to_requisition"]} if doc.doc_type == "TL" else {}),
         "history_source_only": bool(source_scope["history_source_only"]),
         "src_bill_nos": source_scope["src_bill_nos"],
         "src_doc_synced": bool(source_scope.get("src_doc_synced")),

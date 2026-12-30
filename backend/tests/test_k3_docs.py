@@ -710,7 +710,11 @@ def test_sync_docs_dual_form_independent_watermarks(org, ref, monkeypatch):
     assert dispose_docs["QTRK-DUAL-BF"]["erp_bill_type"] == "报废品其他入库单"
     assert dispose_docs["QTRK-DUAL-BF"]["src_scope"] == "MANAGED"
     assert dispose_docs["QTRK-DUAL-BF"]["src_bill_nos"] == ["QTCK-DUAL-1"]
-    assert org.ok(org.get("keeper", "/api/erp/docs/summary"))["return"] == 2
+    # 同步到源单不代表绑定了领料申请。两张入库单保留在金蝶镜像，首页待收仍为零。
+    assert all(d["linked_to_requisition"] is False for d in dispose_docs.values())
+    mirror = org.ok(org.get("keeper", "/api/erp/docs/summary"))
+    assert mirror["return"] == mirror["pending_receive"] == 2
+    assert org.ok(org.get("keeper", "/api/disposal/summary"))["return_pending_receive"] == 0
 
     status1 = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
     assert status1["watermark"] == "2026-11-02T09:45:00"
