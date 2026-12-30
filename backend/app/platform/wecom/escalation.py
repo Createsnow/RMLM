@@ -76,29 +76,34 @@ def for_recipient(group: list[Todo], user_id: int, extra_ids: set[int]) -> list[
     return [t for t in group if t.user_id == user_id]
 
 
-def merged_card(group: list[Todo], parents: dict[int, Todo], title: str, desc: str, prefix: str = "") -> tuple[str, str]:
+def merged_card(group: list[Todo], parents: dict[int, Todo], title: str, desc: str, prefix: str = "",
+                *, summary: str | None = None) -> tuple[str, str]:
+    if summary:
+        title = f"{prefix}{summary}"[:60]
     if len(group) < 2 or not is_upgrade(group[0]):
         return title, desc
     ids = list(dict.fromkeys(t.parent_id for t in group))
     if len(ids) < 2:
         return title, desc
     first = group[0]
-    if first.level == 2:
+    if first.level == 2 and not summary:
         # 二级原标题带有首位责任人姓名，合并后改用原业务标题。
         original = first.title.partition("：")[2].removesuffix("【代理】")
         if original:
             title = f"{prefix}【二级】{original}"[:60]
-    refs = "、".join(f"#{tid}" for tid in ids[:5])
-    if len(ids) > 5:
-        refs += f" 等 {len(ids)} 条"
     people = {parents[tid].user_id for tid in ids if tid in parents}
     head = f"本次合并 {len(ids)} 条同一事项的升级提醒"
     if people:
         head += f"，涉及 {len(people)} 位责任人"
-    return title, f"{head}\n来源待办 {refs}\n{desc}"[:250]
+    if not summary:
+        refs = "、".join(f"#{tid}" for tid in ids[:5])
+        if len(ids) > 5:
+            refs += f" 等 {len(ids)} 条"
+        head += f"\n来源待办 {refs}"
+    return title, f"{head}\n{desc}"[:250]
 
 
-def folded_line(group: list[Todo], parents: dict[int, Todo]) -> str:
-    title, _ = merged_card(group, parents, group[0].title, "")
+def folded_line(group: list[Todo], parents: dict[int, Todo], *, summary: str | None = None) -> str:
+    title, _ = merged_card(group, parents, group[0].title, "", summary=summary)
     count = len({t.parent_id for t in group}) if is_upgrade(group[0]) else 0
     return f"合并 {count} 条 · {title[:36]}" if count > 1 else title[:36]

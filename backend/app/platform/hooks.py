@@ -16,6 +16,7 @@ _todo_bulk_preparers: list[Callable[[AsyncSession, list[dict]], Awaitable[bool] 
 _todo_closed_hooks: list[Callable[[AsyncSession, list[int]], Awaitable[None] | None]] = []
 _todo_deleted_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
 _assignment_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
+_approval_reminder_check: Callable[[AsyncSession, list[Todo]], Awaitable[None]] | None = None
 _line_changed_hooks: list[Callable[[AsyncSession, object], Awaitable[None] | None]] = []
 _reversal_decided_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
 _recon_refresh_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
@@ -97,6 +98,19 @@ def register_assignment_hook(fn: Callable[[AsyncSession], Awaitable[None] | None
     """各业务域自行核对未结事项，平台不写业务表。"""
     if fn not in _assignment_hooks:
         _assignment_hooks.append(fn)
+
+
+def register_approval_reminder_check(fn: Callable[[AsyncSession, list[Todo]], Awaitable[None]]) -> None:
+    """由领料模块在推送前复核本批催办，避免平台自行复制审批规则。"""
+    global _approval_reminder_check
+    _approval_reminder_check = fn
+
+
+async def check_approval_reminders(db: AsyncSession, reminders: list[Todo]) -> None:
+    if _approval_reminder_check is None:
+        # 未装配业务模块时保留待发记录，不能把未核验的申请信息发出去。
+        raise RuntimeError("领料催办资格核对未注册")
+    await _approval_reminder_check(db, reminders)
 
 
 def manager_change_user_ids(db: AsyncSession) -> set[int]:

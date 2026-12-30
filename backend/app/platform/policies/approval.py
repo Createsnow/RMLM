@@ -8,9 +8,23 @@ from sqlalchemy.orm import load_only
 
 from ...core import clock
 from ...core.errors import BizError
-from ...db.models import Delegate, SysSetting, User
+from ...db.models import Delegate, SysSetting, Todo, User
 from .eligibility import eligible_ids
 from .roles import ancestors, has_perm, is_admin, same_group
+
+_REMINDER_PREFIX = "领料申请 "
+_REMINDER_SUFFIX = " 已超过 4 小时未审核，请尽快处理"
+
+
+def approval_reminder_title(no: str) -> str:
+    return f"{_REMINDER_PREFIX}{no}{_REMINDER_SUFFIX}"
+
+
+def is_approval_reminder(t: Todo) -> bool:
+    """仅匹配原催办模板，避免把含有类似字样的退单等通知视为催办。"""
+    title = t.title or ""
+    return (t.is_notice and t.kind == "NOTICE" and t.ref_type == "req"
+            and title.startswith(_REMINDER_PREFIX) and title.endswith(_REMINDER_SUFFIX))
 
 
 def override_key(d: Delegate) -> str:

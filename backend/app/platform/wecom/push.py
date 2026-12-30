@@ -28,7 +28,9 @@ from ...core.config import APP_NAME, settings
 from ...core.errors import BizError
 from ...db.models import Todo, User
 from ..policies.eligibility import eligible_ids, is_clearing
+from ..policies.ops_alerts import restricted_alert
 from ..hooks import (
+    check_approval_reminders,
     register_todo_batch_hook,
     register_todo_bulk_preparer,
     register_todo_closed_hook,
@@ -167,6 +169,8 @@ async def partition_todo_drafts(db: AsyncSession, todos: list[Todo]) -> tuple[li
             continue
         u = await db.get(User, t.user_id)
         if not u or not u.active or not u.wecom_userid:
+            continue
+        if restricted_alert(u, t):
             continue
         key = (t.kind, t.ref_type, t.ref_id, t.level)
         groups.setdefault(key, []).append((t, u))
@@ -408,20 +412,28 @@ async def push_pending(
         "ledger_alerts": [],
         "ops_alerts": [],
     }
+    reminders = []
     for t in todos:
-        ch, _, _ = policy.classify_todo(t)
+        ch, code, _ = policy.classify_todo(t)
+        if ch == "instant_notices" and code == "APPROVE_REMIND_4H":
+            reminders.append(t)
         if ch in ("recon", "erp_alerts", "ledger_alerts", "ops_alerts"):
             buckets[ch].append(t)
         else:
             buckets["direct"].append(t)
 
     if buckets["direct"]:
+        if reminders:
+            # 首发和重试都可能跨过代理截止时间，不能仅依赖上一轮定时改派。
+            await check_approval_reminders(db, reminders)
         pol = pol or await policy.get_policy(db)
         parents = await escalation.sources(db, buckets["direct"])
         user_ids = {t.user_id for t in buckets["direct"]}
         users = {u.id: u for u in await db.scalars(select(User).where(User.id.in_(user_ids)))}
         groups: dict[tuple, list[Todo]] = {}
         for t in buckets["direct"]:
+            if t.push_state != "PENDING":
+                continue
             u = users.get(t.user_id)
             if ((not t.is_notice or t.level == 2) and t.state != "OPEN") or not u or not u.active or not u.wecom_userid:
                 t.push_state = None

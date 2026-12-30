@@ -1,5 +1,6 @@
 """领料申请、按当前分派审核、专员接单锁定与退单流转。"""
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import date, timedelta
 
 from sqlalchemy import Row, and_, or_, select
@@ -18,6 +19,7 @@ from ....platform.common import (
     new_no,
     notify,
     purge_todos,
+    retire_notices,
 )
 from ....platform.hooks import cleanup_req_lines, emit_recon_refresh
 from ....platform.policies import (
@@ -26,7 +28,7 @@ from ....platform.policies import (
     proxy_check,
     require_perm,
 )
-from ....platform.policies.approval import ApprovalPlan, ApprovalRoster
+from ....platform.policies.approval import ApprovalPlan, ApprovalRoster, approval_reminder_title
 from ....platform.policies.eligibility import is_clearing
 from ....platform.queries import pending_issue_request_ids, req_issue_done
 
@@ -213,6 +215,67 @@ async def approver_capacity(db: AsyncSession, op: User, req: Requisition) -> str
     return current_capacity(await ApprovalRoster.load(db), op, req)
 
 
+PrimaryReviews = dict[int, dict[int, Todo | Row]]  # 申请 ID → 收件人 ID → 来源待办
+
+
+def _primary_reviews(plans: dict[int, ApprovalPlan], tasks: Iterable[Todo | Row]) -> PrimaryReviews:
+    """催办只关联计划内的一级审核待办。与 _sync_todos 一致，重复时保留最早一条。"""
+    targets = {rid: plan.targets for rid, plan in plans.items()}
+    assigned = defaultdict(dict)
+    for t in tasks:
+        if t.level == 1 and not t.is_notice and t.user_id in targets.get(t.ref_id, ()):
+            assigned[t.ref_id].setdefault(t.user_id, t)
+    return assigned
+
+
+async def open_primary_reviews(db: AsyncSession, plans: dict[int, ApprovalPlan]) -> PrimaryReviews:
+    if not plans:
+        return {}
+    stmt = _open_tasks().with_only_columns(
+        Todo.ref_id, Todo.user_id, Todo.id, Todo.created_at, Todo.level, Todo.is_notice,
+    ).where(Todo.ref_id.in_(plans.keys()), Todo.kind == "APPROVE")
+    return _primary_reviews(plans, await db.execute(stmt))
+
+
+async def _approval_reminders(db: AsyncSession, req_id: int | None = None) -> list[Todo]:
+    stmt = select(Todo).where(
+        Todo.ref_type == "req", Todo.kind == "NOTICE", Todo.is_notice.is_(True),
+        Todo.title.like(approval_reminder_title("%")),
+        or_(Todo.state == "OPEN", Todo.push_state.in_(("PENDING", "WAIT"))),
+    )
+    if req_id is not None:
+        stmt = stmt.where(Todo.ref_id == req_id)
+    return list(await db.scalars(stmt))
+
+
+async def _retire_unassigned(db: AsyncSession, reminders: list[Todo], assigned: PrimaryReviews) -> None:
+    stale = []
+    for t in reminders:
+        parent = assigned.get(t.ref_id, {}).get(t.user_id)
+        # 旧通知没有 parent_id。必须先有同轮待办，再有催办，避免把上轮通知归给重提后的同一人。
+        if (t.state != "OPEN" or not parent or t.parent_id not in (None, parent.id)
+                or t.id <= parent.id or t.created_at < parent.created_at):
+            stale.append(t)
+        elif t.parent_id is None:
+            t.parent_id = parent.id
+    await retire_notices(db, stale)
+
+
+async def retire_stale_reminders(db: AsyncSession, reminders: list[Todo]) -> None:
+    """企微已按模板分出 4 小时催办。发送时重新读取审核资格和来源，避免跨过代理截止时间。"""
+    roster = await ApprovalRoster.load(db)
+    reqs = await db.execute(select(
+        Requisition.id, Requisition.user_id, Requisition.created_by, Requisition.logs, Requisition.escalation,
+    ).where(Requisition.id.in_({t.ref_id for t in reminders}), Requisition.status == "PENDING"))
+    plans = {r.id: review_plan(roster, r) for r in reqs}
+    await _retire_unassigned(db, reminders, await open_primary_reviews(db, plans))
+
+
+async def _close_review_round(db: AsyncSession, req_id: int, kinds: tuple[str, ...] | None) -> None:
+    await retire_notices(db, await _approval_reminders(db, req_id))
+    await close_todos(db, "req", req_id, kinds)
+
+
 async def decide(db: AsyncSession, op: User, req: Requisition, approve: bool, note: str | None) -> Requisition:
     await db.refresh(req, with_for_update=True)
     if req.status != "PENDING":
@@ -232,7 +295,7 @@ async def decide(db: AsyncSession, op: User, req: Requisition, approve: bool, no
     req.status = "APPROVED" if approve else "REJECTED"
     req.decided_by, req.decided_as, req.decided_at, req.decision_note = op.id, cap, clock.now(), note
     req.returned_by, req.returned_at, req.return_note = None, None, None
-    await close_todos(db, "req", req.id, ("APPROVE",))
+    await _close_review_round(db, req.id, ("APPROVE",))
     await add_log(db, req, "APPROVE" if approve else "REJECT", op, note=note, snapshot={"decided_as": cap})
     await notify(db, req.user_id, f"领料申请 {req.no} 已{'通过' if approve else '驳回'}", "req", req.id)
     if approve:
@@ -345,16 +408,22 @@ async def reconcile_assignments(db: AsyncSession) -> None:
         and_(Requisition.status == "APPROVED", Requisition.id.in_(pending_issue_request_ids())),
     )).order_by(Requisition.id).with_for_update().execution_options(populate_existing=True)
     reqs = list(await db.scalars(stmt))
+    reminders = await _approval_reminders(db)
     if not reqs:
+        await retire_notices(db, reminders)
         return
     roster = await ApprovalRoster.load(db)
+    plans = {r.id: review_plan(roster, r) for r in reqs if r.status == "PENDING"}
     pool = issue_pool(roster)
     old = defaultdict(list)
     for t in await db.scalars(_open_tasks().where(Todo.kind.in_(("APPROVE", "ISSUE")))):
         old[t.ref_id, t.kind].append(t)
+    if reminders:
+        reviews = (t for rid in plans for t in old[rid, "APPROVE"])
+        await _retire_unassigned(db, reminders, _primary_reviews(plans, reviews))
     for req in reqs:
         if req.status == "PENDING":
-            await _sync_approval(db, req, roster, review_plan(roster, req), old[req.id, "APPROVE"])
+            await _sync_approval(db, req, roster, plans[req.id], old[req.id, "APPROVE"])
         else:
             targets = {(uid, 1): title for uid, title in _issue_targets(roster, req, pool).items()}
             await _sync_todos(db, req, "ISSUE", old[req.id, "ISSUE"], targets, roster.eligible)
@@ -538,7 +607,7 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
     }
     if prev_status != "PENDING":
         # 已驳回 / 已退单 / 已撤回：修改后重置审核状态并重新计时，不能绕过审核
-        await close_todos(db, "req", req.id, ("APPROVE", "ISSUE"))
+        await _close_review_round(db, req.id, ("APPROVE", "ISSUE"))
         req.status = "PENDING"
         req.approver_id = approver_id
         req.escalated_to_id = None
@@ -565,6 +634,7 @@ async def update(db: AsyncSession, op: User, req: Requisition, data: dict) -> Re
         req.issue_claimed_at = None
         await add_log(db, req, "EDIT", op, note="修改待审核申请内容", snapshot=snap)
         old = list(await db.scalars(_open_tasks().where(Todo.ref_id == req.id, Todo.kind == "APPROVE")))
+        await _retire_unassigned(db, await _approval_reminders(db, req.id), _primary_reviews({req.id: plan}, old))
         await _sync_approval(db, req, roster, plan, old)
         if op.id != req.user_id:
             await notify(db, req.user_id, f"{op.name} 修改了领料申请 {req.no}", "req", req.id)
@@ -614,5 +684,5 @@ async def cancel(db: AsyncSession, op: User, req: Requisition) -> None:
     req.status = "CANCELLED"
     req.issue_claimed_by = None
     req.issue_claimed_at = None
-    await close_todos(db, "req", req.id)
+    await _close_review_round(db, req.id, None)
     await add_log(db, req, "CANCEL", op, note="撤回申请")

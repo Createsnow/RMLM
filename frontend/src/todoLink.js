@@ -3,10 +3,14 @@ export function businessId(value) {
   return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null
 }
 
+export function isSupervision(t) {
+  return t.is_notice && (t.level === 2 || t.title?.startsWith('【三级挂账】'))
+}
+
 /** 始终传业务对象主键。待办 ID、退库事件、金蝶单据与分录的 ID 不能互换。 */
 export function todoLink(t, mobile = false) {
   const p = mobile ? '/m' : ''
-  if (t.is_notice && (t.level === 2 || t.title?.startsWith('【三级挂账】'))) {
+  if (isSupervision(t)) {
     return `${p}/todos?from=dashboard&scope=mine&supervision=1&kind=${encodeURIComponent(t.kind || '')}`
   }
   const id = businessId(t.ref_id)

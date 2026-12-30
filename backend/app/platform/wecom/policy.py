@@ -29,7 +29,11 @@ from ...core.errors import BizError
 from ...db.models import LedgerLine, SysSetting, Todo, User
 from ..common import JobState, get_job, users_with_role
 from ..policies import has_perm, visible_user_ids
+from ..policies.approval import is_approval_reminder
 from ..policies.eligibility import eligible_ids, is_clearing
+from ..policies.ops_alerts import (
+    LOCK_LABELS, OPS_ALERT_KINDS, OPS_ALERT_META, SECONDARY, SYNC_SOURCES, TERTIARY, can_read_alert,
+)
 from . import escalation, recon_card
 from .client import WeComClient, is_single_userid, make_client
 from .constants import WeComError
@@ -101,12 +105,6 @@ LEDGER_ALERT_META: list[dict] = [
 LEDGER_ALERT_KINDS: tuple[str, ...] = tuple(x["code"] for x in LEDGER_ALERT_META)
 LEDGER_ALERT_LABELS: dict[str, str] = {x["code"]: x["name"] for x in LEDGER_ALERT_META}
 
-OPS_ALERT_META: list[dict] = [
-    {"code": "LOCKED_LINE", "name": "结存异常自动锁行", "desc": "每 15 分钟巡检发现结存小于 0 或大于初始量", "recipients": "系统管理员"},
-    {"code": "SYNC_FAIL", "name": "金蝶 / 企微同步失败或跳过", "desc": "单据/物料/通讯录同步异常或跳过无权账号", "recipients": "系统管理员，金蝶单据同步跳过另通知领料对账员"},
-    {"code": "JOB_FAIL", "name": "后台定时任务出错", "desc": "任意后台巡检步骤抛出异常", "recipients": "系统管理员"},
-]
-OPS_ALERT_KINDS: tuple[str, ...] = tuple(x["code"] for x in OPS_ALERT_META)
 OPS_ALERT_LABELS: dict[str, str] = {x["code"]: x["name"] for x in OPS_ALERT_META}
 
 ERP_LINK_PRESETS = [
@@ -202,7 +200,7 @@ DEFAULT_POLICY: dict = {
 def classify_notice_subtype(t: Todo) -> str:
     """将业务纯通知（非三级挂账）映射到稳定的通知子类型，用于精细开关控制。"""
     title = (t.title or "").strip()
-    if "已超过 4 小时未审核" in title:
+    if is_approval_reminder(t):
         return "APPROVE_REMIND_4H"
     if (
         "代您提交了领料申请" in title
@@ -251,14 +249,14 @@ def _classify_l3_escalation(t: Todo) -> tuple[str, str]:
         return "erp_alerts", "CLOSE_REMIND"
     if ref_type == "jobstep":
         return "ops_alerts", "JOB_FAIL"
-    if ref_type in ("job", "erpsync", "wecom_sync", "material_sync"):
+    if ref_type in SYNC_SOURCES:
         return "ops_alerts", "SYNC_FAIL"
     if ref_type == "user":
         if "冻结" in title:
             return "ledger_alerts", "UNFREEZE"
         return "ledger_alerts", "OFFBOARD"
     if ref_type == "line":
-        if "结存异常已锁行" in title:
+        if title.removeprefix("【三级挂账】").startswith(LOCK_LABELS):
             return "ops_alerts", "LOCKED_LINE"
         if "已超过预计归还日" in title:
             return "ledger_alerts", "OVERDUE"
@@ -650,6 +648,10 @@ async def _has_managed_recipient(db: AsyncSession, cfg: dict, t: Todo) -> bool:
     return False
 
 
+def _realtime_enabled(channel: str, cfg: dict) -> bool:
+    return bool(cfg.get("enabled") and (channel == "ops_alerts" or cfg.get("mode") == "realtime"))
+
+
 def todo_matches_managed_channel(cfg: dict, subkey: str, is_esc: bool) -> bool:
     if is_esc and not cfg.get("include_escalate", True):
         return False
@@ -699,29 +701,20 @@ async def todo_card_action(
             return "SKIP"
         return "SEND" if await _user_can_receive_card(db, t.user_id) else "SKIP"
 
-    if ch in ("erp_alerts", "ledger_alerts"):
-        cc = pol[ch]
-        if not cc.get("enabled") or cc.get("mode") != "realtime":
+    if ch in ("erp_alerts", "ledger_alerts", "ops_alerts"):
+        cfg = pol[ch]
+        is_ops = ch == "ops_alerts"
+        if not _realtime_enabled(ch, cfg):
             return "SKIP"
-        if not todo_matches_managed_channel(cc, subkey, is_esc):
+        if not todo_matches_managed_channel(cfg, subkey, is_esc):
             return "SKIP"
-        if not await _has_managed_recipient(db, cc, t):
+        # 运维告警不抄送，其他通道可由有权限的抄送人接收。
+        recipient = await _user_can_receive_card(db, t.user_id) if is_ops else await _has_managed_recipient(db, cfg, t)
+        if not recipient:
             return "SKIP"
-        if recon_card.is_in_window(cc, now):
+        if recon_card.is_in_window(cfg, now):
             return "SEND"
-        return "WAIT" if cc.get("outside_window_policy") == "defer" else "SKIP"
-
-    if ch == "ops_alerts":
-        oc = pol["ops_alerts"]
-        if not oc.get("enabled"):
-            return "SKIP"
-        if not todo_matches_managed_channel(oc, subkey, is_esc):
-            return "SKIP"
-        if not await _user_can_receive_card(db, t.user_id):
-            return "SKIP"
-        if recon_card.is_in_window(oc, now):
-            return "SEND"
-        return "WAIT" if oc.get("outside_window_policy") == "defer" else "SKIP"
+        return "WAIT" if cfg.get("outside_window_policy") == "defer" else "SKIP"
 
     return "SEND" if await _user_can_receive_card(db, t.user_id) else "SKIP"
 
@@ -782,7 +775,7 @@ def _todo_link_url(channel: str, cfg: dict, t: Todo) -> str:
     return recon_card.card_url(cfg.get("link_path") or ("/erp" if channel == "erp_alerts" else "/m/todos"))
 
 
-def _managed_realtime_card(cfg: dict, t: Todo, subkey: str, is_esc: bool) -> tuple[str, str]:
+def _managed_realtime_description(t: Todo, subkey: str, is_esc: bool) -> str:
     head = "二级督办" if t.level == 2 else "三级挂账" if t.is_notice else _KIND_LABELS.get(subkey, "提醒")
     lines = [f"{head} · {t.created_at:%m-%d %H:%M}"]
     if t.due_at:
@@ -791,7 +784,7 @@ def _managed_realtime_card(cfg: dict, t: Todo, subkey: str, is_esc: bool) -> tup
         lines.append("已升级")
     if not t.is_notice:
         lines.append("已同步企微待办，点击直接进入系统处理" if t.wecom_todo_id else "点击直接进入系统处理")
-    return recon_card.prefixed_title(cfg.get("title_prefix") or "", t.title), "\n".join(lines)[:250]
+    return "\n".join(lines)[:250]
 
 
 async def send_managed_realtime_todos(
@@ -811,7 +804,7 @@ async def send_managed_realtime_todos(
     now = clock.now()
 
     is_ops = channel == "ops_alerts"
-    if not cfg.get("enabled") or (not is_ops and cfg.get("mode") != "realtime"):
+    if not _realtime_enabled(channel, cfg):
         for t in todos:
             t.push_state = None
         await db.flush()
@@ -849,7 +842,14 @@ async def send_managed_realtime_todos(
     can_copy = await _copy_filter(db, channel, [users[uid] for uid in extra_ids], [t for t, _, _ in eligible])
     parents = await escalation.sources(db, (t for t, _, _ in eligible))
     groups: dict[tuple, tuple[str, bool, list[Todo]]] = {}
+    summaries: dict[int, str] = {}
     for t, subkey, is_esc in eligible:
+        # 运维通道无额外抄送，按实际收件人的最新岗位判断。历史积压也要覆盖。
+        if is_ops and t.user_id in users and not can_read_alert(users[t.user_id], t.ref_type):
+            if not t.is_notice:
+                t.push_state = None
+                continue
+            summaries[t.id] = SECONDARY if t.level == 2 else TERTIARY
         key = escalation.group_key(t, parents, by_person=not extra_ids)
         groups.setdefault(key, (subkey, is_esc, []))[2].append(t)
 
@@ -893,8 +893,9 @@ async def send_managed_realtime_todos(
                 folded = []
 
             for rep, subkey, is_esc, affected in singles:
-                title, desc = _managed_realtime_card(cfg, rep, subkey, is_esc)
-                title, desc = escalation.merged_card(affected, parents, title, desc, prefix)
+                desc = _managed_realtime_description(rep, subkey, is_esc)
+                title, desc = escalation.merged_card(affected, parents, rep.title, desc, summary=summaries.get(rep.id))
+                title = recon_card.prefixed_title(prefix, title)
                 url = _todo_link_url(channel, cfg, rep)
                 try:
                     await client.send_card([wx_uid], title, desc, url, btntxt=btn)
@@ -910,7 +911,8 @@ async def send_managed_realtime_todos(
                 fold_title = recon_card.prefixed_title(prefix, f"另有 {len(folded)} 条{fold_label}待处理")
                 lines = [f"{fold_label} · {now:%m-%d %H:%M}"]
                 for idx, (rep, _, _, affected) in enumerate(folded[:3], start=1):
-                    lines.append(f"{idx}. {escalation.folded_line(affected, parents)}")
+                    brief = escalation.folded_line(affected, parents, summary=summaries.get(rep.id))
+                    lines.append(f"{idx}. {brief}")
                 if len(folded) > 3:
                     lines.append(f"……共 {len(folded)} 条，点击进入系统查看全部")
                 else:
@@ -961,8 +963,7 @@ async def flush_deferred(
         if not rows:
             continue
         cfg = pol[ch]
-        is_ops = ch == "ops_alerts"
-        if not cfg.get("enabled") or (not is_ops and cfg.get("mode") != "realtime"):
+        if not _realtime_enabled(ch, cfg):
             for t in rows:
                 t.push_state = None
             total["cleared"] += len(rows)

@@ -258,7 +258,8 @@ import { api } from '../api'
 import { batchDeleteTodos, deleteTodo } from '../apis/requisitions'
 import RemoteSelect from '../components/RemoteSelect.vue'
 import { isAdmin, store } from '../store'
-import { TODO_KINDS, todoLink } from '../utils'
+import { TODO_KINDS } from '../utils'
+import { isSupervision, todoLink } from '../todoLink'
 import { useRefresh } from '../useRefresh'
 import { createWeComTodoDraft, inWeCom, isWeComEnabled, viewWeComTodo } from '../wecom'
 
@@ -489,9 +490,6 @@ async function pushToWeCom(t) {
   } finally { pushingId.value = null }
 }
 function openWeComTodo(t) { viewWeComTodo(api, t.wecom_todo_id) }
-function isSupervision(t) {
-  return t.is_notice && (t.level === 2 || t.title?.startsWith('【三级挂账】'))
-}
 function go(t) {
   if (isSupervision(t)) {
     if (t.state === 'OPEN' && t.user_id === store.user?.id) read(t)

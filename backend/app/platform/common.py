@@ -380,6 +380,23 @@ async def close_todo(db: AsyncSession, t: Todo, done_at: datetime | None = None)
     await emit_todos_closed(db, [t.id])
 
 
+async def retire_notices(db: AsyncSession, notices: list[Todo]) -> None:
+    """失效通知退出未读和待发队列。已读时间和已发送回执保留。"""
+    closed = []
+    now = clock.now()
+    for t in notices:
+        if not t.is_notice:
+            continue
+        if t.push_state in ("PENDING", "WAIT"):
+            t.push_state = None
+        if t.state == "OPEN":
+            t.state, t.done_at = "DONE", now
+            closed.append(t.id)
+    if notices:
+        await db.flush()
+        await emit_todos_closed(db, closed)
+
+
 async def purge_todos(db: AsyncSession, ref_type: str, ref_id: int) -> None:
     """删除关联对象（如已删申请或已撤绑未签收行）的待办；等待向企微销项的仅解除关联引用。"""
     for t in list((await db.scalars(select(Todo).where(Todo.ref_type == ref_type, Todo.ref_id == ref_id))).all()):

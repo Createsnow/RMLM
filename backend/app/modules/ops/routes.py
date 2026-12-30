@@ -19,6 +19,7 @@ from ...platform.common import close_todo, delete_todo, delete_todos
 from ...platform.photos import save_photo
 from ...platform.policies import can_view_line, has_perm, is_admin, require_perm, visible_user_ids
 from ...platform.policies.approval import ApprovalPlan, ApprovalRoster
+from ...platform.policies.ops_alerts import alert_summary_sql, restricted_alert
 from ...platform.queries import dict_changes_store
 from ...schemas import BatchIdsIn
 from ..ledger import api as ledger
@@ -59,7 +60,8 @@ async def todos(
         raise BizError("仅未完成事项可按截止期限筛选")
 
     now = clock.now()
-    stmt = select(Todo)
+    summary = alert_summary_sql(user)
+    stmt = select(Todo, summary)
     owner = user_id if view_others else user.id
     if owner is not None:
         stmt = stmt.where(Todo.user_id == owner)
@@ -67,7 +69,7 @@ async def todos(
         stmt = stmt.where(Todo.state == state)
     keyword = q.strip()
     if keyword:
-        stmt = stmt.where(Todo.title.icontains(keyword, autoescape=True))
+        stmt = stmt.where(func.coalesce(summary, Todo.title).icontains(keyword, autoescape=True))
     if category:
         stmt = stmt.where(Todo.is_notice.is_(category == "notice"))
     if created_from:
@@ -103,18 +105,20 @@ async def todos(
         stmt = stmt.limit(300)
     if kind:
         stmt = stmt.where(Todo.kind == kind)
-    rows = list((await db.scalars(stmt.order_by(Todo.id.desc()))).all())
-    uids = {t.user_id for t in rows}
+    rows = (await db.execute(stmt.order_by(Todo.id.desc()))).all()
+    uids = {t.user_id for t, _ in rows}
     names = {u.id: u.name for u in (await db.scalars(select(User).where(User.id.in_(uids)))).all()} if uids else {}
     items = [
         {
             "id": t.id, "user_id": t.user_id, "user_name": names.get(t.user_id),
-            "kind": t.kind, "title": t.title, "ref_type": t.ref_type, "ref_id": t.ref_id,
+            "kind": t.kind, "title": masked or t.title, "ref_type": t.ref_type,
+            "ref_id": None if masked else t.ref_id,
             "level": t.level, "is_notice": t.is_notice, "due_at": s(t.due_at), "state": t.state,
             "created_at": s(t.created_at), "overdue": bool(t.due_at and t.due_at < now),
-            "wecom_todo_id": t.wecom_todo_id, "wecom_todo_state": t.wecom_todo_state,
+            "wecom_todo_id": None if masked else t.wecom_todo_id,
+            "wecom_todo_state": None if masked else t.wecom_todo_state,
         }
-        for t in rows
+        for t, masked in rows
     ]
     if page is None:
         return items
@@ -216,6 +220,8 @@ async def _syncable_wecom_todos(db: AsyncSession, user: User, rows: list[Todo]) 
 
 
 async def _can_sync_other_todo(db: AsyncSession, user: User, t: Todo) -> bool:
+    if restricted_alert(user, t):
+        return False
     if t.user_id == user.id or is_admin(user):
         return True
     if t.ref_type == "req" and t.ref_id:

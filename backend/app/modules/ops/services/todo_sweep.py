@@ -22,6 +22,7 @@ from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Project, Requisiti
 from ....platform.common import D, add_todos_bulk, close_todo_ids, close_todos, close_todos_bulk, period_of
 from ....platform.policies import has_perm
 from ....platform.policies.eligibility import eligible_ids
+from ....platform.policies.ops_alerts import OPS_ALERT_KINDS
 from ....platform.queries import list_period_closes, managed_recon_doc_ids
 from ...disposal import api as disposal_api
 from ...ledger import api as ledger
@@ -50,7 +51,7 @@ async def sync_assignments(db: AsyncSession) -> None:
     reviewers = pool("APPROVER", "team:unfreeze")
     tasks = await ledger.Assignments.load(db, (
         "RETURN_DOC", "TRANSFER_ASSIGN", "ERP_UNBOUND", "ERP_UNPOSTED", "CLOSE_REMIND",
-        "UNFREEZE", "LOCKED_LINE", "SYNC_FAIL", "JOB_FAIL", "OFFBOARD",
+        "UNFREEZE", *OPS_ALERT_KINDS, "OFFBOARD",
     ))
     live_events = set()
     for item in await disposal_api.pending_events(db):
@@ -107,8 +108,23 @@ async def sync_assignments(db: AsyncSession) -> None:
     await _sync_supervision(db, users, eligible, sorted(reviewers))
 
 
+def supervision_notice(task: Todo, owner: User | None, eligible: set[int], fallback: list[int]) -> dict | None:
+    """新建与改派共用二级督办规则。保留原事件的消息开关，只通知，不授予办理权限。"""
+    if task.state != "OPEN":
+        return None
+    manager = owner.manager_id if owner and owner.manager_id in eligible else next(
+        (uid for uid in fallback if uid != task.user_id), None)
+    if manager is None:
+        return None
+    return dict(
+        user_id=manager, kind=task.kind, level=2, notice=True, parent_id=task.id,
+        title=f"【二级】{owner.name if owner else task.user_id}：{task.title}"[:255],
+        ref_type=task.ref_type, ref_id=task.ref_id,
+    )
+
+
 async def _sync_supervision(db, users, eligible, fallback):
-    """存量二级任务转为督办。只迁移仍未读且来源未完结的提醒，审批升级仍走原审批链。"""
+    """只改派仍未读的督办，审批升级仍走原审批链。"""
     parent = aliased(Todo)
     rows = await db.execute(select(Todo, parent).join(parent, parent.id == Todo.parent_id).where(
         Todo.level == 2, Todo.state == "OPEN", Todo.kind != "APPROVE",
@@ -116,18 +132,12 @@ async def _sync_supervision(db, users, eligible, fallback):
     by_id = {u.id: u for u in users}
     stale, create = [], []
     for child, task in rows:
-        owner = by_id.get(task.user_id)
-        manager = owner.manager_id if owner and owner.manager_id in eligible else next(
-            (uid for uid in fallback if uid != task.user_id), None)
-        if task.state != "OPEN" or manager is None:
+        notice = supervision_notice(task, by_id.get(task.user_id), eligible, fallback)
+        if notice is None:
             stale.append(child.id)
-        elif child.user_id != manager or not child.is_notice:
+        elif child.user_id != notice["user_id"] or not child.is_notice:
             stale.append(child.id)
-            create.append(dict(
-                user_id=manager, kind=task.kind, level=2, notice=True, parent_id=task.id,
-                title=f"【二级】{owner.name if owner else task.user_id}：{task.title}"[:255],
-                ref_type=task.ref_type, ref_id=task.ref_id, created_at=child.created_at,
-            ))
+            create.append({**notice, "created_at": child.created_at})
     if stale:
         await close_todo_ids(db, stale)
         await add_todos_bulk(db, create)

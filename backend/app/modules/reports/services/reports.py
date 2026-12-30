@@ -28,6 +28,7 @@ from ....db.models import (
 )
 from ....platform.common import D, kv_get, qs, quarter_of
 from ....platform.policies import has_perm, visible_user_ids
+from ....platform.policies.ops_alerts import TERTIARY, restricted_alert
 from ....platform.queries import managed_recon_doc_ids
 from ...ledger import api as ledger
 
@@ -468,9 +469,11 @@ async def weekly_hanging(db: AsyncSession, user: User) -> dict:
             b.update({"event_id": e.id, "sent_at": e.created_at.isoformat(sep=" "), "qty": qs(e.qty)})
             out["lab_pending"].append(b)
     for t in (await db.scalars(select(Todo).where(Todo.state == "OPEN", Todo.escalated >= 2))).all():
+        # 周报取的是原始任务，不能绕过对应的三级督办权限。
+        hidden = restricted_alert(user, t)
         out["level3"].append({
-            "id": t.id, "title": t.title, "owner": users[t.user_id].name,
-            "kind": t.kind, "ref_type": t.ref_type, "ref_id": t.ref_id,
+            "id": t.id, "title": TERTIARY if hidden else t.title, "owner": users[t.user_id].name,
+            "kind": t.kind, "ref_type": t.ref_type, "ref_id": None if hidden else t.ref_id,
             "created_at": t.created_at.isoformat(sep=" "),
         })
     return out

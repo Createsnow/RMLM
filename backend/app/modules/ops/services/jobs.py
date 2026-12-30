@@ -27,9 +27,8 @@ from ....platform.common import (
 )
 from ....platform.hooks import emit_assignment_changed
 from ....platform.locks import try_mysql_lock
-from ....platform.policies.approval import ApprovalRoster
+from ....platform.policies.approval import ApprovalRoster, approval_reminder_title
 from ....platform.policies.eligibility import eligible_ids
-from ...disposal import api as disposal
 from ...erp import api as erp
 from ...ledger import api as ledger
 from ...master import api as master_sync
@@ -85,24 +84,29 @@ async def _approvals(db: AsyncSession) -> dict:
     """审核：4 小时提醒，24 小时升级上一级。"""
     now = clock.now()
     out = {"remind": 0, "escalate": 0}
+    due = list(await db.scalars(select(Requisition).where(
+        Requisition.status == "PENDING", Requisition.escalation < 2,
+        Requisition.created_at <= now - timedelta(hours=4),
+    ).order_by(Requisition.id)))
+    if not due:
+        return out
     roster = await ApprovalRoster.load(db)
-    for req in (await db.scalars(select(Requisition).where(Requisition.status == "PENDING"))).all():
-        age = now - req.created_at
-        if age < timedelta(hours=4) or req.escalation == 2:
-            continue
-        plan = requisition.review_plan(roster, req, escalate=age >= timedelta(hours=24))
-        if req.escalation == 0 and plan.primary is not None:
+    cutoff = now - timedelta(hours=24)
+    plans = {r.id: requisition.review_plan(roster, r, escalate=r.created_at <= cutoff) for r in due}
+    reviews = await requisition.open_primary_reviews(db, {r.id: plans[r.id] for r in due if r.escalation == 0})
+    for req in due:
+        if assigned := reviews.get(req.id):
             req.escalation = 1
-            for uid in plan.targets:
-                await notify(db, uid, f"领料申请 {req.no} 已超过 4 小时未审核，请尽快处理", "req", req.id)
+            for task in assigned.values():
+                await add_todo(db, task.user_id, "NOTICE", approval_reminder_title(req.no),
+                               "req", req.id, notice=True, parent_id=task.id)
             out["remind"] += 1
-        if age >= timedelta(hours=24) and req.escalation < 2:
-            up = plan.escalated_to
-            if up:
-                req.escalation = 2
-                req.escalated_to_id = up
-                await add_todo(db, up, "APPROVE", f"【升级】领料申请 {req.no} 超 24 小时未审核", "req", req.id, level=2)
-                out["escalate"] += 1
+        up = plans[req.id].escalated_to
+        if up is not None:
+            req.escalation = 2
+            req.escalated_to_id = up
+            await add_todo(db, up, "APPROVE", f"【升级】领料申请 {req.no} 超 24 小时未审核", "req", req.id, level=2)
+            out["escalate"] += 1
     await db.flush()
     return out
 
@@ -154,52 +158,30 @@ async def _escalate_todos(db: AsyncSession) -> dict:
     out = {"todo_l2": 0, "todo_l3": 0}
     cutoff_l2 = now - timedelta(hours=48)
     cutoff_l3 = now - timedelta(days=3)
-    due_todos = list(
-        (
-            await db.scalars(
-                select(Todo).where(
-                    Todo.state == "OPEN",
-                    Todo.is_notice.is_(False),
-                    Todo.level == 1,
-                    Todo.kind != "APPROVE",
-                    Todo.escalated < 2,
-                    Todo.created_at <= cutoff_l2,
-                )
-            )
-        ).all()
-    )
+    due_todos = list(await db.scalars(select(Todo).where(
+        Todo.state == "OPEN", Todo.is_notice.is_(False), Todo.level == 1,
+        Todo.kind != "APPROVE", Todo.escalated < 2, Todo.created_at <= cutoff_l2,
+    )))
     if not due_todos:
         return out
-    users_by_id = {u.id: u for u in (await db.scalars(select(User))).all()}
+    owners = {t.user_id for t in due_todos if t.escalated == 0}
+    users_by_id = {u.id: u for u in await db.scalars(select(User).where(User.id.in_(owners)))} if owners else {}
     approvers = await users_with_role(db, "APPROVER")
-    esc_targets = approvers or await users_with_role(db, "ADMIN")
+    esc_targets = [u.id for u in (approvers or await users_with_role(db, "ADMIN"))]
     eligible = await eligible_ids(db)
     bulk_todos: list[dict] = []
     for t in due_todos:
-        if t.created_at <= cutoff_l2 and t.escalated == 0:
-            owner = users_by_id.get(t.user_id)
-            mgr = owner.manager_id if owner and owner.manager_id in eligible else next(
-                (u.id for u in esc_targets if u.id != t.user_id), None)
-            if mgr:
-                # 48 小时只督办，绝不因升级生成签收、财务复核等操作授权。
-                # 按原事件类型保留消息开关和办结联动，个人待办数只统计一级责任人。
+        if t.escalated == 0:
+            notice = todo_sweep.supervision_notice(t, users_by_id.get(t.user_id), eligible, esc_targets)
+            if notice:
                 t.escalated = 1
-                bulk_todos.append({
-                    "user_id": mgr,
-                    "kind": t.kind,
-                    "title": f"【二级】{owner.name if owner else t.user_id}：{t.title}"[:255],
-                    "notice": True,
-                    "ref_type": t.ref_type,
-                    "ref_id": t.ref_id,
-                    "level": 2,
-                    "parent_id": t.id,
-                })
+                bulk_todos.append(notice)
                 out["todo_l2"] += 1
-        if t.created_at <= cutoff_l3 and t.escalated < 2:
+        if t.created_at <= cutoff_l3:
             t.escalated = 2
             for mgr in esc_targets:
                 bulk_todos.append({
-                    "user_id": mgr.id,
+                    "user_id": mgr,
                     "kind": "NOTICE",
                     "title": f"【三级挂账】{t.title}"[:255],
                     "ref_type": t.ref_type,
