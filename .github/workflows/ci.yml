@@ -17,8 +17,9 @@ jobs:
           MYSQL_DATABASE: rmlm_test
           MYSQL_USER: rmlm
           MYSQL_PASSWORD: rmlm_dev
-        ports:
-          - 3306:3306
+        # asyncmy 通过本机套接字完成 MySQL 8 认证，无需向宿主机开放测试库端口。
+        volumes:
+          - /tmp/rmlm-mysql-ci:/var/run/mysqld
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -proot"
           --health-interval=10s
@@ -48,7 +49,7 @@ jobs:
       - name: Run pytest against MySQL 8
         working-directory: backend
         env:
-          RMLM_DATABASE_URL: mysql+asyncmy://rmlm:rmlm_dev@127.0.0.1:3306/rmlm_test?charset=utf8mb4
+          RMLM_DATABASE_URL: mysql+asyncmy://rmlm:rmlm_dev@localhost/rmlm_test?charset=utf8mb4&unix_socket=/tmp/rmlm-mysql-ci/mysqld.sock
         run: pytest -q
 
   frontend:
