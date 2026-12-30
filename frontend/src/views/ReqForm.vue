@@ -28,7 +28,7 @@
           </el-col>
           <el-col :md="6" :xs="24">
             <el-form-item label="客户代码" prop="customer_code">
-              <el-input v-model="f.customer_code" maxlength="32" clearable placeholder="选填，如 1195" />
+              <el-input v-model="f.customer_code" maxlength="32" clearable placeholder="如 1195，无代码填 /" />
             </el-form-item>
           </el-col>
           <el-col :md="8" :xs="24">
@@ -100,7 +100,7 @@ const nextKey = () => ++seq
 const f = reactive({
   user_id: null,
   project_id: null,
-  customer_code: '',
+  customer_code: '/',
   reason_code: 'R01',
   remark: '',
   expected_return: today(30),
@@ -136,7 +136,7 @@ async function loadCopy(copyId) {
     project.value = src.project_id
       ? { id: src.project_id, code: src.project, name: src.project_name }
       : null
-    f.customer_code = src.customer_code || ''
+    f.customer_code = src.customer_code?.trim() || '/'
     f.reason_code = src.reason_code || 'R01'
     f.remark = src.remark || ''
     f.expected_return = src.expected_return && src.expected_return >= today() ? src.expected_return : today(30)
@@ -158,6 +158,7 @@ loadCopy(route.query.copy)
 
 const rules = {
   project_id: [{ required: true, message: '请从项目档案中选择项目', trigger: 'change' }],
+  customer_code: [{ required: true, whitespace: true, message: '请填写客户代码', trigger: ['blur', 'change'] }],
   reason_code: [{ required: true, message: '请选择领料原因', trigger: 'change' }],
   remark: [{
     validator: (_rule, val, cb) => (val || '').trim() ? cb() : cb(new Error('领料原因明细备注必填（R01 请写明实际做的验证明细）')),
@@ -194,7 +195,7 @@ async function submit() {
     const body = {
       ...f,
       user_id: f.user_id || null,
-      customer_code: (f.customer_code || '').trim() || null,
+      customer_code: f.customer_code.trim(),
       items: f.items.filter(i => i.material_id).map(i => ({ material_id: i.material_id, qty: i.qty }))
     }
     if (!body.long_cycle) body.long_cycle_months = null
