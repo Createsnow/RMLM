@@ -422,7 +422,7 @@ async def _bind(
     if req.status == "RETURNED":
         raise BizError(f"申请 {req.no} 已退单，请待申请人修改重提并重新审核后再开单")
     if req.status != "APPROVED":
-        raise BizError("申请未经直属上级审核，不能开单")
+        raise BizError("领料申请尚未审核通过，不能开单")
     if not req.issue_claimed_by:
         raise BizError("请先接单后再绑定 ERP 领料单")
     if not await reqsvc.issue_claim_valid(db, req):

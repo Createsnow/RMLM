@@ -11,7 +11,7 @@ from ...core.config import settings
 from ...core.errors import BizError
 from ...db.models import User, WeComMember
 from ..common import add_todo, close_todos, users_with_role
-from ..hooks import emit_assignment_changed, emit_manager_changed
+from ..hooks import emit_assignment_changed, manager_change_user_ids
 from ..policies.roles import descendants
 from .availability import mark_complete, mark_incomplete
 from .cache import (
@@ -308,7 +308,6 @@ async def _sync_contacts_locked(
 
     # 直属上级：取企微 direct_leader 第一位，且仅当该上级也已在本系统白名单中启用、未离职、不会形成环路时更新
     by_id = {u.id: u for u in users}
-    changed_mgr: list[User] = []
     for u in targets:
         uid = u.wecom_userid
         info = infos.get(uid)
@@ -336,12 +335,10 @@ async def _sync_contacts_locked(
         u.manager_id = leader.id
         await db.flush()
         stats["manager_set"] += 1
-        changed_mgr.append(u)
+        manager_change_user_ids(db).add(u.id)
     await db.flush()
-    stats.update(await apply_offboarding(db, users, targets, infos, deleted_uids, reconcile=not changed_mgr))
-    for u in changed_mgr:
-        await emit_manager_changed(db, u)
-    if changed_mgr:
+    stats.update(await apply_offboarding(db, users, targets, infos, deleted_uids, reconcile=not stats["manager_set"]))
+    if stats["manager_set"]:
         await emit_assignment_changed(db)
 
     if no_priv:

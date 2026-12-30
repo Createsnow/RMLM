@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...core.config import settings
 from ...db.models import User, WeComMember
 from ..common import get_job, kv_get
-from ..hooks import emit_manager_changed
+from ..hooks import manager_change_user_ids
 from ..policies.roles import descendants
 from .availability import is_stale, stale_scope
 from .cache import CachedDept, load_depts_cache
@@ -85,7 +85,7 @@ async def link_subordinates(db: AsyncSession, leader: User) -> int:
             continue
         sub.manager_id = leader.id
         await db.flush()
-        await emit_manager_changed(db, sub)
+        manager_change_user_ids(db).add(sub.id)
         linked += 1
     return linked
 

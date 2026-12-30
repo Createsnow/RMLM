@@ -1063,10 +1063,13 @@ def test_wecom_native_todo_lifecycle(org, ref, wx):
     assert draft["content"].endswith(f"（请在「{APP_NAME}」处理）")
     assert draft["end_time"] is not None
 
-    # 无关人员不能读取、绑定或兜底触发他人的待办
-    assert org.ok(org.get("b1", f"/api/wecom/todos/drafts?ids={hdr}"))["drafts"] == []
-    assert org.post("b1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-hack"}).status_code == 403
-    assert org.post("b1", "/api/wecom/todos/fallback", {"todo_ids": created_ids}).status_code == 403
+    # 主审和有效代理可同步该单，未获派的上级、审核岗和开单岗都不能代操作。
+    for who in ("lead_a", "lead_b"):
+        assert org.ok(org.get(who, f"/api/wecom/todos/drafts?ids={hdr}"))["drafts"] == [draft]
+    for who in ("b1", "head", "vp", "keeper"):
+        assert org.ok(org.get(who, f"/api/wecom/todos/drafts?ids={hdr}"))["drafts"] == []
+        assert org.post(who, "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-hack"}).status_code == 403
+        assert org.post(who, "/api/wecom/todos/fallback", {"todo_ids": created_ids}).status_code == 403
 
     # 3. 绑定前端 ww.createTodo 返回的 todoId：同时给处理人排队补发可点击直达的应用消息卡片（重复绑定 / fallback 均不重发）
     bres = org.ok(org.post("a1", "/api/wecom/todos/bind", {"todo_ids": created_ids, "wecom_todo_id": "wx-todo-001"}))

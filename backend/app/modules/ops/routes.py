@@ -18,8 +18,11 @@ from ...platform import wecom
 from ...platform.common import close_todo, delete_todo, delete_todos
 from ...platform.photos import save_photo
 from ...platform.policies import can_view_line, has_perm, is_admin, require_perm, visible_user_ids
+from ...platform.policies.approval import ApprovalPlan, ApprovalRoster
 from ...platform.queries import dict_changes_store
 from ...schemas import BatchIdsIn
+from ..ledger import api as ledger
+from ..requisition import api as requisition
 from .services import jobs
 
 router = APIRouter(prefix="/api")
@@ -175,14 +178,50 @@ async def remove_todo(tid: int, user: User = Depends(current_user), db: AsyncSes
     return {"ok": True}
 
 
-async def _can_sync_wecom_todo(db: AsyncSession, user: User, t: Todo) -> bool:
+async def _syncable_wecom_todos(db: AsyncSession, user: User, rows: list[Todo]) -> list[Todo]:
+    """审核待办同时核对操作者与收件人。已办事项仍允许原参与人补绑并销项。"""
+    reviews = {t for t in rows if t.state == "OPEN" and not t.is_notice
+               and t.kind in ("APPROVE", "LINE_APPROVE")}
+    plans: dict[tuple[str, str, int], ApprovalPlan] = {}
+    if reviews:
+        roster = await ApprovalRoster.load(db)
+        req_ids = {t.ref_id for t in reviews if t.kind == "APPROVE" and t.ref_type == "req"}
+        event_ids = {t.ref_id for t in reviews if t.kind == "LINE_APPROVE" and t.ref_type == "event"}
+        if req_ids:
+            stmt = select(Requisition.id, Requisition.user_id, Requisition.created_by,
+                          Requisition.escalation, Requisition.logs).where(
+                Requisition.id.in_(req_ids), Requisition.status == "PENDING",
+            )
+            for req in await db.execute(stmt):
+                plan = requisition.review_plan(roster, req)
+                if user.id in (req.user_id, req.created_by) or plan.capacity(user) or is_admin(user):
+                    plans["APPROVE", "req", req.id] = plan
+        if event_ids:
+            stmt = ledger.pending_line_requests().where(Event.id.in_(event_ids))
+            for event, line in await db.execute(stmt):
+                plan = ledger.line_plan(roster, line, event)
+                if user.id in (event.operator_id, line.holder_id) or plan.capacity(user) or is_admin(user):
+                    plans["LINE_APPROVE", "event", event.id] = plan
+
+    allowed = []
+    for t in rows:
+        if t in reviews:
+            plan = plans.get((t.kind, t.ref_type, t.ref_id))
+            if plan and ((t.level == 1 and t.user_id in plan.targets)
+                         or (t.level == 2 and t.user_id == plan.escalated_to)):
+                allowed.append(t)
+        elif await _can_sync_other_todo(db, user, t):
+            allowed.append(t)
+    return allowed
+
+
+async def _can_sync_other_todo(db: AsyncSession, user: User, t: Todo) -> bool:
     if t.user_id == user.id or is_admin(user):
         return True
     if t.ref_type == "req" and t.ref_id:
         r = await db.get(Requisition, t.ref_id)
         return bool(
-            r and (user.id in (r.user_id, r.created_by, r.approver_id, r.decided_by, r.escalated_to_id)
-                   or has_perm(user, "issue:view", "req:approve"))
+            r and (user.id in (r.user_id, r.created_by, r.decided_by) or has_perm(user, "issue:view"))
         )
     if t.ref_type == "line" and t.ref_id:
         ln = await db.get(LedgerLine, t.ref_id)
@@ -263,7 +302,7 @@ async def wecom_todo_drafts(
                 )
             ).all()
         )
-    allowed = [t for t in rows if await _can_sync_wecom_todo(db, user, t)]
+    allowed = await _syncable_wecom_todos(db, user, rows)
     drafts, overflow_ids = await wecom.partition_todo_drafts(db, allowed)
     return {"enabled": True, "drafts": drafts, "fallback_todo_ids": overflow_ids}
 
@@ -281,9 +320,8 @@ async def wecom_todo_bind(body: WeComTodoBindIn, user: User = Depends(current_us
     rows = list((await db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id))).all())
     if not rows:
         raise not_found("待办")
-    for t in rows:
-        if not await _can_sync_wecom_todo(db, user, t):
-            raise forbid()
+    if len(await _syncable_wecom_todos(db, user, rows)) != len(rows):
+        raise forbid()
     return await wecom.bind_wecom_todo(db, rows, body.wecom_todo_id)
 
 
@@ -299,9 +337,8 @@ async def wecom_todo_fallback(body: WeComTodoFallbackIn, user: User = Depends(cu
     rows = list((await db.scalars(select(Todo).where(Todo.id.in_(tids)).order_by(Todo.id))).all())
     if not rows:
         return {"ok": True, "queued": 0}
-    for t in rows:
-        if not await _can_sync_wecom_todo(db, user, t):
-            raise forbid()
+    if len(await _syncable_wecom_todos(db, user, rows)) != len(rows):
+        raise forbid()
     return await wecom.fallback_push_todos(db, rows)
 
 

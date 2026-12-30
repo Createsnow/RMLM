@@ -314,4 +314,3 @@ export const hasPerm = (...perms) => !!store.user && (
 )
 export const isStrictSod = () => !!store.user?.strict_sod
 export const adminBypassesSod = () => isAdmin() && !isStrictSod()
-export const isManager = () => !!store.user?.is_manager

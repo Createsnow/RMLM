@@ -11,9 +11,6 @@ import { dashboardFlow } from './dashboardFlow'
 /** 管理、职能岗位：首页显示仓库、对账类数字和验收门槛 */
 export const isOps = () => hasRole('APPROVER', 'KEEPER', 'FINANCE', 'ADMIN')
 
-/** 默认静态快照（向后兼容旧导入）；响应式导航请使用 visibleModules() */
-export const MODULES = localizedModules()
-
 /** 不在菜单里的页面：高亮其所属的功能 */
 const MENU_OF = {
   '/req/:id': '/reqs',

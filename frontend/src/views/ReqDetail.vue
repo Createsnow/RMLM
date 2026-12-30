@@ -537,6 +537,7 @@ import { useRefresh } from '../useRefresh'
 import { createWeComTodoDraft, inWeCom, isWeComEnabled } from '../wecom'
 
 const QUICK_PHRASES = ['同意领用', '符合领料要求', '请核实数量后重提']
+// ROLE、ADMIN 仅用于显示已办单据留存的审核身份。
 const DECIDED_AS_MAP = { DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }
 
 const route = useRoute()
@@ -760,7 +761,7 @@ async function pushReqTodos() {
 }
 
 async function decide(approve) {
-  if (deciding.value) return
+  if (deciding.value || !r.value?.can_approve) return
   deciding.value = true
   try {
     await decideRequisition(r.value.id, { approve, note: note.value })

@@ -15,7 +15,6 @@ _todo_batch_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | N
 _todo_bulk_preparers: list[Callable[[AsyncSession, list[dict]], Awaitable[bool] | bool]] = []
 _todo_closed_hooks: list[Callable[[AsyncSession, list[int]], Awaitable[None] | None]] = []
 _todo_deleted_hooks: list[Callable[[AsyncSession, list[Todo]], Awaitable[None] | None]] = []
-_manager_changed_hooks: list[Callable[[AsyncSession, User], Awaitable[None] | None]] = []
 _assignment_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
 _line_changed_hooks: list[Callable[[AsyncSession, object], Awaitable[None] | None]] = []
 _reversal_decided_hooks: list[Callable[[AsyncSession], Awaitable[None] | None]] = []
@@ -100,23 +99,20 @@ def register_assignment_hook(fn: Callable[[AsyncSession], Awaitable[None] | None
         _assignment_hooks.append(fn)
 
 
+def manager_change_user_ids(db: AsyncSession) -> set[int]:
+    """本批更换直属上级的人员。仅用于标注改派原因，不参与审核判权。"""
+    return db.info.setdefault("manager_change_user_ids", set())
+
+
 async def emit_assignment_changed(db: AsyncSession) -> None:
     """每批组织或授权变更完成后，在原事务内按最新状态重算责任。"""
-    await db.flush()
-    for fn in _assignment_hooks:
-        await _maybe_await(fn(db))
+    try:
         await db.flush()
-
-
-def register_manager_changed_hook(fn: Callable[[AsyncSession, User], Awaitable[None] | None]) -> None:
-    """注册直属上级变更后的扩展钩子（例如待审续期/改归还日改派）。"""
-    if fn not in _manager_changed_hooks:
-        _manager_changed_hooks.append(fn)
-
-
-async def emit_manager_changed(db: AsyncSession, user: User) -> None:
-    for fn in _manager_changed_hooks:
-        await _maybe_await(fn(db, user))
+        for fn in _assignment_hooks:
+            await _maybe_await(fn(db))
+            await db.flush()
+    finally:
+        db.info.pop("manager_change_user_ids", None)
 
 
 def register_offboard_checker(

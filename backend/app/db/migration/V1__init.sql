@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS `requisition` (
     `escalated_to_id` INT NULL COMMENT '升级审核人 users.id',
     `escalation` INT NOT NULL DEFAULT 0 COMMENT '催审/升级级别：0 无 / 1 已提醒 / 2 已升级',
     `decided_by` INT NULL COMMENT '实际审批人 users.id',
-    `decided_as` VARCHAR(16) NULL COMMENT '审批身份：SELF/DELEGATE/ESCALATED/ROLE/ADMIN',
+    `decided_as` VARCHAR(16) NULL COMMENT '审核身份：SELF/DELEGATE/ESCALATED',
     `decided_at` DATETIME NULL COMMENT '审批时间',
     `decision_note` VARCHAR(255) NULL COMMENT '审批意见',
     `issue_claimed_by` INT NULL COMMENT '领料接单锁定人 users.id',

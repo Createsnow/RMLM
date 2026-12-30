@@ -1,7 +1,6 @@
 """领用台账与流转模块装配声明。"""
 from ...platform.hooks import (
     register_assignment_hook,
-    register_manager_changed_hook,
     register_offboard_checker,
     register_req_lines_cleaner,
 )
@@ -16,7 +15,6 @@ def _on_startup() -> None:
         clearance.blockers_text,
         clearance.clearance_report,
     )
-    register_manager_changed_hook(lineops.reassign_user_requests)
     register_assignment_hook(assignments.sync_holders)
     register_assignment_hook(assignments.sync_line_requests)
     register_assignment_hook(lineops.sync_reversal_reviews)

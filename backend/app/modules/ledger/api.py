@@ -1,6 +1,6 @@
 """领用台账模块公开接口（供 erp / reports / ops 等模块单向调用）。"""
 from .serializers import line_out
-from .services.assignments import Assignments, duty_users
+from .services.assignments import Assignments, duty_users, line_plan, pending_line_requests
 from .services.clearance import blockers_text, clearance_report, offboard_blockers, open_lines
 from .services.ledger import (
     STATUS_NAMES,
@@ -35,7 +35,6 @@ from .services.lineops import (
     move,
     out_dest,
     quarter_confirm,
-    reassign_user_requests,
     renew_request,
     return_,
     reversal_decide,
@@ -79,6 +78,7 @@ __all__ = [
     "is_overdue",
     "lab_pending",
     "line_out",
+    "line_plan",
     "line_request_decide",
     "load",
     "load_one",
@@ -86,8 +86,8 @@ __all__ = [
     "offboard_blockers",
     "open_lines",
     "out_dest",
+    "pending_line_requests",
     "quarter_confirm",
-    "reassign_user_requests",
     "renew_request",
     "return_",
     "reversal_decide",

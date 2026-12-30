@@ -96,11 +96,11 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
 <div class="wrap">
 <header>
   <h1>一期业务主流程（不对接仓储 · 含岗位角色）</h1>
-  <p class="lead">v1.3（2026-12-04，对应 <code>rmlm-v1</code> 分支）：<b>一期不接仓储，物料码改由本系统发“行码”（RM 开头），按岗定责 7 岗位闭环照常跑通。</b>主流程细化为 <b>6 条岗位执行泳道 + 1 个业务管理岗</b>（与《RMLM 总体架构》v1.3 完全一致，原独立仓库岗已并入领料专员 <code>KEEPER</code>，原部门负责人/研发副总/项目视图精简整合为业务管理岗管理员 <code>MANAGER</code>，独立出对账专员 <code>RECON</code> 与审核员 <code>APPROVER</code>，原使用人/财务岗位更名为申请人/关账复核员，并支持生产 <code>RMLM_STRICT_SOD=1</code> 职责分离）。领料单过账后系统自动匹配申请号生成领用行并直发行码（未签收错绑可撤绑）；使用人选单号或扫行码本人签收并打印标签贴在实物上；拆分时本系统发 RM 新码并打印标签。代码已原生支持该模式，不配置 <code>WMS_BASE_URL</code> / <code>WMS_TOKEN</code> 即自动启用。</p>
+  <p class="lead">v1.3（2026-12-04，对应 <code>rmlm-v1</code> 分支）：<b>一期不接仓储，物料码改由本系统发“行码”（RM 开头），按岗定责 7 岗位闭环照常跑通。</b>主流程细化为 <b>6 条岗位执行泳道 + 1 个业务管理岗</b>（与《RMLM 总体架构》v1.3 完全一致，原独立仓库岗已并入领料专员 <code>KEEPER</code>，原部门负责人/研发副总/项目视图精简整合为业务管理岗管理员 <code>MANAGER</code>，独立出对账专员 <code>RECON</code> 与审核员 <code>APPROVER</code>，原使用人/财务岗位更名为申请人/关账复核员）。领料单过账后系统自动匹配申请号生成领用行并直发行码（未签收错绑可撤绑）；使用人选单号或扫行码本人签收并打印标签贴在实物上；拆分时本系统发 RM 新码并打印标签。代码已原生支持该模式，不配置 <code>WMS_BASE_URL</code> / <code>WMS_TOKEN</code> 即自动启用。</p>
 </header>
 
 <section>
-  <div class="scroll"><svg id="flow" role="img" aria-label="一期业务主流程泳道图：上面六条泳道是主流程执行岗位（申请人 USER、直属上级/审核员 APPROVER、领料专员 KEEPER、对账专员 RECON、系统管理员 ADMIN、关账复核员 FINANCE），下面三条是系统（企业微信、RMLM 中台、金蝶 ERP），不含仓储系统"></svg></div>
+  <div class="scroll"><svg id="flow" role="img" aria-label="一期业务主流程泳道图：上面六条泳道是主流程执行岗位（申请人 USER、主审及其有效代理人、领料升级审核人、领料专员 KEEPER、对账专员 RECON、系统管理员 ADMIN、关账复核员 FINANCE），下面三条是系统（企业微信、RMLM 中台、金蝶 ERP），不含仓储系统"></svg></div>
   <div class="legend">
     <span><i class="sw" style="background:var(--surface);border-color:var(--line)"></i>岗位人工步骤（蓝字为操作所在系统）</span>
     <span><i class="sw" style="background:var(--new-soft);border-color:var(--new)"></i>不接仓储后与 v1.3 总体架构不同的步骤</span>
@@ -111,7 +111,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
   <div class="roles-box">
     <div class="roles-head">
       <h3>v1.3 历史岗位布局（现行五岗见《术语表》）</h3>
-      <span class="note">按岗定责、人岗分离、不写死到具体人：支持一人多岗（如小团队 <code>KEEPER + RECON</code> 兼岗）与一岗多人按任务池协同；生产开启 <code>RMLM_STRICT_SOD=1</code> 时单据级职责分离对含 <code>ADMIN</code> 在内的全部岗位生效</span>
+      <span class="note">按岗定责、人岗分离、不写死到具体人：支持一人多岗（如小团队 <code>KEEPER + RECON</code> 兼岗）与一岗多人按任务池协同。现行领料和延期审核按单据分派，所有岗位均禁止自审。</span>
     </div>
     <div class="roles-grid">
       <div class="rcard">
@@ -121,8 +121,8 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
       </div>
       <div class="rcard">
         <div class="rcard-top"><span class="rcard-name">直属上级 / 审核员</span><span class="rcard-code">APPROVER</span></div>
-        <div class="rcard-post">领料审核岗（组织汇报链 + 岗位池）</div>
-        <div class="rcard-desc">直属上级由汇报关系自动得出，<code>APPROVER</code> 形成按岗审核池（无上级兜底 <code>MANAGER → APPROVER → ADMIN</code>）；审核非本人领料申请与延期、支持同级/上级代理审核及账号解冻。</div>
+        <div class="rcard-post">领料与延期审核（现行规则）</div>
+        <div class="rcard-desc">直属上级优先主审，有效代理人可代审。主管代提交时跳过本人。无合适上级时，依次从审核人、系统管理员中选一人主审。领料申请满 24 小时后可增加一名升级审核人。</div>
       </div>
       <div class="rcard">
         <div class="rcard-top"><span class="rcard-name">领料对账员</span><span class="rcard-code">KEEPER</span></div>
@@ -147,7 +147,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
       <div class="rcard gov">
         <div class="rcard-top"><span class="rcard-name">管理员</span><span class="rcard-code">MANAGER</span></div>
         <div class="rcard-post">业务管理岗（治理、监督与升级）</div>
-        <div class="rcard-desc">查看全范围领用台账、超期挂账、损耗与对账报表；顶层审批兜底（无直属上级或超 24 小时审核升级）、承接 48 小时二级升级兜底、接收超 3 天未关闭的三级挂账督办、批准数据字典变更。</div>
+        <div class="rcard-desc">查看全范围领用台账、超期挂账、损耗与对账报表；承接 48 小时二级升级兜底、接收超 3 天未关闭的三级挂账督办、批准数据字典变更。</div>
       </div>
     </div>
   </div>
@@ -198,7 +198,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
   // 泳道分两组：0–5 是主流程执行岗位，6–8 是系统（不含仓储系统）
   const LANES=[
     {name:"申请人",code:"USER",post:"领料申请岗 · 全员默认"},
-    {name:"直属上级 / 审核员",code:"APPROVER / MANAGER",post:"领料审核岗 · 含代理",isNew:1},
+    {name:"领料审核",code:"主审 / 有效代理人",post:"含超时升级审核人",isNew:1},
     {name:"领料对账员",code:"KEEPER",post:"领料对账 · 可发起冲销",isNew:1},
     {name:"对账专员",code:"RECON · 可兼 KEEPER",post:"对账专员岗",isNew:1},
     {name:"系统管理员",code:"ADMIN",post:"系统管理岗 · 全权限",isNew:1},
@@ -213,7 +213,7 @@ svg text{font-family:var(--f-body);fill:var(--fg)}
     n1:[0,0,"提需求",["项目从 ERP 选","原因 R01–R06"],"RMLM"],
     s1:[7,1,"生成申请",["按汇报链/岗路由","记流转历史"]],
     x1:[6,1,"推送审核待办",["原生待办/卡片","4h 提醒·24h 升级"]],
-    n2:[1,2,"审核把关",["同意或驳回","支持代理·升级"],"RMLM"],
+    n2:[1,2,"审核把关",["同意或驳回","仅审获派单据"],"RMLM"],
     x4:[6,2,"推送待开单",["派领料专员岗池"]],
     n3:[2,3,"接单开领料单",["接单锁定·可退单","备注写申请号"],"RMLM/金蝶"],
     e1:[8,3,"领料出库",["QTCK 过账","仓库发实物"]],

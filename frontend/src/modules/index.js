@@ -7,7 +7,8 @@
 import { hasPerm, store } from '../store'
 import { t } from '../i18n'
 
-export const isApprover = () => !!(hasPerm('req:approve') || store.user?.is_manager || (store.user?.delegated_by || []).length)
+export const isApprover = () => !store.user?.clearance_only &&
+  !!(hasPerm('req:approve') || store.user?.is_manager || store.user?.delegated_by?.length)
 export const isTeamManager = () => !!(hasPerm('team:unfreeze') || store.user?.is_manager)
 const perms = (...p) => () => hasPerm(...p)
 

@@ -11,6 +11,7 @@ from app.core.errors import BizError
 from app.db.models import Delegate, DictItem, ErpDoc, ErpLine, Material, Project, ReqItem, Requisition, Todo, User
 from app.db.schema import ensure_schema_async
 from app.modules.erp.services import erp
+from app.modules.ops.routes import _syncable_wecom_todos
 from app.modules.ops.services.jobs import _approvals
 from app.modules.requisition import routes
 from app.modules.requisition.serializers import req_out
@@ -54,6 +55,7 @@ async def test_move_manager_delegate_and_escalation(records):
     old = await _open(db, "APPROVE")
     assert {t.user_id for t in old} == {2, 4}
     old_due = next(t.due_at for t in old if t.user_id == 2)
+    assert await _syncable_wecom_todos(db, people[4], old) == old
     people[1].manager_id = 3
     people[6].manager_id = people[3].manager_id
     delegation = Delegate(principal_id=3, agent_id=6, start_at=clock.now() - timedelta(hours=1),
@@ -61,6 +63,8 @@ async def test_move_manager_delegate_and_escalation(records):
     db.add(delegation)
     await db.flush()
     # 改派任务尚未执行时，服务端和列表先按实时组织判权。
+    for uid in (1, 2, 3, 4, 10):
+        assert not await _syncable_wecom_todos(db, people[uid], old)
     for uid in (2, 4):
         assert not await routes.list_reqs(scope="approve", user=people[uid], db=db)
         with pytest.raises(BizError):
@@ -92,6 +96,35 @@ async def test_move_manager_delegate_and_escalation(records):
 
 
 @pytest.mark.asyncio
+async def test_pending_edit_keeps_deadline_and_reconciles_reviewers(records):
+    db, people, req = records
+    req.created_at = clock.now() - timedelta(hours=26)
+    req.escalation, req.escalated_to_id = 2, 4
+    people[6].manager_id = 4
+    delegate = Delegate(principal_id=2, agent_id=6, start_at=clock.now() - timedelta(hours=3),
+                        end_at=clock.now() + timedelta(hours=2))
+    db.add_all([delegate, DictItem(dict_type="REASON", code="R01", name="工艺验证")])
+    await svc.reconcile_assignments(db)
+    initial = {t.user_id: t.id for t in await _open(db, "APPROVE")}
+    assert initial.keys() == {2, 4, 6}
+    delegate.end_at = clock.now()
+    await db.flush()
+    data = dict(project_id=1, reason_code="R01", remark="延长验证", expected_return=clock.today(),
+                long_cycle=True, long_cycle_months=1, items=[dict(material_id=1, qty=1)])
+    await svc.update(db, people[1], req, data)
+    kept = await _open(db, "APPROVE")
+    assert {t.user_id: t.id for t in kept} == {uid: initial[uid] for uid in (2, 4)}
+    assert "长周期" in next(t.title for t in kept if t.user_id == 2)
+    people[1].manager_id = 3
+    await db.flush()
+    await svc.update(db, people[1], req, data)
+    current = await _open(db, "APPROVE")
+    assert {(t.user_id, t.level) for t in current} == {(3, 1), (5, 2)}
+    assert next(t.due_at for t in current if t.level == 1) == req.created_at + timedelta(hours=24)
+    assert (req.approver_id, req.escalated_to_id, req.escalation) == (3, 5, 2)
+
+
+@pytest.mark.asyncio
 async def test_retire_global_reviewers_and_keep_admin_management_separate(records):
     db, people, req = records
     # 旧规则已派给全体审核岗的待办，在首次巡检之前也不能据此办理。
@@ -99,6 +132,9 @@ async def test_retire_global_reviewers_and_keep_admin_management_separate(record
                      due_at=req.created_at + timedelta(hours=24)) for uid in (2, 7)])
     await db.flush()
     original = next(t for t in await _open(db, "APPROVE") if t.user_id == 2)
+    tasks = await _open(db, "APPROVE")
+    assert await _syncable_wecom_todos(db, people[1], tasks) == [original]
+    assert not await _syncable_wecom_todos(db, people[7], tasks)
     for uid in (7, 10):
         assert not await routes.list_reqs(scope="approve", user=people[uid], db=db)
         assert not (await routes.get_req(req.id, people[uid], db))["can_approve"]

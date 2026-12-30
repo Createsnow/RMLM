@@ -57,9 +57,10 @@ class ApprovalRoster:
         self.eligible = eligible
         self.delegates = delegates
         self.delegation_ids: set[int] = set()
-        self.reviewers = [u.id for u in users.values() if u.id in eligible and has_perm(u, "req:approve")
-                          and (not is_admin(u) or "APPROVER" in u.role_set)]
+        reviewers = [u.id for u in users.values() if u.id in eligible and has_perm(u, "req:approve")
+                     and (not is_admin(u) or "APPROVER" in u.role_set)]
         self.admins = [u.id for u in users.values() if u.id in eligible and is_admin(u)]
+        self._fallback_ids = tuple(dict.fromkeys(reviewers + self.admins))
 
     @classmethod
     async def load(cls, db: AsyncSession) -> "ApprovalRoster":
@@ -110,7 +111,7 @@ class ApprovalRoster:
             manager = self.users[manager].manager_id
         if manager in self.eligible and manager not in excluded:
             return manager
-        for candidate in (*self.reviewers, *self.admins):
+        for candidate in self._fallback_ids:
             if candidate not in excluded and not self._reports_to(candidate, uid):
                 return candidate
         return None
@@ -125,15 +126,6 @@ class ApprovalRoster:
         agents = tuple(i for i in self.delegates.get(primary, ()) if i not in excluded)
         up = self._primary(primary, excluded | {primary}) if escalated else None
         return ApprovalPlan(primary, agents, up)
-
-
-async def default_approver(db: AsyncSession, applicant: User) -> User:
-    roster = await ApprovalRoster.load(db)
-    return roster.users[roster.plan(applicant.id).require_primary()]
-
-
-async def active_delegates(db: AsyncSession, principal_id: int) -> list[int]:
-    return (await ApprovalRoster.load(db)).delegates.get(principal_id, [])
 
 
 async def validate_delegate(db: AsyncSession, principal: User, agent: User, *, operator: User | None = None) -> None:

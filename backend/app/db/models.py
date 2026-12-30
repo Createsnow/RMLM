@@ -157,7 +157,7 @@ class Requisition(Base):
     escalated_to_id: Mapped[int | None] = mapped_column(Integer, index=True)
     escalation: Mapped[int] = mapped_column(Integer, default=0)  # 0 无 / 1 已提醒 / 2 已升级
     decided_by: Mapped[int | None] = mapped_column(Integer)
-    decided_as: Mapped[str | None] = mapped_column(String(16))  # SELF / DELEGATE / ESCALATED / ROLE / ADMIN
+    decided_as: Mapped[str | None] = mapped_column(String(16))  # 本轮审核身份：SELF / DELEGATE / ESCALATED
     decided_at: Mapped[datetime | None] = mapped_column(DateTime)
     decision_note: Mapped[str | None] = mapped_column(String(255))
     # 领料执行岗：接单锁定（防多专员撞单）与退单打回

@@ -8,6 +8,7 @@ from sqlalchemy.orm import lazyload
 
 from ....db.models import Event, LedgerLine, Todo, User
 from ....platform.common import add_todos_bulk, close_todo_ids, users_with_role
+from ....platform.hooks import manager_change_user_ids
 from ....platform.policies import has_perm
 from ....platform.policies.approval import ApprovalPlan, ApprovalRoster
 
@@ -109,11 +110,13 @@ async def sync_line_requests(db: AsyncSession, *, line: LedgerLine | None = None
     roster = await ApprovalRoster.load(db)
     tasks = await Assignments.load(db, ["LINE_APPROVE"], Todo.ref_type == "event",
                                    Todo.ref_id.in_([e.id for e, _ in pending]))
+    changed = manager_change_user_ids(db)
     for event, current in pending:
         plan = line_plan(roster, current, event)
         title = (f"续期审核：{current.code} 续 {event.extra['months']} 个月" if event.etype == "RENEW"
                  else f"改归还日审核：{current.code} → {event.extra['new_date']}")
-        tasks.sync(("LINE_APPROVE", "event", event.id), plan.targets, title=title + why,
+        reason = why or ("（直属上级变更后改派）" if current.holder_id in changed else "")
+        tasks.sync(("LINE_APPROVE", "event", event.id), plan.targets, title=title + reason,
                    due=event.created_at + timedelta(hours=24), created=event.created_at, proxies=plan.delegates)
     await tasks.apply(db)
     await db.flush()

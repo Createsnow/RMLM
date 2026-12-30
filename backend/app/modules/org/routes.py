@@ -35,7 +35,7 @@ from ...db.models import (
 from ...platform import wecom
 from ...platform.common import D, close_todos, delete_user_todos, kv_list, kv_set, notify
 from ...platform.policies.approval import ApprovalRoster, override_key
-from ...platform.hooks import build_clearance_report, emit_assignment_changed, emit_manager_changed
+from ...platform.hooks import build_clearance_report, emit_assignment_changed, manager_change_user_ids
 from ...platform.policies.eligibility import eligible_ids, is_clearing
 from ...platform.policies import (
     PERMISSIONS,
@@ -309,8 +309,7 @@ async def update_user(uid: int, body: UserIn, user: User = Depends(current_user)
     old_roles, old_active = u.roles, u.active
     await _apply_user(db, u, body)
     if u.manager_id != old_manager:
-        await db.flush()
-        await emit_manager_changed(db, u)
+        manager_change_user_ids(db).add(u.id)
     if body.password:
         u.password_hash = await hash_password_async(body.password)
         u.token_version = (u.token_version or 0) + 1
@@ -384,16 +383,16 @@ async def _user_biz_refs(db: AsyncSession, uid: int) -> list[str]:
     return refs
 
 
-async def _delete_user_row(db: AsyncSession, u: User) -> list[User]:
+async def _delete_user_row(db: AsyncSession, u: User) -> None:
     subs = list((await db.scalars(select(User).where(User.manager_id == u.id))).all())
     for sub in subs:
         sub.manager_id = None
+        manager_change_user_ids(db).add(sub.id)
     await db.flush()
     await delete_user_todos(db, u.id)
     await db.execute(delete(Delegate).where(or_(Delegate.principal_id == u.id, Delegate.agent_id == u.id)))
     await db.delete(u)
     await db.flush()
-    return subs
 
 
 @router.delete("/users/{uid}")
@@ -405,9 +404,7 @@ async def delete_user(uid: int, user: User = Depends(current_user), db: AsyncSes
     refs = await _user_biz_refs(db, u.id)
     if refs:
         raise BizError(f"该账号已有业务记录（{'、'.join(refs)}），无法删除，请改用「停用」")
-    subs = await _delete_user_row(db, u)
-    for sub in subs:
-        await emit_manager_changed(db, sub)
+    await _delete_user_row(db, u)
     await emit_assignment_changed(db)
     return {"ok": True}
 
@@ -450,9 +447,8 @@ async def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user
     uids = list(dict.fromkeys(body.ids))
     if not uids:
         raise BizError("请先选择要删除的账号")
-    deleted_ids: set[int] = set()
+    deleted = 0
     skipped: list[dict] = []
-    affected_subs: dict[int, User] = {}
     for uid in uids:
         u = await db.get(User, uid)
         if not u:
@@ -464,15 +460,11 @@ async def batch_delete_users(body: BatchIdsIn, user: User = Depends(current_user
         if refs:
             skipped.append({"id": u.id, "name": u.name, "reason": f"已有业务记录（{'、'.join(refs)}）"})
             continue
-        for sub in await _delete_user_row(db, u):
-            affected_subs[sub.id] = sub
-        deleted_ids.add(u.id)
-    remaining_subs = [sub for sid, sub in affected_subs.items() if sid not in deleted_ids]
-    for sub in remaining_subs:
-        await emit_manager_changed(db, sub)
-    if deleted_ids:
+        await _delete_user_row(db, u)
+        deleted += 1
+    if deleted:
         await emit_assignment_changed(db)
-    return {"deleted": len(deleted_ids), "skipped": skipped}
+    return {"deleted": deleted, "skipped": skipped}
 
 
 @router.get("/users/{uid}/clearance")

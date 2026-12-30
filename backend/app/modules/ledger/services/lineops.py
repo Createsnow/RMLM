@@ -12,7 +12,6 @@ from ....core.errors import BizError, forbid
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, Todo, User
 from ....platform import wms
 from ....platform.common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs, users_with_role
-from ....platform.hooks import register_manager_changed_hook
 from ....platform.policies import has_perm, is_admin, proxy_check, require_perm, roles_with_perm
 from ....platform.policies.approval import ApprovalRoster
 from ....platform.policies.eligibility import is_clearing
@@ -624,20 +623,8 @@ async def transfer_decide(db: AsyncSession, req: Event, op: User, accept: bool) 
     if proxy:
         await notify(db, target_id, f"{op.name} 代您确认接收转交：{line.code}", "line", line.id)
     await assignments.sync_holders(db, line)
-    await _reassign_line_requests(db, line)
+    await assignments.sync_line_requests(db, line=line, why="（转交后改派）")
     return e
-
-
-async def reassign_user_requests(db: AsyncSession, user: User) -> None:
-    """持有人的直属上级变了（账号管理或企微通讯录同步）：名下行待审的续期 / 改归还日改派给新上级。"""
-    pending = select(Event.line_id).where(Event.etype.in_(("RENEW", "DUE_CHANGE")), Event.status == "PENDING")
-    for line in (await db.scalars(select(LedgerLine).where(LedgerLine.holder_id == user.id, LedgerLine.id.in_(pending)))).all():
-        await _reassign_line_requests(db, line, "（直属上级变更后改派）")
-
-
-async def _reassign_line_requests(db: AsyncSession, line: LedgerLine, why: str = "（转交后改派）") -> None:
-    """转交或直属上级变更后，按当前持有人的主审和有效代理改派未办申请。"""
-    await assignments.sync_line_requests(db, line=line, why=why)
 
 
 # ------------------------------------------------------------------ 退库 / 报废退库（统一开具退库单 TL）
@@ -707,7 +694,7 @@ async def quarter_confirm(db: AsyncSession, line: LedgerLine, op: User, note: st
 async def _no_pending(db: AsyncSession, line: LedgerLine, etype: str, what: str) -> None:
     if await db.scalar(select(Event.id).where(Event.line_id == line.id, Event.etype == etype, Event.status == "PENDING")
                        .limit(1)):
-        raise BizError(f"该行已有待审核的{what}申请，请等上级处理后再提")
+        raise BizError(f"该行已有待审核的{what}申请，请等待审核完成后再提")
 
 
 async def _push_line_approval(db: AsyncSession, line: LedgerLine, ev: Event, title: str) -> None:
@@ -760,7 +747,7 @@ async def line_request_decide(db: AsyncSession, req: Event, op: User, approve: b
     if op.id in (req.operator_id, line.holder_id):
         raise forbid("不能审核自己的申请")
     roster = await ApprovalRoster.load(db)
-    if op.clearance_only or op.id not in assignments.line_plan(roster, line, req).targets:
+    if assignments.line_plan(roster, line, req).capacity(op) is None:
         raise forbid("只有当前主审或其有效代理人可以审核")
     if approve and req.etype == "DUE_CHANGE" and date.fromisoformat(req.extra["new_date"]) <= clock.today():
         raise BizError("申请的新归还日已过，不能再批准，请驳回后由持有人重新申请")
@@ -909,6 +896,3 @@ async def unlock_line(db: AsyncSession, line: LedgerLine, op: User, reason: str)
     if line.holder_id != op.id:
         await notify(db, line.holder_id, f"{op.name} 已解锁领用行 {line.code}（{note}）", "line", line.id)
     return ev
-
-
-register_manager_changed_hook(reassign_user_requests)

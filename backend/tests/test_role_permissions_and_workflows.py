@@ -299,7 +299,7 @@ def test_solo_approver_cannot_submit_without_independent_reviewer(api, monkeypat
     response = api.post("solo_ap", "/api/requisitions", {
         "project_id": pid,
         "reason_code": "R01",
-        "remark": "唯一审核人自提自审",
+        "remark": "无独立审核人时拒绝自审",
         "expected_return": (clock.today() + timedelta(days=10)).isoformat(),
         "items": [{"material_id": mid, "qty": 5}],
     })

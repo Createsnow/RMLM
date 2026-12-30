@@ -471,7 +471,7 @@ async def line_requests(user: User = Depends(current_user), db: AsyncSession = D
         return []
     out = []
     for e, line in await db.execute(assignments.pending_line_requests()):
-        can_approve = user.id in assignments.line_plan(roster, line, e).targets
+        can_approve = assignments.line_plan(roster, line, e).capacity(user) is not None
         if not can_approve and not manage:
             continue
         op_user = roster.users.get(e.operator_id)

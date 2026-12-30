@@ -31,8 +31,8 @@ async def preview_flow(db: AsyncSession, no: str) -> dict:
                 next((u.id for u in escalations if u.id != k.id), None) for k in keepers]
     steps = [
         ("提交或重提", "主审和有效代理，排除使用人、代提交人和本轮重提人", "APPROVE", reviewers, False),
-        ("本人修改备注", "待审且主审未变，保留原待办", "", [], False),
-        ("代改申请", "待审且主审未变时仅告知使用人，代提交或重提另派审", "PROXY_ACTION", [applicant.id], False),
+        ("本人修改备注", "保留有效待办和原时限，分派变化时只补发给新审核人", "", [], False),
+        ("代改申请", "告知使用人，待审申请同步核对当前分派", "PROXY_ACTION", [applicant.id], False),
         ("待审满 4 小时", "主审和有效代理", "APPROVE_REMIND_4H", reviewers, False),
         ("待审满 24 小时", "主审的上一级或兜底审核人", "APPROVE", [plan.escalated_to], True),
         ("通过或驳回", "告知使用人审核结果", "REQ_DECIDE", [applicant.id], False),

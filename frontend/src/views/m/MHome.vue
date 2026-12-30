@@ -78,19 +78,19 @@ import { api } from '../../api'
 import { hasPerm, store } from '../../store'
 import { STATUS_TYPE, TODO_KINDS, todoLink } from '../../utils'
 import { isOps } from '../../nav'
+import { isApprover } from '../../modules'
 
 const router = useRouter()
 const todos = ref([])
 const loaded = ref(false)
 const d = ref(null)
 const ops = computed(() => isOps())
-const approver = computed(() => hasPerm('req:approve') || store.user?.is_manager || (store.user?.delegated_by || []).length)
 const byKind = k => (store.counts.by_kind || {})[k] || 0
 const cells = computed(() => [
   ...(hasPerm('req:create') ? [{ to: '/m/apply', name: '新建申请', icon: 'EditPen' }] : []),
   { to: '/m/mine', name: '我的领用', icon: 'Tickets' },
   { to: '/m/reqs', name: '我的申请', icon: 'Document' },
-  ...(approver.value ? [{ to: '/m/approve', name: '领用审核', icon: 'Stamp', badge: byKind('APPROVE') + byKind('LINE_APPROVE') }] : []),
+  ...(isApprover() ? [{ to: '/m/approve', name: '领用审核', icon: 'Stamp', badge: byKind('APPROVE') + byKind('LINE_APPROVE') }] : []),
   { to: '/m/todos', name: '我的待办', icon: 'Bell', badge: (store.counts.tasks || 0) + (store.counts.notices || 0) }
 ])
 function go(t) {

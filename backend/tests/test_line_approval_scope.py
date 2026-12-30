@@ -12,6 +12,7 @@ from app.db.models import Delegate, LedgerLine, Todo, User
 from app.db.schema import ensure_schema_async
 from app.modules.ledger import routes
 from app.modules.ledger.services import assignments, lineops
+from app.modules.ops.routes import _syncable_wecom_todos
 from app.platform.common import add_todo
 
 
@@ -42,6 +43,22 @@ async def _reviewers(db):
     return list(await db.scalars(select(Todo.user_id).where(
         Todo.kind == "LINE_APPROVE", Todo.state == "OPEN", Todo.is_notice.is_(False),
     ).order_by(Todo.user_id)))
+
+
+@pytest.mark.asyncio
+async def test_wecom_sync_excludes_unassigned_viewers_and_expired_delegates(records):
+    db, people, line, delegate = records
+    await lineops.renew_request(db, line, people[1], 1, "继续使用")
+    tasks = list(await db.scalars(select(Todo).where(Todo.kind == "LINE_APPROVE").order_by(Todo.user_id)))
+    assert [t.user_id for t in tasks] == [2, 3]
+    for uid in (1, 2, 3):
+        assert await _syncable_wecom_todos(db, people[uid], tasks) == tasks
+    for uid in (4, 5):
+        assert not await _syncable_wecom_todos(db, people[uid], tasks)
+    delegate.end_at = clock.now()
+    await db.flush()
+    assert not await _syncable_wecom_todos(db, people[3], tasks)
+    assert await _syncable_wecom_todos(db, people[1], tasks) == tasks[:1]
 
 
 @pytest.mark.asyncio
