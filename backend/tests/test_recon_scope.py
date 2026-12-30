@@ -31,6 +31,7 @@ def test_first_binding_includes_linked_returns_but_not_other_mirrors(org, ref):
 
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     rec, = org.ok(org.get("fin", "/api/recon/docs"))
     assert rec["erp_doc_id"] == doc["id"] and rec["req_ids"] == [req["id"]]
@@ -51,6 +52,7 @@ def test_unbind_last_line_retires_tasks_then_rebind_reuses_pending_snapshot(org,
 
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": doc["_req"]["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     restored, = org.ok(org.get("fin", "/api/recon/docs"))
     assert restored["id"] == rec["id"] and restored["check_status"] == "UNBOUND"
@@ -86,6 +88,7 @@ def test_repeated_rebinding_preserves_prior_decisions_without_carrying_them_over
     rec, = org.ok(org.get("fin", "/api/recon/docs"))
     binding = {
         "req_item_id": line["_req"]["items"][0]["id"], "erp_line_id": line["_doc"]["lines"][0]["id"],
+        "expected_qty": line["_doc"]["lines"][0]["qty"],
     }
     for note in ("第一次", "第二次"):
         org.ok(org.post("keeper", f"/api/recon/docs/{rec['id']}/confirm", {"note": note}))
@@ -132,7 +135,9 @@ def test_unbound_erp_mirror_does_not_block_month_end_or_allow_late_binding(org, 
     assert mirror["period_closed"] and mirror["no"] == "LL-OUT-OF-SCOPE"
     queue = org.ok(org.get("keeper", "/api/erp/docs?unbound_only=true&exclude_closed=true&page=1"))
     assert queue["items"] == [] and queue["total"] == 0
-    result = org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": entry_id})
+    result = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": entry_id, "expected_qty": mirror["lines"][0]["qty"],
+    })
     assert result.status_code == 400 and "已关账" in result.json()["detail"]
 
     async def check_auto():

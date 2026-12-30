@@ -19,7 +19,7 @@
 - 旧台账：一次导入为只读**历史台账**（基础数据 → 历史台账；业务蓝图称"历史基线"），只用于查询与总量核对，不进台账、不参与对账与考核
 - 双轨并行期：对账与报表 → 统计报表 → 双轨抽查，每周抽 20 单与旧表比对，连续两周一致率 ≥ 95% 可进入收口
 
-设计说明与已确认的业务规则见 [docs/系统方案.md](docs/系统方案.md)，业务逻辑与改动记录见 [docs/业务逻辑梳理.md](docs/业务逻辑梳理.md)，功能模块划分与界面用语见 [docs/术语表.md](docs/术语表.md)，历史七岗架构与流程图见 [docs/RMLM 总体架构.html](docs/RMLM%20总体架构.html)（一期不对接仓储版本见 [docs/RMLM 一期业务主流程（不对接仓储）.html](docs/RMLM%20一期业务主流程（不对接仓储）.html)）；Docker Compose 部署与日常运维（部署步骤、启停、定时任务、外部接口、巡检、备份恢复、升级回退、故障处理）见 [docs/运维手册.md](docs/运维手册.md)。
+设计说明与已确认的业务规则见 [docs/系统方案.md](docs/系统方案.md)，现行业务规则与操作流程见 [docs/业务逻辑梳理.md](docs/业务逻辑梳理.md)，功能模块划分与界面用语见 [docs/术语表.md](docs/术语表.md)。Docker Compose 部署与日常运维（部署步骤、启停、定时任务、外部接口、巡检、备份恢复、升级回退、故障处理）见 [docs/运维手册.md](docs/运维手册.md)。
 
 ## 目录
 
@@ -142,7 +142,7 @@ cd frontend && npm run dev            # http://localhost:5173，/api 自动代�
 cd backend
 .venv/bin/pip install -r requirements-dev.txt
 # 使用独立测试库 rmlm_test（会清空）
-RMLM_DATABASE_URL="mysql+pymysql://rmlm:密码@127.0.0.1:3306/rmlm_test?charset=utf8mb4" .venv/bin/python -m pytest -q
+RMLM_DATABASE_URL="mysql+asyncmy://rmlm:密码@127.0.0.1:3306/rmlm_test?charset=utf8mb4" .venv/bin/python -m pytest -q
 ```
 
 ## 环境变量
@@ -165,7 +165,7 @@ RMLM_DATABASE_URL="mysql+pymysql://rmlm:密码@127.0.0.1:3306/rmlm_test?charset=
 | `K3_LCID` / `K3_USE_ORG` | 语言（2052 简体中文）/ 同步哪个组织的物料和单据（物料按使用组织，单据按库存组织） | 2052 / 100 |
 | `K3_LL_BILL_TYPES` | 限制自动同步的其他出库单类型（名称或编码，逗号分隔）。漏绑提醒按本地保存的类型名称匹配，未配置时用研发测试其他出库单、客供领料其他出库单作为类型线索 | 空，自动同步不限类型 |
 | `K3_SYNC_START_DATE` / `K3_SYNC_START_MONTHS` | 领料单首次同步（及手动全量同步）的起始日期：只拉修改日期在此之后的单据；固定日期优先，不填为今天往前 N 个月。之后按网页设置的间隔增量（默认每 15 分钟） | 空 / 3 |
-| `K3_LOGIN_TIMEOUT` / `K3_QUERY_TIMEOUT` / `K3_VIEW_TIMEOUT` | 金蝶登录 / 查询 / 查看单据超时（秒）；旧的 `K3_TIMEOUT` 仍可用，作查询超时默认值 | 30 / 120 / 60 |
+| `K3_LOGIN_TIMEOUT` / `K3_QUERY_TIMEOUT` / `K3_VIEW_TIMEOUT` | 金蝶登录 / 查询 / 查看单据超时（秒） | 30 / 120 / 60 |
 | `K3_PAGE_RETRIES` / `K3_PAGE_RETRY_SECONDS` | 金蝶分页查询失败（超时、断连、5xx）重试次数 / 间隔（秒） | 3 / 10 |
 | `WECOM_CORP_ID` / `WECOM_AGENT_ID` / `WECOM_SECRET` | 企业微信自建应用。三项都填才启用企微登录和推送 | 空 |
 | `WECOM_CONTACT_SECRET` | 通讯录同步 Secret（只读，一般留空即可，直接用应用 Secret 同步应用可见范围内的部门与成员目录） | 空 |

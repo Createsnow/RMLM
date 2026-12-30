@@ -229,10 +229,8 @@ async function refresh() {
 let active = false
 async function followLink() {
   if (!active || tabKeyOf(route) !== pagePath || !canOpen.value) return
-  const { view, req, doc, q, tab } = route.query
+  const { view, req, doc, q } = route.query
   if (isIssue) {
-    if (view === 'unsigned') return router.replace(unsignedRoute)
-    if (view === 'all') return router.replace(approvedRoute)
     if (view === 'unbound' && canErp.value) {
       const line = route.query.line === undefined ? null : positiveRouteId(route.query.line)
       if (route.query.line !== undefined && !line) {
@@ -284,7 +282,7 @@ async function followLink() {
     return router.replace({ path: pagePath, query: { view: target } })
   }
   const from = typeof route.query.from === 'string' ? route.query.from : ''
-  if (!doc && !tab) return
+  if (!doc) return
   await router.replace({ path: pagePath, query: { view: target } })
   await nextTick()
   if (!active || tabKeyOf(route) !== pagePath || !Number(doc)) return

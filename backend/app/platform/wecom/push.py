@@ -36,7 +36,7 @@ from ..hooks import (
     register_todo_hook,
 )
 from .client import WeComClient, make_client
-from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WECOM_TODOS_HEADER, WeComError
+from .constants import MAX_TODO_ATTENDEES, MAX_TRIES, WeComError
 from . import escalation, policy, recon_card
 
 log = logging.getLogger("rmlm.wecom")
@@ -52,11 +52,8 @@ KIND_NAMES = {
     "REVERSAL_REVIEW": "待复核冲销",
     "RECON_CONFIRM": "待确认对账",
     "RECON_CLOSE": "待关账复核",
-    "RECON_CLAIM": "待确认对账",
-    "RECON_RESOLVE": "待关账复核",
     "DICT_APPROVE": "待批字典变更",
     "OVERDUE": "超期处理",
-    "MUST_RETURN": "须全额退库",
     "PROJECT_CLOSED": "结项清零",
     "RENEW_REMIND": "续期提醒",
     "LAB_CONCLUSION": "回填实验结论",

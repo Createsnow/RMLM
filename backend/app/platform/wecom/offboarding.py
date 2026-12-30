@@ -6,8 +6,11 @@ from collections import defaultdict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...core.errors import BizError
 from ...db.models import Todo, User
-from ..common import PENDING_KEY, add_todo, close_todo, kv_set, pending_bindings
+from ..common import (
+    PENDING_KEY, add_todo, close_todo, kv_set, open_offboard_tasks, pending_bindings, requires_clearance,
+)
 from ..hooks import check_offboard_blockers, emit_assignment_changed, format_offboard_blockers
 from .constants import ACTIVE_STATUSES, STATUS_DISABLED, STATUS_QUIT
 
@@ -22,19 +25,15 @@ def _admin_guard(admins: list[User]) -> dict:
     }
 
 
-def _open_tasks():
-    return select(Todo).where(Todo.kind == "OFFBOARD", Todo.ref_type == "user", Todo.state == "OPEN")
-
-
 async def offboarding_status(db: AsyncSession) -> dict:
     """仅报告当前管理交接风险。清零中的离职管理员不算可交接人选。"""
-    previous, _ = await pending_bindings(db)
+    previous = await pending_bindings(db)
     candidates = await db.scalars(select(User).where(
         User.active.is_(True), User.id.in_(previous.keys()) | User.roles.like("%ADMIN%"),
     ))
     pending, admins = [], []
     for u in candidates:
-        if u.id in previous and previous[u.id] == u.wecom_userid:
+        if requires_clearance(previous, u.id, u.wecom_userid):
             pending.append(u.id)
         elif "ADMIN" in u.role_set:
             admins.append(u)
@@ -76,9 +75,9 @@ async def apply_offboarding(
     reconcile: bool = True,
 ) -> dict:
     """只采信明确的删除、停用、离职或在职状态。未读取到的人员保留上次判断。"""
-    previous, first_sync = await pending_bindings(db)
-    pending = {u.id: u.wecom_userid for u in users
-               if u.active and u.wecom_userid and previous.get(u.id) == u.wecom_userid}
+    previous = await pending_bindings(db)
+    pending = {u.id: previous[u.id] for u in users
+               if u.active and requires_clearance(previous, u.id, u.wecom_userid)}
     # 局部同步可能补查到范围外的上级。明确离职的不能接收待办，只处理本次目标的账号状态。
     gone = {}
     for uid, info in infos.items():
@@ -104,6 +103,9 @@ async def apply_offboarding(
             pending.pop(u.id)
             changed.append((u, "recovered", "企微已恢复在职，撤销离职清零待办"))
 
+    if None in pending.values():
+        raise BizError("离职清零绑定缺失，请核对未结人员的企微可见范围并完整同步", 422)
+
     eligible = {u.id: u for u in users if u.active and u.id not in pending and u.wecom_userid not in gone}
     admins = sorted((u for u in eligible.values() if "ADMIN" in u.role_set), key=lambda u: u.id)
     stats = {
@@ -111,11 +113,10 @@ async def apply_offboarding(
         "admin_guard": _admin_guard(admins), "offboard_details": [],
     }
     # 即使无人可接收待办，也保留离职标记，避免下次局部同步把此人当作可用上级。
-    if first_sync or pending != previous:
-        await kv_set(db, PENDING_KEY, pending)
+    await kv_set(db, PENDING_KEY, pending)
     old = defaultdict(list)
     if changed or previous.keys() - pending.keys():
-        for t in await db.scalars(_open_tasks().order_by(Todo.id)):
+        for t in await db.scalars(open_offboard_tasks().order_by(Todo.id)):
             old[t.ref_id].append(t)
     for u, state, reason in changed:
         stats[state] += 1

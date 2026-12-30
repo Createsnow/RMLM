@@ -68,15 +68,16 @@ def task(i, uid, *, level=1, kind="RECON_CONFIRM"):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scene", ["claim", "resolve"])
-async def test_reject_default_user_role_and_stop_saved_unsafe_scene(db, scene):
+@pytest.mark.parametrize("role, error", [("USER", "全员默认岗位"), ("WAREHOUSE", "不支持"), ("MANAGER", "不支持")])
+async def test_reject_unsafe_role_and_stop_saved_scene(db, scene, role, error):
     cfg = cards.normalize_config({
-        "enabled": True, "recipient_mode": "custom", f"{scene}_roles": ["USER", "KEEPER"],
+        "enabled": True, "recipient_mode": "custom", f"{scene}_roles": [role, "KEEPER"],
         "extra_user_ids": [3], "scenes": {"claim": scene == "claim", "resolve": scene == "resolve"},
         "skip_when_empty": False,
     })
-    with pytest.raises(BizError, match="全员默认岗位"):
+    with pytest.raises(BizError, match=error):
         await cards.save_config(db, 6, cfg)
-    with pytest.raises(BizError, match="全员默认岗位"):
+    with pytest.raises(BizError, match=error):
         await cards.preview_digest(db, cfg)
     if scene == "resolve":
         (await db.get(DocRecon, 11)).state = "CONFIRMED"
@@ -89,7 +90,7 @@ async def test_reject_default_user_role_and_stop_saved_unsafe_scene(db, scene):
     paused = next(x for x in catalog if x["channel"] == "recon" and x["code"] == scene)
     assert paused["effective_mode"] == "OFF" and "已暂停" in paused["recipients"]
     assert "USER" not in {r["code"] for r in status["options"]["roles"]}
-    assert status["recipient_warnings"] and "USER" in status["config"][f"{scene}_roles"]
+    assert status["recipient_warnings"] and role in status["config"][f"{scene}_roles"]
     preview = await cards.preview_digest(db)
     assert preview["recipient_warnings"] == status["recipient_warnings"]
     assert preview["messages"] == [] and preview["skip_reason"]
@@ -102,6 +103,35 @@ async def test_reject_default_user_role_and_stop_saved_unsafe_scene(db, scene):
     assert await cards.realtime_action(db, t) == "SKIP"
     await cards.send_realtime_todos(db, [t], client=inbox)
     assert t.push_state is None and not inbox.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kinds", [["LL_UNBOUND", "UNBOUND"], "LL_UNBOUND"])
+async def test_unsupported_diff_code_blocks_all_scenes_without_rewriting_stored_config(db, kinds):
+    cfg = {
+        "enabled": True, "diff_kinds": kinds, "extra_user_ids": [3],
+        "skip_when_empty": False, "scenes": {"claim": True, "resolve": True, "escalate": True},
+    }
+    with pytest.raises(BizError, match="差异类型"):
+        await cards.save_config(db, 6, cfg)
+    (await db.get(DocRecon, 12)).state = "CONFIRMED"
+    row = SysSetting(key=cards.CONFIG_KEY, value=json.dumps(cfg))
+    tasks = [task(1, 1), task(2, 3, kind="RECON_CLOSE"), task(3, 3, level=2)]
+    db.add_all([row, *tasks])
+    await db.flush()
+    status = await cards.status(db)
+    assert set(status["blocked_scenes"]) == set(cards.SCENE_LABELS)
+    assert "LL_UNBOUND" in status["config"]["diff_kinds"]
+    assert (await cards.preview_digest(db))["messages"] == []
+    inbox = Inbox()
+    assert (await cards.send_digest(db, client=inbox))["sent"] == 0
+    assert json.loads(row.value) == cfg
+    row.value = json.dumps({**cfg, "mode": "realtime"})
+    await db.flush()
+    for t in tasks:
+        assert await cards.realtime_action(db, t) == "SKIP"
+    await cards.send_realtime_todos(db, tasks, client=inbox)
+    assert all(t.push_state is None for t in tasks) and not inbox.sent
 
 
 @pytest.mark.asyncio

@@ -72,7 +72,7 @@ async def _record(
             await add_todo(db, admin.id, "SYNC_FAIL", f"企微通讯录同步异常：{error}"[:230],
                            "wecom_sync", 0, dedupe=True)
     elif not failures:
-        await close_todos_bulk(db, "wecom_sync", [0], ("SYNC_FAIL",), include_legacy_sync=mode == "full")
+        await close_todos_bulk(db, "wecom_sync", [0], ("SYNC_FAIL",))
     await kv_set(db, "wecom_sync_times", times)
 
 

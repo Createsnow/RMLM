@@ -31,6 +31,7 @@ def test_admin_cascade_delete_full_lifecycle_requisition_even_after_close(org, r
     parent_line = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"],
         "erp_line_id": ll["lines"][0]["id"],
+        "expected_qty": ll["lines"][0]["qty"],
     }))
     org.ok(org.post("a1", f"/api/lines/{parent_line['id']}/sign", {"photos": [org.photo("a1")]}))
     # 拆分 4 米出子行，父行余 6 米；父行退库 6 米并核销退库单 TL
@@ -111,6 +112,7 @@ def test_admin_cascade_delete_full_lifecycle_requisition_even_after_close(org, r
     rebound = org.post("keeper", "/api/erp/bind", {
         "req_item_id": req_new["items"][0]["id"],
         "erp_line_id": ll_line_id,
+        "expected_qty": ll["lines"][0]["qty"],
     })
     assert rebound.status_code == 400 and "已关账" in rebound.json()["detail"]
 

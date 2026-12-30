@@ -387,11 +387,6 @@ def can_manage(op: User, req: Requisition) -> bool:
     return has_perm(op, "req:manage_own") and (op.id in (req.user_id, req.created_by) or is_admin(op))
 
 
-async def can_edit(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """已审核通过的申请禁止全员（含管理员）直接修改；需由领料专员退单打回（RETURNED）后方可修改重提。"""
-    return not op.clearance_only and can_manage(op, req) and req.status != "APPROVED" and not await has_lines(db, req)
-
-
 async def on_line_deleted(
     db: AsyncSession,
     req_id: int | None,
@@ -409,48 +404,6 @@ async def on_line_deleted(
     note_txt = (reason or "").strip()
     note = f"管理员强制删除领用行 {codes_txt}" + (f"（原因：{note_txt}）" if note_txt else "")
     await add_log(db, req, "ADMIN_DELETE_LINE", op, note=note, snapshot={"line_codes": line_codes})
-
-
-async def can_delete(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """系统管理员可删除流程中任意状态的领料申请（含已审核、已接单、已开单、已签收与已结案）；
-    普通申请人/代申请人仅可删除本人待审核及撤回、驳回、退单回到提交申请节点且未开单的申请。"""
-    if is_admin(op):
-        return True
-    return not op.clearance_only and can_manage(op, req) and req.status != "APPROVED" and not await has_lines(db, req)
-
-
-async def can_claim_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
-    if req.status != "APPROVED" or await issue_done(db, req):
-        return False
-    if not can_handle_issue(op):
-        return False
-    return not req.issue_claimed_by or (req.issue_claimed_by != op.id and is_admin(op))
-
-
-async def can_release_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
-    if req.status != "APPROVED" or not req.issue_claimed_by or await issue_done(db, req):
-        return False
-    return (has_perm(op, "issue:claim") and (req.issue_claimed_by == op.id or is_admin(op))
-            and await issue_claim_valid(db, req))
-
-
-async def can_bind_issue(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """只有当前已接单人本人（且具备开单绑定权限）可执行手工绑定。"""
-    if req.status != "APPROVED" or await issue_done(db, req):
-        return False
-    return has_perm(op, "issue:bind") and req.issue_claimed_by == op.id and await issue_claim_valid(db, req)
-
-
-async def can_return_req(db: AsyncSession, op: User, req: Requisition) -> bool:
-    if req.status != "APPROVED" or await has_lines(db, req):
-        return False
-    if not has_perm(op, "issue:return_req"):
-        return False
-    if req.issue_claimed_by and not await issue_claim_valid(db, req):
-        return False
-    if req.issue_claimed_by and req.issue_claimed_by != op.id and not is_admin(op):
-        return False
-    return True
 
 
 _HANDOVER_REQUIRED = "原接单人已不具备办理资格，请由系统管理员核对金蝶开单与剩余数量后接管"
@@ -644,11 +597,6 @@ async def delete(db: AsyncSession, op: User, req: Requisition, *, refresh_recon:
     if refresh_recon and line_stats.get("deleted_lines", 0) > 0:
         await emit_recon_refresh(db)
     return line_stats
-
-
-async def can_cancel(db: AsyncSession, op: User, req: Requisition) -> bool:
-    """待审核（含首次提交与退单重提）且未开单的申请可撤回；已审核通过的申请不可直接撤回。"""
-    return req.status == "PENDING" and can_manage(op, req) and not await has_lines(db, req)
 
 
 async def cancel(db: AsyncSession, op: User, req: Requisition) -> None:

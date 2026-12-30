@@ -4,9 +4,11 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
+from app.core.errors import BizError
 from app.db import SessionLocal
 from app.db.models import Todo, User
-from app.platform.common import add_todo
+from app.platform.common import PENDING_KEY, add_todo, kv_get, kv_set, users_with_role
+from app.platform.policies.eligibility import eligible_ids, is_clearing
 from app.platform.wecom.directory import status
 from app.platform.wecom.offboarding import apply_offboarding
 
@@ -55,6 +57,29 @@ def test_offboard_order_and_repeat(org, ref, manager_first):
     asyncio.run(check())
 
 
+def test_missing_binding_limits_only_unverified_employee_until_wecom_confirms(org, ref):
+    make_req(org, ref)
+
+    async def check():
+        async with SessionLocal() as db:
+            people = await _users(db, "a1", "lead_a")
+            employee, manager = people["a1"], people["lead_a"]
+            users = list(people.values())
+            assert not await is_clearing(db, employee)
+            task = await add_todo(db, manager.id, "OFFBOARD", "离职清零", "user", employee.id)
+            assert await is_clearing(db, employee) and not await is_clearing(db, manager)
+            assert employee.id not in await eligible_ids(db)
+            assert employee not in await users_with_role(db, "USER")
+            with pytest.raises(BizError, match="离职清零绑定缺失"):
+                await apply_offboarding(db, users, [manager], {}, set())
+            assert task.state == "OPEN" and await kv_get(db, PENDING_KEY) is None
+            await apply_offboarding(db, users, [employee], {"a1": {"status": 5}}, set())
+            assert await kv_get(db, PENDING_KEY) == {str(employee.id): employee.wecom_userid}
+            assert await is_clearing(db, employee)
+
+    asyncio.run(check())
+
+
 def test_offboard_reassign_recover_only_on_positive_status(org, ref):
     make_req(org, ref)
     make_req(org, ref, who="lead_a")
@@ -64,10 +89,11 @@ def test_offboard_reassign_recover_only_on_positive_status(org, ref):
             people = await _users(db, "a1", "lead_a")
             users = list(people.values())
             employee, manager = people["a1"], people["lead_a"]
-            # 兼容升级前的清零待办。上级本人有未清事项虽保留启用，也不能再接收下属的待办。
-            first = await add_todo(db, manager.id, "OFFBOARD", "旧待办", "user", employee.id)
+            # 上级本人有未清事项虽保留启用，也不能再接收下属的待办。
+            await kv_set(db, PENDING_KEY, {employee.id: employee.wecom_userid})
+            first = await add_todo(db, manager.id, "OFFBOARD", "离职清零", "user", employee.id)
             first.push_state = "WAIT"
-            child = await add_todo(db, people["head"].id, "OFFBOARD", "旧升级待办", "user", employee.id,
+            child = await add_todo(db, people["head"].id, "OFFBOARD", "清零升级", "user", employee.id,
                                    level=2, parent_id=first.id)
             assert (await status(db))["offboard_pending_ids"] == [employee.id]
             result = await apply_offboarding(db, users, [employee, manager], {

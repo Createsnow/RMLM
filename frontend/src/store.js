@@ -15,8 +15,7 @@ const OPENED = 'rmlm_tab' // sessionStorage：本页签已经打开过（没有�
 const PREV = 'rmlm_prev_uid' // sessionStorage：本页签退出 / 过期前用的账号，登录页等这个账号重新登录
 const ACCT = 'rmlm_acct_' // localStorage：已登录账号，后接账号 ID
 const LAST = 'rmlm_last_uid' // localStorage：最近使用的账号（新开的页签默认进入）
-const OLD_TOKEN = 'rmlm_token' // 旧版本（整个浏览器共用一个账号）的存法，启动时迁移过来
-const OLD_USER = 'rmlm_user'
+
 const EXPIRED_GRACE = 10 * 60 * 1000 // 本机时钟可能有偏差：过期 10 分钟后才从账号列表里去掉
 
 function area(name) {
@@ -89,20 +88,6 @@ function listAccounts() {
   return out.sort((x, y) => (y.at || 0) - (x.at || 0))
 }
 
-/** 旧版本把唯一的账号存在 rmlm_token / rmlm_user：升级后已登录的用户不用重新登录。 */
-function migrate() {
-  const token = get('local', OLD_TOKEN)
-  if (!token && !get('local', OLD_USER)) return
-  const uid = tokenUid(token)
-  if (shared && uid && !expired(token) && !readAcct(uid)) {
-    const user = parse(get('local', OLD_USER))
-    writeAcct(uid, { token, user: user && String(user.id) === uid ? user : null, at: Date.now() })
-    if (!get('local', LAST)) put('local', LAST, uid)
-  }
-  put('local', OLD_TOKEN, null)
-  put('local', OLD_USER, null)
-}
-
 // ---------------------------------------------------------------- 本页签
 
 export const store = reactive({
@@ -151,7 +136,6 @@ const onLoginPage = () => location.pathname.endsWith('/login')
 export const switchMode = () => onLoginPage() && new URLSearchParams(location.search).has('switch')
 
 function init() {
-  migrate()
   const fresh = !get('session', OPENED)
   put('session', OPENED, '1')
   const s = parse(get('session', SESSION))

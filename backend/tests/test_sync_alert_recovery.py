@@ -18,47 +18,39 @@ from app.platform.wecom.sync_task import execute_sync
 def test_sync_recovery_closes_only_matching_alert_chain(source):
     async def check():
         async with SessionLocal() as db:
-            alerts = {"wecom_sync": [], "material_sync": []}
-            legacy = {"wecom_sync": [], "material_sync": []}
-            untouched = []
-            for kind, prefix in (("wecom_sync", "企业微信通讯录同步失败："), ("material_sync", "金蝶物料同步失败：")):
-                for ref, group in (("job", legacy[kind]), (kind, alerts[kind])):
-                    first = await add_todo(db, 1, "SYNC_FAIL", prefix + "异常", ref, 0)
-                    second = await add_todo(db, 2, "SYNC_FAIL", "【二级】管理员：" + first.title, ref, 0,
-                                            level=2, parent_id=first.id)
-                    third = await add_todo(db, 3, "NOTICE", "【三级挂账】" + first.title, ref, 0, notice=True)
-                    first.push_state, second.push_state, third.push_state = "SENT", "PENDING", "WAIT"
-                    group.extend((first, second, third))
+            alerts, untouched = {}, []
+            for kind in ("wecom_sync", "material_sync"):
+                first = await add_todo(db, 1, "SYNC_FAIL", "同步异常", kind, 0)
+                second = await add_todo(db, 2, "SYNC_FAIL", "【二级】管理员：" + first.title, kind, 0,
+                                        level=2, parent_id=first.id)
+                third = await add_todo(db, 3, "NOTICE", "【三级挂账】" + first.title, kind, 0, notice=True)
+                first.push_state, second.push_state, third.push_state = "SENT", "PENDING", "WAIT"
+                alerts[kind] = [first, second, third]
                 untouched.append(await add_todo(db, 1, "NOTICE", "普通通知", kind, 0, notice=True))
-                untouched.append(await add_todo(db, 1, "SYNC_FAIL", prefix + "另一任务", "job", 2))
-            untouched.append(await add_todo(db, 1, "SYNC_FAIL", "来源不明的旧告警", "job", 0))
-            untouched.append(await add_todo(db, 1, "NOTICE", "【三级挂账】其他任务", "job", 0, notice=True))
+                untouched.append(await add_todo(db, 1, "SYNC_FAIL", "另一任务", kind, 2))
+            untouched.append(await add_todo(db, 1, "SYNC_FAIL", "企业微信通讯录同步失败：异常", "job", 0))
+            untouched.append(await add_todo(db, 1, "NOTICE", "【三级挂账】金蝶物料同步失败：异常", "job", 0, notice=True))
             await db.flush()
 
-            await close_todos_bulk(db, source, [0], ("SYNC_FAIL",), include_legacy_sync=False)
-            assert all(t.state == "DONE" for t in alerts[source])
-            assert all(t.state == "OPEN" for t in legacy[source])
             await close_todos_bulk(db, source, [0], ("SYNC_FAIL",))
             await db.scalars(select(Todo).execution_options(populate_existing=True))
-            for group in (alerts[source], legacy[source]):
-                assert [(t.state, t.done_at is not None) for t in group] == [("DONE", True)] * 3
-                assert [t.push_state for t in group] == ["SENT", None, None]
+            assert [(t.state, t.done_at is not None) for t in alerts[source]] == [("DONE", True)] * 3
+            assert [t.push_state for t in alerts[source]] == ["SENT", None, None]
             other = "material_sync" if source == "wecom_sync" else "wecom_sync"
-            assert all(t.state == "OPEN" for t in untouched + alerts[other] + legacy[other])
+            assert all(t.state == "OPEN" for t in untouched + alerts[other])
 
     asyncio.run(check())
 
 
-def test_legacy_wecom_failure_requires_full_recovery():
+@pytest.mark.parametrize("mode", ["depts_only", "bound_only", "partial", "full"])
+def test_wecom_recovery_keeps_other_sources_open(mode):
     async def check():
         async with SessionLocal() as db:
-            task = await add_todo(db, 1, "SYNC_FAIL", "企业微信通讯录同步失败：旧版告警", "job", 0)
+            task = await add_todo(db, 1, "SYNC_FAIL", "同步异常", "wecom_sync", 0)
+            other = await add_todo(db, 1, "SYNC_FAIL", "同步异常", "material_sync", 0)
             await db.commit()
-            for mode in ("depts_only", "bound_only", "partial"):
-                await execute_sync(db, mode, AsyncMock(return_value={"mode": mode}))
-                assert task.state == "OPEN"
-            await execute_sync(db, "full", AsyncMock(return_value={"mode": "full"}))
-            assert task.state == "DONE"
+            await execute_sync(db, mode, AsyncMock(return_value={"mode": mode}))
+            assert task.state == "DONE" and other.state == "OPEN"
 
     asyncio.run(check())
 
@@ -85,8 +77,8 @@ def test_scheduler_logs_summary_without_modifying_contact_report():
         "offboard_details": [{"reason": "申请单号", "recipients": ["主管乙"]}],
         "out_of_scope": ["成员丙"], "directory_error": "成员丁读取失败", "invalid_members": ["成员戊"],
     }
-    report = {"daily": {"contact_sync": contacts, "material_sync": {"created": 3}}, "weekly": {}}
+    report = {"daily": {"contact_sync": contacts, "material_sync": {"created": 3}}, "monthly": {}}
     summary = scheduler._tick_summary(report)
     assert summary == {"daily": {"contact_sync": {"checked": 4, "blocked": 1}, "material_sync": {"created": 3}},
-                       "weekly": {}}
+                       "monthly": {}}
     assert report["daily"]["contact_sync"]["offboard_details"][0]["recipients"] == ["主管乙"]

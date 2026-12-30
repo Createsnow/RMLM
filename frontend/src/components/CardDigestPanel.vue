@@ -19,7 +19,7 @@
             size="small"
             type="primary"
             plain
-            :disabled="blockedByRole"
+            :disabled="blocked"
             :loading="previewing"
             @click="$emit('preview')"
           >
@@ -70,17 +70,17 @@
       </div>
     </section>
 
-    <section v-if="legacyScenes.length" class="legacy-roles" role="alert">
-      <b>申请人是全员默认岗位，不能用于对账推送。</b>
-      <span>{{ blockedByRole ? '含该岗位的环节暂停推送。请移除下方标签并核对接收人，再预览或保存。' : '默认规则不使用该岗位。请移除下方标签后再启用自定义规则。' }}</span>
+    <section v-if="invalidSelections.length" class="invalid-selections" role="alert">
+      <b>请核对对账推送配置</b>
+      <span>{{ blocked ? '含无效岗位的环节已暂停。差异类型无效时，全部对账推送都会暂停。' : '申请人是全员默认岗位，不能用于自定义对账推送。' }}请移除下方标签并核对接收人。</span>
       <div class="inline-row">
         <el-tag
-          v-for="s in legacyScenes"
-          :key="s.roles"
+          v-for="item in invalidSelections"
+          :key="item.field + ':' + item.code"
           type="danger"
           :closable="canEdit"
-          @close="removeLegacyRole(s.roles)"
-        >{{ s.label }} · 申请人（USER）</el-tag>
+          @close="removeSelection(item)"
+        >{{ item.label }}</el-tag>
       </div>
     </section>
 
@@ -474,6 +474,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { invalidReconSelections } from './pushPolicy'
 
 const props = defineProps({
   channel: { type: String, required: true },
@@ -506,25 +507,25 @@ const reconScenes = [
   { label: '待关账', roles: 'resolve_roles', users: 'resolve_user_ids' }
 ]
 const allowedRoles = computed(() => props.roleOptions.filter(role => role.code !== 'USER'))
-const legacyScenes = computed(() => isRecon.value
-  ? reconScenes.filter(s => props.form[s.roles]?.includes('USER'))
+const invalidSelections = computed(() => isRecon.value
+  ? invalidReconSelections(props.form, allowedRoles.value, props.diffKindOptions)
   : [])
-const blockedByRole = computed(() => props.form.recipient_mode === 'custom' && legacyScenes.value.length > 0)
+const blocked = computed(() => invalidSelections.value.some(item => item.blocked))
 
 function selectedRoles(field) {
-  return (props.form[field] || []).filter(role => role !== 'USER')
+  const allowed = new Set(allowedRoles.value.map(role => role.code))
+  return (props.form[field] || []).filter(code => allowed.has(code))
 }
 
 function updateRoles(field, roles) {
   if (!props.canEdit) return
-  // 存量全员岗位只能通过风险提示中的删除操作移除，编辑其他岗位时保留提示。
-  const next = roles.filter(role => role !== 'USER')
-  if (props.form[field]?.includes('USER')) next.push('USER')
-  props.form[field] = next
+  // 修改其他岗位时保留未确认的选项，避免推送意外恢复。
+  const pending = invalidSelections.value.filter(item => item.field === field).map(item => item.code)
+  props.form[field] = [...roles, ...pending]
 }
 
-function removeLegacyRole(field) {
-  if (props.canEdit) props.form[field] = selectedRoles(field)
+function removeSelection({ field, code }) {
+  if (props.canEdit) props.form[field] = props.form[field].filter(value => value !== code)
 }
 
 const emptyRecipientHint = computed(() => {
@@ -682,7 +683,7 @@ function removeTime(t) {
 .cdp-head-actions .muted { margin-left: 6px; }
 .manual-note { font-size: 12px; line-height: 1.55; margin: 9px 0 0; color: var(--ink2); }
 .manual-note > span { color: var(--brand); }
-.legacy-roles {
+.invalid-selections {
   display: grid;
   gap: 6px;
   padding: 12px 16px;

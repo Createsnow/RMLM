@@ -63,6 +63,7 @@ def test_admin_full_workflow_with_self_review(api):
     api.ok(api.post("solo_admin", f"/api/requisitions/{req['id']}/issue-claim"))
     line = api.ok(api.post("solo_admin", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": ll["lines"][0]["id"],
+        "expected_qty": ll["lines"][0]["qty"],
     }))
 
     # 3. 签收、耗用、冲销，唯一的关账复核人可处理自己发起的冲销。
@@ -163,8 +164,12 @@ def test_admin_org_and_proxy_operations_across_users(org, ref):
         {"material_code": "M-CABLE", "qty": 5},
         {"material_code": "M-MPO", "qty": 2},
     ], remark=req_b["no"])
-    bl1 = org.ok(org.post("admin", "/api/erp/bind", {"req_item_id": req_b["items"][0]["id"], "erp_line_id": doc_b["lines"][0]["id"]}))
-    bl2 = org.ok(org.post("admin", "/api/erp/bind", {"req_item_id": req_b["items"][1]["id"], "erp_line_id": doc_b["lines"][1]["id"]}))
+    bl1 = org.ok(org.post("admin", "/api/erp/bind", {
+        "req_item_id": req_b["items"][0]["id"], "erp_line_id": doc_b["lines"][0]["id"], "expected_qty": doc_b["lines"][0]["qty"],
+    }))
+    bl2 = org.ok(org.post("admin", "/api/erp/bind", {
+        "req_item_id": req_b["items"][1]["id"], "erp_line_id": doc_b["lines"][1]["id"], "expected_qty": doc_b["lines"][1]["qty"],
+    }))
     assert org.ok(org.get("admin", f"/api/scan/{doc_b['no']}"))["to_sign"] == 2
     bres = org.ok(org.post("admin", "/api/lines/batch-sign", {
         "line_ids": [bl1["id"], bl2["id"]], "photos": [org.photo("admin")], "note": "管理员整单代签收",

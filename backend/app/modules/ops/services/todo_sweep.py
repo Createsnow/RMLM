@@ -28,7 +28,7 @@ from ...ledger import api as ledger
 from ...requisition import api as requisition_api
 
 # 挂在领用行上、条件消失即可关闭的待办
-LINE_KINDS = ("OVERDUE", "MUST_RETURN", "PROJECT_CLOSED", "RENEW_REMIND", "LAB_CONCLUSION")
+LINE_KINDS = ("OVERDUE", "PROJECT_CLOSED", "RENEW_REMIND", "LAB_CONCLUSION")
 _RD_BILL_TYPES = ("研发测试其他出库单", "客供领料其他出库单")
 _REQ_NO = re.compile(r"(?<![A-Za-z0-9])REQ-\d{8}-\d{4,}(?![A-Za-z0-9])")
 
@@ -204,7 +204,7 @@ async def _line_done_kinds(db: AsyncSession, line: LedgerLine, c: ledger.Calc) -
     if cleared or not ledger.is_overdue(line, c, today):
         done.append("OVERDUE")  # 已清零，或改归还日 / 续期后不再超期
     if cleared:
-        done += ["MUST_RETURN", "PROJECT_CLOSED", "RENEW_REMIND"]
+        done += ["PROJECT_CLOSED", "RENEW_REMIND"]
     else:
         proj = await db.get(Project, line.project_id)
         if not proj.closed:

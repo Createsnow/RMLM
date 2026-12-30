@@ -1,7 +1,7 @@
 """企业微信消息卡统一推送总控策略：全事件分类、开关控制、周期汇总与防刷屏折叠。
 
 架构说明：
-- 对账差异（recon）沿用 recon_card.py 与 sys_setting(key="recon_card_push_config")，100% 向后兼容既有接口与测试；
+- 对账差异（recon）由 recon_card.py 处理，配置保存在 sys_setting(key="recon_card_push_config")；
 - 本模块管理其余全部业务事件（sys_setting key="wecom_card_policy"），涵盖 4 大业务通道：
   1. realtime_todos  : 实时业务待办（9 类强时效单据任务，企微内走原生待办 + 可选直达卡片，浏览器/后台走即时兜底卡）
   2. instant_notices : 即时业务通知（覆盖全部 19 处纯通知，分「重要结果与催办」与「低打扰回执/代操作」两档）
@@ -260,7 +260,7 @@ def _classify_l3_escalation(t: Todo) -> tuple[str, str]:
     if ref_type == "line":
         if "结存异常已锁行" in title:
             return "ops_alerts", "LOCKED_LINE"
-        if "已超过预计归还日" in title or "须全额退库" in title:
+        if "已超过预计归还日" in title:
             return "ledger_alerts", "OVERDUE"
         if "到达最长期限" in title:
             return "ledger_alerts", "RENEW_REMIND"
@@ -306,8 +306,6 @@ def classify_todo(t: Todo) -> tuple[str, str, bool]:
         return "erp_alerts", kind, is_esc
     if kind in LEDGER_ALERT_KINDS:
         return "ledger_alerts", kind, is_esc
-    if kind == "MUST_RETURN":
-        return "ledger_alerts", "OVERDUE", is_esc
     if kind in OPS_ALERT_KINDS:
         return "ops_alerts", kind, is_esc
     if kind in REALTIME_TODO_KINDS:
@@ -899,7 +897,7 @@ async def send_managed_realtime_todos(
                 title, desc = escalation.merged_card(affected, parents, title, desc, prefix)
                 url = _todo_link_url(channel, cfg, rep)
                 try:
-                    await recon_card.send_card_message(client, [wx_uid], title, desc, url, btntxt=btn)
+                    await client.send_card([wx_uid], title, desc, url, btntxt=btn)
                     receipts.success(wx_uid, affected)
                     stats["sent"] += 1
                 except WeComError as e:
@@ -918,8 +916,7 @@ async def send_managed_realtime_todos(
                 else:
                     lines.append("点击进入系统查看全部")
                 try:
-                    await recon_card.send_card_message(
-                        client,
+                    await client.send_card(
                         [wx_uid],
                         fold_title,
                         "\n".join(lines)[:250],
@@ -1224,7 +1221,6 @@ async def send_channel_digest(
     return await deliver_digest(
         db, channel, cfg, payload, job=jr, slot=slot, now=now, interval_slack=recon_card.INTERVAL_SLACK,
         force=force, confirm_token=confirm_token, client=client, client_factory=client_factory,
-        send_card=recon_card.send_card_message,
     )
 
 
@@ -1391,7 +1387,7 @@ async def full_status(db: AsyncSession) -> dict:
         enabled_scene = bool(rcfg.get("enabled") and (rcfg.get("scenes") or {}).get(code)
                              and code not in recon_st["blocked_scenes"])
         if code in recon_st["blocked_scenes"]:
-            recips = "已暂停，需移除申请人全员默认岗"
+            recips = "已暂停，请检查差异类型和接收岗位"
         elif code in ("claim", "resolve") and rcfg.get("recipient_mode") == "custom":
             names = {r["code"]: r["name"] for r in recon_st["options"]["roles"]}
             roles = [names.get(k, k) for k in rcfg[code + "_roles"]]

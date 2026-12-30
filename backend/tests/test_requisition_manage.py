@@ -169,6 +169,7 @@ def test_edit_rejected_cancelled_and_approved_unissued_resets_to_pending(org, re
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 20}], remark=r_app["no"])
     r_bind = org.post("keeper", "/api/erp/bind", {
         "req_item_id": resub_app["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     })
     assert r_bind.status_code == 400 and "审核" in r_bind.json()["detail"]
 
@@ -230,6 +231,7 @@ def test_delete_unissued_requisitions_and_wecom_todo_closing(org, ref, monkeypat
     doc_ub = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=r_unbind_ret["no"])
     ln_ub = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": r_unbind_ret["items"][0]["id"], "erp_line_id": doc_ub["lines"][0]["id"],
+        "expected_qty": doc_ub["lines"][0]["qty"],
     }))
     assert org.c.delete(f"/api/requisitions/{r_unbind_ret['id']}", headers=org._h("a1")).status_code == 400
     org.ok(org.post("keeper", f"/api/erp/unbind/{ln_ub['id']}", {"reason": "错绑撤绑"}))
@@ -298,6 +300,7 @@ def test_issued_requisition_cannot_be_edited_or_deleted(org, ref):
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
 
     for who in ("a1", "admin"):
@@ -332,6 +335,7 @@ def test_batch_delete_and_list_search(org, ref):
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=r2["no"])
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": r2["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     r3 = make_req(org, ref, who="b1", remark="乙组申请")
 
@@ -439,6 +443,7 @@ def test_customer_code_filled_by_applicant_not_project(org, ref):
     doc = erp_doc(org, "LL", [{"material_code": "M-MPO", "qty": 4}], remark=r_cust["no"])
     line = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": updated["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     assert line["customer_code"] == "2088"
     line_detail = org.ok(org.get("a1", f"/api/lines/{line['id']}"))

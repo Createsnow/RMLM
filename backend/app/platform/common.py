@@ -314,24 +314,10 @@ async def close_todos(
 
 
 _TODO_SCAN_SIZE = 10000
-_LEGACY_SYNC_PREFIX = {"wecom_sync": "企业微信通讯录同步失败：", "material_sync": "金蝶物料同步失败："}
-
-
-def _legacy_sync_alerts(prefix: str):
-    """旧版两类失败共用 job/0。只按明确的一级标题、二级父记录和三级标题识别来源。"""
-    legacy = and_(Todo.ref_type == "job", Todo.ref_id == 0)
-    primary = and_(Todo.kind == "SYNC_FAIL", Todo.level == 1, Todo.title.startswith(prefix))
-    parents = select(Todo.id).where(legacy, primary).correlate(None)
-    return and_(legacy, or_(
-        primary,
-        and_(Todo.kind == "SYNC_FAIL", Todo.level == 2, Todo.parent_id.in_(parents)),
-        and_(Todo.kind == "NOTICE", Todo.title.startswith("【三级挂账】" + prefix)),
-    ))
 
 
 async def close_todos_bulk(
     db: AsyncSession, ref_type: str, ref_ids: list[int], kinds: tuple[str, ...] | None = None,
-    *, include_legacy_sync: bool = True,
 ) -> None:
     """批量办结移出范围的待办，取消未发推送，保留办结记录和企微原生待办销项。"""
     now = clock.now()
@@ -343,14 +329,12 @@ async def close_todos_bulk(
         if kinds is not None:
             match = Todo.kind.in_(kinds)
             # 二级沿用原 kind，三级转为 NOTICE。同一单据上的普通通知仍需供本人阅读。
-            sync_failure = ref_type in _LEGACY_SYNC_PREFIX and "SYNC_FAIL" in kinds
+            sync_failure = ref_type in ("wecom_sync", "material_sync") and "SYNC_FAIL" in kinds
             if (ref_type == "docrecon" and "RECON_CONFIRM" in kinds) or (
                 ref_type == "erpline" and "ERP_UNBOUND" in kinds
             ) or sync_failure:
                 match = or_(match, and_(Todo.kind == "NOTICE", Todo.title.startswith("【三级挂账】")))
             scope = and_(scope, match)
-            if sync_failure and include_legacy_sync and 0 in group:
-                scope = or_(scope, _legacy_sync_alerts(_LEGACY_SYNC_PREFIX[ref_type]))
         stmt = select(Todo.id).where(scope, Todo.state == "OPEN")
         last_id = 0
         while True:
@@ -431,22 +415,26 @@ async def delete_user_todos(db: AsyncSession, uid: int) -> None:
 PENDING_KEY = "wecom_offboard_pending"
 
 
-async def pending_bindings(db: AsyncSession) -> tuple[dict[int, str], bool]:
-    """只针对同一企微身份限制清零。旧库首次同步前兼容未结离职待办。"""
+def open_offboard_tasks():
+    return select(Todo).where(Todo.kind == "OFFBOARD", Todo.ref_type == "user", Todo.state == "OPEN")
+
+
+async def pending_bindings(db: AsyncSession) -> dict[int, str | None]:
+    """仅采信已登记的企微身份。缺键时只锁定未结任务涉及的账号，待企微核实身份。"""
     raw = await kv_get(db, PENDING_KEY)
     if raw is not None:
-        return {int(k): v for k, v in raw.items()}, False
-    ids = select(Todo.ref_id).where(Todo.kind == "OFFBOARD", Todo.ref_type == "user", Todo.state == "OPEN")
-    rows = await db.execute(select(User.id, User.wecom_userid).where(
-        User.id.in_(ids), User.active.is_(True), User.wecom_userid.is_not(None),
-    ))
-    return dict(rows.all()), True
+        return {int(k): v for k, v in raw.items()}
+    ids = await db.scalars(open_offboard_tasks().with_only_columns(Todo.ref_id).distinct())
+    return dict.fromkeys(ids)
+
+
+def requires_clearance(pending: dict[int, str | None], uid: int, wecom_userid: str | None) -> bool:
+    return bool(wecom_userid and uid in pending and pending[uid] in (None, wecom_userid))
 
 
 async def users_with_role(db: AsyncSession, role: str) -> list[User]:
-    pending, _ = await pending_bindings(db)
+    pending = await pending_bindings(db)
     rows = await db.scalars(select(User).where(
         User.active.is_(True), User.roles.like(f"%{role}%")
     ).order_by(User.id))
-    return [u for u in rows if role in u.role_set and not (
-        u.wecom_userid and pending.get(u.id) == u.wecom_userid)]
+    return [u for u in rows if role in u.role_set and not requires_clearance(pending, u.id, u.wecom_userid)]

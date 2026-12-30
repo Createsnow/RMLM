@@ -128,7 +128,7 @@ async def change_password(request: Request, body: PwIn, user: User = Depends(cur
         raise BizError("新密码不能与原密码相同")
     user.password_hash = await hash_password_async(body.new)
     user.token_version = (user.token_version or 0) + 1
-    token = make_token(user, getattr(request.state, "login_method", None) or "pw")
+    token = make_token(user, request.state.login_method)
     request.state.new_token = token
     return {"ok": True, "token": token}
 
@@ -731,7 +731,7 @@ async def wecom_sync_contacts(
 ):
     require_perm(user, "sys:users")
     await db.rollback()  # 同部门树入口，避免复用取锁前的鉴权快照。
-    return await wecom.run_sync(
+    return await wecom.sync_contacts(
         db,
         dept_ids=body.dept_ids if body else None,
         include_children=body.include_children if body else None,

@@ -281,7 +281,7 @@ def app_database(tmp_path):
     eng = create_engine(url)
     orig_engine = dbmod.engine
     try:
-        dbmod.rebind(url)
+        dbmod.rebind(str(eng.url.set(drivername="sqlite+aiosqlite")))
         yield eng
     finally:
         eng.dispose()

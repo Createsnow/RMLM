@@ -1,14 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  legacyWarehouseLocation, positiveRouteId, positiveRouteIdList, returnEventId, returnReqIds, returnView
+  positiveRouteId, positiveRouteIdList, returnEventId, returnReqIds, returnView
 } from '../src/components/warehouse/navigation.js'
 import {
-  allocationReceipt, awaitingReceipt, buildAutoReturnWires, groupEventsByRequisition, groupReturnEvents,
-  inDefaultReceiveQueue, isWireCrossDoc, matchReqGroups, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, returnDate,
-  returnGroupKey, returnSelection, reviewReturnWires, sanitizeReturnWires, selectedReturnDocs, setReturnSelection
+  awaitingReceipt, buildAutoReturnWires, groupEventsByRequisition, inDefaultReceiveQueue, isWireCrossDoc,
+  matchReqGroups, multiAllocationReceipt, normalizeReturnDoc, pendingEvents, reviewReturnWires,
+  sanitizeReturnWires, selectedReturnDocs
 } from '../src/components/warehouse/returnWork.js'
-import { countMatchedEvents, countMatchedEventsIndexed, indexEventsByMaterial, simulateAllocation } from '../src/disposalFlow.js'
+import { countMatchedEventsIndexed, indexEventsByMaterial } from '../src/disposalFlow.js'
 
 const event = (id, extra = {}) => ({ event_id: id, material_code: 'M1', source_doc: 'LL1', rest: '0.300', ...extra })
 const records = [event(71), event(72), event(73, { reversed: true }), event(74, { rest: '0' }), event(75)]
@@ -29,30 +29,21 @@ test('退库事件和出库分录参数只接受正整数，不接受科学计�
   }
 })
 
-test('退库待办链接优先展示待核销，兼容旧链接和原收货单定位', () => {
+test('退库待办按事件展示待核销，收货定位优先于事件参数', () => {
   const query = { event: '72' }
   assert.equal(returnView(query, { pendingEvents: 0, pendingReceive: 2 }), 'pending')
   assert.equal(returnEventId(query), 72)
   assert.equal(returnEventId({}), null)
   assert.equal(returnEventId({ view: 'receive', doc: '12', event: '72' }), null)
-  assert.deepEqual(legacyWarehouseLocation({ path: '/warehouse', query, hash: '' }), { path: '/returns', query, hash: '' })
+  assert.equal(returnView({ view: 'receive', doc: '12', event: '72' }, { pendingEvents: 1 }), 'receive')
 })
 
-test('直接进入不勾选，刷新仅保留有效人工勾选，重复定位不会混入同源和缓存记录', () => {
-  const cached = new Set([71, 73, 74, 75])
-  assert.deepEqual(returnSelection(pending, new Set(), null), [])
-  assert.deepEqual(returnSelection(pending, cached, null), [records[0], records[4]])
-  for (const id of [72, 75, 72]) {
-    assert.deepEqual(returnSelection(pending, cached, id).map(e => e.event_id), [id])
-  }
-  for (const id of [0, 73, 74, 76]) assert.deepEqual(returnSelection(pending, cached, id), [])
-})
-
-test('登记日期按原始年月日显示，不随浏览器时区跨日', () => {
-  assert.equal(returnDate('2026-12-09T23:59:59-08:00'), '12/09')
-  assert.equal(returnDate('2026-01-02 08:30:00'), '01/02')
-  assert.equal(returnDate('2026-09-01'), '09/01')
-  for (const missing of [null, undefined, '']) assert.equal(returnDate(missing), '—')
+test('刷新只保留待核事件的人工连线，按分录剩余容量截断，重复刷新结果不变', () => {
+  const cached = [71, 73, 74, 75].map(eventId => ({ eventId, erpLineId: 1, qtyMilli: 300, manual: true }))
+  assert.deepEqual(pending.map(e => e.event_id), [71, 72, 75])
+  const clean = sanitizeReturnWires(cached, pending, [doc])
+  assert.deepEqual(clean.map(w => [w.eventId, w.qtyMilli, w.manual]), [[71, 300, true], [75, 150, true]])
+  assert.deepEqual(sanitizeReturnWires(clean, pending, [doc]), clean)
 })
 
 test('源单按首次出现排序，保留同一领用行的多次退库及同单不同物料、单位和类型', () => {
@@ -60,15 +51,13 @@ test('源单按首次出现排序，保留同一领用行的多次退库及同�
   const second = { ...first, event_id: 72, overdue_diff: false }
   const otherDoc = event(77, { source_doc: 'LL2', line_id: 6, code: 'RM6' })
   const scrap = event(73, { line_id: 7, code: 'RM7', material_code: 'M2', unit: '箱', return_kind: 'SCRAP' })
-  const rows = Object.freeze([first, otherDoc, second, scrap])
-  const groups = groupReturnEvents(rows, new Set([72]))
-  assert.deepEqual(groups.map(g => g.source), ['LL1', 'LL2'])
-  assert.deepEqual(groups[0], {
-    key: returnGroupKey(first), source: 'LL1', code: 'RM5',
-    items: [first, second, scrap], selectedCount: 1, overdueCount: 1
-  })
-  assert.equal(groups[0].items[1], second)
-  assert.equal(groups[1].items[0], otherDoc)
+  const rows = [first, otherDoc, second, scrap].map(row => ({ ...row, requisition_id: 10 }))
+  const [group] = groupEventsByRequisition(rows)
+  assert.deepEqual(group.outboundDocs.map(out => out.docNo), ['LL1', 'LL2'])
+  assert.deepEqual(group.outboundDocs[0].events, [rows[0], rows[2], rows[3]])
+  assert.deepEqual(group.outboundDocs[1].events, [rows[1]])
+  assert.equal(group.overdue, true)
+  assert.equal(group.hasScrap, true)
 })
 
 test('无源单按领用行归组，无领用行时每条独立，源单号与行号或事件号相同也不会误合并', () => {
@@ -80,35 +69,38 @@ test('无源单按领用行归组，无领用行时每条独立，源单号与�
     event(5, { source_doc: null }),
     event(6, { source_doc: null })
   ]
-  const groups = groupReturnEvents(rows, new Set())
-  assert.deepEqual(groups.map(g => g.items.map(e => e.event_id)), [[1], [2, 3], [4], [5], [6]])
-  assert.equal(groups[1].source, '')
-  assert.equal(groups[1].code, 'RM5')
+  const groups = groupEventsByRequisition(rows)
+  assert.deepEqual(groups.map(g => g.events.map(e => e.event_id)), [[1], [2, 3], [4], [5], [6]])
+  assert.equal(groups[1].outboundDocs[0].docNo, '')
+  assert.equal(groups[1].events[0].code, 'RM5')
 })
 
-test('父级勾选和取消只作用于筛选命中的记录，保留同源隐藏项和其他源单的选择', () => {
-  const checked = new Set([71, 72, 76])
-  const visible = [event(72), event(75), event(76, { source_doc: 'LL2' })]
-  const [group] = groupReturnEvents(visible, checked)
-  assert.equal(group.selectedCount, 1)
-  const all = setReturnSelection(checked, group.items, true)
-  assert.deepEqual(all, new Set([71, 72, 75, 76]))
-  assert.equal(groupReturnEvents(visible, all)[0].selectedCount, 2)
-  const cleared = setReturnSelection(all, group.items, false)
-  assert.deepEqual(cleared, new Set([71, 76]))
-  assert.equal(groupReturnEvents(visible, cleared)[0].selectedCount, 0)
-  assert.deepEqual(checked, new Set([71, 72, 76]))
-  assert.deepEqual(setReturnSelection(all, visible, false), new Set([71]))
+test('同源单的不同申请独立匹配，过滤后不会选中隐藏申请或重复加入事件', () => {
+  const groups = groupEventsByRequisition([
+    event(71, { requisition_id: 1 }), event(72, { requisition_id: 2 }), event(75, { requisition_id: 3 })
+  ])
+  const visible = groups.filter(g => g.requisitionId !== 2)
+  const { matched, missedIds } = matchReqGroups(visible, [3, 2, 3, 1])
+  assert.deepEqual(matched.flatMap(g => g.events.map(e => e.event_id)), [75, 71])
+  assert.deepEqual(missedIds, [2])
 })
 
-test('试算区分本次核销和整单应收，保留多选、跨单和部分分摊', () => {
-  const plan = simulateAllocation(doc, [event(72), event(2, { source_doc: 'LL2' })])
-  assert.equal(plan.crossDoc, true)
-  assert.equal(plan.eventPreviews[72].willAlloc, 0.3)
-  assert.equal(plan.eventPreviews[2].after, 0.15)
-  assert.equal(plan.linePreviews[1].willAlloc, 0.45)
-  assert.equal(plan.linePreviews[2].willAlloc, 0)
+test('手动跨单分摊与自动连线共用退库行余量，超量或无核销权限阻断提交', () => {
+  const events = [event(72), event(2, { source_doc: 'LL2' })]
+  const wires = buildAutoReturnWires(events, [doc])
+  assert.deepEqual(wires.map(w => w.eventId), [72])
+  const manual = { key: '2:1', eventId: 2, erpDocId: doc.id, erpLineId: 1, qtyMilli: 150, manual: true }
+  const plan = reviewReturnWires([...wires, manual], events, [doc])
+  assert.equal(plan.canSubmit, true)
+  assert.equal(plan.crossWires.length, 1)
+  assert.equal(plan.plannedByEvent.get(2), 150)
+  assert.equal(plan.plannedByLine.get(1), 450)
+  assert.equal(plan.plannedByLine.has(2), false)
+  assert.deepEqual(plan.receivableDocs, [doc])
   assert.deepEqual(doc.lines.map(line => line.qty), ['1.000', '2'])
+  const excess = reviewReturnWires([...wires, { ...manual, qtyMilli: 151 }], events, [doc])
+  assert.match(excess.error, /超出待摊余量/)
+  assert.equal(reviewReturnWires(wires, events, [doc], { canAllocate: false }).canSubmit, false)
 })
 
 test('默认待收只计已关联申请的有效退库单，同一张单有多行也只计一次', () => {
@@ -142,25 +134,31 @@ test('未审核、已作废和已收货单据不再收货，联办失败只保�
   for (const change of [{ erp_approved: false }, { erp_cancel_status: 'B' }, { received: true }]) {
     assert.equal(awaitingReceipt({ ...doc, ...change }), false)
   }
-  const result = { allocations: 1, source_matched: 1 }
-  const failed = allocationReceipt(doc, result, true, false)
-  assert.equal(failed.count, 1)
-  assert.equal(failed.pendingReceive, true)
-  assert.equal(failed.receiveFailed, true)
-  assert.equal(allocationReceipt(doc, result, false, false).receiveFailed, false)
-  assert.equal(allocationReceipt(doc, result, true, true).pendingReceive, false)
-  assert.equal(allocationReceipt(doc, { allocations: 0 }, true, false).receiveFailed, false)
+  const docs = new Map([[12, doc], [13, { ...doc, id: 13, no: 'TL13' }]])
+  const result = { allocations: 2, source_matched: 2, doc_results: [
+    { erp_doc_id: 12, allocations: 1 }, { erp_doc_id: 13, allocations: 1 }
+  ] }
+  const receipt = multiAllocationReceipt(docs, result, [13], [12])
+  assert.equal(receipt.count, 2)
+  assert.equal(receipt.hasReceiveFailed, true)
+  assert.deepEqual(receipt.pendingReceiveDocs.map(d => d.id), [12])
+  assert.equal(receipt.docResults[1].receivedNow, true)
+  assert.equal(multiAllocationReceipt(docs, result).hasReceiveFailed, false)
+  assert.deepEqual(multiAllocationReceipt(docs, { allocations: 0 }).pendingReceiveDocs, [])
 })
 
 test('部分核销回执按业务事件对应服务端实际数量，不用单据剩余容量替代', () => {
-  const result = { allocations: 1, source_matched: 1, leftover: [],
+  const result = { allocations: 1, source_matched: 1, doc_results: [{ erp_doc_id: 12, allocations: 1 }],
     event_results: [{ event_id: 72, allocated: '3.000', remaining: '2.000' }] }
-  const receipt = allocationReceipt(doc, result, false, false, [event(71), event(72, { code: 'RM2', unit: '米' })])
-  assert.deepEqual(receipt.details, [{ event_id: 72, allocated: '3.000', remaining: '2.000', code: 'RM2', unit: '米' }])
-  assert.deepEqual(receipt.leftover, [])
+  const events = [event(71), event(72, { rest: '5', material: '光缆', unit: '米' })]
+  const receipt = multiAllocationReceipt(new Map([[doc.id, doc]]), result, [], [], events)
+  assert.deepEqual(receipt.details, [{
+    event_id: 72, allocated: '3.000', remaining: '2.000', material_code: 'M1', material: '光缆', unit: '米'
+  }])
+  assert.equal(receipt.hasLeftover, false)
 })
 
-test('物料预索引单据匹配统计与全量遍历结果完全一致，并跳过已摊满行', () => {
+test('物料预索引按精确源行、同源单、跨单依次计数，跳过已摊满行与无关物料', () => {
   const events = [
     event(1, { material_code: 'M1', source_doc: 'LL1', source_erp_entry_id: 101 }),
     event(2, { material_code: 'M1', source_doc: 'LL1', source_erp_entry_id: 999 }),
@@ -186,9 +184,13 @@ test('物料预索引单据匹配统计与全量遍历结果完全一致，并�
     }
   ]
   const index = indexEventsByMaterial(events)
-  for (const d of docs) {
-    assert.deepEqual(countMatchedEventsIndexed(d, index), countMatchedEvents(d, events))
-  }
+  assert.deepEqual(countMatchedEventsIndexed(docs[0], index), {
+    exact: 1, sameDoc: 1, sourceMatched: 2, crossDoc: 2, total: 4
+  })
+  assert.deepEqual(countMatchedEventsIndexed(docs[1], index), {
+    exact: 0, sameDoc: 1, sourceMatched: 1, crossDoc: 2, total: 3
+  })
+  assert.equal(countMatchedEventsIndexed(docs[0], indexEventsByMaterial([])).total, 0)
   const normalized = normalizeReturnDoc({ ...doc, src_bill_nos: ['LL1'], remark: '测试备注' })
   assert.equal(normalized.allocState, 'PARTIAL')
   assert.equal(normalized.sourceNos, 'LL1')

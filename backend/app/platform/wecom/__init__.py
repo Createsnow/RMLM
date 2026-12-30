@@ -174,28 +174,6 @@ async def sync_contacts(
     db: AsyncSession,
     client: WeComClient | None = None,
     *,
-    dept_ids: list[int] | None = None,
-    include_children: bool | None = None,
-    only_bound_users: bool = False,
-    force: bool = False,
-    is_daily: bool = False,
-) -> dict:
-    return await _sync.sync_contacts(
-        db,
-        client=client,
-        dept_ids=dept_ids,
-        include_children=include_children,
-        only_bound_users=only_bound_users,
-        force=force,
-        is_daily=is_daily,
-        client_factory=make_client,
-    )
-
-
-async def run_sync(
-    db: AsyncSession,
-    client: WeComClient | None = None,
-    *,
     scope_revision: str | None = None,
     dept_ids: list[int] | None = None,
     include_children: bool | None = None,
@@ -203,7 +181,7 @@ async def run_sync(
     force: bool = False,
     is_daily: bool = False,
 ) -> dict:
-    return await _sync.run_sync(
+    return await _sync.sync_contacts(
         db,
         scope_revision=scope_revision,
         client=client,
@@ -285,7 +263,6 @@ __all__ = [
     "retry_pending",
     "run_card_policy_jobs",
     "run_recon_card_jobs",
-    "run_sync",
     "save_card_policy",
     "save_recon_card_config",
     "save_sync_scope",

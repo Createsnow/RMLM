@@ -28,6 +28,20 @@ def _make_multi_req(org, ref, items, who="a1", approver="lead_a", claim=True):
     return org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))
 
 
+def test_bind_requires_selected_quantity_on_every_row(org, ref):
+    req = _make_multi_req(org, ref, [("M-CABLE", 10)])
+    doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}] * 2)
+    first, second = doc["lines"]
+    item_id = req["items"][0]["id"]
+    valid = {"req_item_id": item_id, "erp_line_id": first["id"], "expected_qty": first["qty"]}
+    missing = {"req_item_id": item_id, "erp_line_id": second["id"]}
+    for invalid in (missing, {**missing, "expected_qty": None}):
+        assert org.post("keeper", "/api/erp/bind", invalid).status_code == 422
+        assert org.post("keeper", "/api/erp/bind-batch", {"items": [valid, invalid]}).status_code == 422
+
+    assert org.ok(org.get("keeper", f"/api/requisitions/{req['id']}"))["has_lines"] is False
+
+
 def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, ref):
     """一条多物料申请可绑定多张 ERP 领料单，且同一物料可跨多张 ERP 单分批补齐；
     申请输出包含逐项已开/待开进度、领用行关联 ERP 单据信息与按单汇总 bound_docs。"""
@@ -60,8 +74,8 @@ def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, r
     # 先绑定单 1 的两行
     res1 = org.ok(org.post("keeper", "/api/erp/bind-batch", {
         "items": [
-            {"req_item_id": it_cable["id"], "erp_line_id": doc1["lines"][0]["id"]},
-            {"req_item_id": it_mpo["id"], "erp_line_id": doc1["lines"][1]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": doc1["lines"][0]["id"], "expected_qty": doc1["lines"][0]["qty"]},
+            {"req_item_id": it_mpo["id"], "erp_line_id": doc1["lines"][1]["id"], "expected_qty": doc1["lines"][1]["qty"]},
         ]
     }))
     assert res1["count"] == 2
@@ -83,7 +97,7 @@ def test_multi_material_req_binds_multiple_erp_orders_and_tracks_progress(org, r
 
     # 再绑定单 2 补齐剩余 4 米光缆
     res2 = org.ok(org.post("keeper", "/api/erp/bind-batch", {
-        "items": [{"req_item_id": it_cable["id"], "erp_line_id": doc2["lines"][0]["id"]}]
+        "items": [{"req_item_id": it_cable["id"], "erp_line_id": doc2["lines"][0]["id"], "expected_qty": doc2["lines"][0]["qty"]}]
     }))
     assert res2["count"] == 1
 
@@ -116,8 +130,8 @@ def test_bind_batch_across_multiple_orders_in_one_call_and_atomic_rollback(org, 
     # 2. 重复 erp_line_id 拒绝
     r_dup = org.post("keeper", "/api/erp/bind-batch", {
         "items": [
-            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
-            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"], "expected_qty": d1["lines"][0]["qty"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"], "expected_qty": d1["lines"][0]["qty"]},
         ]
     })
     assert r_dup.status_code == 400 and "重复" in r_dup.json()["detail"]
@@ -125,8 +139,8 @@ def test_bind_batch_across_multiple_orders_in_one_call_and_atomic_rollback(org, 
     # 3. 第二行超出剩余可开数量：整批回滚，第一行也不会残留绑定
     r_over = org.post("keeper", "/api/erp/bind-batch", {
         "items": [
-            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
-            {"req_item_id": it_cable["id"], "erp_line_id": d2["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"], "expected_qty": d1["lines"][0]["qty"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d2["lines"][0]["id"], "expected_qty": d2["lines"][0]["qty"]},
         ]
     })
     assert r_over.status_code == 400 and "超过" in r_over.json()["detail"]
@@ -136,9 +150,9 @@ def test_bind_batch_across_multiple_orders_in_one_call_and_atomic_rollback(org, 
     # 4. 一次绑定两张单（d1 6米 + d3 4米光缆 + d3 5套MPO）全部成功
     ok_res = org.ok(org.post("keeper", "/api/erp/bind-batch", {
         "items": [
-            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
-            {"req_item_id": it_cable["id"], "erp_line_id": d3["lines"][0]["id"]},
-            {"req_item_id": it_mpo["id"], "erp_line_id": d3["lines"][1]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"], "expected_qty": d1["lines"][0]["qty"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d3["lines"][0]["id"], "expected_qty": d3["lines"][0]["qty"]},
+            {"req_item_id": it_mpo["id"], "erp_line_id": d3["lines"][1]["id"], "expected_qty": d3["lines"][1]["qty"]},
         ]
     }))
     assert ok_res["count"] == 3
@@ -161,8 +175,8 @@ def test_unbind_batch_restores_progress_and_rolls_back_on_signed_line(org, ref):
     )
     bound = org.ok(org.post("keeper", "/api/erp/bind-batch", {
         "items": [
-            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"]},
-            {"req_item_id": it_mpo["id"], "erp_line_id": d1["lines"][1]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d1["lines"][0]["id"], "expected_qty": d1["lines"][0]["qty"]},
+            {"req_item_id": it_mpo["id"], "erp_line_id": d1["lines"][1]["id"], "expected_qty": d1["lines"][1]["qty"]},
         ]
     }))
     l_cable, l_mpo = bound["lines"]
@@ -198,7 +212,7 @@ def test_cancelled_doc_rejects_new_batch_but_keeps_existing_binding(org, ref):
     doc = erp_doc(org, "AB", [row, row], remark=req["no"])
     valid = erp_doc(org, "LL", [row], remark=req["no"])
     original = org.ok(org.post("keeper", "/api/erp/bind", {
-        "req_item_id": item_id, "erp_line_id": doc["lines"][0]["id"],
+        "req_item_id": item_id, "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"],
     }))
     # 选单后作废，已绑行保留，未绑行不再推荐，包含该行的整批提交应回滚。
     org.ok(org.post("keeper", f"/api/erp/docs/{doc['id']}/erp-status", {
@@ -207,8 +221,8 @@ def test_cancelled_doc_rejects_new_batch_but_keeps_existing_binding(org, ref):
     sugs = org.ok(org.get("keeper", "/api/erp/suggestions"))
     assert [s["erp_doc_id"] for s in sugs] == [valid["id"]]
     resp = org.post("keeper", "/api/erp/bind-batch", {"items": [
-        {"req_item_id": item_id, "erp_line_id": valid["lines"][0]["id"]},
-        {"req_item_id": item_id, "erp_line_id": doc["lines"][1]["id"]},
+        {"req_item_id": item_id, "erp_line_id": valid["lines"][0]["id"], "expected_qty": valid["lines"][0]["qty"]},
+        {"req_item_id": item_id, "erp_line_id": doc["lines"][1]["id"], "expected_qty": doc["lines"][1]["qty"]},
     ]})
     assert resp.status_code == 400 and "已作废" in resp.json()["detail"]
     assert [line["id"] for line in org.ok(org.get("a1", "/api/lines"))] == [original["id"]]
@@ -244,8 +258,8 @@ def test_unbound_only_docs_filter_and_enriched_suggestions_and_zero_qty_guard(or
     # 绑定 d_full 全部行 + d_part 第 1 行
     org.ok(org.post("keeper", "/api/erp/bind-batch", {
         "items": [
-            {"req_item_id": it_cable["id"], "erp_line_id": d_full["lines"][0]["id"]},
-            {"req_item_id": it_cable["id"], "erp_line_id": d_part["lines"][0]["id"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d_full["lines"][0]["id"], "expected_qty": d_full["lines"][0]["qty"]},
+            {"req_item_id": it_cable["id"], "erp_line_id": d_part["lines"][0]["id"], "expected_qty": d_part["lines"][0]["qty"]},
         ]
     }))
 
@@ -266,7 +280,9 @@ def test_unbound_only_docs_filter_and_enriched_suggestions_and_zero_qty_guard(or
 
     assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
     assert org.ok(org.get("keeper", "/api/erp/docs?doc_type=LL&unbound_only=true")) == []
-    r_zero = org.post("keeper", "/api/erp/bind", {"req_item_id": it_mpo["id"], "erp_line_id": zero_line_id})
+    r_zero = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": it_mpo["id"], "erp_line_id": zero_line_id, "expected_qty": d_part["lines"][1]["qty"],
+    })
     assert r_zero.status_code == 400 and "数量为 0" in r_zero.json()["detail"]
 
 
@@ -294,6 +310,7 @@ def test_erp_docs_material_codes_pagination_and_beyond_300_cap(org, ref):
     )
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": it_cable["id"], "erp_line_id": mixed["lines"][0]["id"],
+        "expected_qty": mixed["lines"][0]["qty"],
     }))
 
     # 3. 批量写入 305 张更新的 M-CABLE 未绑单，模拟线上超过 300 张未绑单的场景

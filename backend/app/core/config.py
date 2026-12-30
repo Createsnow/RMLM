@@ -23,24 +23,11 @@ def _int_list(name: str) -> list[int]:
     return list(dict.fromkeys(int(p.strip()) for p in _env(name).split(",") if p.strip()))
 
 
-def to_async_database_url(url: str) -> str:
-    """将常见同步数据库连接串自动适配为 SQLAlchemy AsyncIO 驱动（兼容旧 .env / CI 配置）。"""
-    if url.startswith("mysql+pymysql://"):
-        return "mysql+asyncmy://" + url.removeprefix("mysql+pymysql://")
-    if url.startswith("mysql://"):
-        return "mysql+asyncmy://" + url.removeprefix("mysql://")
-    if url.startswith("sqlite:///"):
-        return "sqlite+aiosqlite:///" + url.removeprefix("sqlite:///")
-    if url.startswith("sqlite://"):
-        return "sqlite+aiosqlite://" + url.removeprefix("sqlite://")
-    return url
-
-
 def _database_url() -> str:
-    """优先用完整连接串 RMLM_DATABASE_URL（兼容旧配置 / 测试）；否则由 DB_HOST 等分项拼出。"""
+    """优先用完整连接串 RMLM_DATABASE_URL；否则由 DB_HOST 等分项拼出。"""
     full = _env("RMLM_DATABASE_URL")
     if full:
-        return to_async_database_url(full)
+        return full
     url = URL.create(
         "mysql+asyncmy",
         username=_env("DB_USER", "rmlm"),
@@ -118,9 +105,9 @@ class Settings:
         self.k3_tl_bill_types: list[str] = [t.strip() for t in _env("K3_TL_BILL_TYPES", "").split(",")
                                             if t.strip()]
         self.k3_in_only_linked_ll: bool = _env("K3_IN_ONLY_LINKED_LL", "0") == "1"
-        # 登录 / 查询 / 查看单据的超时（秒）；旧配置 K3_TIMEOUT 仍可用，作为查询超时的默认值
+        # 登录 / 查询 / 查看单据的超时（秒）
         self.k3_login_timeout: int = _int("K3_LOGIN_TIMEOUT", 30)
-        self.k3_query_timeout: int = _int("K3_QUERY_TIMEOUT", _int("K3_TIMEOUT", 120))
+        self.k3_query_timeout: int = _int("K3_QUERY_TIMEOUT", 120)
         self.k3_view_timeout: int = _int("K3_VIEW_TIMEOUT", 60)
         # 分页查询失败（超时、断连、5xx）时的重试次数与间隔（秒）
         self.k3_page_retries: int = _int("K3_PAGE_RETRIES", 3)

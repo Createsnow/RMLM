@@ -234,7 +234,7 @@ async def _can_sync_other_todo(db: AsyncSession, user: User, t: Todo) -> bool:
             return True
         ln = await db.get(LedgerLine, ev.line_id)
         return bool(ln and await can_view_line(db, user, ln))
-    if t.ref_type in ("diff", "docrecon"):
+    if t.ref_type == "docrecon":
         return has_perm(user, "recon:view")
     if t.ref_type in ("erpline", "erpdoc"):
         return has_perm(user, "erp:view")
@@ -384,7 +384,7 @@ async def run_job(name: str, user: User = Depends(current_user), db: AsyncSessio
     require_perm(user, "sys:audit")
     fn = {
         "tick": jobs.tick, "quarter_hour": jobs.quarter_hour, "daily": jobs.daily,
-        "weekly": jobs.weekly, "quarterly": jobs.quarterly, "monthly": jobs.monthly,
+        "quarterly": jobs.quarterly, "monthly": jobs.monthly,
     }.get(name)
     if not fn:
         raise not_found("任务")

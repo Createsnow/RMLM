@@ -73,6 +73,7 @@ def test_dashboard_receipts_follow_first_and_last_binding_on_the_whole_outbound_
     _assert_receipt_links(org, unlinked)
     line = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": out["lines"][0]["id"],
+        "expected_qty": out["lines"][0]["qty"],
     }))
     _assert_receipt_links(org, {no_source["id"]: False, by_no["id"]: True, by_entry["id"]: True})
 

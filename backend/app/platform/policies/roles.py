@@ -59,16 +59,6 @@ def has_role(user: User, *roles: str) -> bool:
     return is_admin(user) or bool(user.role_set & set(roles))
 
 
-def require_role(user: User, *roles: str) -> None:
-    if not has_role(user, *roles):
-        names = "、".join(ROLES[r] for r in roles)
-        raise forbid(f"仅{names}可执行此操作")
-
-
-async def direct_reports(db: AsyncSession, uid: int) -> list[User]:
-    return list((await db.scalars(select(User).where(User.manager_id == uid, User.active.is_(True)))).all())
-
-
 async def descendants(db: AsyncSession, uid: int) -> set[int]:
     result: set[int] = set()
     frontier = [uid]
@@ -125,14 +115,12 @@ __all__ = [
     "admin_bypasses_sod",
     "ancestors",
     "descendants",
-    "direct_reports",
     "has_perm",
     "has_role",
     "is_admin",
     "is_manager",
     "proxy_check",
     "require_perm",
-    "require_role",
     "role_perms",
     "roles_with_perm",
     "same_group",

@@ -10,14 +10,7 @@ from app.core.config import settings
 from app.core.errors import BizError
 from app.modules.erp.services import doc_sync
 
-
-class Reader:
-    def __init__(self, rows=None):
-        self.rows, self.calls = rows or [], []
-
-    def fetch_docs(self, since=None):
-        self.calls.append(since)
-        return self.rows
+from .helpers import fake_doc_reader
 
 
 def _sync(reader, full=False):
@@ -35,18 +28,18 @@ def test_months_ago_clamps_month_end():
     assert doc_sync._months_ago(date(2026, 5, 31), 3) == date(2026, 2, 28)
     assert doc_sync._months_ago(date(2024, 5, 31), 3) == date(2024, 2, 29)
     assert doc_sync._months_ago(date(2026, 2, 15), 3) == date(2025, 11, 15)
-    assert doc_sync._prev_month_first(date(2026, 12, 16)) == date(2026, 11, 1)
-    assert doc_sync._prev_month_first(date(2026, 1, 10)) == date(2025, 12, 1)
 
 
-def test_first_sync_defaults_to_last_month_start(org, monkeypatch):
+def test_first_sync_uses_configured_months_for_default_range(org, monkeypatch):
     """默认同步起始时间为最近 3 个月（如 2026-12-16 → 2026-09-16 起），同时状态接口返回默认时间筛选框区间。"""
     clock.set_now(datetime(2026, 12, 16, 9, 0))
     monkeypatch.setattr(settings, "k3_sync_start_date", "")
     monkeypatch.setattr(settings, "k3_sync_start_months", 3)
-    r = Reader()
+    r = fake_doc_reader()
     st = _sync(r)
-    assert r.calls == [datetime(2026, 9, 16, 0, 0)]
+    r.fetch_docs.assert_awaited_once_with(datetime(2026, 9, 16), all_types=False)
+    r.fetch_in_docs_with_sources.assert_awaited_once_with(datetime(2026, 9, 16), known_ll_nos=set(), all_types=False)
+    r.__aexit__.assert_not_awaited()
     assert st["mode"] == "full" and st["since"] == "2026-09-16 00:00:00"
     status = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
     assert status["default_date_from"] == "2026-09-16"
@@ -57,26 +50,54 @@ def test_first_sync_defaults_to_three_months_then_incremental(org, monkeypatch):
     monkeypatch.setattr(settings, "k3_sync_start_date", "")
     monkeypatch.setattr(settings, "k3_sync_start_months", 3)
     want = datetime.combine(doc_sync._months_ago(clock.today(), 3), datetime.min.time())
-    r = Reader()
+    r = fake_doc_reader()
     st = _sync(r)
-    assert r.calls == [want] and st["mode"] == "full" and st["since"] == want.isoformat(sep=" ")
+    r.fetch_docs.assert_awaited_once_with(want, all_types=False)
+    assert st["mode"] == "full" and st["since"] == want.isoformat(sep=" ")
     # 第二次：已有水位，按水位增量，不再用起始日期
     _sync(r)
-    assert r.calls[1] > want
+    assert r.fetch_docs.await_args_list[1].args[0] > want
 
 
 def test_fixed_start_date_wins_and_full_sync_uses_it(org, monkeypatch):
     monkeypatch.setattr(settings, "k3_sync_start_date", "2026-06-01")
-    r = Reader()
+    r = fake_doc_reader()
     _sync(r)
     _sync(r, full=True)
-    assert r.calls == [datetime(2026, 6, 1), datetime(2026, 6, 1)]
+    assert [call.args[0] for call in r.fetch_docs.await_args_list] == [datetime(2026, 6, 1)] * 2
+
+
+def test_scoped_sync_calls_only_requested_k3_forms(org):
+    async def _run():
+        reader = fake_doc_reader()
+        async with dbmod.SessionLocal() as db:
+            await doc_sync.sync_docs(db, reader=reader, doc_scope="OUT", all_types=True)
+            reader.fetch_docs.assert_awaited_once()
+            assert reader.fetch_docs.await_args.kwargs["all_types"] is True
+            reader.fetch_in_docs_with_sources.assert_not_awaited()
+
+            await doc_sync.sync_docs(
+                db, reader=reader, doc_scope="IN", date_field="FDate",
+                date_from=date(2026, 10, 1), date_to=date(2026, 10, 31),
+            )
+            reader.fetch_docs.assert_awaited_once()
+            reader.fetch_in_docs_with_sources.assert_awaited_once_with(
+                datetime(2026, 10, 1), until=datetime(2026, 10, 31, 23, 59, 59),
+                date_field="FDate", known_ll_nos=set(), all_types=False,
+            )
+
+            await doc_sync.sync_docs(db, reader=reader, doc_scope="IN", bill_nos=["TL1", "TL1", "TL2"])
+            reader.fetch_docs_by_bill_nos.assert_awaited_once_with(["TL1", "TL2"], doc_scope="IN")
+            reader.fetch_doc.assert_not_awaited()
+            reader.__aexit__.assert_not_awaited()
+
+    asyncio.run(_run())
 
 
 def test_bad_start_date_reports_clear_error(org, monkeypatch):
     monkeypatch.setattr(settings, "k3_sync_start_date", "2026/06/01")
     with pytest.raises(BizError, match="K3_SYNC_START_DATE"):
-        _sync(Reader())
+        _sync(fake_doc_reader())
 
 
 # ------------------------------------------------------------------ 网页设置自动同步开关与间隔
@@ -99,13 +120,13 @@ def _tick(reader, monkeypatch):
 
 
 def test_default_auto_every_15_minutes(org, k3_on, monkeypatch):
-    r = Reader()
+    r = fake_doc_reader()
     _tick(r, monkeypatch)  # 从没同步过：立即同步
     clock.advance(timedelta(minutes=14, seconds=30))  # 巡检抖动：差几十秒也算到点
     _tick(r, monkeypatch)
-    assert len(r.calls) == 2
+    assert r.fetch_docs.await_count == 2
     clock.advance(timedelta(minutes=5))
-    assert "skipped" in _tick(r, monkeypatch) and len(r.calls) == 2
+    assert "skipped" in _tick(r, monkeypatch) and r.fetch_docs.await_count == 2
 
 
 def test_web_interval_and_switch(org, k3_on, monkeypatch):
@@ -116,15 +137,15 @@ def test_web_interval_and_switch(org, k3_on, monkeypatch):
     st = org.ok(org.c.put("/api/erp/docs/sync/settings", headers=org._h("admin"), json={"enabled": True, "interval": 60}))
     assert st["auto"]["enabled"] is True and st["auto"]["interval"] == 60
 
-    r = Reader()
+    r = fake_doc_reader()
     _tick(r, monkeypatch)
     for _ in range(3):  # 15 / 30 / 45 分钟：不满 1 小时不拉
         clock.advance(timedelta(minutes=15))
         _tick(r, monkeypatch)
-    assert len(r.calls) == 1
+    assert r.fetch_docs.await_count == 1
     clock.advance(timedelta(minutes=15))
     _tick(r, monkeypatch)
-    assert len(r.calls) == 2
+    assert r.fetch_docs.await_count == 2
     st = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
     assert st["auto"]["next_run_at"] == (clock.now() + timedelta(hours=1)).isoformat(sep=" ", timespec="minutes")
 
@@ -132,7 +153,7 @@ def test_web_interval_and_switch(org, k3_on, monkeypatch):
     org.ok(org.c.put("/api/erp/docs/sync/settings", headers=org._h("admin"), json={"enabled": False, "interval": 60}))
     clock.advance(timedelta(days=1))
     _tick(r, monkeypatch)
-    assert len(r.calls) == 2
+    assert r.fetch_docs.await_count == 2
     assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["auto"]["next_run_at"] is None
 
 
@@ -181,7 +202,7 @@ def test_sync_status_exposes_live_filter_fields_and_values(org, monkeypatch):
     assert page_fields["q"]["targets"] == ["no", "erp_bill_type", "remark", "src_bill_no"]
 
     # 同步一次产生水位后：FModifyDate 自动切换为增量水位回退 10 分钟
-    _sync(Reader())
+    _sync(fake_doc_reader())
     st1 = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
     mod1 = next(x for x in st1["filters"]["k3_batch"]["fields"] if x["field"] == "FModifyDate")
     assert mod1["mode"] == "incremental"

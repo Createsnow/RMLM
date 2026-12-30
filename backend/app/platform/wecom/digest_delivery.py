@@ -52,7 +52,6 @@ async def deliver_digest(
     confirm_token: str | None,
     client: WeComClient | None,
     client_factory: Callable[[], WeComClient],
-    send_card: Callable,
 ) -> dict:
     """仅成功的自动投递更新个人基线。部分失败时，同一时段仅重试失败且仍有资格的人。"""
     if force and confirm_token is not None:
@@ -66,7 +65,7 @@ async def deliver_digest(
     retrying = False
     if not force:
         assert slot is not None
-        # 独立于公开的 last_result 存储。旧版本只有通道级摘要，首次正常发送再建立个人基线。
+        # 按收件人记录已发送的摘要，独立于公开的 last_result。
         state = await kv_get(db, key)
         if not isinstance(state, dict):
             state = {}
@@ -117,8 +116,8 @@ async def deliver_digest(
             for msg in messages:
                 uid = str(msg["user_id"])
                 try:
-                    await send_card(
-                        client, [msg["wecom_userid"]], msg["title"], msg["description"], msg["url"],
+                    await client.send_card(
+                        [msg["wecom_userid"]], msg["title"], msg["description"], msg["url"],
                         btntxt=msg["btn_text"],
                     )
                     summary["sent"] += 1

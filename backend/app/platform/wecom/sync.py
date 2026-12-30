@@ -362,10 +362,6 @@ async def _sync_contacts_locked(
     return stats
 
 
-# 兼容既有入口。同步和结果状态在同一把锁内提交。
-run_sync = sync_contacts
-
-
 async def daily_sync(
     db: AsyncSession,
     *,
@@ -374,7 +370,7 @@ async def daily_sync(
     if not settings.wecom_enabled:
         return None
     try:
-        return await run_sync(db, is_daily=True, client_factory=client_factory)
+        return await sync_contacts(db, is_daily=True, client_factory=client_factory)
     except BizError as exc:
         if exc.status_code == 409:
             return {"busy": True}

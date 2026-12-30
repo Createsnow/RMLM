@@ -12,7 +12,6 @@
       </div>
     </div>
 
-    <!-- 4 个主题主页签（原 7 个扁平页签按业务周期收拢，完全兼容旧 ?tab= 参数） -->
     <el-tabs v-model="groupTab" class="page-tabs" @tab-change="load">
       <!-- 1. 周报挂账 -->
       <el-tab-pane label="周报挂账" name="weekly">
@@ -308,7 +307,7 @@
           </el-radio-group>
           <span class="grow" />
           <span class="muted">
-            {{ acceptSub === 'metrics' ? '三项上线门槛与三项过程观察指标' : '上线双轨期每周抽查与旧表一致率（连续两周 ≥ 98% 退出）' }}
+            {{ acceptSub === 'metrics' ? '三项上线门槛与三项过程观察指标' : '上线双轨期每周抽查与旧表一致率' }}
           </span>
         </div>
 

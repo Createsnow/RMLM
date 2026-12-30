@@ -6,8 +6,7 @@ from fastapi import Request
 import jwt
 
 from .. import db as dbmod
-from ..core.config import settings
-from ..core.security import RENEW_HEADER
+from ..core.security import RENEW_HEADER, decode_token
 from ..db.models import AuditLog
 from ..platform.wecom import WECOM_TODOS_HEADER, begin_request_todos, end_request_todos
 
@@ -47,8 +46,8 @@ async def audit_middleware(request: Request, call_next):
         auth = request.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             try:
-                uid = int(jwt.decode(auth[7:], settings.jwt_secret, algorithms=["HS256"])["sub"])
-            except Exception:
+                uid = int(decode_token(auth[7:])["sub"])
+            except (jwt.PyJWTError, ValueError):
                 uid = None
         try:
             async with dbmod.SessionLocal() as db:

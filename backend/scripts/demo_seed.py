@@ -83,7 +83,7 @@ async def _seed() -> None:
             await requisition.claim_issue(db, keeper, req)
             doc = await erp.save_doc(db, keeper, {"no": f"QTCK-DEMO-{req.id:04d}", "doc_type": "LL",
                                                   "remark": req.no, "lines": [{"material_code": mcode, "qty": qty}]})
-            line = await erp.bind(db, keeper, req.items[0].id, doc.lines[0].id)
+            line = await erp.bind(db, keeper, req.items[0].id, doc.lines[0].id, expected_qty=doc.lines[0].qty)
             if sign:
                 await lineops.sign(db, line, user, await photo(user))  # 演示环境不接仓储，使用 RM 临时码
             return req, line

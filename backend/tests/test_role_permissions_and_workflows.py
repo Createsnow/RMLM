@@ -107,6 +107,7 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     org.ok(org.post("k_only", f"/api/requisitions/{req['id']}/issue-claim"))
     line = org.ok(org.post("k_only", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
     out = org.ok(org.post("a1", f"/api/lines/{line['id']}/consume", {
@@ -148,6 +149,7 @@ def test_rbac_roles_and_atomic_permissions(org, ref):
     org.ok(org.post("k_only", f"/api/requisitions/{own_req['id']}/issue-claim"))
     own_line = org.ok(org.post("k_only", "/api/erp/bind", {
         "req_item_id": own_req["items"][0]["id"], "erp_line_id": own_doc["lines"][0]["id"],
+        "expected_qty": own_doc["lines"][0]["qty"],
     }))
     org.ok(org.post("ap_only", f"/api/lines/{own_line['id']}/sign", {"photos": [org.photo("ap_only")]}))
     own_new_due = (clock.today() + timedelta(days=45)).isoformat()
@@ -339,7 +341,7 @@ def test_keeper_issue_claim_lock_return_and_history_logs(org, ref):
 
     # 1. 未接单前（含管理员）禁止手工绑定；keeper 接单锁定后，其他对账员与未接管的管理员均不可绑定
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
-    bind_body = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}
+    bind_body = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"]}
     assert org.ok(org.get("keeper", f"/api/requisitions/{rid}"))["can_bind_issue"] is False
     assert org.ok(org.get("admin", f"/api/requisitions/{rid}"))["can_bind_issue"] is False
     for who in ("keeper", "admin"):
@@ -394,6 +396,7 @@ def test_keeper_issue_claim_lock_return_and_history_logs(org, ref):
     asyncio.run(_check_no_issue_todo())
     assert org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }).status_code == 400
     a1_notices = [t["title"] for t in org.ok(org.get("a1", "/api/todos")) if t["is_notice"]]
     assert any("退单" in title and req["no"] in title for title in a1_notices)
@@ -420,6 +423,7 @@ def test_keeper_unbind_unsigned_line_and_blocks_signed(org, ref):
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
     line = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
 
     req_d = org.ok(org.get("keeper", f"/api/requisitions/{rid}"))
@@ -444,6 +448,7 @@ def test_keeper_unbind_unsigned_line_and_blocks_signed(org, ref):
 
     line2 = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     org.ok(org.post("a1", f"/api/lines/{line2['id']}/sign", {"photos": [org.photo("a1")]}))
     r_signed = org.post("keeper", f"/api/erp/unbind/{line2['id']}", {"reason": "已签收试图撤绑"})
@@ -506,7 +511,7 @@ def test_issue_claim_plan_b_todos_idempotent_and_self_combo_workflow(org, ref):
 
     # 4. 他人抢单或直接绑单均被拒，并明确提示联系当前接单人释放接单
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], remark=req["no"])
-    bind_body = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}
+    bind_body = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"]}
     r_claim = org.post("combo_ukf", f"/api/requisitions/{rid}/issue-claim")
     assert r_claim.status_code == 400 and "释放接单" in r_claim.json()["detail"]
     r_bind = org.post("combo_ukf", "/api/erp/bind", bind_body)

@@ -1,7 +1,7 @@
 """对账差异企业微信消息卡推送配置、时段/定时调度与汇总发送。
 
 设计原则：
-- 只控制对账差异相关的企业微信消息卡发送（RECON_CLAIM / RECON_RESOLVE / ref_type == "diff" 升级与挂账）；
+- 只控制对账差异相关的企业微信消息卡发送（RECON_CONFIRM / RECON_CLOSE 及 docrecon 的升级与挂账）；
 - 不修改对账计算逻辑、站内待办流转，也不影响其他业务类型的企微推送与原生待办；
 - 全部配置保存在现有 sys_setting（key = recon_card_push_config），定时汇总状态同样保存在 sys_setting（key = job:recon_card_digest），
   无需改表结构；默认关闭（enabled=False），避免上线未配好时间前刷屏。
@@ -81,7 +81,7 @@ SCENE_LABELS = {
     "escalate": "超时升级 / 三级挂账",
 }
 
-_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 DEFAULT_CONFIG: dict = {
     "enabled": False,
@@ -121,25 +121,25 @@ DEFAULT_CONFIG: dict = {
 # ------------------------------------------------------------------ 辅助判定
 def is_recon_diff_todo(t: Todo) -> bool:
     """是否为单据对账相关待办/通知（不涉及月末关账提醒 CLOSE_REMIND 或其他业务待办）。"""
-    return t.ref_type in ("docrecon", "diff") or t.kind in ("RECON_CONFIRM", "RECON_CLOSE", "RECON_CLAIM", "RECON_RESOLVE")
+    return t.ref_type == "docrecon" or t.kind in ("RECON_CONFIRM", "RECON_CLOSE")
 
 
 def todo_scene(t: Todo) -> str:
     if t.is_notice or (t.level or 1) >= 2:
         return "escalate"
-    if t.kind in ("RECON_CLOSE", "RECON_RESOLVE"):
+    if t.kind == "RECON_CLOSE":
         return "resolve"
     return "claim"
 
 
-def _parse_hhmm(raw: str) -> time:
-    m = _HHMM_RE.fullmatch((raw or "").strip())
+def parse_hhmm(raw: str) -> time:
+    m = HHMM_RE.fullmatch((raw or "").strip())
     if not m:
         raise BizError(f"时间格式不正确：{raw}，应为 HH:MM（如 09:00）")
     return time(int(m.group(1)), int(m.group(2)))
 
 
-def _norm_int_list(raw, *, field_label: str, min_val: int = 1, max_val: int | None = None, strict: bool = False) -> list[int]:
+def norm_int_list(raw, *, field_label: str, min_val: int = 1, max_val: int | None = None, strict: bool = False) -> list[int]:
     if raw is None:
         return []
     if not isinstance(raw, (list, tuple, set)):
@@ -163,12 +163,16 @@ def _norm_int_list(raw, *, field_label: str, min_val: int = 1, max_val: int | No
     return out
 
 
-def _norm_str_list(raw, *, allowed: set[str] | tuple[str, ...], field_label: str, strict: bool = False) -> list[str]:
+def norm_str_list(
+    raw, *, allowed: set[str] | tuple[str, ...], field_label: str, strict: bool = False, keep_unknown: bool = False,
+) -> list[str]:
     if raw is None:
         return []
     if not isinstance(raw, (list, tuple, set)):
         if strict:
             raise BizError(f"{field_label}格式不正确")
+        if keep_unknown and isinstance(raw, str) and raw and raw not in allowed:
+            return [raw]
         return []
     allowed_set = set(allowed)
     out: list[str] = []
@@ -179,45 +183,36 @@ def _norm_str_list(raw, *, allowed: set[str] | tuple[str, ...], field_label: str
         if val not in allowed_set:
             if strict:
                 raise BizError(f"{field_label}包含不支持的选项：{val}")
-            continue
+            if not keep_unknown:
+                continue
         if val not in out:
             out.append(val)
     return out
 
 
-_LEGACY_DIFF_KIND_MAP: dict[str, str] = {
-    "LL_UNBOUND": "UNBOUND",
-    "LL_MISMATCH": "QTY_MISMATCH",
-    "TL_MISMATCH": "UNALLOCATED",
-    "BF_MISMATCH": "UNALLOCATED",
-    "EVT_NO_ERP": "RETURN_NO_DOC",
-    "ERP_UNPOSTED": "ERP_INVALID",
-}
-_LEGACY_ROLE_MAP: dict[str, str] = {
-    "RECON": "KEEPER",
-    "WAREHOUSE": "KEEPER",
-    "MANAGER": "APPROVER",
-    "DEPT_HEAD": "APPROVER",
-    "VP": "APPROVER",
-}
-
-
-def _blocked_scenes(cfg: dict) -> set[str]:
-    """保留存量配置以便管理员修正，禁止危险环节的岗位、指定人员及抄送整体下发。"""
-    if cfg.get("recipient_mode") != "custom":
-        return set()
-    return {scene for scene in ("claim", "resolve") if "USER" in (cfg.get(f"{scene}_roles") or [])}
+def _blocked_scenes(cfg: dict) -> dict[str, str]:
+    """保留未知配置供核对，禁止受影响环节向岗位、指定人员和抄送人发送。"""
+    if set(cfg.get("diff_kinds") or ()) - set(DIFF_KINDS):
+        return dict.fromkeys(SCENE_LABELS, "差异类型包含不支持的选项，请重新选择。")
+    blocked = {}
+    for scene in ("claim", "resolve"):
+        roles = set(cfg.get(f"{scene}_roles") or ())
+        if roles - set(ROLES):
+            blocked[scene] = "接收岗位包含不支持的选项，请重新选择。"
+        elif cfg.get("recipient_mode") == "custom" and "USER" in roles:
+            blocked[scene] = "申请人是全员默认岗位，请移除后重新选择接收人。"
+    return blocked
 
 
 def _recipient_warnings(cfg: dict) -> list[str]:
     return [
-        f"「{SCENE_LABELS[scene]}」已暂停推送。申请人是全员默认岗位，请移除后重新选择接收人。"
-        for scene in sorted(_blocked_scenes(cfg))
+        f"「{SCENE_LABELS[scene]}」已暂停推送。{reason}"
+        for scene, reason in _blocked_scenes(cfg).items()
     ]
 
 
 def personal_settings(raw: dict, strict: bool) -> dict:
-    """按通道保存人员例外。旧策略没有期限时仍逐条复核当前可见范围。"""
+    """按通道保存人员例外，发送时逐条复核当前可见范围。"""
     until = str(raw.get("personal_until") or "").strip()
     reason = str(raw.get("personal_reason") or "").strip()
     if until:
@@ -256,7 +251,7 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
             raise BizError("推送模式只能选择定时汇总（digest）或实时逐条（realtime）")
 
     if "weekdays" in src:
-        wds = sorted(_norm_int_list(src["weekdays"], field_label="生效星期", min_val=1, max_val=7, strict=strict))
+        wds = sorted(norm_int_list(src["weekdays"], field_label="生效星期", min_val=1, max_val=7, strict=strict))
         cfg["weekdays"] = wds
 
     if "window_enabled" in src:
@@ -265,7 +260,7 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
     for field, label in (("window_start", "允许开始时间"), ("window_end", "允许结束时间")):
         if field in src and src[field] is not None:
             val = str(src[field]).strip()
-            if _HHMM_RE.fullmatch(val):
+            if HHMM_RE.fullmatch(val):
                 cfg[field] = val
             elif strict:
                 raise BizError(f"{label}格式不正确：{val}，应为 HH:MM（如 09:00）")
@@ -297,7 +292,7 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
             s = str(t_str or "").strip()
             if not s:
                 continue
-            if not _HHMM_RE.fullmatch(s):
+            if not HHMM_RE.fullmatch(s):
                 if strict:
                     raise BizError(f"发送时间点格式不正确：{s}，应为 HH:MM（如 09:00）")
                 continue
@@ -335,10 +330,9 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
             raise BizError("触发环节配置格式不正确")
 
     if "diff_kinds" in src:
-        raw_kinds = src["diff_kinds"]
-        if isinstance(raw_kinds, (list, tuple, set)):
-            raw_kinds = [_LEGACY_DIFF_KIND_MAP.get(str(x or "").strip(), x) for x in raw_kinds]
-        cfg["diff_kinds"] = _norm_str_list(raw_kinds, allowed=DIFF_KINDS, field_label="差异类型", strict=strict)
+        cfg["diff_kinds"] = norm_str_list(
+            src["diff_kinds"], allowed=DIFF_KINDS, field_label="差异类型", strict=strict, keep_unknown=True,
+        )
 
     if "recipient_mode" in src:
         rm = str(src["recipient_mode"] or "").strip()
@@ -349,10 +343,9 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
 
     for field, label in (("claim_roles", "待认领接收岗位"), ("resolve_roles", "待关闭接收岗位")):
         if field in src:
-            raw_roles = src[field]
-            if isinstance(raw_roles, (list, tuple, set)):
-                raw_roles = [_LEGACY_ROLE_MAP.get(str(x or "").strip(), x) for x in raw_roles]
-            cfg[field] = _norm_str_list(raw_roles, allowed=set(ROLES), field_label=label, strict=strict)
+            cfg[field] = norm_str_list(
+                src[field], allowed=set(ROLES), field_label=label, strict=strict, keep_unknown=True,
+            )
 
     for field, label in (
         ("claim_user_ids", "待认领指定人员"),
@@ -360,7 +353,7 @@ def normalize_config(raw: dict | None, *, strict: bool = False) -> dict:
         ("extra_user_ids", "额外抄送人员"),
     ):
         if field in src:
-            cfg[field] = _norm_int_list(src[field], field_label=label, min_val=1, strict=strict)
+            cfg[field] = norm_int_list(src[field], field_label=label, min_val=1, strict=strict)
 
     if "title_prefix" in src and src["title_prefix"] is not None:
         prefix = str(src["title_prefix"]).strip()
@@ -471,8 +464,8 @@ def is_in_window(cfg: dict, dt: datetime | None = None) -> bool:
         return False
     if not cfg.get("window_enabled", True):
         return True
-    start = _parse_hhmm(cfg.get("window_start") or "09:00")
-    end = _parse_hhmm(cfg.get("window_end") or "18:00")
+    start = parse_hhmm(cfg.get("window_start") or "09:00")
+    end = parse_hhmm(cfg.get("window_end") or "18:00")
     cur = time(dt.hour, dt.minute)
     if start == end:
         return True
@@ -505,7 +498,7 @@ def due_digest_slot(cfg: dict, jr: JobState | None, now: datetime | None = None)
             if d.isoweekday() not in weekdays:
                 continue
             for t_str in times:
-                slot_dt = datetime.combine(d, _parse_hhmm(t_str))
+                slot_dt = datetime.combine(d, parse_hhmm(t_str))
                 if slot_dt <= now < slot_dt + DAILY_SLOT_GRACE:
                     candidates.append((slot_dt, f"{d.isoformat()} {t_str}"))
         if not candidates:
@@ -548,7 +541,7 @@ def next_digest_run(cfg: dict, jr: JobState | None, now: datetime | None = None)
             if d.isoweekday() not in weekdays:
                 continue
             for t_str in times:
-                slot_dt = datetime.combine(d, _parse_hhmm(t_str))
+                slot_dt = datetime.combine(d, parse_hhmm(t_str))
                 slot_key = f"{d.isoformat()} {t_str}"
                 if last_key and not last_key.startswith("iv:") and last_key >= slot_key:
                     continue
@@ -562,7 +555,7 @@ def next_digest_run(cfg: dict, jr: JobState | None, now: datetime | None = None)
     if is_in_window(cfg, base):
         return base
     # 找不到当前窗口时，向前搜索最近一个满足星期和允许时段开始时刻的时间点
-    start_t = _parse_hhmm(cfg.get("window_start") or "09:00") if cfg.get("window_enabled", True) else time(0, 0)
+    start_t = parse_hhmm(cfg.get("window_start") or "09:00") if cfg.get("window_enabled", True) else time(0, 0)
     for offset in range(0, 8):
         d = base.date() + timedelta(days=offset)
         if d.isoweekday() not in weekdays:
@@ -578,7 +571,7 @@ def _matches_record(cfg: dict, t: Todo, rec: DocRecon | None) -> bool:
     scene = todo_scene(t)
     if not (cfg.get("scenes") or {}).get(scene, False) or scene in _blocked_scenes(cfg):
         return False
-    if t.ref_type not in ("docrecon", "diff") or rec is None:
+    if t.ref_type != "docrecon" or rec is None:
         return False
     allowed_kinds = set(cfg.get("diff_kinds") or [])
     return bool(allowed_kinds and (rec.issue_count == 0 or rec.check_status in allowed_kinds))
@@ -595,7 +588,7 @@ async def todo_matches_config(db: AsyncSession, cfg: dict, t: Todo) -> bool:
 async def _resolve_users_by_roles_and_ids(db: AsyncSession, roles: list[str], user_ids: list[int]) -> list[User]:
     by_id: dict[int, User] = {}
     for r in roles:
-        if r == "USER":
+        if r == "USER" or r not in ROLES:
             continue
         for u in await users_with_role(db, r):
             by_id[u.id] = u
@@ -612,7 +605,7 @@ async def _realtime_candidates(db: AsyncSession, cfg: dict, todos: list[Todo]) -
     extra = set(personal_ids(cfg))
     fixed: dict[str, list[User]] = {}
     if cfg.get("recipient_mode") == "custom":
-        for scene in ({todo_scene(t) for t in todos} & {"claim", "resolve"}) - blocked:
+        for scene in ({todo_scene(t) for t in todos} & {"claim", "resolve"}) - blocked.keys():
             fixed[scene] = await _resolve_users_by_roles_and_ids(
                 db, cfg.get(f"{scene}_roles") or [], list(extra | set(personal_ids(cfg, f"{scene}_user_ids"))),
             )
@@ -654,7 +647,7 @@ async def realtime_action(db: AsyncSession, t: Todo, cfg: dict | None = None, no
     return "WAIT" if cfg.get("outside_window_policy") == "defer" else "SKIP"
 
 
-def _card_url(link_path: str) -> str:
+def card_url(link_path: str) -> str:
     base = settings.public_url
     path = (link_path or "/recon").strip()
     if not path.startswith("/"):
@@ -662,7 +655,7 @@ def _card_url(link_path: str) -> str:
     return base + path
 
 
-def _prefixed_title(prefix: str, title: str) -> str:
+def prefixed_title(prefix: str, title: str) -> str:
     p = (prefix or "").strip()
     t = (title or "").strip()
     if not p or t.startswith(p):
@@ -670,31 +663,11 @@ def _prefixed_title(prefix: str, title: str) -> str:
     return f"{p}{t}"[:60]
 
 
-async def _send_card(client: WeComClient, userids: list[str], title: str, desc: str, url: str, btntxt: str = "查看") -> dict:
-    btn = (btntxt or "查看").strip()[:12] or "查看"
-    if btn == "查看":
-        return await client.send_card(userids, title, desc, url)
-    try:
-        return await client.send_card(userids, title, desc, url, btntxt=btn)
-    except TypeError:
-        return await client.send_card(userids, title, desc, url)
-
-
-# 供同包 policy.py 复用的公开别名
-HHMM_RE = _HHMM_RE
-parse_hhmm = _parse_hhmm
-norm_int_list = _norm_int_list
-norm_str_list = _norm_str_list
-card_url = _card_url
-prefixed_title = _prefixed_title
-send_card_message = _send_card
-
-
 async def _realtime_card_of(db: AsyncSession, cfg: dict, t: Todo) -> tuple[str, str]:
     scene = todo_scene(t)
     head = "通知" if t.is_notice else SCENE_LABELS.get(scene, "对账差异")
     lines = [f"{head} · {t.created_at:%m-%d %H:%M}"]
-    if t.ref_type in ("docrecon", "diff") and t.ref_id:
+    if t.ref_type == "docrecon" and t.ref_id:
         rec = await db.get(DocRecon, t.ref_id)
         if rec is not None:
             st_name = DIFF_KIND_LABELS.get(rec.check_status, rec.check_status)
@@ -705,7 +678,7 @@ async def _realtime_card_of(db: AsyncSession, cfg: dict, t: Todo) -> tuple[str, 
         lines.append("已升级")
     if not t.is_notice:
         lines.append("已同步企微待办，点击直接进入系统处理" if t.wecom_todo_id else "点击直接进入系统处理")
-    return _prefixed_title(cfg.get("title_prefix") or "", t.title), "\n".join(lines)[:250]
+    return prefixed_title(cfg.get("title_prefix") or "", t.title), "\n".join(lines)[:250]
 
 
 async def send_realtime_todos(
@@ -789,7 +762,7 @@ async def send_realtime_todos(
         await receipts.finish(db)
         return stats
 
-    url = _card_url(cfg.get("link_path") or "/recon")
+    url = card_url(cfg.get("link_path") or "/recon")
     btn = cfg.get("btn_text") or "查看"
     cap = max(1, int(cfg.get("realtime_max_per_run") or 20))
     prefix = cfg.get("title_prefix") or ""
@@ -810,7 +783,7 @@ async def send_realtime_todos(
                 title, desc = await _realtime_card_of(db, cfg, rep)
                 title, desc = escalation.merged_card(affected, parents, title, desc, prefix)
                 try:
-                    await _send_card(client, [wx_uid], title, desc, url, btntxt=btn)
+                    await client.send_card([wx_uid], title, desc, url, btntxt=btn)
                     receipts.success(wx_uid, affected)
                     stats["sent"] += 1
                 except WeComError as e:
@@ -820,7 +793,7 @@ async def send_realtime_todos(
 
             if folded:
                 folded_todos = [t for _, aff in folded for t in aff]
-                fold_title = _prefixed_title(prefix, f"另有 {len(folded)} 条对账差异待处理")
+                fold_title = prefixed_title(prefix, f"另有 {len(folded)} 条对账差异待处理")
                 preview_lines = [f"对账差异提醒 · {now:%m-%d %H:%M}"]
                 for idx, (_, affected) in enumerate(folded[:3], start=1):
                     preview_lines.append(f"{idx}. {escalation.folded_line(affected, parents)}")
@@ -829,7 +802,7 @@ async def send_realtime_todos(
                 else:
                     preview_lines.append("点击进入系统查看全部")
                 try:
-                    await _send_card(client, [wx_uid], fold_title, "\n".join(preview_lines)[:250], url, btntxt=btn)
+                    await client.send_card([wx_uid], fold_title, "\n".join(preview_lines)[:250], url, btntxt=btn)
                     receipts.success(wx_uid, folded_todos)
                     stats["sent"] += 1
                 except WeComError as e:
@@ -870,11 +843,6 @@ async def flush_deferred(
 
 
 # ------------------------------------------------------------------ 定时汇总模式
-def _fmt_qty(v) -> str:
-    t = format(v.normalize(), "f")
-    return "0" if t in ("-0", "") else t
-
-
 def _recon_brief(rec: DocRecon) -> str:
     kname = DIFF_KIND_LABELS.get(rec.check_status, rec.check_status)
     return f"[{kname}] {rec.erp_doc_no}（异常 {rec.issue_count} 项）" if rec.issue_count > 0 else f"[待关账] {rec.erp_doc_no}"
@@ -915,7 +883,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         for t in (
             await db.scalars(
                 select(Todo)
-                .where(Todo.ref_type.in_(("docrecon", "diff")), Todo.state == "OPEN", Todo.ref_id.in_(rec_by_id))
+                .where(Todo.ref_type == "docrecon", Todo.state == "OPEN", Todo.ref_id.in_(rec_by_id))
                 .order_by(Todo.id.desc())
             )
         ).all():
@@ -1015,7 +983,7 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
             else:
                 excluded_ids.add(u.id)
 
-    url = _card_url(cfg.get("link_path") or "/recon")
+    url = card_url(cfg.get("link_path") or "/recon")
     prefix = cfg.get("title_prefix") or ""
     btn = cfg.get("btn_text") or "查看"
     max_items = max(1, int(cfg.get("digest_max_items") or 5))
@@ -1050,12 +1018,12 @@ async def build_digest_payload(db: AsyncSession, cfg: dict) -> dict:
         ])
         uniq_ids = {r.id for r in c_list} | {r.id for r in r_list}
         if not uniq_ids and not e_list:
-            title = _prefixed_title(prefix, f"对账正常（{now:%m-%d %H:%M} 无待处理单据）")
+            title = prefixed_title(prefix, f"对账正常（{now:%m-%d %H:%M} 无待处理单据）")
             desc = f"截至 {now:%Y-%m-%d %H:%M}，当前无待确认或待关账的对账单据。\n点击进入对账关账页查看详情。"
             diff_count = 0
         else:
             count_for_title = len(uniq_ids) if uniq_ids else len(e_list)
-            title = _prefixed_title(prefix, f"单据对账汇总（共 {count_for_title} 单）")
+            title = prefixed_title(prefix, f"单据对账汇总（共 {count_for_title} 单）")
             parts: list[str] = []
             if c_list:
                 parts.append(f"待对账异常 {len(c_list)} 单")
@@ -1177,7 +1145,6 @@ async def send_digest(
     return await deliver_digest(
         db, "recon", cfg, payload, job=jr, slot=slot, now=now, interval_slack=INTERVAL_SLACK,
         force=force, confirm_token=confirm_token, client=client, client_factory=client_factory,
-        send_card=send_card_message,
     )
 
 

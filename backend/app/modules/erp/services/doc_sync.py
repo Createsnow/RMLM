@@ -1,8 +1,8 @@
-"""金蝶单据同步：定时（网页上设置开关与间隔，默认每 15 分钟）从金蝶只读拉取领料 / 退料 / 报废 / A 转 B / 调整单，写入单据镜像，
+"""金蝶单据同步：定时拉取其他出库单与其他入库单，写入单据镜像，
 再按非作废出库单备注里的申请号匹配已审核并接单的申请，唯一匹配时自动生成领用行。
 
 规则：
-- 按单据号对齐：没有则新建（来源 API）；已有则更新过账状态、备注和各行数量、单价、项目号；
+- 按单据号对齐：没有则新建（来源 API）；已有则更新金蝶审核和作废状态、备注和各行数量、单价、项目号；
 - 金蝶里删掉的行，镜像里数量置 0（保留历史引用），由对账发现差额；
 - 已关账月份的单据在金蝶里被改，不改镜像，派待办给领料专员和管理员；
 - 增量：按金蝶"修改日期"，领料其他出库单水位记在 sys_setting（job:k3_docs），退废其他入库单水位独立记在 job:k3_docs_in，
@@ -10,18 +10,16 @@
 - 自动同步的开关与间隔在网页「金蝶单据 → 自动同步设置」修改（管理员），存 sys_setting；
 - 首次同步（还没有水位）和手动全量同步不拉全部历史，只拉起始日期之后修改过的单据：
   K3_SYNC_START_DATE 固定日期优先，不填为今天往前 K3_SYNC_START_MONTHS 个月（默认 3 个月）；
-- 研发领料 = 其他出库单中单据类型为"研发测试其他出库单""客供领料其他出库单"的（K3_LL_BILL_TYPES），在 k3cloud.K3CloudReader.fetch_docs；
-- 退料 / 报废 = 其他入库单 STK_MISCELLANEOUS，自动增量拉取（k3cloud.K3CloudReader.fetch_in_docs）：K3_TL_BILL_TYPES 为空时不筛选单据类型，
-  命中 K3_BF_BILL_TYPES（默认「报废品其他入库单」）归类为 BF，其余归类为 TL；同时保留按单号即时取单（fetch_one）；
-  A 转 B、调整单一期不接，手工录入 / Excel 导入。
+- 其他出库单映射为 LL，其他入库单（退料、报废）统一映射为 TL，按配置筛选单据类型；
+- 按单号取单及批量同步都会补查本地缺失的源出库单。
 """
 from __future__ import annotations
 
 import calendar
-import inspect
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -34,7 +32,7 @@ from ....core.config import settings
 from ....core.errors import BizError
 from ....db.models import ErpDoc, ErpLine, LedgerLine, Material, SysSetting
 from ....platform.common import D, JobState, add_todo, close_todos, get_job, period_of, put_job, setting_set, users_with_role
-from ....platform.k3cloud import MIS_IN, MIS_OUT, doc_filter
+from ....platform.k3cloud import MIS_IN, MIS_OUT, K3CloudReader, doc_filter
 from ....platform.queries import list_period_closes, period_closed
 from ...ledger import api as ledger
 from ...master import api as master_sync
@@ -61,12 +59,6 @@ def _months_ago(d: date, months: int) -> date:
     """d 往前 months 个月的同一天；目标月没有这一天时取月末（如 5-31 往前 3 个月 = 2-28 / 2-29）。"""
     y, m0 = divmod(d.year * 12 + d.month - 1 - months, 12)
     return date(y, m0 + 1, min(d.day, calendar.monthrange(y, m0 + 1)[1]))
-
-
-def _prev_month_first(d: date) -> date:
-    """返回 d 上个月的 1 日（如 2026-12-16 → 2026-11-01），覆盖整个上月与本月至今。"""
-    y, m0 = divmod(d.year * 12 + d.month - 2, 12)
-    return date(y, m0 + 1, 1)
 
 
 def start_since() -> datetime:
@@ -106,16 +98,14 @@ def _parse_bill_nos(raw: list[str] | str | None) -> list[str]:
     return out
 
 
-async def _maybe(val):
-    return await val if inspect.isawaitable(val) else val
-
-
-async def _call_reader(fn, *args, **kwargs):
-    """兼容真实 K3CloudReader 与测试假读取器：仅传入目标方法声明接收的关键字参数。"""
-    sig = inspect.signature(fn)
-    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    filtered = kwargs if has_varkw else {k: v for k, v in kwargs.items() if k in sig.parameters}
-    return await _maybe(fn(*args, **filtered))
+@asynccontextmanager
+async def _doc_reader(reader: K3CloudReader | None):
+    """只关闭本次同步创建的连接，调用方提供的连接可继续复用。"""
+    if reader is not None:
+        yield reader
+        return
+    async with make_reader() as owned:
+        yield owned
 
 
 async def _job(db: AsyncSession, name: str = JOB) -> JobState:
@@ -382,10 +372,8 @@ async def status(db: AsyncSession) -> dict:
 
 
 def _start_date_text() -> str | None:
-    try:
-        return start_since().date().isoformat()
-    except BizError:
-        return None
+    start = _start_date_or_none()
+    return start.isoformat() if start else None
 
 
 async def auto_due(db: AsyncSession) -> bool:
@@ -462,7 +450,7 @@ async def _update(
     bound_line_ids: set[int] | None = None,
 ) -> bool:
     """把金蝶上的最新内容同步到已有单据镜像，返回是否有变化。
-    绝不修改本系统对账人员确认的 posted 过账状态，只同步金蝶单据状态、作废状态、单据类型、修改时间、备注、明细行与源单绑定关系。"""
+    同步金蝶单据状态、作废状态、单据类型、修改时间、备注、明细行与源单绑定关系。"""
     want_lines = {int(ln.get("line_no") or i): ln for i, ln in enumerate(row.get("lines") or [], start=1)}
     if existing_lines is not None:
         have = existing_lines
@@ -524,7 +512,7 @@ async def _update(
             only_meta_backfill = False
         else:
             biz_changed = (cur.material_id, D(cur.qty), _dec(cur.unit_price), cur.project_code) != (m.id, qty, price, proj)
-            # 只有传入了对应键才参与动态对比与更新（兼容不含这些键的旧测试/手工数据）
+            # 仅更新本次提供的来源字段，避免清空手工单据已有的关联。
             next_entry = erp_entry_id if "erp_entry_id" in ln else cur.erp_entry_id
             next_src_type = src_bill_type if "src_bill_type" in ln else cur.src_bill_type
             next_src_no = src_bill_no if "src_bill_no" in ln else cur.src_bill_no
@@ -617,7 +605,7 @@ async def _update(
     return True
 
 
-async def _ensure_materials(db: AsyncSession, rows: list[dict], reader) -> dict:
+async def _ensure_materials(db: AsyncSession, rows: list[dict], reader: K3CloudReader) -> dict:
     """单据入库前自动按编码补齐本地缺失的物料（含历史单据引用的已禁用物料，建入后置为停用）。"""
     codes = sorted({str(ln.get("material_code") or "").strip()
                     for row in rows for ln in (row.get("lines") or [])} - {""})
@@ -630,10 +618,7 @@ async def _ensure_materials(db: AsyncSession, rows: list[dict], reader) -> dict:
     missing = [c for c in codes if c not in existing and c.casefold() not in existing_cf]
     if not missing:
         return {"missing": 0, "created": 0}
-    fetch_by_codes = getattr(reader, "fetch_materials_by_codes", None)
-    if not callable(fetch_by_codes):
-        return {"missing": len(missing), "created": 0}
-    mat_rows = await _maybe(fetch_by_codes(missing))
+    mat_rows = await reader.fetch_materials_by_codes(missing)
     if not mat_rows:
         return {"missing": len(missing), "created": 0}
     st = await master_sync.apply_materials(db, mat_rows, include_forbidden=True)
@@ -946,10 +931,24 @@ def _advance_watermark(jr: JobState, ok_marks: list[datetime], fail_marks: list[
         jr.last_key = candidate.isoformat(timespec="seconds")
 
 
+async def _known_outbound_nos(db: AsyncSession, rows_out: list[dict]) -> set[str]:
+    known = set((await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all())
+    known.update(str(r["no"]).strip() for r in rows_out if r.get("no"))
+    return known
+
+
+def _outbound_sources(rows: list[dict]) -> set[str]:
+    return {
+        str(ln["src_bill_no"]).strip()
+        for row in rows for ln in (row.get("lines") or [])
+        if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
+    }
+
+
 async def sync_docs(
     db: AsyncSession,
     full: bool = False,
-    reader=None,
+    reader: K3CloudReader | None = None,
     *,
     date_from: date | None = None,
     date_to: date | None = None,
@@ -960,8 +959,8 @@ async def sync_docs(
 ) -> dict:
     """灵活同步金蝶单据（其他出库单 LL + 其他入库单 TL + 历史源单按单补拉）、自动补齐缺失物料、写入镜像、自动生成领用行：
     1. bill_nos 非空：按指定单个或多个单据号同步（自动识别出库/入库，不限单据类型、审核状态与时间范围）；
-    2. date_from / date_to 非空：按指定时间范围同步（支持 FDate 单据日期或 FModifyDate 修改日期，默认拉全部单据类型）；
-    3. 默认模式：增量同步（按各自水位回退 10 分钟），首次同步或 full=True 时默认从最近上个月（上个月 1 日）起同步。"""
+    2. date_from / date_to 非空：按指定时间范围同步（支持 FDate 单据日期或 FModifyDate 修改日期，按 all_types 决定是否限制单据类型）；
+    3. 默认模式：增量同步（按各自水位回退 10 分钟），首次同步或 full=True 时按配置的起始日期或回溯月数同步。"""
     scope = (doc_scope or "ALL").strip().upper()
     if scope not in ("ALL", "OUT", "IN"):
         raise BizError(f"同步范围不正确：{doc_scope}，可选 ALL / OUT / IN")
@@ -972,57 +971,18 @@ async def sync_docs(
 
     # ---- 模式 A：按单据号批量同步 ----
     if clean_nos:
-        own = reader is None
-        reader = reader or make_reader()
-        rows_out: list[dict] = []
-        rows_in: list[dict] = []
-        rows_ref_out: list[dict] = []
-        try:
-            fetch_batch = getattr(reader, "fetch_docs_by_bill_nos", None)
-            if callable(fetch_batch):
-                rows_out, rows_in = await _call_reader(fetch_batch, clean_nos, doc_scope=scope)
-            else:
-                fetch_doc_fn = getattr(reader, "fetch_doc", None)
-                if not callable(fetch_doc_fn):
-                    raise BizError("当前金蝶读取器不支持按单据号同步")
-                for no in clean_nos:
-                    have = await db.scalar(select(ErpDoc).where(ErpDoc.no == no))
-                    hint = have.doc_type if have else ""
-                    row = await _maybe(fetch_doc_fn(no, hint))
-                    if row is None:
-                        continue
-                    rtype = (row.get("doc_type") or hint or ("LL" if no.upper().startswith("QTCK") else "TL")).upper()
-                    row_norm = {**row, "no": no, "doc_type": rtype}
-                    if rtype == "TL":
-                        if scope in ("ALL", "IN"):
-                            rows_in.append(row_norm)
-                    elif scope in ("ALL", "OUT"):
-                        rows_out.append(row_norm)
-
-            fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
-            if callable(fetch_by_nos) and rows_in:
-                known_ll_nos = set(
-                    (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
-                )
-                known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
-                missing_src = sorted({
-                    str(ln.get("src_bill_no") or "").strip()
-                    for r in rows_in
-                    for ln in (r.get("lines") or [])
-                    if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
-                } - known_ll_nos)
+        async with _doc_reader(reader) as k3:
+            rows_out, rows_in = await k3.fetch_docs_by_bill_nos(clean_nos, doc_scope=scope)
+            rows_ref_out: list[dict] = []
+            sources = _outbound_sources(rows_in)
+            if sources:
+                missing_src = sorted(sources - await _known_outbound_nos(db, rows_out))
                 if missing_src:
-                    rows_ref_out = await _maybe(fetch_by_nos(missing_src, rd_only=False))
-            mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
-        finally:
-            if own and hasattr(reader, "close"):
-                await _maybe(reader.close())
+                    rows_ref_out = await k3.fetch_docs_by_nos(missing_src, rd_only=False)
+            mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], k3)
 
         stats_out, _, _ = await _apply_docs(db, rows_out, notify_errors=False, promote_api=True)
-        if rows_ref_out:
-            stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
-        else:
-            stats_ref = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}
+        stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
         stats_in, _, _ = await _apply_docs(db, rows_in, notify_errors=False, promote_api=True)
         found_nos = {str(r.get("no") or "").strip() for r in [*rows_out, *rows_in] if r.get("no")}
         not_found = [n for n in clean_nos if n not in found_nos]
@@ -1060,66 +1020,21 @@ async def sync_docs(
     if is_range:
         since = datetime.combine(date_from, datetime.min.time()) if date_from else start_since()
         until = datetime.combine(date_to, datetime.max.time().replace(microsecond=0)) if date_to else None
-        own = reader is None
-        reader = reader or make_reader()
-        fetch_in_with_src = getattr(reader, "fetch_in_docs_with_sources", None)
-        fetch_in = getattr(reader, "fetch_in_docs", None)
-        fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
-        has_in = callable(fetch_in_with_src) or callable(fetch_in)
         rows_out = []
         rows_in = []
         rows_ref_out = []
-        try:
+        async with _doc_reader(reader) as k3:
             if scope in ("ALL", "OUT"):
-                rows_out = await _call_reader(
-                    reader.fetch_docs,
-                    since,
-                    until=until,
-                    date_field=field,
-                    all_types=all_types,
+                rows_out = await k3.fetch_docs(since, until=until, date_field=field, all_types=all_types)
+            if scope in ("ALL", "IN"):
+                rows_in, rows_ref_out = await k3.fetch_in_docs_with_sources(
+                    since, until=until, date_field=field,
+                    known_ll_nos=await _known_outbound_nos(db, rows_out), all_types=all_types,
                 )
-            if scope in ("ALL", "IN") and has_in:
-                known_ll_nos = set(
-                    (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
-                )
-                known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
-                if callable(fetch_in_with_src):
-                    rows_in, rows_ref_out = await _call_reader(
-                        fetch_in_with_src,
-                        since,
-                        until=until,
-                        date_field=field,
-                        known_ll_nos=known_ll_nos,
-                        all_types=all_types,
-                    )
-                else:
-                    rows_in = await _call_reader(
-                        fetch_in,
-                        since,
-                        until=until,
-                        date_field=field,
-                        known_ll_nos=known_ll_nos,
-                        all_types=all_types,
-                    )
-                    if callable(fetch_by_nos) and rows_in:
-                        missing_src = sorted({
-                            str(ln.get("src_bill_no") or "").strip()
-                            for r in rows_in
-                            for ln in (r.get("lines") or [])
-                            if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
-                        } - known_ll_nos)
-                        if missing_src:
-                            rows_ref_out = await _maybe(fetch_by_nos(missing_src, rd_only=False if all_types else settings.k3_in_only_linked_ll))
-            mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
-        finally:
-            if own and hasattr(reader, "close"):
-                await _maybe(reader.close())
+            mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], k3)
 
         stats_out, _, _ = await _apply_docs(db, rows_out, notify_errors=False, promote_api=True)
-        if rows_ref_out:
-            stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
-        else:
-            stats_ref = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}
+        stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
         stats_in, _, _ = await _apply_docs(db, rows_in, notify_errors=False, promote_api=True)
         errors = [*stats_out["errors"], *stats_ref["errors"], *stats_in["errors"]]
         await _notify_sync_errors(db, errors)
@@ -1154,59 +1069,23 @@ async def sync_docs(
     # ---- 模式 C：默认增量 / 全量同步 ----
     jr = await _job(db, JOB)
     incremental, since = _resolve_since(jr, full)
-    own = reader is None
-    reader = reader or make_reader()
-    fetch_in_with_src = getattr(reader, "fetch_in_docs_with_sources", None)
-    fetch_in = getattr(reader, "fetch_in_docs", None)
-    fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
-    has_in = (callable(fetch_in_with_src) or callable(fetch_in)) and scope in ("ALL", "IN")
+    has_in = scope in ("ALL", "IN")
     jr_in = await _job(db, JOB_IN) if has_in else None
-    inc_in, since_in = False, None
+    inc_in, since_in = _resolve_since(jr_in, full) if jr_in is not None else (False, None)
     rows_out = []
     rows_in = []
     rows_ref_out = []
-    try:
-        if jr_in is not None:
-            inc_in, since_in = _resolve_since(jr_in, full)
+    async with _doc_reader(reader) as k3:
         if scope in ("ALL", "OUT"):
-            rows_out = await _call_reader(reader.fetch_docs, since, all_types=all_types)
+            rows_out = await k3.fetch_docs(since, all_types=all_types)
         if has_in:
-            known_ll_nos = set(
-                (await db.scalars(select(ErpDoc.no).where(ErpDoc.doc_type.in_(("LL", "AB"))))).all()
+            rows_in, rows_ref_out = await k3.fetch_in_docs_with_sources(
+                since_in, known_ll_nos=await _known_outbound_nos(db, rows_out), all_types=all_types,
             )
-            known_ll_nos.update(str(r.get("no") or "").strip() for r in rows_out if r.get("no"))
-            if callable(fetch_in_with_src):
-                rows_in, rows_ref_out = await _call_reader(
-                    fetch_in_with_src, since_in, known_ll_nos=known_ll_nos, all_types=all_types
-                )
-            else:
-                rows_in = await _call_reader(
-                    fetch_in, since_in, known_ll_nos=known_ll_nos, all_types=all_types
-                )
-                if callable(fetch_by_nos) and rows_in:
-                    missing_src = sorted({
-                        str(ln.get("src_bill_no") or "").strip()
-                        for r in rows_in
-                        for ln in (r.get("lines") or [])
-                        if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
-                    } - known_ll_nos)
-                    if missing_src:
-                        rows_ref_out = await _maybe(
-                            fetch_by_nos(missing_src, rd_only=False if all_types else settings.k3_in_only_linked_ll)
-                        )
-        mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], reader)
-    finally:
-        if own and hasattr(reader, "close"):
-            await _maybe(reader.close())
+        mat_backfill = await _ensure_materials(db, [*rows_out, *rows_ref_out, *rows_in], k3)
     stats_out, ok_out, fail_out = await _apply_docs(db, rows_out, notify_errors=False)
-    if rows_ref_out:
-        stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
-    else:
-        stats_ref = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}
-    if has_in:
-        stats_in, ok_in, fail_in = await _apply_docs(db, rows_in, notify_errors=False)
-    else:
-        stats_in, ok_in, fail_in = {"fetched": 0, "created": 0, "updated": 0, "unchanged": 0, "errors": []}, [], []
+    stats_ref, _, _ = await _apply_docs(db, rows_ref_out, notify_errors=False, ref_backfill=True)
+    stats_in, ok_in, fail_in = await _apply_docs(db, rows_in, notify_errors=False)
     errors = [*stats_out["errors"], *stats_ref["errors"], *stats_in["errors"]]
     await _notify_sync_errors(db, errors)
 
@@ -1266,7 +1145,9 @@ async def sync_docs(
     return stats
 
 
-async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "", reader=None) -> ErpDoc:
+async def fetch_one(
+    db: AsyncSession, bill_no: str, doc_type: str = "", reader: K3CloudReader | None = None,
+) -> ErpDoc:
     """按单号从金蝶取一张单据写进单据镜像（支持其他出库单 LL / A 转 B 单 AB / 退库单 TL，默认自动识别单据类型）。
     中台已有这张单就按金蝶最新内容更新（并将源单补拉 API_REF 晋升为 API）；若引用了本地缺失的物料或源单会自动补齐。"""
     req_type = (doc_type or "").strip().upper()
@@ -1282,28 +1163,17 @@ async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "", reader=N
     if req_type and have is not None and have.doc_type != req_type:
         raise BizError(f"单据 {no} 在中台已登记为 {have.doc_type} 类型，请选择自动识别或核对类型")
     query_type = req_type or (have.doc_type if have is not None else "")
-    own = reader is None
-    reader = reader or make_reader()
     ref_rows: list[dict] = []
-    try:
-        row = await _maybe(reader.fetch_doc(no, query_type))
+    async with _doc_reader(reader) as k3:
+        row = await k3.fetch_doc(no, query_type)
         if row is not None and row.get("lines"):
-            fetch_by_nos = getattr(reader, "fetch_docs_by_nos", None)
-            if callable(fetch_by_nos):
-                src_nos = sorted({
-                    str(ln.get("src_bill_no") or "").strip()
-                    for ln in (row.get("lines") or [])
-                    if str(ln.get("src_bill_type") or "").strip() == MIS_OUT and str(ln.get("src_bill_no") or "").strip()
-                })
-                if src_nos:
-                    existing_src = set((await db.scalars(select(ErpDoc.no).where(ErpDoc.no.in_(src_nos)))).all())
-                    missing_src = [n for n in src_nos if n not in existing_src]
-                    if missing_src:
-                        ref_rows = await _maybe(fetch_by_nos(missing_src, rd_only=False))
-            await _ensure_materials(db, [row, *ref_rows], reader)
-    finally:
-        if own and hasattr(reader, "close"):
-            await _maybe(reader.close())
+            src_nos = _outbound_sources([row])
+            if src_nos:
+                existing_src = set((await db.scalars(select(ErpDoc.no).where(ErpDoc.no.in_(src_nos)))).all())
+                missing_src = sorted(src_nos - existing_src)
+                if missing_src:
+                    ref_rows = await k3.fetch_docs_by_nos(missing_src, rd_only=False)
+            await _ensure_materials(db, [row, *ref_rows], k3)
     if row is None:
         raise BizError(f"金蝶里查不到单据 {no}（库存组织 {settings.k3_use_org or '不限'}）")
     if not row.get("lines"):
@@ -1331,7 +1201,7 @@ async def fetch_one(db: AsyncSession, bill_no: str, doc_type: str = "", reader=N
 
 async def quarter_sync(db: AsyncSession) -> dict | None:
     """每 15 分钟的巡检调用：没配置金蝶就跳过；网页上关闭了自动同步、或距上次同步不满设定间隔时跳过；
-    单据表单还没接入时跳过且不报警；缺失物料自动按编码补齐；其他失败通知管理员，不影响其他任务。"""
+    缺失物料自动按编码补齐；同步失败通知管理员，不影响其他任务。"""
     if not settings.k3_enabled:
         return None
     if not await auto_due(db):
@@ -1341,8 +1211,6 @@ async def quarter_sync(db: AsyncSession) -> dict | None:
             async with db.begin_nested():
                 return await sync_docs(db)
         return await sync_docs(db)
-    except NotImplementedError as e:
-        return {"skipped": str(e)[:200]}
     except Exception as e:  # noqa: BLE001  接口失败只记录，不中断巡检
         log.exception("doc sync failed")
         if not db.in_nested_transaction():

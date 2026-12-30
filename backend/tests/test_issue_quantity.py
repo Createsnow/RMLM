@@ -57,7 +57,7 @@ async def test_auto_bind_leaves_conflicting_candidates_for_manual_choice(db, fir
     assert (await db.scalars(select(LedgerLine.erp_line_id))).all() == [3]
     assert (await db.scalars(select(Todo.kind))).all() == ["SIGN"]
     assert {row["erp_line_id"] for row in await erp.suggestions(db)} == {1, 2}
-    chosen = await erp.bind(db, await db.get(User, 1), 1, 2)
+    chosen = await erp.bind(db, await db.get(User, 1), 1, 2, expected_qty=Decimal(second))
     assert chosen.erp_line_id == 2
     assert await erp.auto_bind(db) == 0
 
@@ -89,7 +89,7 @@ async def test_auto_bind_keeps_unclaimed_candidates_and_manual_choice_ignores_pr
     suggestions = await erp.suggestions(db)
     assert {r["req_no"] for r in suggestions if r["erp_line_id"] == 1} == {REQ, OTHER}
     assert all(r["req_project"] == "P1" and r["erp_project_code"] == "P2" for r in suggestions)
-    line = await erp.bind(db, await db.get(User, 1), 1, 2)
+    line = await erp.bind(db, await db.get(User, 1), 1, 2, expected_qty=Decimal("10"))
     assert line.qty == 10 and line.project_id == 1
 
 
@@ -102,9 +102,9 @@ async def test_legacy_over_issue_setting_cannot_relax_manual_batch_or_auto_limit
     assert await erp.auto_bind(db) == 0
     assert {r["erp_line_id"] for r in await erp.suggestions(db)} == {2, 3}
     with pytest.raises(BizError, match="超过"):
-        await erp.bind(db, keeper, 1, 1)
+        await erp.bind(db, keeper, 1, 1, expected_qty=Decimal("11"))
     with pytest.raises(BizError, match="超过"):
-        await erp.bind_batch(db, keeper, [(1, 2), (1, 3)])
+        await erp.bind_batch(db, keeper, [(1, 2, Decimal("6")), (1, 3, Decimal("5"))])
     assert await db.scalar(select(LedgerLine.id)) is None
     assert await db.scalar(select(Todo.id)) is None
 
@@ -124,6 +124,6 @@ async def test_batch_rechecks_current_erp_line_and_rolls_back_previous_rows(db, 
     await db.execute(update(ErpLine).where(ErpLine.id == 2).values(**changes).execution_options(synchronize_session=False))
     assert docs[1].lines[0].qty == 5 and docs[1].lines[0].material_id == 1
     with pytest.raises(BizError, match=error):
-        await erp.bind_batch(db, await db.get(User, 1), [(1, 1), (1, 2)], expected_qtys={2: Decimal("5")})
+        await erp.bind_batch(db, await db.get(User, 1), [(1, 1, Decimal("5")), (1, 2, Decimal("5"))])
     assert await db.scalar(select(LedgerLine.id)) is None
     assert await db.scalar(select(Todo.id)) is None

@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.modules.erp.services import doc_sync
 from app.platform import k3cloud
 
-from .helpers import issue, make_req
+from .helpers import fake_doc_reader, issue, make_req
 
 
 def _transport(by_form, seen):
@@ -158,26 +158,19 @@ def test_fetch_doc_by_number_picks_form_by_prefix():
     asyncio.run(_run())
 
 
-class FakeReader:
-    def __init__(self, docs):
-        self.docs = docs
-
-    def fetch_doc(self, no, doc_type):
-        d = self.docs.get(no)
-        return {**d, "doc_type": doc_type} if d else None
-
-
 @pytest.fixture
 def k3(monkeypatch):
     for k in ("k3_server_url", "k3_acct_id", "k3_username", "k3_app_id", "k3_app_secret"):
         monkeypatch.setattr(settings, k, "x")
     docs = {}
-    monkeypatch.setattr(doc_sync, "make_reader", lambda: FakeReader(docs))
+    reader = fake_doc_reader()
+    reader.fetch_doc.side_effect = lambda bill_no, doc_type="": docs.get(bill_no)
+    monkeypatch.setattr(doc_sync, "make_reader", lambda: reader)
     return docs
 
 
 def _tl(no, qty, erp_doc_status="C", erp_cancel_status="A"):
-    return {"no": no, "doc_date": clock.today(),
+    return {"no": no, "doc_type": "TL", "doc_date": clock.today(),
             "erp_doc_status": erp_doc_status, "erp_cancel_status": erp_cancel_status,
             "erp_bill_type": "标准其他入库单", "remark": "研发退料", "ref_doc_no": None,
             "modified_at": None, "lines": [{"line_no": 1, "material_code": "M-CABLE", "qty": qty,
@@ -404,6 +397,7 @@ def test_bind_non_cancelled_recon_and_doc_closing_workflow(org, ref):
     assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
     resp = org.post("keeper", "/api/erp/bind", {
         "req_item_id": req2["items"][0]["id"], "erp_line_id": d_can["lines"][0]["id"],
+        "expected_qty": d_can["lines"][0]["qty"],
     })
     assert resp.status_code == 400 and "已作废" in resp.json()["detail"]
     assert not org.ok(org.get("keeper", f"/api/requisitions/{req2['id']}"))["issue_done"]
@@ -893,6 +887,7 @@ def test_source_link_dynamic_history_recon_downstream_and_history_baseline(org, 
     org.ok(org.post("keeper", f"/api/requisitions/{req_old['id']}/issue-claim"))
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req_old["items"][0]["id"], "erp_line_id": old_doc["lines"][0]["id"],
+        "expected_qty": old_doc["lines"][0]["qty"],
     }))
     bound = {d["erp_doc_no"]: d for d in org.ok(org.get("fin", "/api/recon/docs"))}
     assert bound["QTCK-OLD-05"]["in_docs"][0]["doc_no"] == "QTRK-HIST-01"
@@ -948,10 +943,12 @@ def test_source_link_prioritizes_same_source_allocation_over_fifo(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req_a['id']}/issue-claim"))
     line_a = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req_a["items"][0]["id"], "erp_line_id": doc_a["lines"][0]["id"],
+        "expected_qty": doc_a["lines"][0]["qty"],
     }))
     org.ok(org.post("keeper", f"/api/requisitions/{req_b['id']}/issue-claim"))
     line_b = org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req_b["items"][0]["id"], "erp_line_id": doc_b["lines"][0]["id"],
+        "expected_qty": doc_b["lines"][0]["qty"],
     }))
     org.ok(org.post("a1", f"/api/lines/{line_a['id']}/sign", {"photos": [org.photo("a1")]}))
     org.ok(org.post("a2", f"/api/lines/{line_b['id']}/sign", {"photos": [org.photo("a2")]}))
@@ -995,6 +992,7 @@ def test_closed_month_allows_link_metadata_backfill_only(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     org.ok(org.post("keeper", "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     # 关账复核员逐单关账后，执行 11 月月结
     rec_meta = next(d for d in org.ok(org.get("fin", "/api/recon/docs")) if d["erp_doc_no"] == "QTCK-CLOSED-META")

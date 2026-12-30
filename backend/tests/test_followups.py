@@ -9,22 +9,12 @@ from app.core import clock
 from app import db as dbmod
 from app.modules.erp.services import doc_sync
 
-from .helpers import erp_doc, issue, make_req
-
-
-class FakeDocReader:
-    def __init__(self):
-        self.rows = []
-
-    def fetch_docs(self, since=None):
-        return self.rows
+from .helpers import erp_doc, fake_doc_reader, issue, make_req
 
 
 @pytest.fixture
-def reader(monkeypatch):
-    r = FakeDocReader()
-    monkeypatch.setattr(doc_sync, "make_reader", lambda: r)
-    return r
+def reader():
+    return fake_doc_reader()
 
 
 def _ll(no, remark, qty, erp_doc_status="C", erp_cancel_status="A", modified=datetime(2026, 11, 2, 9, 30)):
@@ -54,12 +44,12 @@ def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(o
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
-    reader.rows = [_ll("QTCK-1", req["no"], 10)]
+    reader.fetch_docs.return_value = [_ll("QTCK-1", req["no"], 10)]
     assert _sync(reader)["auto_bound"] == 1
     line = org.ok(org.get("a1", "/api/lines"))[0]
     org.ok(org.post("a1", f"/api/lines/{line['id']}/sign", {"photos": [org.photo("a1")]}))
     # 金蝶反审核
-    reader.rows = [_ll("QTCK-1", req["no"], 10, erp_doc_status="D", modified=datetime(2026, 11, 3, 9, 0))]
+    reader.fetch_docs.return_value = [_ll("QTCK-1", req["no"], 10, erp_doc_status="D", modified=datetime(2026, 11, 3, 9, 0))]
     _sync(reader)
     assert any(t["kind"] == "ERP_UNPOSTED" for t in org.ok(org.get("keeper", "/api/todos")))
     org.ok(org.post("keeper", "/api/recon/run"))
@@ -68,7 +58,7 @@ def test_unposted_erp_doc_after_sign_goes_to_diff_pool_and_reposting_clears_it(o
     clock.set_now(datetime(2026, 12, 2, 9, 0))
     assert org.post("fin", "/api/recon/close/2026-11").status_code == 400
     # 重新审核后自动恢复正常，待办关闭；逐单关账后可执行月末总关账
-    reader.rows = [_ll("QTCK-1", req["no"], 10, modified=datetime(2026, 11, 4, 9, 0))]
+    reader.fetch_docs.return_value = [_ll("QTCK-1", req["no"], 10, modified=datetime(2026, 11, 4, 9, 0))]
     _sync(reader)
     org.ok(org.post("keeper", "/api/recon/run"))
     rec = _recons(org, "QTCK-1")[0]
@@ -85,7 +75,9 @@ def test_unposted_doc_never_used_shows_erp_invalid_in_recon(org, ref):
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}], erp_doc_status="A", remark=req["no"])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"],
+    }))
     org.ok(org.post("keeper", "/api/recon/run"))
     rec = _recons(org, doc["no"])[0]
     assert rec["check_status"] == "ERP_INVALID" and rec["erp_approved"] is False
@@ -136,12 +128,12 @@ def test_second_delivery_auto_binds(org, ref, reader):
     req = make_req(org, ref, qty=10)
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
-    reader.rows = [_ll("QTCK-A", req["no"], 6)]
+    reader.fetch_docs.return_value = [_ll("QTCK-A", req["no"], 6)]
     assert _sync(reader)["auto_bound"] == 1
-    reader.rows = [_ll("QTCK-B", req["no"], 4, modified=datetime(2026, 11, 3, 9, 0))]
+    reader.fetch_docs.return_value = [_ll("QTCK-B", req["no"], 4, modified=datetime(2026, 11, 3, 9, 0))]
     assert _sync(reader)["auto_bound"] == 1  # 分批到货：第二张单补足申请数量
     lines = org.ok(org.get("a1", "/api/lines"))
     assert sorted((l["erp_doc_no"], l["qty"]) for l in lines) == [("QTCK-A", "6"), ("QTCK-B", "4")]
     # 已开够申请数量：第三张单不再自动绑定
-    reader.rows = [_ll("QTCK-C", req["no"], 1, modified=datetime(2026, 11, 4, 9, 0))]
+    reader.fetch_docs.return_value = [_ll("QTCK-C", req["no"], 1, modified=datetime(2026, 11, 4, 9, 0))]
     assert _sync(reader)["auto_bound"] == 0

@@ -2,15 +2,15 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   ambiguousLines, availableLines, buildCandidateOptions, conflictNotice, groupOptionsByDoc,
-  lineImpact, mergeDocIntoOptions, multiReqLines, pairFor, reqMatchStats, restoreChecked,
+  mergeDocIntoOptions, multiReqLines, pairFor, reqMatchStats, restoreChecked,
   restoreManualRows, reviewPlan, safeMatches
 } from '../src/components/issue/matching.js'
 import { filterForRequest, issueGroups, issueProgress, issueStage } from '../src/components/issue/queue.js'
-import { simulateAllocation } from '../src/disposalFlow.js'
+import { buildAutoReturnWires, reviewReturnWires } from '../src/components/warehouse/returnWork.js'
 import { visit } from '../src/tabList.js'
-import { legacyWarehouseLocation, returnView } from '../src/components/warehouse/navigation.js'
+import { returnView } from '../src/components/warehouse/navigation.js'
 
-const item = { id: 1, material_code: 'M1', material: '光缆', unit: '米', remaining_qty: '0.300', max_remaining_qty: '0.310' }
+const item = { id: 1, material_code: 'M1', material: '光缆', unit: '米', remaining_qty: '0.300' }
 const req = { items: [item] }
 const line = (id, qty) => ({ erp_line_id: id, req_item_id: item.id, material_code: item.material_code, qty })
 
@@ -161,15 +161,20 @@ test('切回出库时不重新勾选已取消的行，也不沿用失效或已�
 })
 
 test('退库优先匹配同源分录，再按时间分摊同源记录，跳过冲销记录', () => {
-  const doc = { lines: [{ id: 1, material_code: 'M1', src_bill_no: 'LL1', src_entry_id: 3, unallocated_qty: '0.150' }] }
+  const doc = { id: 12, erp_approved: true, lines: [
+    { id: 1, material_code: 'M1', src_bill_no: 'LL1', src_entry_id: 3, unallocated_qty: '0.150' }
+  ] }
   const event = id => ({ event_id: id, material_code: 'M1', source_doc: 'LL1', rest: '0.100', created_at: '2026-12-01' })
-  const events = [{ ...event(1), reversed: true }, event(5), event(4), { ...event(7), source_erp_entry_id: 3 }]
-  const plan = simulateAllocation(doc, events)
-  assert.equal(plan.eventPreviews[7].willAlloc, 0.1)
-  assert.equal(plan.eventPreviews[4].willAlloc, 0.05)
-  assert.equal(plan.eventPreviews[5].willAlloc, 0)
-  assert.equal(plan.eventPreviews[1], undefined)
-  assert.equal(plan.totalAllocQty, 0.15)
+  const events = [
+    { ...event(1), reversed: true }, { ...event(4), created_at: '2026-12-02' }, event(5),
+    { ...event(7), source_erp_entry_id: 3, created_at: '2026-12-03' }
+  ]
+  const wires = buildAutoReturnWires(events, [doc])
+  assert.deepEqual(wires.map(w => [w.eventId, w.qtyMilli]), [[7, 100], [5, 50]])
+  const plan = reviewReturnWires(wires, events, [doc])
+  assert.equal(plan.canSubmit, true)
+  assert.equal(plan.totalQtyMilli, 150)
+  assert.equal(plan.plannedByEvent.has(1), false)
 })
 
 test('出库与退库独立缓存，切换收货列表不会重建页面', () => {
@@ -186,21 +191,6 @@ test('出库与退库独立缓存，切换收货列表不会重建页面', () =>
   const first = visit(next, { key: '/req/:id', fullPath: '/req/9' })
   const second = visit(first, { key: '/req/:id', fullPath: '/req/10' })
   assert.notEqual(second[1].ver, first[1].ver)
-})
-
-test('旧作业链接保留申请、单号与收货定位，默认入口兼容仅退库权限', () => {
-  const resolve = (query, path = '/warehouse') => legacyWarehouseLocation({ path, query, hash: '' })
-  assert.equal(resolve({}).path, '/issue')
-  assert.equal(legacyWarehouseLocation({ path: '/warehouse', query: {} }, true).path, '/returns')
-  assert.deepEqual(resolve({ tab: 'issue', req: '9' }), { path: '/issue', query: { req: '9' }, hash: '' })
-  assert.deepEqual(resolve({ tab: 'issue', view: 'unbound', q: 'LL1' }).query, { view: 'unbound', q: 'LL1' })
-  for (const path of ['/warehouse', '/dispose']) {
-    assert.deepEqual(resolve({ tab: 'receive', doc: '5' }, path),
-      { path: '/returns', query: { view: 'receive', doc: '5' }, hash: '' })
-  }
-  assert.equal(resolve({ tab: 'return', doc: '3' }).path, '/returns')
-  assert.equal(resolve({ tab: 'return', view: 'receive' }).query.view, 'receive')
-  assert.equal(resolve({}, '/scrap').path, '/returns')
 })
 
 test('仅有在管待收单据时默认打开待收货，用户指定的目标优先', () => {
@@ -276,7 +266,7 @@ test('单/多物料对单/多单据候选去重、按单分组、左栏匹配单
   assert.match(conflictNotice(reqMulti, overRows, ambiguousLines(overRows), multiReqLines(overRows)), /超出待开数量/)
 })
 
-test('方案1-A 行级绑后状态预判（已凑齐/仍差/超量/勾后预判）与侧滑抽屉安全合单', () => {
+test('侧滑抽屉合单只自动选中安全行，复核按申请项合计并阻止手工超量', () => {
   const order = {
     items: [
       { id: 1, material_code: 'M1', material: '模块', spec: '100G', unit: '只', qty: '12', issued_qty: '0', remaining_qty: '12' },
@@ -316,17 +306,11 @@ test('方案1-A 行级绑后状态预判（已凑齐/仍差/超量/勾后预判�
   assert.equal(mDup.addedCount, 0)
   assert.equal(mDup.options.length, 4)
 
-  // 行级绑后状态预判
   const rev = reviewPlan(order, m2.selected)
-  const selIds = new Set(m2.selected.map(r => r.erp_line_id))
-  assert.equal(lineImpact(order, rev, selIds, m2.options[0]).text, '已凑齐')
-  assert.equal(lineImpact(order, rev, selIds, m2.options[1]).text, '仍差 4')
-  assert.equal(lineImpact(order, rev, selIds, m2.options[3]).text, '勾后超 2')
+  assert.equal(rev.error, '')
+  assert.equal(rev.finished, 1)
+  assert.deepEqual([...rev.totals], [[1, 12000], [2, 12000]])
 
-  // 强行勾选超量行后，两行 M2 均提示超 2
-  const overSelected = [...m2.selected, m2.options[3]]
-  const overRev = reviewPlan(order, overSelected)
-  const overIds = new Set(overSelected.map(r => r.erp_line_id))
-  assert.equal(lineImpact(order, overRev, overIds, m2.options[3]).text, '超 2')
-  assert.equal(lineImpact(order, overRev, overIds, m2.options[3]).tone, 'bad')
+  const overRev = reviewPlan(order, [...m2.selected, m2.options[3]])
+  assert.match(overRev.error, /M2 超过待开数量 2 颗/)
 })

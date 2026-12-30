@@ -81,7 +81,7 @@ def test_partial_binding_prompts_only_for_remaining_line(org, ref):
     clock.set_now(clock.now() + timedelta(hours=25))
     for line_id, expected in ((first, [second]), (second, [])):
         org.ok(org.post("keeper", "/api/erp/bind", {
-            "req_item_id": req["items"][0]["id"], "erp_line_id": line_id,
+            "req_item_id": req["items"][0]["id"], "erp_line_id": line_id, "expected_qty": 2,
         }))
         org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
         alerts = [t["ref_id"] for t in org.ok(org.get("keeper", "/api/todos")) if t["kind"] == "ERP_UNBOUND"]

@@ -8,7 +8,6 @@ from app.core import clock
 from app import db as dbmod
 from app.core.config import check_jwt_secret, settings
 from app.db.models import Todo, User
-from app.core.security import make_token
 from app.modules.erp import api as erp
 from app.modules.ops.services import jobs
 
@@ -139,27 +138,33 @@ def test_issue_limit_is_requested_quantity(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     item = req["items"][0]["id"]
     too_much = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 12}])
-    r = org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": too_much["lines"][0]["id"]})
+    r = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": too_much["lines"][0]["id"], "expected_qty": too_much["lines"][0]["qty"],
+    })
     assert r.status_code == 400
     ok = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}])
     stale = {"req_item_id": item, "erp_line_id": ok["lines"][0]["id"], "expected_qty": "9"}
     for route, payload in [("bind", stale), ("bind-batch", {"items": [stale]})]:
         failed = org.post("keeper", f"/api/erp/{route}", payload)
         assert failed.status_code == 400 and "重新选单" in failed.text
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": ok["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": ok["lines"][0]["id"], "expected_qty": ok["lines"][0]["qty"],
+    }))
 
 
-def test_tokens_issued_before_upgrade_still_work(org):
-    """升级前发出的凭证（没有版本号和登录方式）照常可用，也不会把企微开号的人逼去改密码。"""
+def test_tokens_missing_version_or_method_are_rejected(org):
+    """缺少凭证版本或登录方式时不能登录或续期。"""
     import time
 
     import jwt
     from sqlalchemy import select
 
-    async def _mk_old():
+    async def _uid():
         async with dbmod.SessionLocal() as db:
-            user = await db.scalar(select(User).where(User.username == "a1"))
-            return jwt.encode({"sub": str(user.id), "exp": int(time.time()) + 3600}, settings.jwt_secret, algorithm="HS256")
+            return await db.scalar(select(User.id).where(User.username == "a1"))
 
-    old = asyncio.run(_mk_old())
-    assert org.c.get("/api/lines", headers=_h(old)).status_code == 200
+    now = int(time.time())
+    payload = {"sub": str(asyncio.run(_uid())), "iat": now, "exp": now + 3600, "m": "pw", "v": 0}
+    for missing in ("v", "m"):
+        token = jwt.encode({k: v for k, v in payload.items() if k != missing}, settings.jwt_secret, algorithm="HS256")
+        assert org.c.get("/api/lines", headers=_h(token)).status_code == 401

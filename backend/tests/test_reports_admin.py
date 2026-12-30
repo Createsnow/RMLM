@@ -41,7 +41,7 @@ def test_reports_smoke(org, ref):
     q = org.ok(org.get("head", "/api/reports/quarterly"))
     assert q["stocktake_sample"] and q["dict_usage"].get("R01") == 1
     tick = org.ok(org.post("admin", "/api/admin/jobs/tick"))
-    assert "daily" in tick and "weekly" in tick
+    assert "daily" in tick and "weekly" not in tick
     assert org.ok(org.get("admin", "/api/audit"))
 
 

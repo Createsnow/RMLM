@@ -72,14 +72,22 @@ def test_manual_bind_cannot_exceed_requested_qty(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     item = req["items"][0]["id"]
     over = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 12}])
-    r = org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": over["lines"][0]["id"]})
+    r = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": over["lines"][0]["id"], "expected_qty": over["lines"][0]["qty"],
+    })
     assert r.status_code == 400 and "超过" in r.json()["detail"]
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": part["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": part["lines"][0]["id"], "expected_qty": part["lines"][0]["qty"],
+    }))
     rest = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": rest["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": rest["lines"][0]["id"], "expected_qty": rest["lines"][0]["qty"],
+    }))
     more = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 1}])
-    r = org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": more["lines"][0]["id"]})
+    r = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": more["lines"][0]["id"], "expected_qty": more["lines"][0]["qty"],
+    })
     assert r.status_code == 400 and "已开够" in r.json()["detail"]
 
 

@@ -542,7 +542,7 @@ import { createWeComTodoDraft, inWeCom, isWeComEnabled } from '../wecom'
 
 const QUICK_PHRASES = ['同意领用', '符合领料要求', '请核实数量后重提']
 // ROLE、ADMIN 仅用于显示已办单据留存的审核身份。
-const DECIDED_AS_MAP = { SELF_REVIEW: '（本人自审）', DELEGATE: '（代理）', ESCALATED: '（升级审核）', ROLE: '（审核岗）', ADMIN: '（管理员）' }
+const DECIDED_AS_MAP = { SELF_REVIEW: '（本人自审）', DELEGATE: '（代理）', ESCALATED: '（升级审核）' }
 
 const route = useRoute()
 const router = useRouter()

@@ -19,8 +19,3 @@ export function personOptions(rows) {
 export function personLabels(rows) {
   return new Map(personOptions(rows).map(person => [person.id, person.label]))
 }
-
-export function legacyHolders(options, name) {
-  if (!name) return []
-  return options.filter(person => person.name === name)
-}

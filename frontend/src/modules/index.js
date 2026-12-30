@@ -28,7 +28,7 @@ export const MODULE_SPECS = [
       { path: '/approve', nameKey: 'menu.approve.name', descKey: 'menu.approve.desc', icon: 'Stamp', show: isApprover, kinds: ['APPROVE', 'LINE_APPROVE'], quick: true },
       {
         path: '/ledger', nameKey: 'menu.ledger.name', descKey: 'menu.ledger.desc', icon: 'Tickets', quick: true,
-        kinds: ['TRANSFER_ASSIGN', 'OVERDUE', 'MUST_RETURN', 'QCONFIRM', 'LOCKED_LINE', 'RENEW_REMIND', 'LAB_CONCLUSION', 'PROJECT_CLOSED']
+        kinds: ['TRANSFER_ASSIGN', 'OVERDUE', 'QCONFIRM', 'LOCKED_LINE', 'RENEW_REMIND', 'LAB_CONCLUSION', 'PROJECT_CLOSED']
       },
       { path: '/team', nameKey: 'menu.team.name', descKey: 'menu.team.desc', icon: 'User', show: isTeamManager, kinds: ['UNFREEZE', 'OFFBOARD'], quick: true }
     ]

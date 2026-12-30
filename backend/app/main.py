@@ -87,6 +87,7 @@ FIELD_LABELS = {
     "expected_return": "预计归还日",
     "long_cycle_months": "长周期月数",
     "qty": "数量",
+    "expected_qty": "选单时的出库数量",
     "agent_id": "代理人",
     "start_at": "开始时间",
     "end_at": "结束时间",

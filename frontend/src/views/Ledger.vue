@@ -242,13 +242,6 @@
       <button type="button" class="ac-clear" @click="resetLocalFilters">清除全部</button>
     </div>
 
-    <div v-if="scope === 'visible' && legacyHolder && !loading && !holderFilter" class="active-chips-bar" role="status">
-      <span v-if="legacyChoices.length">旧链接中有多位同名持有人，请选择</span>
-      <span v-else>当前可见台账里找不到旧链接指定的持有人，请重新筛选。</span>
-      <el-button v-for="h in legacyChoices" :key="h.id" size="small" @click="holderFilter = h.id">{{ h.label }}</el-button>
-      <el-button size="small" link @click="holderFilter = ''">清除筛选</el-button>
-    </div>
-
     <!-- 外部受让待认领（仅存在待指派记录且具备指派权限时展示） -->
     <TodoFocus v-if="extEventId && !loading" label="外部受让记录" :found="!!visibleTransfers.length"
       :target="{ path: '/ledger', query: { ext: '1' } }" />
@@ -428,7 +421,7 @@ import { dictName, fmtMoney } from '../utils'
 import { useRefresh } from '../useRefresh'
 import TodoFocus from '../components/TodoFocus.vue'
 import { businessId } from '../todoLink'
-import { legacyHolders, personOptions } from '../utils/personLabels'
+import { personOptions } from '../utils/personLabels'
 import {
   IN_USE_SUBFILTERS,
   LEDGER_SCENARIOS,
@@ -463,19 +456,10 @@ const trackingSignatures = computed(() => stage.value === 'S0')
 const subStatus = ref('') // '' | in_use | S1 | S2 | S3 | S4 | S6 | due_soon
 const onlyMineAction = ref(false)
 const projectFilter = ref('')
-const selectedHolder = ref('')
-const legacyHolder = ref('')
+const holderFilter = ref('')
 const holderOptions = computed(() => personOptions(rawRows.value.map(r => ({ id: r.holder_id, name: r.holder })))
   .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')))
 const holderLabels = computed(() => new Map(holderOptions.value.map(h => [h.id, h.label])))
-const legacyChoices = computed(() => legacyHolders(holderOptions.value, legacyHolder.value))
-const holderFilter = computed({
-  get: () => selectedHolder.value || (legacyChoices.value.length === 1 ? legacyChoices.value[0].id : ''),
-  set(id) {
-    selectedHolder.value = id || ''
-    legacyHolder.value = ''
-  }
-})
 const q = ref('')
 const sortBy = ref('priority') // priority | due | amount
 const filterPopOpen = ref(false)
@@ -523,12 +507,7 @@ function applyRouteQuery(query) {
   if (typeof query.project === 'string') {
     projectFilter.value = query.project
   }
-  if (query.holder_id != null) {
-    holderFilter.value = businessId(query.holder_id)
-  } else if (typeof query.holder === 'string') {
-    selectedHolder.value = ''
-    legacyHolder.value = query.holder
-  }
+  if (query.holder_id != null) holderFilter.value = businessId(query.holder_id) || ''
   if (typeof query.q === 'string') q.value = query.q
   const st = typeof query.status === 'string' ? query.status : undefined
   if (st === undefined) return
@@ -692,7 +671,7 @@ const filteredRows = computed(() => {
   if (projectFilter.value) {
     list = list.filter(r => r.project === projectFilter.value)
   }
-  if (scope.value === 'visible' && (holderFilter.value || legacyHolder.value)) {
+  if (scope.value === 'visible' && holderFilter.value) {
     list = list.filter(r => r.holder_id === holderFilter.value)
   }
 

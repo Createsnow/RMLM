@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal
-from typing import NamedTuple, Protocol
+from typing import NamedTuple
 
 from openpyxl import load_workbook
 from sqlalchemy import or_, select
@@ -20,7 +20,7 @@ from ....api.serial import s
 from ....core import clock
 from ....core.errors import BizError
 from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Material, Project, ReqItem, Requisition, User
-from ....platform.common import D, add_todo, close_todos, dict_codes, notify, period_of, purge_todos
+from ....platform.common import D, add_todo, close_todos, notify, period_of, purge_todos
 from ....platform.k3cloud import CANCEL_STATUS_NAMES, DOC_STATUS_NAMES
 from ....platform.policies import is_admin, require_perm
 from ....platform.queries import issued_qty, issued_quantities, list_period_closes, period_closed
@@ -29,25 +29,6 @@ from ...recon import api as recon_api
 from ...requisition import api as reqsvc
 
 DOC_TYPES = {"LL", "AB", "TL"}
-
-
-class ErpReader(Protocol):
-    """金蝶只读接口约定。
-
-    fetch_materials 每行：code, name, spec, unit, category, erp_id, forbidden(bool), modified_at(datetime|None)。
-    fetch_docs 每张单据：no, doc_type(LL/AB/TL), doc_date, erp_doc_status, erp_cancel_status,
-        erp_bill_type, erp_modified_at, remark, modified_at(datetime|None),
-        lines=[{line_no, material_code, qty, unit_price, project_code}]。
-        since 为空表示全量；否则只要修改时间 >= since 的单据。只返回研发领料（LL）。
-    fetch_in_docs 其他入库单增量拉取，格式同上；统一返回退库单 TL。
-    fetch_doc 按单号取一张退库单（TL，其他入库单），格式同上；没有返回 None。
-    """
-
-    def fetch_docs(self, since: datetime | None = None) -> list[dict]: ...
-    def fetch_in_docs(self, since: datetime | None = None) -> list[dict]: ...
-    def fetch_doc(self, bill_no: str, doc_type: str) -> dict | None: ...
-    def fetch_projects(self) -> list[dict]: ...
-    def fetch_materials(self, since: datetime | None = None) -> list[dict]: ...
 
 
 async def save_doc(db: AsyncSession, op: User | None, data: dict, source: str = "MANUAL") -> ErpDoc:
@@ -359,9 +340,9 @@ async def auto_bind(db: AsyncSession) -> int:
 
 
 async def bind(
-    db: AsyncSession, op: User, req_item_id: int, erp_line_id: int, *, expected_qty: Decimal | None = None,
+    db: AsyncSession, op: User, req_item_id: int, erp_line_id: int, *, expected_qty: Decimal,
 ) -> LedgerLine:
-    """领料专员手工绑定：须先接单锁定后由当前接单人本人绑定，防止未接单或多人同时开单撞车。"""
+    """当前接单人手工绑定出库行，锁定后核对选单时的数量。"""
     require_perm(op, "issue:bind")
     item = await db.get(ReqItem, req_item_id)
     erp = await db.get(ErpLine, erp_line_id)
@@ -371,27 +352,26 @@ async def bind(
 
 
 async def bind_batch(
-    db: AsyncSession, op: User, pairs: list[tuple[int, int]], *, expected_qtys: dict[int, Decimal] | None = None,
+    db: AsyncSession, op: User, rows: list[tuple[int, int, Decimal]],
 ) -> list[LedgerLine]:
-    """领料专员批量绑定（支持一次将多张 ERP 领料单的多个单据行绑定到一条或多条申请明细；整批原子生效）。"""
+    """按申请明细 ID、出库行 ID 和选单数量逐行绑定，任一行校验失败则整批回滚。"""
     require_perm(op, "issue:bind")
-    if not pairs:
+    if not rows:
         raise BizError("请至少选择一条要绑定的 ERP 单据行")
     seen_erp: set[int] = set()
-    for _, erp_line_id in pairs:
+    for _, erp_line_id, _ in rows:
         if erp_line_id in seen_erp:
             raise BizError("同一条 ERP 单据行不能重复绑定")
         seen_erp.add(erp_line_id)
     created: list[LedgerLine] = []
     async with db.begin_nested():
-        for req_item_id, erp_line_id in pairs:
-            qty = expected_qtys.get(erp_line_id) if expected_qtys else None
-            created.append(await bind(db, op, req_item_id, erp_line_id, expected_qty=qty))
+        for req_item_id, erp_line_id, expected_qty in rows:
+            created.append(await bind(db, op, req_item_id, erp_line_id, expected_qty=expected_qty))
     return created
 
 
 async def _bind(
-    db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine, *, expected_qty: Decimal | None = None,
+    db: AsyncSession, op: User | None, item: ReqItem, erp: ErpLine, *, expected_qty: Decimal,
 ) -> LedgerLine:
     """把审核通过的申请明细绑定到金蝶领料单行（一物一行），生成领用行。op 为空表示系统自动绑定。"""
     # 锁主单后再锁明细。MySQL 可重复读下，预加载的关联行可能仍是选择时的旧快照。
@@ -413,7 +393,7 @@ async def _bind(
         raise BizError("该 ERP 单据行数量为 0 或负数，不能绑定")
     if erp.material_id != item.material_id:
         raise BizError("ERP 单据行的物料编码与申请不一致")
-    if expected_qty is not None and D(erp.qty) != expected_qty:
+    if D(erp.qty) != expected_qty:
         raise BizError(f"出库单 {doc.no} 第 {erp.line_no} 行数量已变化，请重新选单")
     if await db.scalar(select(LedgerLine.id).where(LedgerLine.erp_line_id == erp.id).limit(1).with_for_update()):
         raise BizError("该 ERP 单据行已绑定（一物一行）")
@@ -558,7 +538,3 @@ async def import_docs_xlsx(db: AsyncSession, op: User, fileobj) -> int:
         await save_doc(db, op, d, source="IMPORT")
     await auto_bind(db)
     return len(docs)
-
-
-async def valid_doc_type(db: AsyncSession, t: str) -> bool:
-    return t in await dict_codes(db, "DOC_TYPE")

@@ -1,5 +1,5 @@
 """领用行上的全部动作。每个动作 = 校验 + 追加一条事件（只增不改）。"""
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -9,10 +9,10 @@ from sqlalchemy.orm import noload
 from ....core import clock
 from ....core.dicts import HOLD_DESTS, OUT_DESTS, USE_DESTS
 from ....core.errors import BizError, forbid
-from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, Todo, User
+from ....db.models import ErpDoc, ErpLine, Event, LedgerLine, Location, Material, MaterialCode, Project, User
 from ....platform import wms
-from ....platform.common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs, users_with_role
-from ....platform.policies import has_perm, is_admin, proxy_check, require_perm, roles_with_perm
+from ....platform.common import D, add_months, add_todo, close_todos, dict_codes, new_code, new_line_no, notify, qs
+from ....platform.policies import has_perm, is_admin, proxy_check, require_perm
 from ....platform.policies.approval import ApprovalRoster
 from ....platform.policies.eligibility import is_clearing
 from ....platform.queries import period_closed
@@ -697,15 +697,6 @@ async def _no_pending(db: AsyncSession, line: LedgerLine, etype: str, what: str)
         raise BizError(f"该行已有待审核的{what}申请，请等待审核完成后再提")
 
 
-async def _push_line_approval(db: AsyncSession, line: LedgerLine, ev: Event, title: str) -> None:
-    roster = await ApprovalRoster.load(db)
-    plan = assignments.line_plan(roster, line, ev)
-    plan.require_primary()
-    for uid, proxy in plan.targets.items():
-        await add_todo(db, uid, "LINE_APPROVE", title + ("【代理】" if proxy else ""),
-                       "event", ev.id, due_at=ev.created_at + timedelta(hours=24), dedupe=True)
-
-
 async def renew_request(db: AsyncSession, line: LedgerLine, op: User, months: int, reason: str) -> Event:
     await _guard(db, line)
     proxy = await _operator(db, line, op)
@@ -717,7 +708,7 @@ async def renew_request(db: AsyncSession, line: LedgerLine, op: User, months: in
         raise BizError("请填写续期原因")
     await _no_pending(db, line, "RENEW", "续期")
     e = await _event(db, line, "RENEW", op, proxy, reason=reason, status="PENDING", extra={"months": int(months)})
-    await _push_line_approval(db, line, e, f"续期审核：{line.code} 续 {months} 个月")
+    await assignments.sync_line_requests(db, line=line, new_event=e)
     return e
 
 
@@ -733,7 +724,7 @@ async def due_change_request(db: AsyncSession, line: LedgerLine, op: User, new_d
     await _no_pending(db, line, "DUE_CHANGE", "改归还日")
     e = await _event(db, line, "DUE_CHANGE", op, proxy, reason=reason, status="PENDING",
                      extra={"new_date": new_date.isoformat()})
-    await _push_line_approval(db, line, e, f"改归还日审核：{line.code} → {new_date}")
+    await assignments.sync_line_requests(db, line=line, new_event=e)
     return e
 
 
@@ -780,35 +771,6 @@ def can_review_reversal(rev: Event, op: User) -> bool:
     return rev.etype == "REVERSAL" and rev.status == "PENDING" and _can_review_reversals(op)
 
 
-async def _reversal_reviewer_ids(db: AsyncSession) -> set[int]:
-    """按关账复核权限查找启用账号，同一人兼任多个岗位只分派一次。"""
-    ids = set()
-    for role in roles_with_perm("recon:close"):
-        ids.update(u.id for u in await users_with_role(db, role))
-    return ids
-
-
-async def _assign_reversal_reviews(db: AsyncSession, rev: Event, reviewer_ids: set[int]) -> None:
-    for uid in sorted(reviewer_ids):
-        await add_todo(db, uid, "REVERSAL_REVIEW", f"冲销复核：{rev.code} 事件 #{rev.reverses_id}",
-                       "event", rev.id, due_at=rev.created_at + timedelta(hours=24))
-
-
-async def sync_reversal_reviews(db: AsyncSession) -> None:
-    """人员或岗位变化时同步冲销复核待办，保留有效待办和原截止时间，不改变冲销状态。"""
-    pending = (await db.scalars(select(Event).where(Event.etype == "REVERSAL", Event.status == "PENDING"))).all()
-    if not pending:
-        return
-    reviewers = await _reversal_reviewer_ids(db)
-    tasks = await assignments.Assignments.load(db, ["REVERSAL_REVIEW"], Todo.ref_type == "event",
-                                              Todo.ref_id.in_([rev.id for rev in pending]))
-    for rev in pending:
-        tasks.sync(("REVERSAL_REVIEW", "event", rev.id), reviewers,
-                   title=f"冲销复核：{rev.code} 事件 #{rev.reverses_id}",
-                   created=rev.created_at, due=rev.created_at + timedelta(hours=24))
-    await tasks.apply(db)
-
-
 async def reversal_request(db: AsyncSession, target: Event, op: User, reason: str) -> Event:
     require_perm(op, "reversal:request", "recon:close", msg="发起冲销需要冲销发起或关账复核权限")
     if target.etype not in ("CONSUME", "RETURN", "SCRAP", "SPLIT_OUT") or target.status != "EFFECTIVE":
@@ -824,7 +786,7 @@ async def reversal_request(db: AsyncSession, target: Event, op: User, reason: st
               holder_id=line.holder_id, reverses_id=target.id, reason=reason, status="PENDING")
     db.add(e)
     await db.flush()
-    await _assign_reversal_reviews(db, e, await _reversal_reviewer_ids(db))
+    await assignments.sync_reversal_reviews(db, new_event=e)
     return e
 
 

@@ -6,7 +6,7 @@ from ...platform.hooks import (
 )
 from ...platform.registry import ModuleSpec
 from .routes import router
-from .services import assignments, clearance, ledger, lineops
+from .services import assignments, clearance, ledger
 
 
 def _on_startup() -> None:
@@ -17,7 +17,7 @@ def _on_startup() -> None:
     )
     register_assignment_hook(assignments.sync_holders)
     register_assignment_hook(assignments.sync_line_requests)
-    register_assignment_hook(lineops.sync_reversal_reviews)
+    register_assignment_hook(assignments.sync_reversal_reviews)
     register_req_lines_cleaner(ledger.delete_lines_for_requisition)
 
 

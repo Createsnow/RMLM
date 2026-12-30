@@ -52,9 +52,9 @@ def test_old_token_renewed_and_both_valid(api, org):
     assert r.status_code == 200 and RENEW_HEADER not in r.headers
 
 
-def test_legacy_token_without_iat_renewed(api, org):
+def test_token_without_issue_time_rejected(api, org):
     r = _me(api, _token(_uid("a1"), 0, iat=False))
-    assert r.status_code == 200 and RENEW_HEADER in r.headers
+    assert r.status_code == 401 and RENEW_HEADER not in r.headers
 
 
 def test_renew_header_on_file_response(api, org):

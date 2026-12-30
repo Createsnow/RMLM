@@ -1,6 +1,8 @@
 from datetime import timedelta
+from unittest.mock import create_autospec
 
 from app.core import clock
+from app.platform.k3cloud import K3CloudReader
 
 _doc_seq = [0]
 
@@ -13,6 +15,19 @@ def make_req(api, ref, who="a1", material="M-CABLE", qty=10, **kw):
     }
     body.update(kw)
     return api.ok(api.post(who, "/api/requisitions", body))
+
+
+def fake_doc_reader():
+    """复用金蝶异步接口签名，默认各类查询都没有结果。"""
+    reader = create_autospec(K3CloudReader, instance=True, spec_set=True)
+    reader.__aenter__.return_value = reader
+    reader.fetch_docs.return_value = []
+    reader.fetch_in_docs_with_sources.return_value = ([], [])
+    reader.fetch_docs_by_bill_nos.return_value = ([], [])
+    reader.fetch_docs_by_nos.return_value = []
+    reader.fetch_materials_by_codes.return_value = []
+    reader.fetch_doc.return_value = None
+    return reader
 
 
 def erp_doc(
@@ -62,7 +77,7 @@ def issue(api, ref, who="a1", approver="lead_a", keeper="keeper", material="M-CA
     api.ok(api.post(keeper, f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(api, "LL", [{"material_code": material, "qty": qty, "unit_price": 2.5}], remark=req["no"], who=keeper)
     line = api.ok(api.post(keeper, "/api/erp/bind",
-                           {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
+                           {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"]}))
     if sign:
         line = api.ok(api.post(who, f"/api/lines/{line['id']}/sign", {"photos": [api.photo(who)]}))
     line["_req"] = req

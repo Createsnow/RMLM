@@ -33,7 +33,9 @@ def test_only_target_unbound_line_qualifies(org, ref):
     assert matches(f"&line_id={target}&unbound_only=true") == [doc["id"]]
     assert matches(f"&doc_id={other['id']}&line_id={target}") == []
     assert a.get("a1", url + f"&doc_id={doc['id']}").status_code == 403
-    a.ok(a.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": target}))
+    a.ok(a.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": target, "expected_qty": doc["lines"][1]["qty"],
+    }))
     assert matches(f"&line_id={target}&unbound_only=true") == []
     assert matches(f"&line_id={first}&unbound_only=true") == [doc["id"]]
     assert matches(f"&line_id={target}") == [doc["id"]]

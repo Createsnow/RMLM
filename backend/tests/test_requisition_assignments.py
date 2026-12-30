@@ -337,7 +337,9 @@ async def test_permissions_and_stale_decision(records):
     with pytest.raises(BizError, match="申请人"):
         await svc.create(db, people[1], {})
     people[1].clearance_only = True
-    assert svc.can_manage(people[1], req) and not await svc.can_edit(db, people[1], req)
+    assert svc.can_manage(people[1], req)
+    detail = await routes.get_req(req.id, people[1], db)
+    assert detail["can_cancel"] and not detail["can_edit"] and not detail["can_delete"]
     req.created_by = 6
     people[6].clearance_only = True
     assert not svc.can_manage(people[6], req)

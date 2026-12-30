@@ -613,8 +613,6 @@ async def erp_doc_sync(
                     doc_scope=body.doc_scope,
                     all_types=body.all_types,
                 )
-    except NotImplementedError as e:
-        raise BizError(str(e))
     except K3Error as e:
         raise BizError(str(e), 502)
     await db.commit()
@@ -650,7 +648,7 @@ async def suggestions(user: User = Depends(current_user), db: AsyncSession = Dep
 class BindIn(BaseModel):
     req_item_id: int
     erp_line_id: int
-    expected_qty: Decimal | None = None  # 选单时看到的数量，旧客户端可省略
+    expected_qty: Decimal  # 选单时看到的出库行数量
 
 
 class BindBatchIn(BaseModel):
@@ -666,9 +664,8 @@ async def bind(body: BindIn, user: User = Depends(current_user), db: AsyncSessio
 
 @router.post("/erp/bind-batch")
 async def bind_batch(body: BindBatchIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    pairs = [(x.req_item_id, x.erp_line_id) for x in body.items]
-    expected = {x.erp_line_id: x.expected_qty for x in body.items if x.expected_qty is not None}
-    lines = await erpsvc.bind_batch(db, user, pairs, expected_qtys=expected)
+    rows = [(x.req_item_id, x.erp_line_id, x.expected_qty) for x in body.items]
+    lines = await erpsvc.bind_batch(db, user, rows)
     await recon_api.run(db)
     return {"count": len(lines), "lines": [await ledger_api.line_out(db, l, user) for l in lines]}
 

@@ -498,7 +498,7 @@ def test_digest_mode_schedule_preview_send_now_and_tick_order(org, ref, wx_card)
             db.add(doc)
             await db.flush()
             keeper = await db.scalar(select(User).where(User.username == "keeper"))
-            await bind(db, keeper, req["items"][0]["id"], doc.lines[0].id)
+            await bind(db, keeper, req["items"][0]["id"], doc.lines[0].id, expected_qty=doc.lines[0].qty)
             await db.commit()
 
     asyncio.run(_insert_doc())

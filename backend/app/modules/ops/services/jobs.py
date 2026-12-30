@@ -1,4 +1,4 @@
-"""定时任务。调度器每 15 分钟调用一次 tick()，按日/周/季/月的周期键判断是否需要执行。
+"""定时任务。调度器每 15 分钟调用一次 tick()，按日/月/季的周期键判断是否需要执行。
 
 不依赖 Redis：多实例部署时用 MySQL GET_LOCK 保证同一时刻只有一个实例在跑。
 """
@@ -41,7 +41,7 @@ log = logging.getLogger("rmlm.jobs")
 
 
 # ------------------------------------------------------------------ 单步隔离
-# 每一步在自己的保存点里执行：某一步出错只回滚这一步、给管理员派待办，其余步骤和每日 / 每周等执行标记照常
+# 每一步在自己的保存点里执行：某一步出错只回滚这一步、给管理员派待办，其余步骤和每日 / 每月等执行标记照常
 # （原来任何一步抛错，整次巡检全部回滚，连"今天已跑过"的标记也回滚，某一步持续出错时每日任务永远跑不成）。
 STEPS = {
     "push": "企微推送补发", "doc_sync": "拉取金蝶单据", "auto_bound": "自动生成领用行", "approve": "审核提醒与升级",
@@ -49,7 +49,7 @@ STEPS = {
     "recon_card": "对账差异消息卡推送",
     "card_policy": "消息卡策略定时推送",
     "recon": "每日对账", "material_sync": "金蝶物料同步", "contact_sync": "企微通讯录同步", "lab": "D02 实验结论预警",
-    "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "weekly": "报废批次", "quarterly": "季度任务",
+    "overdue": "超期与冻结", "lapsed": "长周期季度确认过期", "quarterly": "季度任务",
     "monthly": "关账提醒",
     "retire_recon": "关闭未纳入正式对账的历史待办", "retire_unbound": "清理失效的漏绑提醒",
     "assignments": "核对在岗责任人与有效代理",
@@ -363,11 +363,6 @@ async def daily(db: AsyncSession, *, material_sync_res=_UNSET) -> dict:
     return stats
 
 
-async def weekly(db: AsyncSession) -> dict:
-    """退库与报废已统一走退库单（其他入库单）实时核销，不再生成报废周批次。"""
-    return {"batches": 0}
-
-
 async def quarterly(db: AsyncSession) -> dict:
     """新季度第一天：发起长周期在用确认（7 天内完成）；记录季初超期快照。"""
     q = quarter_of(clock.today())
@@ -428,11 +423,6 @@ async def tick(db: AsyncSession) -> dict:
         out["quarter_hour"]["recon_card"] = await _step(db, "recon_card", wecom.run_recon_card_jobs)
         out["quarter_hour"]["card_policy"] = await _step(db, "card_policy", wecom.run_card_policy_jobs)
         await _mark_done(db, "daily", day_key)
-    y, w, _ = today.isocalendar()
-    week_key = f"{y}-W{w:02d}"
-    if await _is_due(db, "weekly", week_key):
-        out["weekly"] = await _step(db, "weekly", weekly)
-        await _mark_done(db, "weekly", week_key)
     q_key = quarter_of(today)
     if await _is_due(db, "quarterly", q_key):
         out["quarterly"] = await _step(db, "quarterly", quarterly)

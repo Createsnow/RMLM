@@ -66,26 +66,6 @@ def test_overdue_todo_stays_while_still_overdue(org, ref):
     assert _todos(org, "a1", "OVERDUE")
 
 
-# ------------------------------------------------------------------ 一、须全额退库：退完即关
-def test_must_return_todo_closes_after_full_return(org, ref):
-    """升级前遗留的"须全额退库"待办，退完后仍要自动关闭。"""
-    from app import db as dbmod
-    from app.platform.common import add_todo
-
-    line = issue(org, ref, qty=10)
-    uid = ref.user("a1")
-
-    async def _add():
-        async with dbmod.SessionLocal() as db:
-            await add_todo(db, uid, "MUST_RETURN", f"申请被驳回，{line['code']} 须全额退库", "line", line["id"])
-            await db.commit()
-
-    asyncio.run(_add())
-    assert _todos(org, "a1", "MUST_RETURN")
-    org.ok(org.post("a1", f"/api/lines/{line['id']}/return", {"qty": 10}))
-    assert not _todos(org, "a1", "MUST_RETURN")
-
-
 # ------------------------------------------------------------------ 一、项目结项清零：清零即关
 def test_project_closed_todo_closes_after_cleared(org, ref):
     from app import db as dbmod
@@ -203,10 +183,14 @@ def test_issue_todo_after_approval_closes_when_fully_issued(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     item = req["items"][0]["id"]
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": part["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": part["lines"][0]["id"], "expected_qty": part["lines"][0]["qty"],
+    }))
     assert _todos(org, "keeper", "ISSUE"), "只开了 6 / 10，待开单仍在"
     rest = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 4}])
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": item, "erp_line_id": rest["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item, "erp_line_id": rest["lines"][0]["id"], "expected_qty": rest["lines"][0]["qty"],
+    }))
     assert not _todos(org, "keeper", "ISSUE")
 
 
@@ -243,7 +227,7 @@ def test_cancel_partially_issued_requisition_stops_further_binding(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     part = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 6}])
     line = org.ok(org.post("keeper", "/api/erp/bind",
-                           {"req_item_id": req["items"][0]["id"], "erp_line_id": part["lines"][0]["id"]}))
+                           {"req_item_id": req["items"][0]["id"], "erp_line_id": part["lines"][0]["id"], "expected_qty": part["lines"][0]["qty"]}))
     # 已审核通过（且已部分开单）：无权人员 403；申请人、领料专员、管理员均不可撤回（400）
     assert org.post("b1", f"/api/requisitions/{req['id']}/cancel").status_code == 403
     for who in ("a1", "keeper", "admin"):

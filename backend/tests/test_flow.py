@@ -80,7 +80,7 @@ def test_manager_submitting_for_report_cannot_review_even_as_delegate(org, ref):
 def test_bind_requires_approval_and_sign_rules(org, ref):
     req = make_req(org, ref, who="a1")
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10}], erp_doc_status="A", remark=req["no"])
-    bind = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}
+    bind = {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"]}
     r = org.post("keeper", "/api/erp/bind", bind)
     assert r.status_code == 400 and "审核" in r.json()["detail"]
     org.ok(org.post("lead_a", f"/api/requisitions/{req['id']}/decide", {"approve": True}))
@@ -217,7 +217,9 @@ def test_close_requires_balanced_books(org, ref):
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 5}])
     assert org.ok(org.get("fin", "/api/recon/docs?period=2026-11")) == []
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
-    org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
+    org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"],
+    }))
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     assert org.post("keeper", "/api/recon/close/2026-11").status_code == 403  # 仅财务
     r = org.post("fin", "/api/recon/close/2026-11")

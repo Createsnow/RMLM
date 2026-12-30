@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import NullPool
 
-from ..core.config import settings, to_async_database_url
+from ..core.config import settings
 
 
 class Base(DeclarativeBase):
@@ -56,9 +56,8 @@ class RmlmAsyncSession(AsyncSession):
 
 
 def _build_engine(url: str) -> AsyncEngine:
-    async_url = to_async_database_url(url)
     kwargs: dict = {"future": True}
-    if async_url.startswith("sqlite") or settings.db_null_pool:
+    if url.startswith("sqlite") or settings.db_null_pool:
         kwargs["poolclass"] = NullPool
     else:
         kwargs.update(
@@ -67,7 +66,7 @@ def _build_engine(url: str) -> AsyncEngine:
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
         )
-    return create_async_engine(async_url, **kwargs)
+    return create_async_engine(url, **kwargs)
 
 
 engine: AsyncEngine = _build_engine(settings.database_url)

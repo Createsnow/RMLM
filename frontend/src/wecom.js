@@ -7,11 +7,6 @@ export const inWeCom = () => typeof navigator !== 'undefined' && /wxwork/i.test(
 let registeredKey = ''
 let configCachePromise = null
 
-export function resetWeComCache() {
-  registeredKey = ''
-  configCachePromise = null
-}
-
 export async function isWeComEnabled(api) {
   if (!configCachePromise) {
     configCachePromise = api

@@ -31,7 +31,9 @@ def _issue_doc(org, ref, reqs):
                               for _, it in items], remark=" ".join(r["no"] for r in reqs))
     ids = []
     for (_, it), ln in zip(items, doc["lines"]):
-        ids.append(org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": it["id"], "erp_line_id": ln["id"]}))["id"])
+        ids.append(org.ok(org.post("keeper", "/api/erp/bind", {
+            "req_item_id": it["id"], "erp_line_id": ln["id"], "expected_qty": ln["qty"],
+        }))["id"])
     return doc, ids
 
 
@@ -75,7 +77,9 @@ def test_batch_sign_is_all_or_nothing(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{r4['id']}/issue-claim"))
     d4 = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 1}, {"material_code": "M-MPO", "qty": 1}],
                  erp_doc_status="A", remark=r4["no"])
-    ids4 = [org.ok(org.post("keeper", "/api/erp/bind", {"req_item_id": it["id"], "erp_line_id": ln["id"]}))["id"]
+    ids4 = [org.ok(org.post("keeper", "/api/erp/bind", {
+        "req_item_id": it["id"], "erp_line_id": ln["id"], "expected_qty": ln["qty"],
+    }))["id"]
             for it, ln in zip(r4["items"], d4["lines"])]
     r = _batch(org, "a1", ids4)
     assert r.status_code == 400 and "审核" in r.json()["detail"]

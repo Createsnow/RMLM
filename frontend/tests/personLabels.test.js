@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { legacyHolders, personLabels, personOptions } from '../src/utils/personLabels.js'
+import { personLabels, personOptions } from '../src/utils/personLabels.js'
 import { receiptNotice } from '../src/components/warehouse/receiveResult.js'
 
 test('同名按账号分开，重复工号或缺失工号以账号 ID 区分', () => {
@@ -10,12 +10,13 @@ test('同名按账号分开，重复工号或缺失工号以账号 ID 区分', (
   assert.deepEqual([...personLabels(users).values()], ['同名 · #1', '同名 · T102', '同名 · #3', '同名 · #4'])
 })
 
-test('旧链接按可见账号去重后才解析唯一持有人', () => {
+test('持有人列表按账号去重，同名账号可按 ID 分别筛选', () => {
   const first = { id: 10, name: '同名' }
   const second = { id: 20, name: '同名' }
-  assert.equal(legacyHolders(personOptions([first, first]), '同名').length, 1)
-  assert.equal(legacyHolders(personOptions([first, first, second]), '同名').length, 2)
-  assert.deepEqual(legacyHolders(personOptions([first]), '旧名'), [])
+  assert.deepEqual(personOptions([first, first, second]), [
+    { id: 10, name: '同名', label: '同名 · #10' },
+    { id: 20, name: '同名', label: '同名 · #20' }
+  ])
 })
 
 test('单张与混合批次如实展示首次收货结果', () => {

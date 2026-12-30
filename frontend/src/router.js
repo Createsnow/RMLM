@@ -3,7 +3,6 @@ import { createRouter, createWebHistory } from 'vue-router'
 import { hasPerm, store, safeNext } from './store'
 import { locale, t } from './i18n'
 import { isMobile } from './utils'
-import { legacyWarehouseLocation } from './components/warehouse/navigation'
 import { canOpen } from './nav'
 import { ElMessage } from 'element-plus'
 
@@ -35,19 +34,12 @@ const routes = [
       { path: 'team', component: v('Team'), meta: { title: '团队管控' } },
       { path: 'issue', component: v('Warehouse'), meta: { title: '出库配单', fixedLayout: true, reuseOnQuery: true } },
       { path: 'returns', component: v('Warehouse'), meta: { title: '退库核销', fixedLayout: true, reuseOnQuery: true } },
-      {
-        path: 'warehouse',
-        redirect: to => legacyWarehouseLocation(to, !hasPerm('issue:view') && hasPerm('disposal:view'))
-      },
-      { path: 'dispose', redirect: legacyWarehouseLocation },
-      { path: 'scrap', redirect: legacyWarehouseLocation },
       { path: 'erp', component: v('ErpDocs'), meta: { title: '金蝶单据', fixedLayout: true } },
       { path: 'recon', component: v('Recon'), meta: { title: '对账关账' } },
       {
         path: 'recon/materials/:id', name: 'recon-materials', component: v('ReconMaterials'),
         meta: { title: '物料详情（对账）', reuseOnQuery: true }
       },
-      { path: 'reversals', redirect: '/recon?tab=reversals' },
       { path: 'reports', component: v('Reports'), meta: { title: '统计报表' } },
       { path: 'master', component: v('Master'), meta: { title: '主档资料' } },
       { path: 'dicts', component: v('Dicts'), meta: { title: '业务字典' } },

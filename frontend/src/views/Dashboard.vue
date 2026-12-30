@@ -343,7 +343,7 @@ function stepBadge(step) {
     return n > 0 ? { text: fmtBadge(n), tone: 'primary' } : null
   }
   if (step.no === 5) {
-    const n = badgeOf({ kinds: ['OVERDUE', 'MUST_RETURN', 'QCONFIRM', 'LAB_CONCLUSION', 'PROJECT_CLOSED', 'LOCKED_LINE'] })
+    const n = badgeOf({ kinds: ['OVERDUE', 'QCONFIRM', 'LAB_CONCLUSION', 'PROJECT_CLOSED', 'LOCKED_LINE'] })
     return n > 0 ? { text: fmtBadge(n), tone: 'danger' } : null
   }
   if (step.no === 6 && canReturn.value) {

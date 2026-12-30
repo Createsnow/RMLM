@@ -1,4 +1,4 @@
-"""金蝶云星空 WebAPI 只读客户端，以及 ErpReader 的金蝶实现。
+"""金蝶云星空 WebAPI 只读客户端与异步读取器。
 
 只用三个服务：
 - LoginByAppSecret：第三方应用登录，返回会话 cookie（kdservice-sessionid）；
@@ -378,7 +378,7 @@ def _misc_in_doc_type(_r: dict) -> str:
 
 
 def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> list[dict]:
-    """全查是一行一条明细：所有页取完后按单据号合并成单（ErpReader.fetch_docs 的格式）。
+    """全查是一行一条明细：所有页取完后按单据号合并成单。
     数量取基本单位数量（中台物料单位就是金蝶基本单位）；成本价为 0 视为没有单价；项目号先取行上的项目编号，
     没有再取表头项目编码；同时提取分录内码与源单绑定关系（FSrcBillTypeId / FSrcBillNo / FEntity_Link_FSId），
     按单据行号去重防 FEntity_Link 展开出重复行；只返回金蝶原始字段，不含本系统对账过账状态。"""
@@ -443,7 +443,7 @@ def merge_doc_rows(rows: list[dict], doc_type: str | Callable[[dict], str]) -> l
 
 
 class K3CloudReader:
-    """ErpReader 的金蝶云星空异步实现：物料档案、研发领料单（批量）、其他入库单退料/报废（批量与按单号）。"""
+    """金蝶云星空异步读取器：物料档案、研发领料单（批量）、其他入库单退料/报废（批量与按单号）。"""
 
     def __init__(self, client: K3Client | None = None, use_org: str | None = None) -> None:
         self.client = client or K3Client()

@@ -68,7 +68,7 @@ def test_scan_resolves_codes_docs_locations(org, ref):
     org.ok(org.post("keeper", f"/api/requisitions/{req['id']}/issue-claim"))
     doc = erp_doc(org, "LL", [{"material_code": "M-CABLE", "qty": 10, "unit_price": 2.5}], remark=req["no"])
     line = org.ok(org.post("keeper", "/api/erp/bind",
-                           {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"]}))
+                           {"req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"]}))
     # 选单号：列出该单各行，本人可签收的标记出来
     res = org.ok(org.get("a1", f"/api/scan/{doc['no']}"))
     assert res["kind"] == "doc" and res["to_sign"] == 1

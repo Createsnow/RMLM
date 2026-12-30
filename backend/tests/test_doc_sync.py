@@ -1,6 +1,6 @@
 """金蝶单据自动拉取：审核并接单后系统自动生成领用行，金蝶审核生效后使用人签收。
 
-金蝶不真正连接：用假读取器返回 ErpReader.fetch_docs 格式的单据。
+使用金蝶读取器的异步接口模拟单据，测试期间不连接金蝶。
 """
 import asyncio
 from datetime import datetime
@@ -15,18 +15,7 @@ from app.core.config import settings
 from app.db.models import ErpDoc, ErpLine, LedgerLine, Todo, User
 from app.modules.erp.services import doc_sync
 
-from .helpers import erp_doc, make_req
-
-
-class FakeDocReader:
-    def __init__(self, rows=None, error=None):
-        self.rows, self.error, self.calls = rows or [], error, []
-
-    def fetch_docs(self, since=None):
-        self.calls.append(since)
-        if self.error:
-            raise self.error
-        return self.rows
+from .helpers import erp_doc, fake_doc_reader, make_req
 
 
 def _ll(no, remark, lines, erp_doc_status="C", erp_cancel_status="A",
@@ -41,7 +30,7 @@ def _ll(no, remark, lines, erp_doc_status="C", erp_cancel_status="A",
 
 @pytest.fixture
 def reader(monkeypatch):
-    r = FakeDocReader()
+    r = fake_doc_reader()
     monkeypatch.setattr(doc_sync, "make_reader", lambda: r)
     return r
 
@@ -69,7 +58,7 @@ def _claimed_req(api, ref, **kw):
 
 def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
     req = _claimed_req(org, ref)
-    reader.rows = [_ll("QTCK-0001", f"研发领料 {req['no']}", [{"material_code": "M-CABLE", "qty": 10, "unit_price": 2.5}])]
+    reader.fetch_docs.return_value = [_ll("QTCK-0001", f"研发领料 {req['no']}", [{"material_code": "M-CABLE", "qty": 10, "unit_price": 2.5}])]
 
     assert org.post("a1", "/api/erp/docs/sync").status_code == 403
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
@@ -90,7 +79,7 @@ def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
     # 再拉一次：增量、没有变化、不重复生成
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert (st["unchanged"], st["auto_bound"], st["mode"]) == (1, 0, "incremental")
-    assert reader.calls[1] == datetime(2026, 11, 2, 9, 20)  # 水位往前回退 10 分钟
+    assert reader.fetch_docs.await_args_list[1].args[0] == datetime(2026, 11, 2, 9, 20)  # 水位往前回退 10 分钟
     st = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
     assert st["watermark"] == "2026-11-02T09:30:00"
 
@@ -98,7 +87,7 @@ def test_pulled_doc_creates_line_and_user_signs_directly(org, ref, reader):
 def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     req = _claimed_req(org, ref)
     # 未作废的创建 A 态可自动绑定，但不派签收待办且不可签收。
-    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
+    reader.fetch_docs.return_value = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
                        erp_doc_status="A")]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert (st["created"], st["auto_bound"]) == (1, 1)
@@ -108,7 +97,7 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     assert org.post("a1", f"/api/lines/{line.id}/sign", {"photos": [org.photo("a1")]}).status_code == 400
 
     # 金蝶审核通过：自动派签收待办，可签收；对账专员尚未点过账也不影响签收
-    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
+    reader.fetch_docs.return_value = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 8, "unit_price": 2.5}],
                        erp_doc_status="C", modified=datetime(2026, 11, 2, 9, 40))]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert (st["updated"], st["auto_bound"]) == (1, 0)
@@ -116,7 +105,7 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     org.ok(org.post("a1", f"/api/lines/{line.id}/sign", {"photos": [org.photo("a1")]}))
 
     # 生成领用行后金蝶又改数量：镜像跟着改，对账标出数量未平
-    reader.rows = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 9, "unit_price": 2.5}],
+    reader.fetch_docs.return_value = [_ll("QTCK-0002", req["no"], [{"material_code": "M-CABLE", "qty": 9, "unit_price": 2.5}],
                        erp_doc_status="C", modified=datetime(2026, 11, 2, 9, 50))]
     org.ok(org.post("keeper", "/api/erp/docs/sync"))
     recons = org.ok(org.get("fin", "/api/recon/docs?period=2026-11"))
@@ -124,7 +113,7 @@ def test_unposted_then_posted_and_changed_in_erp(org, ref, reader):
     assert rec["check_status"] == "QTY_MISMATCH" and rec["qty_ok"] is False
 
     # 金蝶删掉这一行：镜像数量置 0，对账出差异
-    reader.rows = [_ll("QTCK-0002", req["no"], [], erp_doc_status="C", modified=datetime(2026, 11, 2, 10, 0))]
+    reader.fetch_docs.return_value = [_ll("QTCK-0002", req["no"], [], erp_doc_status="C", modified=datetime(2026, 11, 2, 10, 0))]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["updated"] == 1
     async def _line_qty():
@@ -141,19 +130,22 @@ def test_reduced_erp_line_does_not_free_issued_quantity_until_unbound(org, ref, 
     req = _claimed_req(org, ref, qty=10)
     item_id = req["items"][0]["id"]
     original = _ll("LL-ORI", req["no"], [{"material_code": "M-CABLE", "qty": 6}])
-    reader.rows = [original]
+    reader.fetch_docs.return_value = [original]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 1
     line = _line_of(item_id)
 
     original["lines"][0]["qty"] = 2
-    reader.rows = [original, _ll("LL-EXTRA", req["no"], [{"material_code": "M-CABLE", "qty": 8}])]
+    reader.fetch_docs.return_value = [original, _ll("LL-EXTRA", req["no"], [{"material_code": "M-CABLE", "qty": 8}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0
     queue = "/api/requisitions?scope=issue&pending_only=true"
     item = org.ok(org.get("keeper", queue))[0]["items"][0]
-    assert (item["issued_qty"], item["remaining_qty"], item["max_remaining_qty"]) == ("6", "4", "4")
+    assert (item["issued_qty"], item["remaining_qty"]) == ("6", "4")
+    assert "max_remaining_qty" not in item
     assert org.ok(org.get("keeper", "/api/erp/suggestions")) == []
     doc = org.ok(org.get("keeper", "/api/erp/docs?exact_no=LL-EXTRA"))[0]
-    result = org.post("keeper", "/api/erp/bind", {"req_item_id": item_id, "erp_line_id": doc["lines"][0]["id"]})
+    result = org.post("keeper", "/api/erp/bind", {
+        "req_item_id": item_id, "erp_line_id": doc["lines"][0]["id"], "expected_qty": doc["lines"][0]["qty"],
+    })
     assert result.status_code == 400 and "超过" in result.json()["detail"]
 
     # 只补足可开量时应移出队列。撤销旧绑定后才能释放原先占用的 6。
@@ -168,7 +160,7 @@ def test_reduced_erp_line_does_not_free_issued_quantity_until_unbound(org, ref, 
 
 def test_waits_for_approval_and_claim_before_binding_existing_doc(org, ref, reader):
     pending = make_req(org, ref)
-    reader.rows = [_ll("QTCK-0003", pending["no"], [{"material_code": "M-CABLE", "qty": 10}])]
+    reader.fetch_docs.return_value = [_ll("QTCK-0003", pending["no"], [{"material_code": "M-CABLE", "qty": 10}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0  # 申请还没审核
     assert org.ok(org.get("fin", "/api/recon/docs")) == []
     org.ok(org.post("lead_a", f"/api/requisitions/{pending['id']}/decide", {"approve": True}))
@@ -188,7 +180,7 @@ def test_auto_bind_skips_ambiguous_items(org, ref, reader):
     # 同一申请里同一物料两条明细：对不上唯一一条，留给领料专员手工绑定
     two = _claimed_req(org, ref, items=[{"material_id": ref.material("M-CABLE"), "qty": 5},
                                         {"material_id": ref.material("M-CABLE"), "qty": 5}])
-    reader.rows = [_ll("QTCK-0004", two["no"], [{"material_code": "M-CABLE", "qty": 5}])]
+    reader.fetch_docs.return_value = [_ll("QTCK-0004", two["no"], [{"material_code": "M-CABLE", "qty": 5}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 0
     sug = org.ok(org.get("keeper", "/api/erp/suggestions"))
     assert {s["req_item_id"] for s in sug} == {it["id"] for it in two["items"]}
@@ -199,7 +191,7 @@ def test_released_request_stays_in_matching_but_cannot_auto_bind(org, ref, reade
     other = _claimed_req(org, ref)
     org.ok(org.post("keeper", f"/api/requisitions/{other['id']}/issue-release"))
     rows = [{"material_code": "M-CABLE", "qty": 5}]
-    reader.rows = [
+    reader.fetch_docs.return_value = [
         _ll("QTCK-RELEASED", other["no"], rows),
         _ll("QTCK-SHARED", f"{first['no']} {other['no']}", rows),
     ]
@@ -216,7 +208,7 @@ def test_manual_doc_is_not_auto_bound(org, ref):
     assert _line_of(req["items"][0]["id"]) is None
 
 
-def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, reader, k3_on):
+def test_quarter_sync_reports_errors_and_continues_valid_docs(org, ref, reader, k3_on):
     def admin_fail_todos():
         async def _q():
             async with dbmod.SessionLocal() as db:
@@ -225,20 +217,15 @@ def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, r
 
         return asyncio.run(_q())
 
-    reader.error = NotImplementedError("金蝶单据表单尚未确认，暂不能自动拉取单据")
-    out = org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
-    assert "尚未确认" in out["doc_sync"]["skipped"] and not admin_fail_todos()
-    r = org.post("keeper", "/api/erp/docs/sync")
-    assert r.status_code == 400 and "尚未确认" in r.json()["detail"]
-
-    reader.error = RuntimeError("连接超时")
+    reader.fetch_docs.side_effect = RuntimeError("连接超时")
     out = org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert "连接超时" in out["doc_sync"]["error"] and len(admin_fail_todos()) == 1
+    reader.__aexit__.assert_awaited_once()
 
     # 单张单据有问题（物料编码不存在）：跳过这张、其他照常，派待办
     req = _claimed_req(org, ref)
-    reader.error = None
-    reader.rows = [_ll("QTCK-0006", "", [{"material_code": "NOPE", "qty": 1}]),
+    reader.fetch_docs.side_effect = None
+    reader.fetch_docs.return_value = [_ll("QTCK-0006", "", [{"material_code": "NOPE", "qty": 1}]),
                    _ll("QTCK-0007", req["no"], [{"material_code": "M-CABLE", "qty": 10}])]
     out = org.ok(org.post("admin", "/api/admin/jobs/quarter_hour"))
     assert out["doc_sync"]["created"] == 1 and out["doc_sync"]["auto_bound"] == 1
@@ -248,7 +235,7 @@ def test_quarter_sync_skips_until_forms_confirmed_and_reports_errors(org, ref, r
 
 def test_closed_month_change_is_not_applied(org, ref, reader):
     req = _claimed_req(org, ref, qty=5)
-    reader.rows = [_ll("QTCK-0008", req["no"], [{"material_code": "M-CABLE", "qty": 5}])]
+    reader.fetch_docs.return_value = [_ll("QTCK-0008", req["no"], [{"material_code": "M-CABLE", "qty": 5}])]
     assert org.ok(org.post("keeper", "/api/erp/docs/sync"))["auto_bound"] == 1
     clock.set_now(datetime(2026, 12, 2, 10, 0))
     # 逐单关账前不能月末总关账
@@ -257,14 +244,14 @@ def test_closed_month_change_is_not_applied(org, ref, reader):
     rec_q = next(d for d in org.ok(org.get("fin", "/api/recon/docs?period=2026-11")) if d["erp_doc_no"] == "QTCK-0008")
     org.ok(org.post("fin", f"/api/recon/docs/{rec_q['id']}/close"))
     org.ok(org.post("fin", "/api/recon/close/2026-11"))
-    reader.rows = [_ll("QTCK-0008", req["no"], [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
+    reader.fetch_docs.return_value = [_ll("QTCK-0008", req["no"], [{"material_code": "M-CABLE", "qty": 7}], modified=clock.now())]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["updated"] == 0 and "已关账" in st["errors"][0]
 
 
 def test_last_result_excludes_error_details_and_keeps_watermark_on_all_errors(org, ref, reader):
     """大批量单据同步报错时，job:k3_docs 的 last_result 只存汇总计数（不写错误列表），且全部失败不推进水位。"""
-    reader.rows = [_ll(f"QTCK-ERR-{i:04d}", "", [{"material_code": "NOPE", "qty": 1}]) for i in range(1500)]
+    reader.fetch_docs.return_value = [_ll(f"QTCK-ERR-{i:04d}", "", [{"material_code": "NOPE", "qty": 1}]) for i in range(1500)]
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert st["fetched"] == 1500 and st["created"] == 0 and st["error_count"] == 1500
     status = org.ok(org.get("keeper", "/api/erp/docs/sync/status"))
@@ -293,7 +280,7 @@ def test_tick_syncs_materials_before_docs(org, reader, k3_on, monkeypatch):
                      "erp_id": 1, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)}]
 
     monkeypatch.setattr(master_sync, "make_reader", lambda: FakeMatReader())
-    reader.rows = [_ll("QTCK-FIRST", "", [{"material_code": "M-NEW", "qty": 5}])]
+    reader.fetch_docs.return_value = [_ll("QTCK-FIRST", "", [{"material_code": "M-NEW", "qty": 5}])]
 
     async def _run_tick():
         async with dbmod.SessionLocal() as db:
@@ -317,30 +304,21 @@ def test_doc_sync_auto_backfills_missing_and_forbidden_materials_on_empty_db(org
 
     asyncio.run(_clear_mats2())
 
-    class BackfillReader:
-        def __init__(self):
-            self.code_calls = []
-
-        def fetch_docs(self, since=None):
-            return [
-                _ll("QTCK-AUTO-1", "", [{"material_code": "M-FRESH", "qty": 10}, {"material_code": "M-OLD-DIS", "qty": 2}]),
-                _ll("QTCK-AUTO-2", "", [{"material_code": "M-FRESH", "qty": 5}]),
-            ]
-
-        def fetch_materials_by_codes(self, codes):
-            self.code_calls.append(codes)
-            return [
-                {"code": "M-FRESH", "name": "当日新物料", "spec": "S1", "unit": "米", "category": "光缆",
-                 "erp_id": 101, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)},
-                {"code": "M-OLD-DIS", "name": "已禁用老物料", "spec": "S2", "unit": "个", "category": "旧料",
-                 "erp_id": 102, "forbidden": True, "modified_at": datetime(2026, 11, 1, 8, 0)},
-            ]
-
-    r = BackfillReader()
+    r = fake_doc_reader()
+    r.fetch_docs.return_value = [
+        _ll("QTCK-AUTO-1", "", [{"material_code": "M-FRESH", "qty": 10}, {"material_code": "M-OLD-DIS", "qty": 2}]),
+        _ll("QTCK-AUTO-2", "", [{"material_code": "M-FRESH", "qty": 5}]),
+    ]
+    r.fetch_materials_by_codes.return_value = [
+        {"code": "M-FRESH", "name": "当日新物料", "spec": "S1", "unit": "米", "category": "光缆",
+         "erp_id": 101, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)},
+        {"code": "M-OLD-DIS", "name": "已禁用老物料", "spec": "S2", "unit": "个", "category": "旧料",
+         "erp_id": 102, "forbidden": True, "modified_at": datetime(2026, 11, 1, 8, 0)},
+    ]
     monkeypatch.setattr(doc_sync, "make_reader", lambda: r)
     st = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert (st["fetched"], st["created"], st["error_count"], st["materials_created"]) == (2, 2, 0, 2)
-    assert r.code_calls == [["M-FRESH", "M-OLD-DIS"]]
+    r.fetch_materials_by_codes.assert_awaited_once_with(["M-FRESH", "M-OLD-DIS"])
 
     async def _check_mats():
         async with dbmod.SessionLocal() as db:
@@ -362,7 +340,7 @@ def test_doc_sync_auto_backfills_missing_and_forbidden_materials_on_empty_db(org
 
 def test_partial_failure_watermark_does_not_skip_failed_doc(org, ref, reader):
     """同批次部分成功、部分失败时，水位不越过最早的失败单据；问题解决后下一次增量能自动补回。"""
-    reader.rows = [
+    reader.fetch_docs.return_value = [
         _ll("QTCK-OK-1", "", [{"material_code": "M-CABLE", "qty": 1}], modified=datetime(2026, 11, 2, 9, 0)),
         _ll("QTCK-BAD", "", [{"material_code": "M-LATER", "qty": 2}], modified=datetime(2026, 11, 2, 9, 10)),
         _ll("QTCK-OK-2", "", [{"material_code": "M-CABLE", "qty": 3}], modified=datetime(2026, 11, 2, 9, 40)),
@@ -377,7 +355,7 @@ def test_partial_failure_watermark_does_not_skip_failed_doc(org, ref, reader):
     org.ok(org.post("admin", "/api/materials", {"code": "M-LATER", "name": "后补物料", "unit": "个"}))
     st2 = org.ok(org.post("keeper", "/api/erp/docs/sync"))
     assert (st2["created"], st2["error_count"]) == (1, 0)
-    assert reader.calls[1] == datetime(2026, 11, 2, 8, 50)
+    assert reader.fetch_docs.await_args_list[1].args[0] == datetime(2026, 11, 2, 8, 50)
     assert org.ok(org.get("keeper", "/api/erp/docs/sync/status"))["watermark"] == "2026-11-02T09:40:00"
 
 
@@ -393,7 +371,7 @@ def test_tick_commits_material_sync_before_doc_sync_error(org, reader, k3_on, mo
                     "erp_id": 9001, "forbidden": False, "modified_at": datetime(2026, 11, 2, 9, 0)}]
 
     monkeypatch.setattr(master_sync, "make_reader", lambda: FakeMatReader())
-    reader.error = RuntimeError("模拟金蝶单据接口抖动")
+    reader.fetch_docs.side_effect = RuntimeError("模拟金蝶单据接口抖动")
 
     async def _run_tick():
         async with dbmod.SessionLocal() as db:
@@ -418,7 +396,7 @@ def test_tick_commits_material_sync_before_doc_sync_error(org, reader, k3_on, mo
 
 def test_batch_apply_docs_handles_duplicate_no_errors_and_unchanged_resync(org, ref, reader):
     """批量入库同时支持同批次重复单号更新、异常单跳过隔离、以及二次全量重同步走零修改快速通道。"""
-    reader.rows = [
+    reader.fetch_docs.return_value = [
         _ll("QTCK-B-001", "初版", [{"material_code": "M-CABLE", "qty": 3, "unit_price": 4.2}],
             modified=datetime(2026, 11, 2, 9, 10)),
         _ll("QTCK-B-BAD", "缺料", [{"material_code": "NO-SUCH-MAT", "qty": 1}],
@@ -432,7 +410,7 @@ def test_batch_apply_docs_handles_duplicate_no_errors_and_unchanged_resync(org, 
     assert (st["created"], st["updated"], st["error_count"]) == (2, 1, 1)
 
     # 去掉异常单再次全量重同步：已有两张单均应命中 unchanged 快速路径
-    reader.rows = [
+    reader.fetch_docs.return_value = [
         _ll("QTCK-B-001", "同批修订", [{"material_code": "M-CABLE", "qty": 5, "unit_price": 4.2}],
             modified=datetime(2026, 11, 2, 9, 20)),
         _ll("QTCK-B-002", "", [{"material_code": "M-MPO", "qty": 2}],

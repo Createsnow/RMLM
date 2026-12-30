@@ -865,7 +865,7 @@ def test_wecom_sync_with_app_secret_only(org, ref, wx_client, monkeypatch):
         cli = wx_client(calls, agent_scope=([], [2], []))
         try:
             async with dbmod.SessionLocal() as db:
-                st = await wecom.run_sync(db, cli)
+                st = await wecom.sync_contacts(db, cli)
                 await db.commit()
                 bound_ids = set((await db.scalars(select(User.wecom_userid).where(User.wecom_userid.is_not(None)))).all())
                 cached_depts = await wecom.load_depts_cache(db)

@@ -194,7 +194,6 @@ async def req_out(
             "spec": m.spec, "unit": m.unit, "qty": s(it.qty), "unit_price": s(m.unit_price),
             "issued_qty": s(issued),
             "remaining_qty": s(remaining),
-            "max_remaining_qty": s(remaining),  # 兼容旧客户端，累计上限固定为申请量
             "issue_done": item_done,
             "lines": line_rows,
         })

@@ -14,7 +14,6 @@ export function todoLink(t, mobile = false) {
     const month = String(t.ref_id || '').match(/^(\d{4})(0[1-9]|1[0-2])$/)
     return '/recon?tab=close' + (month ? `&period=${month[1]}-${month[2]}` : '')
   }
-  if (t.ref_type === 'diff') return '/recon'
   if (!id) return null
   switch (t.ref_type) {
     case 'req': return t.kind === 'ISSUE' ? `/issue?req=${id}` : `${p}/req/${id}`

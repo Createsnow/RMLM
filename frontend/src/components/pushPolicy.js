@@ -16,6 +16,29 @@ const modes = {
   daily_times: '固定时间点', interval: '固定间隔', default: '系统默认', custom: '自定义'
 }
 
+// 不推测被移除的角色或差异类型应替换成哪个选项，交由管理员确认。
+export function invalidReconSelections(form, roles, kinds) {
+  const validRoles = new Set(roles.map(r => r.code))
+  const validKinds = new Set(kinds.map(k => k.code))
+  validRoles.delete('USER')
+  const invalid = []
+  for (const [field, label, options] of [
+    ['claim_roles', '待确认对账', validRoles],
+    ['resolve_roles', '待关账', validRoles],
+    ['diff_kinds', '差异类型', validKinds]
+  ]) {
+    for (const code of new Set(form[field] || [])) {
+      if (options.has(code)) continue
+      const everyone = field !== 'diff_kinds' && code === 'USER'
+      invalid.push({
+        field, code, label: label + ' · ' + (everyone ? '申请人（全员默认岗）' : code),
+        blocked: !everyone || form.recipient_mode === 'custom'
+      })
+    }
+  }
+  return invalid
+}
+
 // 对比已序列化的提交内容，保留收件人、事件开关和隐藏高级设置的差异。
 export function describeChanges(before, after, status, users) {
   const opts = status.recon.options

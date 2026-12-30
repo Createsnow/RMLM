@@ -94,17 +94,17 @@ class TestAssignmentHandover(IsolatedAsyncioTestCase):
                     reverses_id=1, status="PENDING")
         self.db.add(rev)
         await self.db.flush()
-        await lineops.sync_reversal_reviews(self.db)
+        await assignments.sync_reversal_reviews(self.db)
         self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [4, 5])
         self.users[3].roles, self.users[4].roles = "FINANCE", "KEEPER"
         await self.db.flush()
         for _ in range(2):
-            await lineops.sync_reversal_reviews(self.db)
+            await assignments.sync_reversal_reviews(self.db)
             await todo_sweep.sync_assignments(self.db)
         self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [3, 5])
         self.users[5].roles = "KEEPER"
         await self.db.flush()
-        await lineops.sync_reversal_reviews(self.db)
+        await assignments.sync_reversal_reviews(self.db)
         self.assertEqual([t.user_id for t in await self._tasks("REVERSAL_REVIEW")], [3])
         self.assertFalse(lineops.can_review_reversal(rev, self.users[5]))
         with self.assertRaisesRegex(BizError, "关账复核权限"):

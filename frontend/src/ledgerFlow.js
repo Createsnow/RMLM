@@ -100,11 +100,6 @@ const sharedScenarios = [
 const returnScenario = { when: '用完有剩余且物料仍可用', action: '退库', detail: '登记后立即扣减结存；实物交仓后由领料对账员在「出入库作业 → 退库核销」匹配金蝶退库单（其他入库单）结案。' }
 const extendScenario = { when: '临近到期或超期仍需使用', action: '改归还日 / 续期', detail: '优先由持有人的直属上级主审，有效代理人也可审核。持有人具备审核权限时可自审。通过后延长归还日。长周期物料每季度初须做「季度在用确认」。' }
 
-export const SCENARIO_CHEATSHEET = [
-  ...sharedScenarios, returnScenario,
-  { when: '用完残料 或 实物判废', action: '报废退库', detail: '残料按损耗 L2 直接清零结案；整件报废拍照后实物交仓，由领料对账员在「出入库作业 → 退库核销」统一匹配金蝶退库单（其他入库单）核销。' },
-  extendScenario
-]
 export const LEDGER_SCENARIOS = [
   {
     ledgerOnly: true, when: '勾选一行或多行物料', action: '办理所选物料',

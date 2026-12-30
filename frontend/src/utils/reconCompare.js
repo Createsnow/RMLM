@@ -60,19 +60,6 @@ export function comparisonUnit(items) {
   return unit && items.every(({ material }) => material.unit?.trim() === unit) ? unit : ''
 }
 
-// 每种物料只计一次，按筛选后的可见物料汇总。不同单位或单位缺失时仅显示行量。
-export function comparisonTotals(items) {
-  const unit = comparisonUnit(items)
-  if (!unit) return null
-  const sum = field => qtySum(items.map(({ material }) => material[field]))
-  const incoming = sum('in_qty')
-  const allocated = sum('allocated_qty')
-  return {
-    unit, outgoing: sum('out_qty'), consumed: sum('consumed_qty'),
-    incoming, allocated, diff: qtyDiff(incoming, allocated)
-  }
-}
-
 // 各视图共用单头匹配结果。缺单头的快照排在已挂接的分录之后，不凭单号补配。
 export function missingReturnLines(items, groups) {
   const linked = new Set(groups.flatMap(doc => doc.lines.map(line => line.ref)))

@@ -21,6 +21,7 @@ def partial_issue(org, ref, keeper="keeper", qty=5):
     doc["_req"] = req
     doc["_line"] = org.ok(org.post(keeper, "/api/erp/bind", {
         "req_item_id": req["items"][0]["id"], "erp_line_id": doc["lines"][0]["id"],
+        "expected_qty": doc["lines"][0]["qty"],
     }))
     return doc
 

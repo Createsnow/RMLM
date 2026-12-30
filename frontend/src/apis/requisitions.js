@@ -11,8 +11,6 @@ export const listRequisitions = ({ scope = 'mine', status = '', q = '', pending_
 
 export const getRequisition = id => api.get(`/api/requisitions/${id}`)
 
-export const createRequisition = body => api.post('/api/requisitions', body)
-
 export const updateRequisition = (id, body) => api.put(`/api/requisitions/${id}`, body)
 
 export const deleteRequisition = id => api.del(`/api/requisitions/${id}`)
@@ -52,8 +50,6 @@ export const claimIssueRequisition = (id, checkedClaimantId) =>
 export const releaseIssueRequisition = id => api.post(`/api/requisitions/${id}/issue-release`)
 
 export const returnRequisition = (id, reason) => api.post(`/api/requisitions/${id}/return`, { reason })
-
-export const bindErpLine = (req_item_id, erp_line_id) => api.post('/api/erp/bind', { req_item_id, erp_line_id })
 
 export const bindErpBatch = items => api.post('/api/erp/bind-batch', { items })
 

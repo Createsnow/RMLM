@@ -285,7 +285,6 @@ class TestEscalationCards(IsolatedAsyncioTestCase):
             ("event", "【三级挂账】待核销退库（良品）：RM01 退 2", "RETURN_DOC"),
             ("event", "【三级挂账】待核销退库（报废）：RM02 退 1", "RETURN_DOC"),
             ("event", "【三级挂账】待开退料单", "RETURN_DOC"),
-            ("line", "【三级挂账】申请被驳回，RM01 须全额退库", "OVERDUE"),
             ("line", "管理员 已解锁领用行 RM01（结存已修正）", "REVERSAL_RESULT"),
             (None, "管理员 已为您设置代理审核人 张三（03-03 至 03-04）", "DELEGATE_SET"),
         ]
